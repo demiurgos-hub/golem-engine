@@ -2,7 +2,11 @@
 // web/dist and the game over WebSocket at /api/ws on one address.
 //
 // Locally it needs no configuration: npm run server listens on
-// 127.0.0.1:8080 (-addr) and serves -assets. Deployments configure it from
+// 127.0.0.1:8080 (-addr) and serves -assets. -transport webtransport serves the
+// game over WebTransport on -realtime-addr (UDP, development certificate) with
+// the WebSocket endpoint as fallback; the client opts in with
+// ?transport=webtransport and keeps WebTransport on the main thread with
+// &worker=off (the browser transport-worker test compares both). Deployments configure it from
 // GOLEM_* environment variables through host.LocalDevelopment and the
 // generated Runtime.Host: GOLEM_HTTP_ADDR replaces -addr, GOLEM_TLS_CERT_FILE
 // and GOLEM_TLS_KEY_FILE serve HTTPS, GOLEM_ADMIN_ADDR/GOLEM_ADMIN_TOKEN open
@@ -44,7 +48,17 @@ type demo struct {
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "HTTP and WebSocket address ("+host.EnvHTTPAddr+" overrides)")
 	assets := flag.String("assets", "web/dist", "built browser assets directory")
+	transport := flag.String("transport", "websocket", "realtime transport: websocket, or webtransport with a WebSocket fallback")
+	realtimeAddr := flag.String("realtime-addr", "127.0.0.1:4433", "WebTransport UDP address for -transport webtransport")
 	flag.Parse()
+	serverConfig := demoServerConfig()
+	switch *transport {
+	case "websocket":
+	case "webtransport":
+		serverConfig = webTransportServerConfig(*realtimeAddr, *addr)
+	default:
+		log.Fatalf("unknown -transport %q", *transport)
+	}
 	api := http.NewServeMux()
 	api.HandleFunc("/api/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
@@ -55,7 +69,7 @@ func main() {
 		listen = v
 	}
 	log.Printf("Signal Garden: http://%s (WebSocket %s)", listen, host.DefaultWebSocketPath)
-	cfg, opts := host.LocalDevelopment(demoServerConfig(), generated.HostOptions{
+	cfg, opts := host.LocalDevelopment(serverConfig, generated.HostOptions{
 		Name:      "signal-garden",
 		HTTPAddr:  *addr,
 		API:       api,
@@ -81,6 +95,20 @@ func demoServerConfig() golem.ServerConfig {
 		Transport:       golem.TransportWebSocket,
 		StateUpdateLane: golem.StateUpdateLaneStream,
 		Path:            host.DefaultWebSocketPath,
+	}
+}
+
+// webTransportServerConfig serves WebTransport with entity state on eventual
+// datagrams, which the browser must acknowledge; the page at httpAddr is the
+// only browser origin allowed to connect.
+func webTransportServerConfig(realtimeAddr, httpAddr string) golem.ServerConfig {
+	return golem.ServerConfig{
+		TickRate:                   20,
+		Transport:                  golem.TransportWebTransport,
+		StateUpdateLane:            golem.StateUpdateLaneDatagram,
+		Addr:                       realtimeAddr,
+		Path:                       "/wt",
+		WebTransportAllowedOrigins: []string{"http://" + httpAddr},
 	}
 }
 

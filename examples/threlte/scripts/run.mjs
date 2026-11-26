@@ -13,7 +13,8 @@ if (!args) throw new Error('Expected generate, server, or test');
 
 // The sample is its own module; the optional engine workspace must not mask it.
 const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
-const child = spawn('go', args, {
+// Extra arguments go to the command, e.g. npm run server -- -transport webtransport.
+const child = spawn('go', [...args, ...process.argv.slice(3)], {
   cwd: root,
   stdio: 'inherit',
   env: {

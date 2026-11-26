@@ -39,3 +39,9 @@ export {
 export { GolemConnectionLifecycle, type GolemConnectionConfig, type GolemConnectionStatus, type GolemConnectionSnapshot } from "./connection.js";
 
 export { combineUnsubscribers, type Unsubscribe } from "./subscriptions.js";
+
+export {
+  configureTransportWorker,
+  type TransportWorkerConfig,
+  type TransportWorkerLike,
+} from "./worker_webtransport_channel.js";
