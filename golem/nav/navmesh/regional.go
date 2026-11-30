@@ -197,8 +197,8 @@ func (q *query) transferPath(ctx context.Context, previous surface.Route, suppor
 		}
 		path = r.value
 	}
-	filter, err := convertFilter(f)
-	if err != nil {
+	var filter navigation.Filter
+	if err := convertFilter(f, &filter); err != nil {
 		return surface.RebaseResult{Status: invalid(err)}
 	}
 	var r navigation.RebaseResult

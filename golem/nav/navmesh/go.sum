@@ -1,6 +1,6 @@
 github.com/demiurgos-hub/golem-engine/golem/geometry v0.0.0-20261113160310-d88e90435bea h1:vIbujjcicGgJJd+DqbgVMpTLoFlv2qxB+0t6+tXre1k=
 github.com/demiurgos-hub/golem-engine/golem/geometry v0.0.0-20261113160310-d88e90435bea/go.mod h1:r5JEDgAvE/+trShzySM2ksuKPetPvk006VIUcM53yZI=
-github.com/demiurgos-hub/golem-engine/golem/nav v0.3.1-0.20261130212138-9636471bb0af h1:o4+u5/ufDKqZLvk1deDIHH9MJ8Rr4xuV9V9RgAoYv1Y=
-github.com/demiurgos-hub/golem-engine/golem/nav v0.3.1-0.20261130212138-9636471bb0af/go.mod h1:5IYkLyK2Zkjb1nCwDnobSimNpPJ7XymjIe6PgpUXdE4=
+github.com/demiurgos-hub/golem-engine/golem/nav v0.3.1-0.20261130215608-c20c17784b67 h1:BbETrW2LGIAeFsoomjlBbh3Csi3HQ+1u2KuD48sL1Q8=
+github.com/demiurgos-hub/golem-engine/golem/nav v0.3.1-0.20261130215608-c20c17784b67/go.mod h1:5IYkLyK2Zkjb1nCwDnobSimNpPJ7XymjIe6PgpUXdE4=
 github.com/demiurgos-hub/navmesh-go v0.0.0-20261130190636-726ed415d241 h1:T5ngiJ+F1hYbPyR8xi4a6XoIunBER0p31b+BhFfxkvE=
 github.com/demiurgos-hub/navmesh-go v0.0.0-20261130190636-726ed415d241/go.mod h1:AEAHRZLsr8qwXzT2Nof1Z5CeEnEQZzAsEdvSIO7COKc=

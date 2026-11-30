@@ -199,9 +199,80 @@ type query struct {
 }
 
 func (q *query) surface(l surface.Location) (navigation.Surface, bool) {
-	v, ok := l.(location)
-	return v.value, ok && v.view == q.view && !q.view.released.Load()
+	switch v := l.(type) {
+	case location:
+		return v.value, v.view == q.view && !q.view.released.Load()
+	case *cursor:
+		if v != nil && v.view == q.view && !q.view.released.Load() {
+			return v.value, true
+		}
+	}
+	return navigation.Surface{}, false
 }
+
+// cursor is a location the query overwrites in place, so a follower's steps
+// and projections allocate nothing.
+type cursor struct {
+	value navigation.Surface
+	// view is the view of the query that placed the cursor; nil while unplaced.
+	view *view
+}
+
+func (c *cursor) Position() surface.Vec3 { return vector(c.value.Position()) }
+func (c *cursor) Revision() uint64       { return c.value.Revision() }
+func (c *cursor) Placed() bool           { return c.view != nil }
+
+// NewCursor returns an unplaced cursor for this backend's queries.
+func (q *query) NewCursor() surface.Cursor { return &cursor{} }
+
+// ProjectTo places cursor on the projection of p, or leaves it where it was.
+func (q *query) ProjectTo(ctx context.Context, target surface.Cursor, p surface.Vec3, o surface.ProjectionOptions, f surface.Filter) surface.Status {
+	c, ok := target.(*cursor)
+	if !ok || c == nil {
+		return invalid(errors.New("nav/navmesh: foreign cursor"))
+	}
+	if q.view.released.Load() {
+		return stale()
+	}
+	var filter navigation.Filter
+	if err := convertFilter(f, &filter); err != nil {
+		return invalid(err)
+	}
+	options := navigation.ProjectionOptions{Horizontal: o.Horizontal, Up: o.Up, Down: o.Down}
+	if o.Up == 0 && o.Down == 0 {
+		options.Up, options.Down = o.Vertical, o.Vertical
+	}
+	if o.Hint != nil {
+		if options.Hint, ok = q.surface(o.Hint); !ok {
+			return stale()
+		}
+	}
+	r := q.query.Project(ctx, point(p), options, filter)
+	if r.Code == navigation.Complete && r.Surface.Valid() {
+		c.value, c.view = r.Surface, q.view
+	}
+	return status(r.Status)
+}
+
+// MoveTo moves cursor along the surface towards target.
+func (q *query) MoveTo(ctx context.Context, target surface.Cursor, to surface.Vec3, f surface.Filter) surface.Status {
+	c, ok := target.(*cursor)
+	if !ok || c == nil || c.view != q.view || q.view.released.Load() {
+		return stale()
+	}
+	var filter navigation.Filter
+	if err := convertFilter(f, &filter); err != nil {
+		return invalid(err)
+	}
+	r := q.query.MoveWithoutVisited(ctx, c.value, point(to), filter)
+	if (r.Code == navigation.Complete || r.Code == navigation.Partial) && r.Surface.Valid() {
+		c.value = r.Surface
+	}
+	return status(r.Status)
+}
+
+var _ surface.CursorQuery = (*query)(nil)
+
 func stale() surface.Status {
 	return surface.Status{Code: surface.Stale, Reason: surface.Stale, Err: errors.New("nav/navmesh: stale or foreign location/view")}
 }
@@ -209,8 +280,8 @@ func (q *query) Project(ctx context.Context, p surface.Vec3, o surface.Projectio
 	if q.view.released.Load() {
 		return surface.ProjectionResult{Status: stale()}
 	}
-	filter, err := convertFilter(f)
-	if err != nil {
+	var filter navigation.Filter
+	if err := convertFilter(f, &filter); err != nil {
 		return surface.ProjectionResult{Status: invalid(err)}
 	}
 	options := navigation.ProjectionOptions{Horizontal: o.Horizontal, Up: o.Up, Down: o.Down}
@@ -240,8 +311,8 @@ func (q *query) FindPath(ctx context.Context, a, b surface.Location, f surface.F
 	if !ok {
 		return surface.PathResult{Status: stale()}
 	}
-	filter, err := convertFilter(f)
-	if err != nil {
+	var filter navigation.Filter
+	if err := convertFilter(f, &filter); err != nil {
 		return surface.PathResult{Status: invalid(err)}
 	}
 	r := q.query.FindPath(ctx, start, end, filter)
@@ -256,8 +327,8 @@ func (q *query) Move(ctx context.Context, a surface.Location, target surface.Vec
 	if !ok {
 		return surface.MoveResult{Status: stale()}
 	}
-	filter, err := convertFilter(f)
-	if err != nil {
+	var filter navigation.Filter
+	if err := convertFilter(f, &filter); err != nil {
 		return surface.MoveResult{Status: invalid(err)}
 	}
 	r := q.query.MoveWithoutVisited(ctx, start, point(target), filter)
@@ -281,8 +352,8 @@ func (q *query) Raycast(ctx context.Context, a surface.Location, target surface.
 	if !ok {
 		return surface.RaycastResult{Status: stale()}
 	}
-	filter, err := convertFilter(f)
-	if err != nil {
+	var filter navigation.Filter
+	if err := convertFilter(f, &filter); err != nil {
 		return surface.RaycastResult{Status: invalid(err)}
 	}
 	r := q.query.Raycast(ctx, start, point(target), filter)
@@ -314,8 +385,8 @@ func (q *query) RepairPath(ctx context.Context, previous surface.Route, current 
 	if !ok {
 		return surface.PathResult{Status: stale()}
 	}
-	filter, err := convertFilter(f)
-	if err != nil {
+	var filter navigation.Filter
+	if err := convertFilter(f, &filter); err != nil {
 		return surface.PathResult{Status: invalid(err)}
 	}
 	r := q.query.RepairPath(ctx, path.value, position, filter)
@@ -328,15 +399,19 @@ func (q *query) RepairPath(ctx context.Context, previous surface.Route, current 
 
 func point(v surface.Vec3) navigation.Vec3  { return navigation.Vec3{X: v.X, Y: v.Y, Z: v.Z} }
 func vector(v navigation.Vec3) surface.Vec3 { return surface.Vec3{X: v.X, Y: v.Y, Z: v.Z} }
-func convertFilter(f surface.Filter) (navigation.Filter, error) {
-	out := navigation.Filter{IncludeFlags: f.IncludeFlags, ExcludeFlags: f.ExcludeFlags}
+
+// convertFilter writes into the caller's filter, so its 64-entry cost table is
+// cleared once and never copied out of a call: a follower converts a filter on
+// every step.
+func convertFilter(f surface.Filter, out *navigation.Filter) error {
+	out.IncludeFlags, out.ExcludeFlags = f.IncludeFlags, f.ExcludeFlags
 	for area, cost := range f.AreaCosts {
 		if area >= 64 || math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 1 || cost > math.MaxFloat32 {
-			return out, errors.New("nav/navmesh: area costs require IDs below 64 and finite costs >= 1")
+			return errors.New("nav/navmesh: area costs require IDs below 64 and finite costs >= 1")
 		}
 		out.AreaCosts[area] = float32(cost)
 	}
-	return out, nil
+	return nil
 }
 func invalid(err error) surface.Status {
 	return surface.Status{Code: surface.InvalidInput, Reason: surface.InvalidInput, Err: err}

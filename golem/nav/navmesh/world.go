@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/demiurgos-hub/golem-engine/golem/nav/surface"
+	navigation "github.com/demiurgos-hub/navmesh-go"
 	"github.com/demiurgos-hub/navmesh-go/artifact"
 	"github.com/demiurgos-hub/navmesh-go/bake"
 	"github.com/demiurgos-hub/navmesh-go/dynamic"
@@ -118,8 +119,8 @@ func (q *worldQuery) RepairPath(ctx context.Context, previous surface.Route, cur
 	if !ok {
 		return surface.PathResult{Status: stale()}
 	}
-	filter, err := convertFilter(f)
-	if err != nil {
+	var filter navigation.Filter
+	if err := convertFilter(f, &filter); err != nil {
 		return surface.PathResult{Status: invalid(err)}
 	}
 	r := q.query.query.RepairPath(ctx, path.value, position, filter)
