@@ -98,8 +98,17 @@ func TestPlaceNavigationTransformsElements(t *testing.T) {
 		t.Fatalf("pitched volume: %v", err)
 	}
 	copyOnly, _ := testCatalog(t).Template("rock-copy")
-	if nav, err = copyOnly.PlaceNavigation("c", At(p.Vec3{}, p.Quat{W: 1}), 1); err != nil || len(nav.Instances) != 0 {
+	if nav, err = copyOnly.PlaceNavigation("c", At(p.Vec3{}, p.Quat{W: 1}), 1); err != nil || !nav.Empty() {
 		t.Fatal("template without navigation", err)
+	}
+
+	// Revision zero leaves the revisions to the navigation world.
+	nav, err = rock.PlaceNavigation("r4", At(p.Vec3{}, p.Quat{W: 1}), 0)
+	if err != nil || nav.Empty() || nav.Instances[0].Revision != 0 || nav.Volumes[0].Revision != 0 || nav.Links[0].Revision != 0 {
+		t.Fatalf("automatic revisions: %+v %v", nav, err)
+	}
+	if _, err = rock.PlaceNavigation("", At(p.Vec3{}, p.Quat{W: 1}), 0); err == nil {
+		t.Fatal("placed navigation without a placement ID")
 	}
 }
 
