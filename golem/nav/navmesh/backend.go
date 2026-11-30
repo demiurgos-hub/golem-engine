@@ -1,5 +1,10 @@
 // Package navmesh adapts navmesh-go's pure-Go snapshots to Golem's independent
-// surface contracts. It owns no entities, server ticks, workers, or game policy.
+// surface contracts. It owns no entities, server ticks or game policy.
+//
+// World runs one changing mesh for a game: it bakes or adopts a cached bake,
+// rebuilds changed tiles on its own background goroutine and publishes them
+// when the tick asks. Backend, New and NewDynamic are the lower-level adapter
+// for hosts that manage snapshots or a dynamic world themselves.
 package navmesh
 
 import (
