@@ -20,7 +20,8 @@ Golem Engine is a Go module for building multiplayer game backends. It includes 
 | `golem/visibility/` | Named visibility group policy manager (non-thread-safe; `Server` provides concurrency). |
 | `golem/objecttemplate/` | Separate module loading root-local Object Template catalogs and placing copies into physics3d, `collision.Backend` and navigation. |
 | `golem/nav/surface/` | Backend-independent 3D surface, route, snapshot, and query contracts in the shared nav module. |
-| `golem/nav/navmesh/` | Separate module adapting navmesh-go; explicit geometry source parser and `golem-nav-bake` CLI. |
+| `golem/nav/agent/` | Stepped path follower on the surface contracts, in the shared nav module: the game steps it and writes positions itself. |
+| `golem/nav/navmesh/` | Separate module adapting navmesh-go; `navmesh.World` hosts a changing mesh; explicit geometry source parser and `golem-nav-bake` CLI. |
 | `golem/navigation*.go` | Server-owned navigation scheduling, movement/motor/traversal policy, lifecycle and checkpoint intents. |
 | `examples/navigation-stress/` | Separate module exercising the actual server against seeded worlds, churn and checkpoint/restart. |
 | `examples/physics-stress/` | Separate actual-server physics/navigation workload with fixed full counts, explicit reduced diagnostics and validation-workspace evidence. |
