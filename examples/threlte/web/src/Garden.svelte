@@ -26,6 +26,7 @@
   let receivedPulses = $state(0);
   const actor = $derived($actors.find((item) => item.entity.entityId === actorId));
   const connected = $derived($status.type === 'connected');
+  const transportLabel = $derived($status.type === 'connected' && $status.transport === 'webtransport' ? 'WT' : 'WS');
 
   useGolemEvent(golem.events.Assigned, (event) => {
     actorId = Number(event.actorId);
@@ -42,7 +43,7 @@
 <div class="shell">
   <header class="masthead">
     <a href="#garden" class="brand" aria-label="Signal Garden home"><span class="brand-mark">g.</span><span>GOLEM <i>×</i> THRELTE</span></a>
-    <div class="status" class:online={connected}><span></span><span data-testid="connection-status">{$status.type}</span><small>WS · 20 Hz</small></div>
+    <div class="status" class:online={connected}><span></span><span data-testid="connection-status">{$status.type}</span><small data-testid="transport">{transportLabel} · 20 Hz</small></div>
   </header>
 
   <main id="garden">
