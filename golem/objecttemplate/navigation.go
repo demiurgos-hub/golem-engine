@@ -33,15 +33,17 @@ func (c *Catalog) NavigationAssets() []geom.Asset {
 }
 
 // PlaceNavigation returns world-space navigation for one placement. Element IDs
-// are prefixed with placementID and carry revision. Volumes and links support
+// are prefixed with placementID and carry revision; revision zero leaves each
+// element's revision to the navigation world, which starts a new element at one
+// and advances a replaced one only when it changed. Volumes and links support
 // yaw-only rotation with equal X and Z scale; instances accept any transform.
 func (t *Template) PlaceNavigation(placementID string, at Transform, revision uint64) (Navigation, error) {
 	var out Navigation
 	if t == nil || t.Navigation == nil {
 		return out, nil
 	}
-	if placementID == "" || revision == 0 {
-		return out, invalid("navigation placement needs an ID and revision")
+	if placementID == "" {
+		return out, invalid("navigation placement needs an ID")
 	}
 	if err := at.validate(); err != nil {
 		return out, err
@@ -150,6 +152,11 @@ func multiply(a, b geom.Transform) geom.Transform {
 		}
 	}
 	return out
+}
+
+// Empty reports whether the placement has no navigation element.
+func (n Navigation) Empty() bool {
+	return len(n.Instances) == 0 && len(n.Volumes) == 0 && len(n.Links) == 0
 }
 
 // Changes adds or replaces the placement's navigation in a dynamic world.
