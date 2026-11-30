@@ -413,6 +413,69 @@ func TestWorldQueryIsReusedUntilAnUpdatePublishes(t *testing.T) {
 	}
 }
 
+// TestWorldQueryRepairsARouteOfAnEarlierPublication follows a path follower across a publication: its route survives
+// where the mesh did not change, although the tick no longer holds the mesh the route was found on.
+func TestWorldQueryRepairsARouteOfAnEarlierPublication(t *testing.T) {
+	// A 32 m map keeps the placed floor's tiles apart from the route's.
+	wide := func() *World {
+		source := NewSource(floorAssets{})
+		source.Add(floorAt(hostedFloor, -2))
+		config := DefaultWorldConfig("world-test", surface.Vec3{X: -4, Y: -1, Z: -4}, surface.Vec3{X: 28, Y: 3, Z: 4})
+		config.TileSize = 16
+		w, err := Open(context.Background(), source, config, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(w.Close)
+		return w
+	}
+	w := wide()
+	query, _, _ := w.Query()
+	from, _ := worldLocation(t, w, -3)
+	to, _ := worldLocation(t, w, -1)
+	found := query.FindPath(context.Background(), from, to, surface.Filter{})
+	if found.Code != surface.Complete || len(found.Route.Corners()) == 0 {
+		t.Fatalf("no route on the hosted floor: %+v", found.Status)
+	}
+	// A floor placed at the far end of the map leaves the route's tiles as they were.
+	w.Place(floorAt("live/1/root/floor", 24))
+	tickUntil(t, w, func() bool { return walkable(t, w, 24) })
+	query, _, _ = w.Query()
+	here, ok := worldLocation(t, w, -2.5)
+	if !ok {
+		t.Fatal("the hosted floor left the mesh")
+	}
+	repaired := query.RepairPath(context.Background(), found.Route, here, surface.Filter{})
+	if repaired.Code != surface.Complete || repaired.Route == nil {
+		t.Fatalf("a route over unchanged tiles was not carried over: %+v", repaired.Status)
+	}
+	corners := repaired.Route.Corners()
+	if end := corners[len(corners)-1].Position; end.X < -1.2 || end.X > -.8 {
+		t.Fatalf("the repaired route ends at %+v", end)
+	}
+	// The backend's own queries keep refusing routes of a released view.
+	view, err := w.Backend().Acquire(context.Background(), "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Release()
+	plain, err := view.NewQuery(surface.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := plain.Project(context.Background(), surface.Vec3{X: -2.5, Y: .1}, surface.ProjectionOptions{Horizontal: .3, Up: .5, Down: .5}, surface.Filter{})
+	if r := plain.(surface.CorridorQuery).RepairPath(context.Background(), found.Route, at.Location, surface.Filter{}); r.Code != surface.Stale {
+		t.Fatalf("a backend query repaired a released view's route: %+v", r.Status)
+	}
+	// A route of another world is foreign.
+	other := wide()
+	otherQuery, _, _ := other.Query()
+	there, _ := worldLocation(t, other, -2.5)
+	if r := otherQuery.RepairPath(context.Background(), found.Route, there, surface.Filter{}); r.Code != surface.Stale {
+		t.Fatalf("a world repaired another world's route: %+v", r.Status)
+	}
+}
+
 func TestWorldReportsRefusedChangesAndStopsOnClose(t *testing.T) {
 	var mu sync.Mutex
 	var failures []error

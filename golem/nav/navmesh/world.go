@@ -96,7 +96,38 @@ type World struct {
 	updates *updates
 	// view and query are the tick's query over the committed snapshot.
 	view  *view
-	query *query
+	query *worldQuery
+}
+
+// worldQuery is the tick's query. Unlike a query of the backend, it repairs a
+// route found on an earlier publication of its world: the tick ends its lease
+// on a replaced mesh at once, and a follower keeps its route across that.
+type worldQuery struct{ *query }
+
+// RepairPath trims a route to the current location and regenerates its
+// corners. The route may come from an earlier publication of this world, whose
+// view is released: tiles that did not change are carried over to the committed
+// mesh, a changed remainder becomes a partial route, and Stale asks for a new
+// search.
+func (q *worldQuery) RepairPath(ctx context.Context, previous surface.Route, current surface.Location, f surface.Filter) surface.PathResult {
+	path, ok := previous.(*route)
+	if !ok || path == nil || path.view.owner != q.view.owner {
+		return surface.PathResult{Status: stale()}
+	}
+	position, ok := q.surface(current)
+	if !ok {
+		return surface.PathResult{Status: stale()}
+	}
+	filter, err := convertFilter(f)
+	if err != nil {
+		return surface.PathResult{Status: invalid(err)}
+	}
+	r := q.query.query.RepairPath(ctx, path.value, position, filter)
+	out := surface.PathResult{Status: status(r.Status)}
+	if r.Path != nil {
+		out.Route = &route{r.Path, q.view}
+	}
+	return out
 }
 
 // Open bakes source for config on every processor, or adopts the cached bake of
@@ -324,8 +355,9 @@ func (w *World) Update() {
 // Query returns the tick's query over the committed mesh and that mesh's
 // revision. The query is rebuilt only after Update published a rebuild, since
 // building one allocates its search node pool. Only one caller may use it at a
-// time; locations and routes it returned stay valid until the next publishing
-// Update.
+// time. Locations it returned are valid until the next publishing Update;
+// afterwards a route can still be repaired onto the new mesh with RepairPath,
+// but its corners must have been read before.
 func (w *World) Query() (surface.RouteQuery, uint64, bool) {
 	if w.view != nil && w.view.snapshot == w.world.Snapshot() {
 		return w.query, w.view.snapshot.Revision(), true
@@ -340,7 +372,7 @@ func (w *World) Query() (surface.RouteQuery, uint64, bool) {
 		return nil, 0, false
 	}
 	w.releaseQuery()
-	w.view, w.query = acquired.(*view), created.(*query)
+	w.view, w.query = acquired.(*view), &worldQuery{created.(*query)}
 	return w.query, w.view.snapshot.Revision(), true
 }
 
