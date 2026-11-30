@@ -130,6 +130,13 @@ func DefaultWorldConfig(id string, min, max surface.Vec3) WorldConfig {
 	}
 }
 
+// Validate reports whether a world can be baked with these settings, which Open
+// checks too.
+func (c WorldConfig) Validate() error {
+	_, err := c.bake()
+	return err
+}
+
 func (c WorldConfig) bake() (bake.Config, error) {
 	config := bake.Config{
 		WorldID:  c.ID,
