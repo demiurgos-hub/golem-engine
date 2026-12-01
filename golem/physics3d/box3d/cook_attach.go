@@ -14,9 +14,11 @@ func (w *World) attachCookedGeometry(body *body, collider *collider, cooked *Coo
 		var id b.ShapeID
 		switch leaf.desc.Kind {
 		case p.Sphere:
-			id = body.id.CreateSphereShape(&d, &b.Sphere{Center: bv(local.Position), Radius: leaf.desc.Radius})
+			sphere := nativeSphere(leaf, local)
+			id = body.id.CreateSphereShape(&d, &sphere)
 		case p.Capsule:
-			id = body.id.CreateCapsuleShape(&d, &b.Capsule{Center1: bv(local.Transform(leaf.desc.PointA)), Center2: bv(local.Transform(leaf.desc.PointB)), Radius: leaf.desc.Radius})
+			capsule := nativeCapsule(leaf, local)
+			id = body.id.CreateCapsuleShape(&d, &capsule)
 		case p.Box, p.Convex:
 			hull := leaf.hull
 			if local != p.Identity() || leaf.desc.Scaled() {
@@ -49,4 +51,12 @@ func (w *World) attachCookedGeometry(body *body, collider *collider, cooked *Coo
 		collider.shapes = append(collider.shapes, id)
 	}
 	return nil
+}
+
+func nativeSphere(leaf cookedLeaf, local p.Pose) b.Sphere {
+	return b.Sphere{Center: bv(local.Position), Radius: leaf.desc.Radius}
+}
+
+func nativeCapsule(leaf cookedLeaf, local p.Pose) b.Capsule {
+	return b.Capsule{Center1: bv(local.Transform(leaf.desc.PointA)), Center2: bv(local.Transform(leaf.desc.PointB)), Radius: leaf.desc.Radius}
 }

@@ -1,13 +1,11 @@
 github.com/Masterminds/semver/v3 v3.4.0 h1:Zog+i5UMtVoCU8oKka5P7i9q9HgrJeGzI9SA1Xbatp0=
 github.com/Masterminds/semver/v3 v3.4.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
-github.com/demiurgos-hub/box3d-go v0.0.0-20261114223637-579b93c759ee h1:bYxLL0sfKd5a35Fe3U5+eBDDTU8ZXj9ii926ABTHZiA=
-github.com/demiurgos-hub/box3d-go v0.0.0-20261114223637-579b93c759ee/go.mod h1:qQp06xQPzsTETAMhvpn2zOeppvRXbtB3JFGKDfGeReM=
+github.com/demiurgos-hub/box3d-go v0.0.0-20261201141151-e420e462233e h1:ZYo8Ccrn8pYa8eipuRHhN8Ax5Bx9DLxSFg8oup73pQU=
+github.com/demiurgos-hub/box3d-go v0.0.0-20261201141151-e420e462233e/go.mod h1:qQp06xQPzsTETAMhvpn2zOeppvRXbtB3JFGKDfGeReM=
 github.com/demiurgos-hub/golem-engine/golem/geometry v0.0.0-20261113160310-d88e90435bea h1:vIbujjcicGgJJd+DqbgVMpTLoFlv2qxB+0t6+tXre1k=
 github.com/demiurgos-hub/golem-engine/golem/geometry v0.0.0-20261113160310-d88e90435bea/go.mod h1:r5JEDgAvE/+trShzySM2ksuKPetPvk006VIUcM53yZI=
-github.com/demiurgos-hub/golem-engine/golem/physics3d v0.0.0-20261113161118-0c6a59582abb h1:CPbfPBfHVOsUp42LVYrH2vlGaiNOKvr0aWPaheolde4=
-github.com/demiurgos-hub/golem-engine/golem/physics3d v0.0.0-20261113161118-0c6a59582abb/go.mod h1:KASsltyLacjdk+f5HX3H3VzcbNxba21+r0oaqpEXTO4=
-github.com/demiurgos-hub/golem-engine/golem/physics3d v0.0.0-20261121202043-e7dc52314ca4 h1:/Jp7qnfEHJGp1EwgMT0ahH2WVzWogKRZX8P0pDA3NA4=
-github.com/demiurgos-hub/golem-engine/golem/physics3d v0.0.0-20261121202043-e7dc52314ca4/go.mod h1:KASsltyLacjdk+f5HX3H3VzcbNxba21+r0oaqpEXTO4=
+github.com/demiurgos-hub/golem-engine/golem/physics3d v0.0.0-20261201141252-3c093f2c3868 h1:nUG5D2/vMRJy6WBBW+Z4ogVz6jQb+vI2SMdcnH2tBz4=
+github.com/demiurgos-hub/golem-engine/golem/physics3d v0.0.0-20261201141252-3c093f2c3868/go.mod h1:KASsltyLacjdk+f5HX3H3VzcbNxba21+r0oaqpEXTO4=
 github.com/go-logr/logr v1.4.3 h1:CjnDlHq8ikf6E492q6eKboGOC0T8CDaOvkHCIg8idEI=
 github.com/go-logr/logr v1.4.3/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=
 github.com/go-task/slim-sprig/v3 v3.0.0 h1:sUs3vkvUymDpBKi3qH1YSqBQk9+9D/8M2mN1vB6EwHI=

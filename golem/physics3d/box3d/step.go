@@ -13,6 +13,10 @@ func (w *World) Simulate(f p.Frame) (result p.FrameResult, err error) {
 	if err = w.guard(); err != nil {
 		return
 	}
+	if w.cadence == cadenceSensors {
+		err = fmt.Errorf("%w: a world evaluated by its sensors is not stepped", p.ErrUnsupported)
+		return
+	}
 	if f.ID == 0 || f.ID <= w.lastFrame || !p.Finite(f.Delta) || f.Delta <= 0 || f.Delta > 1 {
 		err = p.ErrInvalid
 		return
@@ -176,6 +180,7 @@ func (w *World) Simulate(f p.Frame) (result p.FrameResult, err error) {
 		paths[i].Poses[0] = w.bodyForHandle(h).committed.Pose
 	}
 	started := false
+	w.cadence = cadenceFrames
 	tracker := w.tracker.Clone()
 	w.pendingTracker = &tracker
 	w.mutation++

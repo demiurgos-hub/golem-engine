@@ -4,10 +4,10 @@ go 1.27.1
 
 require (
 	github.com/demiurgos-hub/golem-engine/golem/geometry v0.0.0-20261113160310-d88e90435bea
-	github.com/demiurgos-hub/golem-engine/golem/physics3d v0.0.0-20261121202043-e7dc52314ca4
+	github.com/demiurgos-hub/golem-engine/golem/physics3d v0.0.0-20261201141252-3c093f2c3868
 	github.com/gataengine/box3d-go v0.0.0-20261019212002-2a00e926a8d9
 )
 
 // The prepared fork preserves upstream's module path. Executable consumers
 // must select this fork too because Go does not inherit dependency replacements.
-replace github.com/gataengine/box3d-go => github.com/demiurgos-hub/box3d-go v0.0.0-20261114223637-579b93c759ee
+replace github.com/gataengine/box3d-go => github.com/demiurgos-hub/box3d-go v0.0.0-20261201141151-e420e462233e

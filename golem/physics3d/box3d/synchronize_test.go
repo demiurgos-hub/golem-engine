@@ -39,7 +39,7 @@ func TestStaticSynchronizationTracksMutationsAndReusedHandles(t *testing.T) {
 	must(err)
 	unaffected, err := w.Body(other)
 	must(err)
-	if initial.Anchor.Position.Y != 1 || len(w.dirtyStatics) != 0 {
+	if initial.Anchor.Position.Y != 1 || len(w.dirtyBodies) != 0 {
 		t.Fatal("initial construction was not synchronized")
 	}
 
@@ -97,7 +97,7 @@ func TestStaticSynchronizationTracksMutationsAndReusedHandles(t *testing.T) {
 	pose.Position.X = 9
 	must(w.SetPose(h, pose))
 	must(w.DestroyBody(h, p.Replaced))
-	if _, retained := w.dirtyStatics[h]; retained {
+	if _, retained := w.dirtyBodies[h]; retained {
 		t.Fatal("destroyed handle remained in synchronization work")
 	}
 	d.ID, d.Pose.Position.X = "replacement", 30
@@ -115,7 +115,7 @@ func TestStaticSynchronizationTracksMutationsAndReusedHandles(t *testing.T) {
 	}
 	after, err = w.Body(replacement)
 	must(err)
-	if after.Pose != d.Pose || !after.Enabled || after.Mode != p.Static || len(w.dirtyStatics) != 0 {
+	if after.Pose != d.Pose || !after.Enabled || after.Mode != p.Static || len(w.dirtyBodies) != 0 {
 		t.Fatalf("replacement inherited dirty predecessor state: %+v", after)
 	}
 	_, err = w.CaptureCheckpoint("after-replacement", "source")

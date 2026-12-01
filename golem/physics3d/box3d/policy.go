@@ -59,6 +59,13 @@ func (w *World) SetMotionPolicy(h p.BodyHandle, policy p.MotionPolicy) error {
 		typ = b.DynamicBody
 	}
 	v.id.SetType(typ)
+	if dynamicMode(v.desc.Mode) != dynamicMode(d.Mode) {
+		if dynamicMode(d.Mode) {
+			w.dynamicBodies++
+		} else {
+			w.dynamicBodies--
+		}
+	}
 	v.desc = d
 	locks := b.MotionLocks(d.Locks)
 	if d.Mode == p.DrivenCharacter {
@@ -89,6 +96,8 @@ func (w *World) SetMotionPolicy(h p.BodyHandle, policy p.MotionPolicy) error {
 		w.policyContacts[pair] = struct{}{}
 	}
 	w.changedBody(h)
+	// A type change can wake or release bodies in contact with this one.
+	w.dirtyAll = true
 	return nil
 }
 

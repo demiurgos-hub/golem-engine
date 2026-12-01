@@ -30,6 +30,10 @@ type body struct {
 	frozen    bool
 	support   p.CharacterSupport
 	fallSpeed float32
+	// reach bounds every enabled collider from the body origin; reachKnown is
+	// cleared whenever a collider is added, removed, reshaped or toggled.
+	reach      float32
+	reachKnown bool
 }
 type forceCommand struct{ force, point p.Vec3 }
 type collider struct {
@@ -51,7 +55,9 @@ type World struct {
 	shapes          map[p.ShapeHandle]*shape
 	bodies          map[p.BodyHandle]*body
 	activeBodies    map[p.BodyHandle]struct{}
-	dirtyStatics    map[p.BodyHandle]struct{}
+	dirtyBodies     map[p.BodyHandle]bodyChange
+	dirtyAll        bool
+	dynamicBodies   int
 	colliders       map[p.ColliderHandle]*collider
 	sensorColliders map[p.ColliderHandle]*collider
 	shapeOwners     map[b.ShapeID]p.ColliderHandle
@@ -61,6 +67,9 @@ type World struct {
 	revision        uint64
 	mutation        uint64
 	lastFrame       uint64
+	evaluations     uint64
+	cadence         cadence
+	sensorLeaves    map[p.ContactPair]int
 	dirty, closed   bool
 	pending         *p.FrameResult
 	stats           p.Metrics
@@ -94,6 +103,10 @@ func New(config p.Config) (*World, error) {
 		w.backend.Destroy()
 		return nil, err
 	}
+	if err := w.backend.SetTeleportMargin(config.PoseMargin); err != nil {
+		w.backend.Destroy()
+		return nil, err
+	}
 	w.backend.SetConsistentParallelWarmStart(true)
 	w.initMaterials()
 	w.activeBodies = map[p.BodyHandle]struct{}{}
@@ -111,7 +124,13 @@ func (w *World) guard() error {
 	}
 	return nil
 }
+
+// changed records a mutation that may have altered any body's state.
 func (w *World) changed() {
+	w.mutated()
+	w.dirtyAll = true
+}
+func (w *World) mutated() {
 	w.mutation++
 	w.dirty = true
 	w.sensorReplay.ready = false
@@ -230,6 +249,9 @@ func (w *World) CreateBody(d p.BodyDesc) (p.BodyHandle, error) {
 	if d.Mode != p.Static || d.Owner != 0 {
 		w.activeBodies[h] = struct{}{}
 	}
+	if dynamicMode(d.Mode) {
+		w.dynamicBodies++
+	}
 	v.committed = w.bodyState(h, v)
 	w.changedBody(h)
 	return h, nil
@@ -273,7 +295,10 @@ func (w *World) DestroyBody(h p.BodyHandle, reason p.CleanupReason) error {
 	delete(w.bodies, h)
 	w.releaseHandle(p.Handle(h))
 	delete(w.activeBodies, h)
-	delete(w.dirtyStatics, h)
+	delete(w.dirtyBodies, h)
+	if dynamicMode(v.desc.Mode) {
+		w.dynamicBodies--
+	}
 	w.changed()
 	return nil
 }
@@ -299,7 +324,7 @@ func (w *World) SetPose(h p.BodyHandle, pose p.Pose) error {
 		}
 	}
 	v.id.SetTransform(bp(pose.Position), bq(pose.Rotation))
-	w.changedBody(h)
+	w.changedPose(h, v)
 	return nil
 }
 
@@ -453,7 +478,7 @@ func (w *World) CloseWithEvents() ([]p.ContactEvent, error) {
 	w.shapeOwners = nil
 	w.shapeBindings = nil
 	w.activeBodies = nil
-	w.dirtyStatics = nil
+	w.dirtyBodies, w.dirtyAll, w.dynamicBodies = nil, false, 0
 	w.queryContexts = nil
 	w.generations, w.freeHandles = nil, nil
 	w.handleBindings = nil
