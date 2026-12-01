@@ -203,3 +203,28 @@ func TestGroupSettingsDefaultAndRejectNonsense(t *testing.T) {
 		t.Fatal("a group without a mesh was created")
 	}
 }
+
+// appended is a route that copies its corners into the caller's slice, as the navmesh adapter's routes do.
+type appended struct{ line }
+
+func (r appended) AppendCorners(dst []surface.Corner) []surface.Corner { return append(dst, r.line...) }
+
+func TestAnAgentReusesItsCornerSliceForTheNextRoute(t *testing.T) {
+	group, err := NewGroup(&corridor{revision: 1}, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := group.NewAgent()
+	a.follow(appended{line{{Position: surface.Vec3{X: 1}}, {Position: surface.Vec3{X: 2}}, {Position: surface.Vec3{X: 3}}}}, false)
+	a.Stop()
+	if _, _, progress := a.Step(surface.Vec3{}, 1, .3, .05); progress != Idle {
+		t.Fatalf("a stopped agent reported %v", progress)
+	}
+	var shorter surface.Route = appended{line{{Position: surface.Vec3{X: 9}}}}
+	if n := testing.AllocsPerRun(100, func() { a.follow(shorter, false) }); n != 0 {
+		t.Fatalf("following a route no longer than an earlier one allocated %v times", n)
+	}
+	if len(a.corners) != 1 || a.corners[0].Position.X != 9 {
+		t.Fatalf("the agent kept corners of its earlier route: %+v", a.corners)
+	}
+}

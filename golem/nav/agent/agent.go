@@ -165,8 +165,10 @@ type Agent struct {
 	located     bool
 	destination surface.Vec3
 	path        surface.Route
-	corners     []surface.Corner
-	next        int
+	// corners are the route's corners. The agent keeps the slice's capacity
+	// from route to route, so only path says whether there is a route.
+	corners []surface.Corner
+	next    int
 	// retry asks for one more search from the end of a route cut short by the
 	// search's node limit or unloaded tiles.
 	retry, retried bool
@@ -202,7 +204,7 @@ func (a *Agent) SetDestination(from, destination surface.Vec3) bool {
 
 // Stop drops the route and any waiting search.
 func (a *Agent) Stop() {
-	a.path, a.corners, a.next = nil, nil, 0
+	a.path, a.corners, a.next = nil, a.corners[:0], 0
 	a.queued, a.retry, a.failed, a.stuck = false, false, false, 0
 }
 
@@ -321,10 +323,20 @@ func (a *Agent) search(query surface.RouteQuery, revision uint64) {
 }
 
 func (a *Agent) follow(path surface.Route, retry bool) {
-	a.path, a.corners, a.next, a.retry, a.failed, a.stuck = path, path.Corners(), 0, retry, false, 0
+	a.path, a.corners, a.next, a.retry, a.failed, a.stuck = path, a.cornersOf(path), 0, retry, false, 0
 	if len(a.corners) == 0 {
 		a.fail()
 	}
+}
+
+// cornersOf copies a route's corners into the agent's own slice when the route
+// can append them, so a new route allocates no corner slice once the agent has
+// followed one as long.
+func (a *Agent) cornersOf(path surface.Route) []surface.Corner {
+	if appender, ok := path.(surface.CornerAppender); ok {
+		return appender.AppendCorners(a.corners[:0])
+	}
+	return path.Corners()
 }
 
 // arrive ends the route, or searches once more from a partial route's end
@@ -333,7 +345,7 @@ func (a *Agent) arrive(facing surface.Vec3) (surface.Vec3, surface.Vec3, Progres
 	position := a.at.Position()
 	a.position = position
 	retry := a.retry
-	a.path, a.corners, a.next, a.retry = nil, nil, 0, false
+	a.path, a.corners, a.next, a.retry = nil, a.corners[:0], 0, false
 	if retry {
 		a.retried = true
 		a.enqueue()
@@ -409,10 +421,10 @@ func (a *Agent) relocate(query surface.RouteQuery, position surface.Vec3) {
 	}
 	repaired := query.RepairPath(context.Background(), a.path, a.at, a.group.config.Filter)
 	if repaired.Route != nil && (repaired.Code == surface.Complete || repaired.Code == surface.Partial && repaired.Reason != surface.Stale && repaired.Reason != surface.Unreachable) {
-		a.path, a.corners, a.next = repaired.Route, repaired.Route.Corners(), 0
+		a.path, a.corners, a.next = repaired.Route, a.cornersOf(repaired.Route), 0
 		return
 	}
-	a.path, a.corners, a.next = nil, nil, 0
+	a.path, a.corners, a.next = nil, a.corners[:0], 0
 	a.enqueue()
 }
 

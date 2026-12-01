@@ -163,7 +163,10 @@ type route struct {
 }
 
 func (r *route) Corners() []surface.Corner {
-	return r.AppendCorners(nil)
+	if r == nil || r.view.released.Load() {
+		return nil
+	}
+	return r.AppendCorners(make([]surface.Corner, 0, r.value.CornerCount()))
 }
 
 // AppendCorners appends independently owned corner and link values to dst.
