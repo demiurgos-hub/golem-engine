@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -199,7 +201,7 @@ func TestSnapshotOptionsFromEnv(t *testing.T) {
 			for k, v := range tt.env {
 				t.Setenv(k, v)
 			}
-			if got := SnapshotOptionsFromEnv(base); got != tt.want {
+			if got := SnapshotOptionsFromEnv(base); !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("SnapshotOptionsFromEnv = %+v, want %+v", got, tt.want)
 			}
 			if tt.logPart != "" && !strings.Contains(logs.String(), tt.logPart) {
@@ -510,6 +512,198 @@ func TestRunGameAutosaveSurvivesFailedSave(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "disk full") {
 		t.Fatalf("autosave failure not logged: %q", logs.String())
+	}
+}
+
+// saveRecorder is a SnapshotOptions.Save that captures on the tick, writes
+// the bytes and records each call.
+type saveRecorder struct {
+	srv         *golem.Server
+	fp          string
+	delay       time.Duration
+	inFlight    atomic.Int32
+	overlapped  atomic.Bool
+	mu          sync.Mutex
+	calls       []bool // final flag of each call, in order
+	finalCtxErr error
+}
+
+func (r *saveRecorder) save(ctx context.Context, path string, final bool) error {
+	if r.inFlight.Add(1) > 1 {
+		r.overlapped.Store(true)
+	}
+	defer r.inFlight.Add(-1)
+	r.mu.Lock()
+	r.calls = append(r.calls, final)
+	if final {
+		r.finalCtxErr = ctx.Err()
+	}
+	r.mu.Unlock()
+	data, err := r.srv.CaptureSnapshotOnTick(ctx, r.fp)
+	if err != nil {
+		return err
+	}
+	time.Sleep(r.delay)
+	return <-snapshot.WriteAsync(path, data)
+}
+
+func (r *saveRecorder) count(final bool) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, f := range r.calls {
+		if f == final {
+			n++
+		}
+	}
+	return n
+}
+
+// saveOnlyBindings are probeBindings without the built-in save bindings, so a
+// built-in save would fail the test with a nil call.
+func saveOnlyBindings(srv *golem.Server, fp string) GameBindings {
+	b := probeBindings(srv, fp)
+	b.SaveSnapshot, b.SaveSnapshotOnTick, b.RunSnapshotAutosave = nil, nil, nil
+	return b
+}
+
+// TestRunGameSaveFunctionReplacesBuiltInSave checks that SnapshotOptions.Save
+// performs the admin snapshot and the final save, the final one with the tick
+// loop stopped and an uncancelled context, while RunGame still restores.
+func TestRunGameSaveFunctionReplacesBuiltInSave(t *testing.T) {
+	clearGameEnv(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, SnapshotFileName)
+	t.Setenv(EnvSnapshotDir, dir)
+	t.Setenv(EnvAdminAddr, "127.0.0.1:0")
+	const fp = "fingerprint-save"
+
+	srv := newTestServer()
+	rec := &saveRecorder{srv: srv, fp: fp}
+	seeded := &probe{}
+	h := startGame(t, srv, saveOnlyBindings(srv, fp), GameOptions{
+		Snapshots: SnapshotOptions{Save: rec.save},
+		AfterRestore: func(bool) error {
+			seeded.token.Store(1)
+			return srv.CreateEntity(seeded)
+		},
+	})
+	waitReady(t, h.adminURL)
+	srv.Post(func(*golem.Server) { seeded.token.Store(2) })
+	if resp := adminDo(t, http.MethodPost, h.adminURL+"/snapshot", "", nil); resp.status != http.StatusOK {
+		t.Fatalf("POST /snapshot = %d %s", resp.status, resp.raw)
+	}
+	if rec.count(false) != 1 || rec.count(true) != 0 {
+		t.Fatalf("calls after admin snapshot = %v, want one non-final", rec.calls)
+	}
+	if got := readProbes(t, path, fp)[seeded.id]; got != 2 {
+		t.Fatalf("admin snapshot token = %d, want 2", got)
+	}
+
+	srv.Post(func(*golem.Server) { seeded.token.Store(3) })
+	waitFor(t, "post applied", func() bool { return seeded.token.Load() == 3 })
+	if err := h.stop(t); err != nil {
+		t.Fatalf("RunGame = %v", err)
+	}
+	if rec.count(true) != 1 || !rec.calls[len(rec.calls)-1] {
+		t.Fatalf("calls after stop = %v, want a final call last", rec.calls)
+	}
+	if rec.finalCtxErr != nil {
+		t.Fatalf("final save context: %v, want not cancelled", rec.finalCtxErr)
+	}
+	if got := readProbes(t, path, fp)[seeded.id]; got != 3 {
+		t.Fatalf("final snapshot token = %d, want 3", got)
+	}
+
+	// The next start restores the file Save wrote.
+	srv2 := newTestServer()
+	var restored atomic.Bool
+	h2 := startGame(t, srv2, saveOnlyBindings(srv2, fp), GameOptions{
+		Snapshots:    SnapshotOptions{Save: (&saveRecorder{srv: srv2, fp: fp}).save},
+		AfterRestore: func(r bool) error { restored.Store(r); return nil },
+	})
+	waitReady(t, h2.adminURL)
+	if e, ok := srv2.Get(seeded.id); !restored.Load() || !ok || e.(*probe).token.Load() != 3 {
+		t.Fatalf("restored = %t, entity %v %v", restored.Load(), e, ok)
+	}
+	if err := h2.stop(t); err != nil {
+		t.Fatalf("second RunGame = %v", err)
+	}
+}
+
+// TestRunGameSaveFunctionAutosaveNeverOverlaps runs a slow Save from autosave
+// and admin snapshots at once: calls must not overlap and a failed autosave
+// must not end autosaving.
+func TestRunGameSaveFunctionAutosaveNeverOverlaps(t *testing.T) {
+	clearGameEnv(t)
+	dir := t.TempDir()
+	t.Setenv(EnvSnapshotDir, dir)
+	t.Setenv(EnvSnapshotInterval, "2ms")
+	t.Setenv(EnvAdminAddr, "127.0.0.1:0")
+	srv := newTestServer()
+	rec := &saveRecorder{srv: srv, fp: "fp", delay: 3 * time.Millisecond}
+	var failNext atomic.Bool
+	save := func(ctx context.Context, path string, final bool) error {
+		if !final && failNext.CompareAndSwap(true, false) {
+			return errors.New("account service unavailable")
+		}
+		return rec.save(ctx, path, final)
+	}
+	logs := captureLog(t)
+	h := startGame(t, srv, saveOnlyBindings(srv, "fp"), GameOptions{Snapshots: SnapshotOptions{Save: save}})
+	waitReady(t, h.adminURL)
+	for i := 0; i < 3; i++ {
+		if resp := adminDo(t, http.MethodPost, h.adminURL+"/snapshot", "", nil); resp.status != http.StatusOK {
+			t.Fatalf("POST /snapshot = %d %s", resp.status, resp.raw)
+		}
+	}
+	// Only autosave calls Save from here on: fail one, then expect more.
+	failNext.Store(true)
+	waitFor(t, "autosave failure", func() bool { return !failNext.Load() })
+	after := rec.count(false)
+	waitFor(t, "autosaves after the failure", func() bool { return rec.count(false) >= after+3 })
+	if err := h.stop(t); err != nil {
+		t.Fatalf("RunGame = %v", err)
+	}
+	if rec.overlapped.Load() {
+		t.Fatal("Save calls overlapped")
+	}
+	if rec.count(true) != 1 || !rec.calls[len(rec.calls)-1] {
+		t.Fatalf("final call missing or not last: %v", rec.calls)
+	}
+	if !strings.Contains(logs.String(), "account service unavailable") {
+		t.Fatalf("autosave failure not logged: %q", logs.String())
+	}
+}
+
+// TestRunGameAdminSnapshotWinsOverSaveFunction keeps a game's own
+// AdminOptions.Snapshot for POST /snapshot when Save is also set.
+func TestRunGameAdminSnapshotWinsOverSaveFunction(t *testing.T) {
+	clearGameEnv(t)
+	t.Setenv(EnvSnapshotDir, t.TempDir())
+	t.Setenv(EnvAdminAddr, "127.0.0.1:0")
+	srv := newTestServer()
+	rec := &saveRecorder{srv: srv, fp: "fp"}
+	var adminCalls atomic.Int32
+	h := startGame(t, srv, saveOnlyBindings(srv, "fp"), GameOptions{
+		Snapshots: SnapshotOptions{Save: rec.save},
+		Admin: AdminOptions{Snapshot: func(context.Context) error {
+			adminCalls.Add(1)
+			return nil
+		}},
+	})
+	waitReady(t, h.adminURL)
+	if resp := adminDo(t, http.MethodPost, h.adminURL+"/snapshot", "", nil); resp.status != http.StatusOK {
+		t.Fatalf("POST /snapshot = %d %s", resp.status, resp.raw)
+	}
+	if adminCalls.Load() != 1 || rec.count(false) != 0 {
+		t.Fatalf("admin calls %d, Save calls %v", adminCalls.Load(), rec.calls)
+	}
+	if err := h.stop(t); err != nil {
+		t.Fatalf("RunGame = %v", err)
+	}
+	if rec.count(true) != 1 {
+		t.Fatalf("Save calls after stop = %v, want one final call", rec.calls)
 	}
 }
 

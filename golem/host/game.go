@@ -53,6 +53,30 @@ type SnapshotOptions struct {
 	// Interval, when positive, also saves the snapshot this often while the
 	// server runs, captured on the tick goroutine. Zero disables autosave.
 	Interval time.Duration
+	// Save, when set, replaces RunGame's built-in save, for games that must
+	// store other state together with the snapshot. RunGame still creates Dir
+	// and loads the snapshot at startup itself; Save is then called with path
+	// = Dir/SnapshotFileName for every save: each Interval autosave and the
+	// admin POST /snapshot with final false, and the shutdown save with final
+	// true. A game that sets AdminOptions.Snapshot keeps it for POST
+	// /snapshot. RunGame never runs two Save calls at once: a call waits for
+	// the previous one to return.
+	//
+	// With final false the server is running (or beginning to stop) and Save
+	// runs on a goroutine of RunGame, never on the tick goroutine: touch the
+	// world only through the tick, for example by capturing with
+	// Server.CaptureSnapshotOnTick (which returns golem.ErrServerNotRunning
+	// once shutdown has begun) and writing with snapshot.WriteAsync. ctx ends
+	// when autosave stops, when the admin snapshot times out and when
+	// shutdown interrupts it. An autosave error is logged and the next
+	// interval saves again; golem.ErrServerNotRunning ends autosave.
+	//
+	// With final true the tick loop has stopped and Server.Run has returned
+	// (RunOptions.AfterServerStop): no tick runs again, so Save may read the
+	// world directly, and Server.CaptureSnapshotOnTick captures on the
+	// caller. ctx is never cancelled. The error is joined into RunGame's
+	// result.
+	Save func(ctx context.Context, path string, final bool) error
 }
 
 // GameBindings are the schema-specific facts and helpers RunGame needs from a
@@ -65,14 +89,16 @@ type GameBindings struct {
 	// inspector agent.
 	InspectorSchema *wire.Schema
 	// SaveSnapshot is Runtime.SaveSnapshot, used for the final save once the
-	// tick loop has stopped.
+	// tick loop has stopped. Unused when SnapshotOptions.Save is set.
 	SaveSnapshot func(path string) <-chan error
 	// SaveSnapshotOnTick is Runtime.SaveSnapshotOnTick, used by the admin
-	// POST /snapshot endpoint while the server runs.
+	// POST /snapshot endpoint while the server runs. Unused when
+	// SnapshotOptions.Save is set.
 	SaveSnapshotOnTick func(path string) <-chan error
 	// LoadSnapshotIfExists is Runtime.LoadSnapshotIfExists.
 	LoadSnapshotIfExists func(path string) (bool, error)
-	// RunSnapshotAutosave is Runtime.RunSnapshotAutosave.
+	// RunSnapshotAutosave is Runtime.RunSnapshotAutosave. Unused when
+	// SnapshotOptions.Save is set.
 	RunSnapshotAutosave func(ctx context.Context, path string, interval time.Duration) error
 }
 
@@ -119,7 +145,8 @@ type GameOptions struct {
 	// Profiling. Info.Name,
 	// Info.SchemaFingerprint and Info.CertificateHashesPublished are always
 	// filled in by RunGame. When snapshots are enabled and Snapshot is nil,
-	// POST /snapshot saves the snapshot file on the tick goroutine.
+	// POST /snapshot saves the snapshot file on the tick goroutine, or calls
+	// Snapshots.Save when that is set.
 	Admin AdminOptions
 	// Snapshots is the base snapshot configuration; GOLEM_SNAPSHOT_DIR and
 	// GOLEM_SNAPSHOT_INTERVAL overlay it.
@@ -153,6 +180,8 @@ type GameOptions struct {
 // Shutdown follows Run: /ready fails, the tick loop stops, autosave is stopped
 // and awaited, the final snapshot is saved (RunOptions.AfterServerStop), the
 // sidecar and admin listener stop, and the inspector agent is closed.
+// SnapshotOptions.Save, when set, performs every save instead of the built-in
+// one.
 //
 // The sidecar, when an address is configured, serves Realtime at
 // RealtimeConfigPath (503 while no public URL is configured, because clients
@@ -189,6 +218,7 @@ func RunGame(ctx context.Context, srv *golem.Server, b GameBindings, opts GameOp
 		defer agent.Close()
 	}
 
+	g.ctx = ctx
 	g.logStartup(runOpts, agent != nil)
 	g.startAutosave(ctx)
 	defer g.stopAutosave()
@@ -205,6 +235,11 @@ type game struct {
 	snaps    SnapshotOptions
 	path     string // snapshot file; empty when snapshots are disabled
 	side     *http.Server
+	ctx      context.Context // RunGame's context, set before autosave starts
+
+	// saveSem holds a token while SnapshotOptions.Save runs, so calls never
+	// overlap.
+	saveSem chan struct{}
 
 	autosaveCancel context.CancelFunc
 	autosaveDone   chan struct{}
@@ -219,6 +254,7 @@ func newGame(srv *golem.Server, b GameBindings, opts GameOptions) (*game, error)
 		name:     opts.Name,
 		realtime: golem.RealtimeConfigOptionsFromEnv(opts.Realtime),
 		snaps:    SnapshotOptionsFromEnv(opts.Snapshots),
+		saveSem:  make(chan struct{}, 1),
 	}
 	if g.name == "" {
 		g.name = strings.TrimSuffix(filepath.Base(os.Args[0]), filepath.Ext(os.Args[0]))
@@ -227,7 +263,8 @@ func newGame(srv *golem.Server, b GameBindings, opts GameOptions) (*game, error)
 		return nil, fmt.Errorf("golem/host: a WebSocket fallback URL (%s) requires a WebTransport primary transport, have %q", golem.EnvWebSocketFallbackURL, srv.Transport())
 	}
 	if g.snaps.Dir != "" {
-		if b.LoadSnapshotIfExists == nil || b.SaveSnapshot == nil || b.SaveSnapshotOnTick == nil || b.RunSnapshotAutosave == nil {
+		builtIn := b.SaveSnapshot != nil && b.SaveSnapshotOnTick != nil && b.RunSnapshotAutosave != nil
+		if b.LoadSnapshotIfExists == nil || (g.snaps.Save == nil && !builtIn) {
 			return nil, errors.New("golem/host: snapshots require the generated snapshot bindings")
 		}
 		g.path = filepath.Join(g.snaps.Dir, SnapshotFileName)
@@ -344,7 +381,12 @@ func (g *game) runOptions(restored bool) RunOptions {
 			extra[k] = v
 		}
 		admin.Info.Extra = extra
-		if admin.Snapshot == nil {
+		switch {
+		case admin.Snapshot != nil:
+			// The game's own admin snapshot wins over Snapshots.Save.
+		case g.snaps.Save != nil:
+			admin.Snapshot = func(ctx context.Context) error { return g.save(ctx, false) }
+		default:
 			admin.Snapshot = g.saveOnTick
 		}
 	}
@@ -370,27 +412,56 @@ func (g *game) saveOnTick(ctx context.Context) error {
 	}
 }
 
+// save calls SnapshotOptions.Save once the previous call has returned.
+func (g *game) save(ctx context.Context, final bool) error {
+	select {
+	case g.saveSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-g.saveSem }()
+	return g.snaps.Save(ctx, g.path, final)
+}
+
 // finalSave stops autosave and saves the snapshot once the tick loop has
 // stopped.
 func (g *game) finalSave() error {
 	g.stopAutosave()
 	start := time.Now()
-	if err := <-g.b.SaveSnapshot(g.path); err != nil {
+	var err error
+	if g.snaps.Save != nil {
+		ctx := context.Background()
+		if g.ctx != nil {
+			ctx = context.WithoutCancel(g.ctx)
+		}
+		err = g.save(ctx, true)
+	} else {
+		err = <-g.b.SaveSnapshot(g.path)
+	}
+	if err != nil {
 		return fmt.Errorf("final snapshot %s: %w", g.path, err)
 	}
 	log.Printf("golem/host: saved final snapshot path=%q entities=%d in %s", g.path, g.srv.Len(), time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
-// startAutosave runs the generated autosave loop until stopAutosave. A failed
-// save is logged and the loop restarts, so one transient write error does not
-// end autosaving; the loop also ends when the server stops.
+// startAutosave runs the generated autosave loop, or the SnapshotOptions.Save
+// loop, until stopAutosave. A failed save is logged and autosaving continues,
+// so one transient write error does not end it; it also ends when the server
+// stops.
 func (g *game) startAutosave(ctx context.Context) {
 	if g.path == "" || g.snaps.Interval <= 0 {
 		return
 	}
 	ctx, g.autosaveCancel = context.WithCancel(ctx)
 	g.autosaveDone = make(chan struct{})
+	if g.snaps.Save != nil {
+		go func() {
+			defer close(g.autosaveDone)
+			g.runSaveAutosave(ctx)
+		}()
+		return
+	}
 	go func() {
 		defer close(g.autosaveDone)
 		for {
@@ -401,6 +472,31 @@ func (g *game) startAutosave(ctx context.Context) {
 			log.Printf("golem/host: autosave to %q failed; retrying in %s: %v", g.path, g.snaps.Interval, err)
 		}
 	}()
+}
+
+// runSaveAutosave calls SnapshotOptions.Save every Interval until ctx ends or
+// a save reports that the server is no longer running.
+func (g *game) runSaveAutosave(ctx context.Context) {
+	ticker := time.NewTicker(g.snaps.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		err := g.save(ctx, false)
+		if err == nil {
+			continue
+		}
+		if ctx.Err() != nil || errors.Is(err, golem.ErrServerNotRunning) {
+			return
+		}
+		log.Printf("golem/host: autosave to %q failed; retrying in %s: %v", g.path, g.snaps.Interval, err)
+	}
 }
 
 // stopAutosave cancels autosave and waits for it to return. It is safe to call
