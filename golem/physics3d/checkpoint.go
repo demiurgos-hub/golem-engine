@@ -54,6 +54,7 @@ type CheckpointCollider struct {
 	Filter          CollisionFilter
 	Material        Material
 	Density         float32
+	Unlisted        bool `json:",omitzero"`
 }
 
 // CheckpointJoint keeps authored joint parameters in a handle-free JSON object.
@@ -93,13 +94,13 @@ type ContentLookup interface {
 // CaptureCollider converts live collider references to stable checkpoint IDs.
 func CaptureCollider(d ColliderDesc, body, shape ContentID) CheckpointCollider {
 	return CheckpointCollider{ID: d.ID, Body: body, Shape: shape, Owner: d.Owner, LocalPose: d.LocalPose,
-		Enabled: d.Enabled, Roles: d.Roles, Filter: d.Filter, Material: d.Material, Density: d.Density}
+		Enabled: d.Enabled, Roles: d.Roles, Filter: d.Filter, Material: d.Material, Density: d.Density, Unlisted: d.Unlisted}
 }
 
 // Description reconstructs a collider using handles from the replacement world.
 func (c CheckpointCollider) Description(body BodyHandle, shape ShapeHandle) ColliderDesc {
 	return ColliderDesc{ID: c.ID, Body: body, Shape: shape, Owner: c.Owner, LocalPose: c.LocalPose,
-		Enabled: c.Enabled, Roles: c.Roles, Filter: c.Filter, Material: c.Material, Density: c.Density}
+		Enabled: c.Enabled, Roles: c.Roles, Filter: c.Filter, Material: c.Material, Density: c.Density, Unlisted: c.Unlisted}
 }
 
 // CaptureJoint captures all current joint parameters while removing native references.

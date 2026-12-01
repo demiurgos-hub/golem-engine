@@ -199,6 +199,12 @@ type ColliderDesc struct {
 	Filter    CollisionFilter
 	Material  Material
 	Density   float32
+	// Unlisted keeps a sensor out of the backend's spatial index. It still
+	// reports the colliders it overlaps, but no query returns it and no other
+	// sensor reports it. It requires the Sensor role alone. Use it for large
+	// detection volumes on moving bodies, which otherwise slow every search and
+	// every pose change around them.
+	Unlisted bool `json:",omitzero"`
 }
 type BodyState struct {
 	Support                                       CharacterSupport
@@ -223,6 +229,12 @@ type Config struct {
 	Workers    uint32
 	// Solver iterations refine native constraints without advancing physical time.
 	SolverVelocityIterations, SolverRelaxIterations int
+	// PoseMargin is extra slack, in metres, around a non-static body's colliders
+	// in the spatial index after SetPose moves them. Zero keeps the backend's
+	// margin for simulated motion. A world whose bodies the game places every
+	// tick should allow a few ticks of travel, so that most pose changes leave
+	// the index untouched.
+	PoseMargin float32 `json:",omitzero"`
 }
 
 // DefaultConfig returns 20 Hz with four native solver steps and native constraint
@@ -312,6 +324,36 @@ type World interface {
 // backend geometry with a new shape that differs only by ID and Scale.
 type ScaledShapeWorld interface {
 	CreateScaledShape(source ShapeHandle, id ContentID, scale Vec3) (ShapeHandle, error)
+}
+
+// ColliderEditor is an optional World capability that edits a live collider in
+// place. The collider keeps its handle, owner, filter and accepted contact
+// pairs, so the next frame reports only the visitors its new geometry gained
+// or lost. Both calls obey the same tick ownership and pending-frame mutation
+// rules as World and need Synchronize before queries.
+type ColliderEditor interface {
+	// SetColliderShape replaces the collider's geometry and local pose without
+	// emitting contact events. Backends may restrict it to simple convex shapes
+	// of the kind the collider already has and report ErrUnsupported otherwise.
+	SetColliderShape(ColliderHandle, ShapeHandle, Pose) error
+	// SetColliderEnabled turns one collider of a body off or on. Turning it off
+	// ends its contact pairs with zero-force Exit events of reason Disabled;
+	// turning it on reports every current overlap as Enter in the next frame.
+	SetColliderEnabled(ColliderHandle, bool) error
+}
+
+// SensorWorld is an optional World capability for worlds whose bodies the game
+// places itself and never simulates. EvaluateSensors publishes pending direct
+// mutations like Synchronize, then evaluates every sensor once at the current
+// poses without integrating time. It returns the cleanup exits queued by
+// disabled, deleted or replaced colliders, then the sensor contacts that ended
+// (Exit with reason Separated) and those that began (Enter) since the previous
+// evaluation, each group in the backend's stable evaluation order. Stay is
+// never reported, so the cost follows the contacts that change. Frame counts
+// evaluations. A world serves one cadence: Simulate reports ErrUnsupported
+// after the first evaluation, and EvaluateSensors after the first frame.
+type SensorWorld interface {
+	EvaluateSensors() ([]ContactEvent, error)
 }
 
 // PreparedShape is backend geometry produced by a ShapePreparer outside a world.

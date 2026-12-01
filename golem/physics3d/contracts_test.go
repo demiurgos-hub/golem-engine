@@ -163,3 +163,47 @@ func TestStaleHandleErrorUnwrapsToErrStale(t *testing.T) {
 		t.Fatal("bare ErrStale matched StaleHandleError")
 	}
 }
+
+func TestContactTrackerBeginAndEndTrackExactTransitions(t *testing.T) {
+	var tracker ContactTracker
+	a, z := ColliderHandle{World: 1, Index: 4, Generation: 1}, ColliderHandle{World: 1, Index: 2, Generation: 1}
+	enter, ok := tracker.Begin(ContactEvent{Pair: ContactPair{A: a, B: z, Kind: SensorContact}, OwnerA: 7, OwnerB: 9}, 3, 5, false)
+	if !ok || enter.Phase != Enter || enter.Reason != Separated || enter.Pair.A != z || enter.OwnerA != 9 || enter.Frame != 3 || enter.Revision != 5 {
+		t.Fatalf("begin did not report a canonical entry: %+v %v", enter, ok)
+	}
+	if _, ok := tracker.Begin(ContactEvent{Pair: ContactPair{A: z, B: a, Kind: SensorContact}}, 4, 5, false); ok {
+		t.Fatal("a retained pair began again")
+	}
+	if !tracker.Retains(ContactPair{A: a, B: z, Kind: SensorContact}) || tracker.Retains(ContactPair{A: a, B: z, Kind: SolidContact}) {
+		t.Fatal("retention ignores the pair's order or kind")
+	}
+	// Cleanup of either collider still ends a pair that began this way.
+	if cleanup := tracker.Remove(a, Disabled, 6); len(cleanup) != 1 || cleanup[0].Phase != Exit || cleanup[0].Reason != Disabled {
+		t.Fatalf("cleanup missed a begun pair: %+v", cleanup)
+	}
+	if _, ok := tracker.End(ContactPair{A: a, B: z, Kind: SensorContact}, 7, 6); ok {
+		t.Fatal("a removed pair ended twice")
+	}
+	restored, _ := tracker.Begin(ContactEvent{Pair: ContactPair{A: a, B: z, Kind: SensorContact}}, 8, 6, true)
+	if restored.Phase != RestoredContact || restored.Reason != Restored {
+		t.Fatalf("restoring began an ordinary entry: %+v", restored)
+	}
+	exit, ok := tracker.End(ContactPair{A: a, B: z, Kind: SensorContact}, 9, 6)
+	if !ok || exit.Phase != Exit || exit.Reason != Separated || exit.Frame != 9 || len(tracker.Current()) != 0 {
+		t.Fatalf("end did not report a separation: %+v %v", exit, ok)
+	}
+}
+
+func TestPoseMarginBounds(t *testing.T) {
+	config := DefaultConfig()
+	config.PoseMargin = 1
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, margin := range []float32{-1, 101, float32(math.Inf(1))} {
+		config.PoseMargin = margin
+		if err := config.Validate(); err == nil {
+			t.Fatalf("pose margin %v was accepted", margin)
+		}
+	}
+}

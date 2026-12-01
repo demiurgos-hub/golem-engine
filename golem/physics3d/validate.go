@@ -149,5 +149,8 @@ func (c Config) Validate() error {
 	if !c.Gravity.Valid() || c.Substeps < 1 || c.Substeps > 128 || c.TickRate < 1 || c.TickRate > 1000 || c.Workers < 1 || c.Workers > 64 {
 		return ErrInvalid
 	}
+	if !Finite(c.PoseMargin) || c.PoseMargin < 0 || c.PoseMargin > 100 {
+		return ErrInvalid
+	}
 	return nil
 }

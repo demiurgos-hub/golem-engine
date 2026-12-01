@@ -141,6 +141,53 @@ func (t *ContactTracker) Update(current []ContactEvent, frame, revision uint64, 
 	return out
 }
 
+// Begin retains one pair a backend reported as started and returns its Enter
+// event, or RestoredContact while restoring. It reports false for a pair that
+// is already retained. Begin and End track exact transitions without the
+// complete contact list Update needs.
+func (t *ContactTracker) Begin(v ContactEvent, frame, revision uint64, restoring bool) (ContactEvent, bool) {
+	v = canonicalContact(v)
+	if _, retained := t.pairs[v.Pair]; retained {
+		return ContactEvent{}, false
+	}
+	if t.pairs == nil {
+		t.pairs = make(map[ContactPair]ContactEvent)
+	}
+	v.Frame, v.Revision, v.Reason, v.Phase = frame, revision, Separated, Enter
+	if restoring {
+		v.Reason, v.Phase = Restored, RestoredContact
+	}
+	t.pairs[v.Pair] = v
+	return v, true
+}
+
+// End forgets one retained pair a backend reported as ended and returns its
+// zero-force Exit event. It reports false for a pair that is not retained.
+func (t *ContactTracker) End(pair ContactPair, frame, revision uint64) (ContactEvent, bool) {
+	pair = canonicalPair(pair)
+	v, retained := t.pairs[pair]
+	if !retained {
+		return ContactEvent{}, false
+	}
+	delete(t.pairs, pair)
+	v.Phase, v.Reason, v.Force = Exit, Separated, Vec3{}
+	v.Frame, v.Revision = frame, revision
+	return v, true
+}
+
+// Retains reports whether the pair is currently retained.
+func (t *ContactTracker) Retains(pair ContactPair) bool {
+	_, retained := t.pairs[canonicalPair(pair)]
+	return retained
+}
+
+func canonicalPair(pair ContactPair) ContactPair {
+	if lessHandle(pair.B, pair.A) {
+		pair.A, pair.B = pair.B, pair.A
+	}
+	return pair
+}
+
 // Remove emits zero-force terminal events for a destroyed or disabled collider.
 func (t *ContactTracker) Remove(h ColliderHandle, reason CleanupReason, revision uint64) []ContactEvent {
 	var out []ContactEvent
