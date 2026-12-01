@@ -180,6 +180,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 ### Changed
 
 - The Box3D world's `Synchronize` now refreshes only the bodies that changed when the world has no dynamic bodies and the changed bodies have no joints, instead of every non-static body. Moving a few kinematic bodies between queries no longer costs time in proportion to all of them. Worlds with dynamic bodies or joints behave as before.
+- A Box3D world with more than one worker no longer loses time each time it shares work with them. The calling goroutine used to yield to the Go scheduler while the workers finished and usually resumed on another thread; it now waits briefly in place first. Sensor evaluation of a few hundred sensors was slower shared than on one thread. Results are unchanged.
 
 - `Template.PlaceNavigation` accepts revision `0`, which leaves each element's revision to the navigation world: a new element starts at one, and a replaced element advances only when it changed. Pass `0` for placements you give to a `navmesh.World`. An explicit revision behaves as before.
 - `golem/nav/navmesh` requires navmesh-go `726ed41` or newer.
