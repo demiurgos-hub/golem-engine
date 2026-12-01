@@ -171,7 +171,8 @@ func TestWorldCacheAdoptsUnchangedSourcesAndRebakesChanges(t *testing.T) {
 		if baked := slices.Contains(stages, Baking); baked == opened.Cached || stages[0] != LoadingCache {
 			t.Fatalf("stages %v do not match %+v", stages, opened)
 		}
-		if opened.Cached != (opened.BakeTime == 0) || opened.Artifact.Tiles == 0 || opened.Artifact.Bytes == 0 || opened.Artifact.Elements == 0 ||
+		// A bake this small can measure zero on a coarse clock, so only an adopted cache has a fixed bake time.
+		if opened.Cached && opened.BakeTime != 0 || opened.Artifact.Tiles == 0 || opened.Artifact.Bytes == 0 || opened.Artifact.Elements == 0 ||
 			opened.Artifact.ElementLimit == 0 || opened.Artifact.ByteLimit == 0 || opened.Artifact.MaxTile == "" {
 			t.Fatalf("incomplete report %+v", opened)
 		}
