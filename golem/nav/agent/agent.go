@@ -43,7 +43,8 @@ type Mesh interface {
 // Config tunes every agent of a group. A zero field selects its default.
 type Config struct {
 	// DestinationSnap is how far, in every direction, a destination may lie
-	// from walkable ground and still be accepted. Default 10.
+	// from walkable ground and still be accepted. Every destination pays for
+	// a lookup of this size, so keep it small. Default 2.
 	DestinationSnap float64
 	// StartSnap is how far a body may stand from walkable ground and still be
 	// found, and how far the far end of a link may lie from the mesh. Default 2.
@@ -76,7 +77,7 @@ func (c Config) withDefaults() (Config, error) {
 	defaults := []struct {
 		value *float64
 		def   float64
-	}{{&c.DestinationSnap, 10}, {&c.StartSnap, 2}, {&c.CornerReached, .01}, {&c.Displaced, .05}, {&c.StuckProgress, .1}, {&c.StuckTime, .25}}
+	}{{&c.DestinationSnap, 2}, {&c.StartSnap, 2}, {&c.CornerReached, .01}, {&c.Displaced, .05}, {&c.StuckProgress, .1}, {&c.StuckTime, .25}}
 	for _, d := range defaults {
 		if math.IsNaN(*d.value) || math.IsInf(*d.value, 0) || *d.value < 0 {
 			return c, errors.New("nav/agent: settings must be finite and not negative")

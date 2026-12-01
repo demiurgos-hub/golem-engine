@@ -91,7 +91,7 @@ func TestAnAgentRefusesDestinationsItCannotStartTowards(t *testing.T) {
 	group := agentGroup(t, w, agent.Config{Refuse: func(destination surface.Vec3) bool { return destination == refused }})
 	a := group.NewAgent()
 	if a.SetDestination(surface.Vec3{X: -2}, surface.Vec3{X: 30, Z: 30}) {
-		t.Fatal("a destination with no walkable ground within 10 m was accepted")
+		t.Fatal("a destination with no walkable ground within reach was accepted")
 	}
 	if a.SetDestination(surface.Vec3{X: 30, Z: 30}, surface.Vec3{X: -2}) {
 		t.Fatal("a body off the navigation mesh was given a route")
@@ -107,7 +107,7 @@ func TestAnAgentRefusesDestinationsItCannotStartTowards(t *testing.T) {
 	}
 	// A shorter destination snap refuses what the default accepts.
 	near := agentGroup(t, w, agent.Config{DestinationSnap: .5}).NewAgent()
-	if !a.SetDestination(surface.Vec3{X: -2}, surface.Vec3{X: 2}) || near.SetDestination(surface.Vec3{X: -2}, surface.Vec3{X: 2}) {
+	if !a.SetDestination(surface.Vec3{X: -2}, surface.Vec3{X: 1}) || near.SetDestination(surface.Vec3{X: -2}, surface.Vec3{X: 1}) {
 		t.Fatal("the destination snap distance was not applied")
 	}
 }
@@ -127,8 +127,9 @@ func TestAQueuedSearchFailsWhenAPublicationDisconnectsItsDestination(t *testing.
 	w := openWorld(t, Options{})
 	group := agentGroup(t, w, agent.Config{})
 	a := group.NewAgent()
-	from, destination := surface.Vec3{X: -2, Z: -2}, surface.Vec3{X: 2, Y: 1.5}
-	// Until the ledge exists the destination snaps to the floor's edge, which the agent can reach.
+	from, destination := surface.Vec3{X: -2, Z: -2}, surface.Vec3{X: .5, Y: 1.5}
+	// Until the ledge exists the destination snaps to the floor's edge, which the agent can reach; afterwards it
+	// snaps to the ledge above it.
 	if !a.SetDestination(from, destination) {
 		t.Fatal("a destination snapping to the floor was refused")
 	}

@@ -187,7 +187,7 @@ func TestGroupSettingsDefaultAndRejectNonsense(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Config{DestinationSnap: 10, StartSnap: 2, CornerReached: .01, Displaced: .05, StuckProgress: .1, StuckTime: .25, MaxCornersPerStep: 8}
+	want := Config{DestinationSnap: 2, StartSnap: 2, CornerReached: .01, Displaced: .05, StuckProgress: .1, StuckTime: .25, MaxCornersPerStep: 8}
 	got := group.config
 	got.Filter = surface.Filter{}
 	if got.DestinationSnap != want.DestinationSnap || got.StartSnap != want.StartSnap || got.CornerReached != want.CornerReached || got.Displaced != want.Displaced ||
