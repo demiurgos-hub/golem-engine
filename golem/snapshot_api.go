@@ -1,6 +1,7 @@
 package golem
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
@@ -62,7 +63,7 @@ func (s *Server) enterPreRunCapture() bool {
 
 // saveSnapshot is SaveSnapshot without the pre-Run capture gate.
 func (s *Server) saveSnapshot(fingerprint, path string) <-chan error {
-	data, err := snapshot.CaptureSpaced(s.reg.AppendSpaced(nil), fingerprint)
+	data, err := s.captureSnapshot(fingerprint)
 	if err != nil {
 		errc := make(chan error, 1)
 		errc <- err
@@ -71,10 +72,24 @@ func (s *Server) saveSnapshot(fingerprint, path string) <-chan error {
 	return writeSnapshotAsync(path, data)
 }
 
-// snapshotRequest is one pending SaveSnapshotOnTick call.
+// captureSnapshot encodes every persistent entity with its space on the
+// caller, the capture shared by all entity snapshot saves.
+func (s *Server) captureSnapshot(fingerprint string) ([]byte, error) {
+	return snapshot.CaptureSpaced(s.reg.AppendSpaced(nil), fingerprint)
+}
+
+// snapshotRequest is one pending SaveSnapshotOnTick call (done set) or
+// CaptureSnapshotOnTick call (captured set).
 type snapshotRequest struct {
 	fingerprint, path string
 	done              chan error
+	captured          chan capturedSnapshot
+}
+
+// capturedSnapshot is the result of a CaptureSnapshotOnTick request.
+type capturedSnapshot struct {
+	data []byte
+	err  error
 }
 
 // SaveSnapshotOnTick is SaveSnapshot taken on the tick goroutine, so every
@@ -95,7 +110,7 @@ func (s *Server) SaveSnapshotOnTick(fingerprint, path string) <-chan error {
 	switch life {
 	case lifecycleRunning:
 		done = make(chan error, 1)
-		s.snapshotRequests = append(s.snapshotRequests, snapshotRequest{fingerprint, path, done})
+		s.snapshotRequests = append(s.snapshotRequests, snapshotRequest{fingerprint: fingerprint, path: path, done: done})
 		s.snapshotRequestsQueued.Store(true)
 	case lifecycleCreated:
 		// Hold Run's first tick until the capture below finishes.
@@ -126,6 +141,11 @@ func (s *Server) drainSnapshotRequests() {
 	s.snapshotRequestsQueued.Store(false)
 	s.lifeMu.Unlock()
 	for _, req := range pending {
+		if req.captured != nil {
+			data, err := s.captureSnapshot(req.fingerprint)
+			req.captured <- capturedSnapshot{data, err}
+			continue
+		}
 		forwardSnapshotResult(s.saveSnapshot(req.fingerprint, req.path), req.done)
 	}
 }
@@ -134,10 +154,66 @@ func (s *Server) drainSnapshotRequests() {
 // ErrServerNotRunning. Caller holds lifeMu after the loop has stopped.
 func (s *Server) failSnapshotRequestsLocked() {
 	for _, req := range s.snapshotRequests {
+		if req.captured != nil {
+			req.captured <- capturedSnapshot{err: ErrServerNotRunning}
+			continue
+		}
 		req.done <- ErrServerNotRunning
 	}
 	s.snapshotRequests = nil
 	s.snapshotRequestsQueued.Store(false)
+}
+
+// CaptureSnapshotOnTick captures the same entity snapshot SaveSnapshotOnTick
+// would write and returns its bytes instead of writing them: a file with
+// these bytes loads through LoadSnapshot and snapshot.Load like one written
+// by SaveSnapshot. Write them later with snapshot.WriteAsync, for example
+// once state kept outside the snapshot has been stored elsewhere. The bytes
+// are owned by the caller.
+//
+// While the server is running, the request is queued and captured on the
+// tick goroutine at the same point, and in the same arrival order, as
+// SaveSnapshotOnTick requests; CaptureSnapshotOnTick blocks until then. Before
+// Run, and once Run has returned (the tick loop has stopped, as in
+// RunOptions.AfterServerStop), it captures on the caller instead; before Run a
+// concurrent Run waits for that capture before its first tick, and after Run
+// the caller must keep other goroutines from changing entities during the
+// capture. While Run is shutting down it returns ErrServerNotRunning, as do
+// requests still queued when the tick loop stops.
+//
+// When ctx ends before the capture it returns ctx.Err(); a queued capture
+// still runs on the tick and its bytes are dropped.
+func (s *Server) CaptureSnapshotOnTick(ctx context.Context, fingerprint string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.lifeMu.Lock()
+	switch s.life {
+	case lifecycleRunning:
+		captured := make(chan capturedSnapshot, 1)
+		s.snapshotRequests = append(s.snapshotRequests, snapshotRequest{fingerprint: fingerprint, captured: captured})
+		s.snapshotRequestsQueued.Store(true)
+		s.lifeMu.Unlock()
+		select {
+		case r := <-captured:
+			return r.data, r.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	case lifecycleCreated:
+		// Hold Run's first tick until the capture below finishes; never
+		// capture under lifeMu, since FullUpdate is entity code.
+		s.preRunCaptureMu.RLock()
+		s.lifeMu.Unlock()
+		defer s.preRunCaptureMu.RUnlock()
+		return s.captureSnapshot(fingerprint)
+	case lifecycleStopped:
+		s.lifeMu.Unlock()
+		return s.captureSnapshot(fingerprint)
+	default:
+		s.lifeMu.Unlock()
+		return nil, ErrServerNotRunning
+	}
 }
 
 // forwardSnapshotResult relays the single result of a save to done without

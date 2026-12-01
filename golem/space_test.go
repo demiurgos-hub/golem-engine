@@ -438,6 +438,150 @@ func TestSaveSnapshotOnTickBeforeRunAndAfterStop(t *testing.T) {
 	}
 }
 
+// decodeSnapshotRecords decodes captured snapshot bytes with fingerprint "fp".
+func decodeSnapshotRecords(t *testing.T, data []byte) []snapshot.Record {
+	t.Helper()
+	records, err := snapshot.Decode(data, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return records
+}
+
+// TestCaptureSnapshotOnTickMatchesSaveAndLoads checks that the captured bytes
+// hold the records SaveSnapshot writes, in the same format version, and that
+// writing them with snapshot.WriteAsync gives a file LoadSnapshot restores.
+func TestCaptureSnapshotOnTickMatchesSaveAndLoads(t *testing.T) {
+	s := spacedSnapshotServer(t)
+	data, err := s.CaptureSnapshotOnTick(context.Background(), "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := filepath.Join(t.TempDir(), "saved.snap")
+	if err := <-s.SaveSnapshot("fp", saved); err != nil {
+		t.Fatal(err)
+	}
+	savedData, err := os.ReadFile(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data[4] != 2 || savedData[4] != data[4] {
+		t.Fatalf("captured version %d, saved version %d, want 2", data[4], savedData[4])
+	}
+	if got, want := decodeSnapshotRecords(t, data), decodeSnapshotRecords(t, savedData); !reflect.DeepEqual(got, want) {
+		t.Fatalf("captured records %+v, saved records %+v", got, want)
+	}
+
+	written := filepath.Join(t.TempDir(), "written.snap")
+	if err := <-snapshot.WriteAsync(written, data); err != nil {
+		t.Fatal(err)
+	}
+	r := NewServer(ServerConfig{})
+	if err := r.LoadSnapshot(written, "fp", restoreSnapshotTestEntity); err != nil {
+		t.Fatal(err)
+	}
+	if r.Len() != 2 || entitySpaceOf(t, r, 9) != 7 {
+		t.Fatalf("restored %d entities, entity 9 in space %d", r.Len(), entitySpaceOf(t, r, 9))
+	}
+}
+
+// TestCaptureSnapshotOnTickCapturesOneTick is
+// TestSaveSnapshotOnTickCapturesOneTick for captured bytes: every record pairs
+// the space and the state of one tick.
+func TestCaptureSnapshotOnTickCapturesOneTick(t *testing.T) {
+	s := NewServer(ServerConfig{TickRate: 200})
+	e := &snapshotTestEntity{id: 9, typeName: "Monster", state: []byte{0}}
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	s.OnTick(func(float64, *Server) {
+		to := SpaceID(5)
+		if e.state[0] == 5 {
+			to = 0
+		}
+		if err := s.MoveToSpace(SpaceTransfer{To: to, Entities: []int64{9}}); err != nil {
+			t.Error(err)
+		}
+		e.state = []byte{byte(to)}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- s.Run(ctx) }()
+	defer func() { cancel(); <-runDone }()
+	if err := s.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		data, err := s.CaptureSnapshotOnTick(ctx, "fp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		records := decodeSnapshotRecords(t, data)
+		if len(records) != 1 || len(records[0].StateData) != 1 || SpaceID(records[0].StateData[0]) != records[0].Space {
+			t.Fatalf("capture %d: %+v", i, records)
+		}
+	}
+}
+
+// TestCaptureSnapshotOnTickLifecycle covers a cancelled context, a request
+// still queued when the tick loop stops, and a capture after Run returned,
+// which is how a shutdown hook captures the final state.
+func TestCaptureSnapshotOnTickLifecycle(t *testing.T) {
+	s := NewServer(ServerConfig{TickRate: 4})
+	e := &snapshotTestEntity{id: 4, typeName: "Monster", state: []byte{1}}
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := s.CaptureSnapshotOnTick(cancelled, "fp"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled context: %v, want context.Canceled", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	pending := make(chan error, 1)
+	var once sync.Once
+	s.OnTickEnd(func(uint64, time.Duration) {
+		once.Do(func() {
+			// Queued after this tick's drain; cancellation pre-empts the next.
+			queued := make(chan struct{})
+			go func() {
+				_, err := s.CaptureSnapshotOnTick(context.Background(), "fp")
+				pending <- err
+			}()
+			go func() {
+				for {
+					s.lifeMu.Lock()
+					n := len(s.snapshotRequests)
+					s.lifeMu.Unlock()
+					if n > 0 {
+						close(queued)
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+			<-queued
+			cancel()
+		})
+	})
+	if err := s.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run: %v", err)
+	}
+	if err := <-pending; !errors.Is(err, ErrServerNotRunning) {
+		t.Fatalf("pending capture: %v, want ErrServerNotRunning", err)
+	}
+
+	e.state = []byte{3}
+	data, err := s.CaptureSnapshotOnTick(context.Background(), "fp")
+	if err != nil {
+		t.Fatalf("capture after Run returned: %v", err)
+	}
+	if records := decodeSnapshotRecords(t, data); len(records) != 1 || !bytes.Equal(records[0].StateData, []byte{3}) {
+		t.Fatalf("capture after Run returned: %+v", records)
+	}
+}
+
 func TestLoadSnapshotStrictRestoresSpaces(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "world.snap")
 	if err := <-spacedSnapshotServer(t).SaveSnapshot("fp", path); err != nil {

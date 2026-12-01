@@ -518,6 +518,33 @@ func TestRuntimeSaveSnapshotOnTickWhileRunning(t *testing.T) {
 	<-runDone
 }
 
+func TestRuntimeCaptureSnapshotOnTickWhileRunning(t *testing.T) {
+	srv, rt := NewServer(golem.ServerConfig{TickRate: 200})
+	if err := srv.CreateEntity(&SyncedProbe{token: 0x5}); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- srv.Run(ctx) }()
+	data, err := rt.CaptureSnapshotOnTick(ctx)
+	cancel()
+	<-runDone
+	if err != nil {
+		t.Fatalf("CaptureSnapshotOnTick: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "captured.snap")
+	if err := <-snapshot.WriteAsync(path, data); err != nil {
+		t.Fatalf("WriteAsync: %v", err)
+	}
+	dst, rt2 := NewServer(golem.ServerConfig{})
+	if ok, err := rt2.LoadSnapshotIfExists(path); err != nil || !ok {
+		t.Fatalf("LoadSnapshotIfExists: %v, %v", ok, err)
+	}
+	if dst.Len() != 1 {
+		t.Fatalf("restored %d entities, want 1", dst.Len())
+	}
+}
+
 func TestRunSnapshotAutosaveAfterStopFailsWithoutWriting(t *testing.T) {
 	srv, rt := NewServer(golem.ServerConfig{})
 	ctx, cancel := context.WithCancel(context.Background())

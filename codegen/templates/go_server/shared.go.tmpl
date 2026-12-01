@@ -165,6 +165,15 @@ func (r *Runtime) SaveSnapshotOnTick(path string) <-chan error {
 	return r.Server.SaveSnapshotOnTick(SchemaFingerprint, path)
 }
 
+// CaptureSnapshotOnTick returns the schema-checked entity snapshot
+// SaveSnapshotOnTick would write, captured on the tick goroutine
+// (golem.Server.CaptureSnapshotOnTick). Write the bytes later with
+// snapshot.WriteAsync. Before Run, and once Run has returned, it captures on
+// the caller; while Run shuts down it yields golem.ErrServerNotRunning.
+func (r *Runtime) CaptureSnapshotOnTick(ctx context.Context) ([]byte, error) {
+	return r.Server.CaptureSnapshotOnTick(ctx, SchemaFingerprint)
+}
+
 // LoadSnapshot restores a schema-checked entity snapshot using the generated restore function.
 func (r *Runtime) LoadSnapshot(path string) error {
 	return r.Server.LoadSnapshot(path, SchemaFingerprint, RestoreEntity)
