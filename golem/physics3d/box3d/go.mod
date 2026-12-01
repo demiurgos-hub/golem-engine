@@ -10,4 +10,4 @@ require (
 
 // The prepared fork preserves upstream's module path. Executable consumers
 // must select this fork too because Go does not inherit dependency replacements.
-replace github.com/gataengine/box3d-go => github.com/demiurgos-hub/box3d-go v0.0.0-20261201141151-e420e462233e
+replace github.com/gataengine/box3d-go => github.com/demiurgos-hub/box3d-go v0.0.0-20261201143607-35714e244337
