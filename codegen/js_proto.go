@@ -258,13 +258,14 @@ func writeMessageClass(b *strings.Builder, name string, fields []msgField, _ boo
 }
 
 // writeJSCustomTypeInterface emits a TS interface plus private encode/decode helpers
-// for one custom type. These helpers are used by collection fields in entity classes.
+// for one custom type. These helpers are used by collection fields in entity classes,
+// by payloads and world data, and by other custom types that nest this one.
 func writeJSCustomTypeInterface(b *strings.Builder, ct schema.CustomTypeData) {
 	w := func(format string, args ...any) { fmt.Fprintf(b, format+"\n", args...) }
 
 	w("export interface %s {", ct.Name)
 	for _, f := range ct.Fields {
-		w("  %s: %s;", f.FieldName, tsType(f.ProtoType))
+		w("  %s: %s;", f.FieldName, f.TSType)
 	}
 	w("}")
 	w("")
@@ -273,7 +274,14 @@ func writeJSCustomTypeInterface(b *strings.Builder, ct schema.CustomTypeData) {
 	w("function encode%s(m: %s): Uint8Array {", ct.Name, ct.Name)
 	w("  const w = new PbWriter();")
 	for _, f := range ct.Fields {
-		writeJSScalarEncode(b, f.FieldName, f.ProtoType, f.ProtoTag, false, "  ")
+		switch {
+		case f.IsRepeated:
+			writeJSCollectionEncode(b, customFieldToMsgField(f, f.TSType[:len(f.TSType)-2]))
+		case f.IsCustom:
+			w("  { const _b = encode%s(m.%s); if (_b.byteLength > 0) w.tag(%d, 2).bytes(_b); }", f.ProtoType, f.FieldName, f.ProtoTag)
+		default:
+			writeJSScalarEncode(b, f.FieldName, f.ProtoType, f.ProtoTag, false, "  ")
+		}
 	}
 	w("  return w.finish();")
 	w("}")
@@ -282,18 +290,23 @@ func writeJSCustomTypeInterface(b *strings.Builder, ct schema.CustomTypeData) {
 	// decode helper
 	w("function decode%s(b: Uint8Array): %s {", ct.Name, ct.Name)
 	w("  const r = new PbReader(b);")
-	// Build default object literal
 	defaults := make([]string, 0, len(ct.Fields))
 	for _, f := range ct.Fields {
-		defaults = append(defaults, fmt.Sprintf("%s: %s", f.FieldName, scalarTSDefault(f.ProtoType)))
+		defaults = append(defaults, fmt.Sprintf("%s: %s", f.FieldName, f.TSDefault))
 	}
 	w("  const m: %s = { %s };", ct.Name, strings.Join(defaults, ", "))
 	w("  while (!r.done) {")
 	w("    const t = r.tag();")
 	w("    switch (t.field) {")
 	for _, f := range ct.Fields {
-		rm := protoReaderMethod[f.ProtoType]
-		w("      case %d: m.%s = r.%s(); break;", f.ProtoTag, f.FieldName, rm)
+		switch {
+		case f.IsRepeated:
+			writeJSCollectionDecode(b, customFieldToMsgField(f, f.TSType[:len(f.TSType)-2]))
+		case f.IsCustom:
+			w("      case %d: m.%s = decode%s(r.bytes()); break;", f.ProtoTag, f.FieldName, f.ProtoType)
+		default:
+			w("      case %d: m.%s = r.%s(); break;", f.ProtoTag, f.FieldName, protoReaderMethod[f.ProtoType])
+		}
 	}
 	w("      default: r.skip(t.wire); break;")
 	w("    }")
@@ -301,6 +314,15 @@ func writeJSCustomTypeInterface(b *strings.Builder, ct schema.CustomTypeData) {
 	w("  return m;")
 	w("}")
 	w("")
+}
+
+// customFieldToMsgField projects a list field of a custom type into the
+// collection emitters' field view, named for the target language.
+func customFieldToMsgField(f schema.CustomFieldInfo, elemType string) msgField {
+	return msgField{
+		Name: f.FieldName, Tag: f.ProtoTag, IsRepeated: true,
+		ElemProtoType: f.ElemProtoType, ElemIsCustom: f.ElemIsCustom, ElemType: elemType,
+	}
 }
 
 // writeJSCollectionEncode emits the encode block for a repeated field in a TS class.

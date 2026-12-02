@@ -296,17 +296,25 @@ type TypeFieldDef struct {
 }
 
 // CustomFieldInfo holds computed metadata for a single field in a custom type.
+// A field is a scalar, a nested custom type (IsCustom; ProtoType is the type
+// name) or a list of either (Collection set, IsRepeated true, ProtoType empty).
 type CustomFieldInfo struct {
-	SnakeName string
-	GoName    string
-	FieldName string
-	GoType    string
-	ProtoType string
-	TSType    string
-	TSDefault string
-	CSType    string
-	CSDefault string
-	ProtoTag  int
+	Collection *CollectionInfo // list fields only
+	SnakeName  string
+	GoName     string
+	FieldName  string
+	GoType     string
+	ProtoType  string
+	TSType     string
+	TSDefault  string
+	CSType     string
+	CSDefault  string
+	ProtoTag   int
+	IsCustom   bool // single nested custom type
+	// List fields (IsRepeated true)
+	IsRepeated    bool
+	ElemProtoType string // scalar or custom type name
+	ElemIsCustom  bool
 }
 
 // CustomTypeData is the fully-resolved template data for one custom type.
@@ -315,77 +323,14 @@ type CustomTypeData struct {
 	Fields []CustomFieldInfo
 }
 
-// LoadCustomTypes reads all .yaml files from the types directory and returns
-// parsed custom types. Returns an empty slice (not an error) if the directory
-// does not exist, so custom types are optional.
-func LoadCustomTypes(typesDir string) ([]CustomTypeData, error) {
-	seen := make(map[string]string)
-	var types []CustomTypeData
-	_, err := visitYAMLDirectory[TypeSchemaFile](typesDir, "types", true, func(filename string, tf TypeSchemaFile) error {
-		name := strings.TrimSpace(tf.Type)
-		if name == "" {
-			return fmt.Errorf("%s: type schema must set a non-empty type name", filename)
-		}
-		if prev, ok := seen[name]; ok {
-			return fmt.Errorf("duplicate custom type %q in %s and %s", name, prev, filename)
-		}
-		seen[name] = filename
-		types = append(types, BuildCustomTypeData(tf))
-		return nil
-	})
-	if err != nil {
-		return nil, err
+// TSDefault returns the TypeScript object literal holding the default value
+// of the type, with nested custom types expanded.
+func (ct CustomTypeData) TSDefault() string {
+	parts := make([]string, 0, len(ct.Fields))
+	for _, cf := range ct.Fields {
+		parts = append(parts, cf.FieldName+": "+cf.TSDefault)
 	}
-	slices.SortFunc(types, func(a, b CustomTypeData) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	return types, nil
-}
-
-// BuildCustomTypeData converts a parsed type schema file into template-ready data.
-// Each field must have an explicit tag (≥ 1); proto field number equals the tag directly (no offset).
-func BuildCustomTypeData(tf TypeSchemaFile) CustomTypeData {
-	ct := CustomTypeData{Name: tf.Type}
-	keys := SortedKeys(tf.Fields)
-
-	// Validate: tags required and unique.
-	seenTags := make(map[int]string, len(keys))
-	for _, k := range keys {
-		def := tf.Fields[k]
-		if def.Tag == 0 {
-			log.Fatalf("custom type %q: field %q: tag is required", tf.Type, k)
-		}
-		if prev, ok := seenTags[def.Tag]; ok {
-			log.Fatalf("custom type %q: fields %q and %q share tag %d", tf.Type, prev, k, def.Tag)
-		}
-		seenTags[def.Tag] = k
-	}
-
-	// Process fields in tag order for stable output.
-	slices.SortFunc(keys, func(a, b string) int { return tf.Fields[a].Tag - tf.Fields[b].Tag })
-
-	for _, k := range keys {
-		def := tf.Fields[k]
-		goType, ok := protoToGo[def.Type]
-		if !ok {
-			log.Fatalf("unknown proto type %q for field %q in custom type %q", def.Type, k, tf.Type)
-		}
-		tsType := protoToTS[def.Type]
-		csType := protoToCS[def.Type]
-		ct.Fields = append(ct.Fields, CustomFieldInfo{
-			SnakeName: k,
-			GoName:    SnakeToPascal(k),
-			FieldName: SnakeToCamel(k),
-			GoType:    goType,
-			ProtoType: def.Type,
-			TSType:    tsType,
-			TSDefault: tsDefaults[tsType],
-			CSType:    csType,
-			CSDefault: csDefaults[csType],
-			ProtoTag:  def.Tag,
-		})
-	}
-	return ct
+	return "{ " + strings.Join(parts, ", ") + " }"
 }
 
 // CommandSchemaFile is the YAML model for one command (e.g. schemas/commands/move.yaml).

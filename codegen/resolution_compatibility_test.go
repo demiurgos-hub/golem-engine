@@ -93,13 +93,29 @@ func sourceCompatibilityHash(source string) string {
 }
 
 func resolutionFixture(dimensions int) schema.ProtoTemplateData {
-	item := schema.BuildCustomTypeData(schema.TypeSchemaFile{Type: "Item", Fields: map[string]schema.TypeFieldDef{
-		"id": {Type: "int32", Tag: 1}, "label": {Type: "string", Tag: 3}, "value": {Type: "float", Tag: 5},
-	}})
-	patch := schema.BuildCustomTypeData(schema.TypeSchemaFile{Type: "Patch", Fields: map[string]schema.TypeFieldDef{
-		"id": {Type: "int32", Tag: 1}, "data": {Type: "bytes", Tag: 2},
-	}})
-	types := map[string]schema.CustomTypeData{"Item": item, "Patch": patch}
+	customTypes, err := schema.ResolveCustomTypes([]schema.TypeSchemaFile{
+		{Type: "Item", Fields: map[string]schema.TypeFieldDef{
+			"id": {Type: "int32", Tag: 1}, "label": {Type: "string", Tag: 3}, "value": {Type: "float", Tag: 5},
+		}},
+		{Type: "Patch", Fields: map[string]schema.TypeFieldDef{
+			"id": {Type: "int32", Tag: 1}, "data": {Type: "bytes", Tag: 2},
+		}},
+		// Recipe nests Stack once and in a list, beside scalar lists.
+		{Type: "Recipe", Fields: map[string]schema.TypeFieldDef{
+			"id": {Type: "int32", Tag: 1}, "name": {Type: "string", Tag: 2}, "inputs": {Type: "list<Stack>", Tag: 3},
+			"output": {Type: "Stack", Tag: 4}, "tags": {Type: "list<string>", Tag: 5}, "weights": {Type: "list<float>", Tag: 6},
+		}},
+		{Type: "Stack", Fields: map[string]schema.TypeFieldDef{
+			"item_id": {Type: "int32", Tag: 1}, "count": {Type: "uint32", Tag: 2},
+		}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	types := map[string]schema.CustomTypeData{}
+	for _, ct := range customTypes {
+		types[ct.Name] = ct
+	}
 	explicit := 8
 	actor := schema.BuildEntityData(schema.SchemaFile{Entity: "Actor", Vars: map[string]schema.SchemaVarDef{
 		"health": {Type: "sint32", Tag: 1}, "secret": {Type: "string", Tag: 3, Visibility: "owner"},
@@ -109,16 +125,17 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 		"blob": {Type: "bytes", Tag: 11}, "secret_blob": {Type: "bytes", Tag: 12, Visibility: "owner"},
 		"seed": {Type: "bytes", Tag: 13, Sync: "once"}, "chunks": {Type: "list<bytes>", Tag: 14},
 		"named_blobs": {Type: "dict<string, bytes>", Tag: 15}, "patches": {Type: "list<Patch>", Tag: 16},
+		"recipes": {Type: "list<Recipe>", Tag: 17},
 	}}, dimensions, types)
 	actor.GoPackage = "generated"
 	actor.GolemImport = "github.com/demiurgos-hub/golem-engine/golem"
 	beacon := schema.BuildEntityData(schema.SchemaFile{Entity: "Beacon", Tag: &explicit}, dimensions, types)
 	move := schema.BuildCommandData(schema.CommandSchemaFile{Command: "Move", Target: "entity", EntityType: "Actor", Fields: map[string]schema.CommandFieldDef{
-		"speed": {Type: "float"}, "item": {Type: "Item"}, "blob": {Type: "bytes"}, "upgrade": {Type: "Patch"},
+		"speed": {Type: "float"}, "item": {Type: "Item"}, "blob": {Type: "bytes"}, "upgrade": {Type: "Patch"}, "yield": {Type: "Stack"},
 	}}, types)
 	ping := schema.BuildCommandData(schema.CommandSchemaFile{Command: "Ping"}, types)
 	hit := schema.BuildEventData(schema.EventSchemaFile{Event: "Hit", Target: "entity", EntityType: "Actor", Fields: map[string]schema.EventFieldDef{
-		"amount": {Type: "int32"}, "item": {Type: "Item"}, "blob": {Type: "bytes"}, "patch": {Type: "Patch"},
+		"amount": {Type: "int32"}, "item": {Type: "Item"}, "blob": {Type: "bytes"}, "patch": {Type: "Patch"}, "recipe": {Type: "Recipe"},
 	}}, types)
 	notice := schema.BuildEventData(schema.EventSchemaFile{Event: "Notice", Target: "global"}, types)
 	world := schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "Arena", Fields: map[string]schema.WorldFieldDef{
@@ -126,5 +143,6 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 		"raw": {Type: "bytes"}, "layers": {Type: "list<bytes>"}, "patches": {Type: "dict<string, Patch>"},
 	}}, types)
 	catalog := schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "Catalog", Source: &schema.WorldSourceDef{Format: "catalog", File: "items.yaml", Type: "Item", Key: "id"}}, types)
-	return schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: dimensions}}, []schema.EntityData{actor, beacon}, []schema.CommandData{move, ping}, []schema.WorldTypeData{world, catalog}, []schema.CustomTypeData{item, patch}, []schema.EventData{hit, notice})
+	recipes := schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "Recipes", Source: &schema.WorldSourceDef{Format: "catalog", File: "recipes.yaml", Type: "Recipe", Key: "id"}}, types)
+	return schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: dimensions}}, []schema.EntityData{actor, beacon}, []schema.CommandData{move, ping}, []schema.WorldTypeData{world, catalog, recipes}, customTypes, []schema.EventData{hit, notice})
 }

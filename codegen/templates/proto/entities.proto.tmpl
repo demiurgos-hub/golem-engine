@@ -6,7 +6,11 @@ option go_package = "{{.GoPackage}}";
 {{range .CustomTypes}}
 message {{.Name}} {
 {{- range .Fields}}
+{{- if .IsRepeated}}
+  repeated {{.ElemProtoType}} {{.SnakeName}} = {{.ProtoTag}};
+{{- else}}
   {{.ProtoType}} {{.SnakeName}} = {{.ProtoTag}};
+{{- end}}
 {{- end}}
 }
 {{end}}

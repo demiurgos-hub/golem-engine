@@ -96,7 +96,10 @@ func buildInspectorSchema(entities []schema.EntityData, proto schema.ProtoTempla
 		t := wire.CustomType{Name: ct.Name}
 		for _, f := range ct.Fields {
 			field := wire.Field{Name: f.SnakeName, Tag: uint32(f.ProtoTag), Bit: -1, Type: f.ProtoType}
-			if custom[f.ProtoType] {
+			switch {
+			case f.IsRepeated:
+				field.Kind, field.Type = wire.KindList, f.ElemProtoType
+			case custom[f.ProtoType]:
 				field.Kind = wire.KindCustom
 			}
 			t.Fields = append(t.Fields, field)

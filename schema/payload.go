@@ -108,18 +108,15 @@ func resolvePayloadFields(kind, name, target string, fields map[string]payloadFi
 			fi.CSType = csType
 			fi.CSDefault = csDefaults[csType]
 		} else if ct, ok := customTypes[def.Type]; ok {
-			// Custom composite type. TSDefault is an inline TS object literal built
-			// from the custom type's scalar fields. This assumes custom type fields
-			// are scalars only (enforced by BuildCustomTypeData); if nested custom
-			// types are ever allowed, TSDefault construction would need to be recursive.
-			parts := make([]string, 0, len(ct.Fields))
-			for _, cf := range ct.Fields {
-				parts = append(parts, cf.FieldName+": "+tsDefaults[cf.TSType])
+			// Commands are encoded by JS and C# clients, whose string and
+			// bytes list elements are framed differently from what Go reads.
+			if kind == "command" && CustomTypeHasLengthDelimitedList(def.Type, customTypes) {
+				return nil, fmt.Errorf("%s %q: field %q: custom type %q has a list of strings or bytes, which commands cannot carry", kind, name, k, def.Type)
 			}
 			fi.GoType = def.Type
 			fi.ProtoType = def.Type
 			fi.TSType = def.Type
-			fi.TSDefault = "{ " + strings.Join(parts, ", ") + " }"
+			fi.TSDefault = ct.TSDefault()
 			fi.CSType = def.Type
 			fi.CSDefault = "new " + def.Type + "()"
 			fi.IsCustom = true

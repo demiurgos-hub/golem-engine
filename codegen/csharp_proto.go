@@ -287,7 +287,7 @@ func writeCSCustomType(b *strings.Builder, ct schema.CustomTypeData) {
 	w("    public sealed class %s", ct.Name)
 	w("    {")
 	for _, f := range ct.Fields {
-		w("        public %s %s { get; set; } = %s;", csType(f.ProtoType), schema.SnakeToPascal(f.SnakeName), scalarCSDefault(f.ProtoType))
+		w("        public %s %s { get; set; } = %s;", f.CSType, schema.SnakeToPascal(f.SnakeName), f.CSDefault)
 	}
 	w("")
 	w("        public static byte[] Encode(%s m)", ct.Name)
@@ -295,7 +295,14 @@ func writeCSCustomType(b *strings.Builder, ct schema.CustomTypeData) {
 	w("            var w = new PbWriter();")
 	for _, f := range ct.Fields {
 		name := schema.SnakeToPascal(f.SnakeName)
-		writeCSScalarEncode(b, name, f.ProtoType, f.ProtoTag, "")
+		switch {
+		case f.IsRepeated:
+			writeCSCollectionEncode(b, csCustomFieldToMsgField(f))
+		case f.IsCustom:
+			w("            { var bytes = %s.Encode(m.%s); if (bytes.Length > 0) w.Tag(%d, 2).Bytes(bytes); }", f.ProtoType, name, f.ProtoTag)
+		default:
+			writeCSScalarEncode(b, name, f.ProtoType, f.ProtoTag, "")
+		}
 	}
 	w("            return w.Finish();")
 	w("        }")
@@ -310,7 +317,15 @@ func writeCSCustomType(b *strings.Builder, ct schema.CustomTypeData) {
 	w("                switch (tag.Field)")
 	w("                {")
 	for _, f := range ct.Fields {
-		w("                    case %d: m.%s = r.%s(); break;", f.ProtoTag, schema.SnakeToPascal(f.SnakeName), protoCSReaderMethod[f.ProtoType])
+		name := schema.SnakeToPascal(f.SnakeName)
+		switch {
+		case f.IsRepeated:
+			writeCSCollectionDecode(b, csCustomFieldToMsgField(f))
+		case f.IsCustom:
+			w("                    case %d: m.%s = %s.Decode(r.Bytes()); break;", f.ProtoTag, name, f.ProtoType)
+		default:
+			w("                    case %d: m.%s = r.%s(); break;", f.ProtoTag, name, protoCSReaderMethod[f.ProtoType])
+		}
 	}
 	w("                    default: r.Skip(tag.Wire); break;")
 	w("                }")
@@ -319,6 +334,15 @@ func writeCSCustomType(b *strings.Builder, ct schema.CustomTypeData) {
 	w("        }")
 	w("    }")
 	w("")
+}
+
+// csCustomFieldToMsgField projects a list field of a custom type into the C#
+// collection emitters' field view.
+func csCustomFieldToMsgField(f schema.CustomFieldInfo) msgField {
+	return msgField{
+		Name: schema.SnakeToPascal(f.SnakeName), Tag: f.ProtoTag, IsRepeated: true,
+		ElemProtoType: f.ElemProtoType, ElemIsCustom: f.ElemIsCustom, ElemType: f.Collection.ElemCSType,
+	}
 }
 
 func writeCSCollectionEncode(b *strings.Builder, f msgField) {

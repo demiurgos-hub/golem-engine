@@ -98,10 +98,8 @@ func ResolveCatalog(world string, src *WorldSourceDef, types map[string]CustomTy
 	if !ok {
 		return nil, fmt.Errorf("world %q: catalog source references unknown custom type %q", world, src.Type)
 	}
-	for _, f := range ct.Fields {
-		if f.ProtoType == "bytes" {
-			return nil, fmt.Errorf("world %q: catalog type %q has bytes field %q, which catalog YAML cannot hold", world, src.Type, f.SnakeName)
-		}
+	if typ, field, ok := customTypeBytesField(src.Type, types); ok {
+		return nil, fmt.Errorf("world %q: catalog type %q has bytes field %q (in %q), which catalog YAML cannot hold", world, src.Type, field, typ)
 	}
 	info := &CatalogInfo{Item: ct}
 	c := &info.Collection
@@ -120,12 +118,40 @@ func ResolveCatalog(world string, src *WorldSourceDef, types map[string]CustomTy
 				break
 			}
 		}
-		if info.Key == nil || info.Key.ProtoType == "" {
+		if info.Key == nil || info.Key.ProtoType == "" && !info.Key.IsRepeated {
 			return nil, fmt.Errorf("world %q: catalog key %q not found on type %q", world, src.Key, src.Type)
+		}
+		if info.Key.IsRepeated || info.Key.IsCustom {
+			return nil, fmt.Errorf("world %q: catalog key %q on type %q must be a scalar field", world, src.Key, src.Type)
 		}
 		c.IsMap = true
 		c.MapKeyProtoType, c.MapKeyGoType, c.MapKeyTSType, c.MapKeyCSType = info.Key.ProtoType, info.Key.GoType, info.Key.TSType, info.Key.CSType
 	}
 	completeCollection(c)
 	return info, nil
+}
+
+// customTypeBytesField returns a bytes field (or list of bytes) of the named
+// custom type or of a custom type nested in it, with the type that has it.
+func customTypeBytesField(name string, types map[string]CustomTypeData) (typ, field string, found bool) {
+	seen := map[string]bool{}
+	var walk func(string) bool
+	walk = func(n string) bool {
+		if seen[n] {
+			return false
+		}
+		seen[n] = true
+		for _, f := range types[n].Fields {
+			switch {
+			case f.ProtoType == "bytes" || f.IsRepeated && f.ElemProtoType == "bytes":
+				typ, field = n, f.SnakeName
+				return true
+			case f.IsCustom && walk(f.ProtoType), f.ElemIsCustom && walk(f.ElemProtoType):
+				return true
+			}
+		}
+		return false
+	}
+	found = walk(name)
+	return typ, field, found
 }

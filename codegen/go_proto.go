@@ -322,6 +322,8 @@ func generateGoWorldProto(outDir, golemImport, goPackage string, proto schema.Pr
 		w("\t\"path/filepath\"")
 	}
 	if needYAML {
+		w("\t\"maps\"")
+		w("\t\"slices\"")
 		w("\t\"strconv\"")
 	}
 	w("")
@@ -358,6 +360,11 @@ func generateGoWorldProto(outDir, golemImport, goPackage string, proto schema.Pr
 		}
 	}
 
+	if needYAML {
+		if err := writeGoCatalogDecoders(&b, proto); err != nil {
+			return err
+		}
+	}
 	writeGoWorldUpdate(&b, proto)
 
 	outPath := filepath.Join(outDir, codecOutputName("go-client", worldCodecOutput))
@@ -509,68 +516,6 @@ func writeGoWorldLoader(b *strings.Builder, wt schema.WorldTypeData) {
 	w("}")
 }
 
-// writeGoWorldCatalogLoader emits a LoadXxxData(path string) helper for catalog
-// world types. It reads a YAML sequence, converts each entry map to the custom
-// type struct, and appends to a list or inserts into a map.
-func writeGoWorldCatalogLoader(b *strings.Builder, wt schema.WorldTypeData) {
-	w := func(f string, a ...any) { fmt.Fprintf(b, f+"\n", a...) }
-	ct := wt.Catalog.Item
-	collection := wt.Catalog.Collection
-
-	w("")
-	w("// Load%s reads the catalog YAML at path and returns a %s ready to store in the world.Store.", wt.DataName, wt.DataName)
-	w("func Load%s(path string) (*%s, error) {", wt.DataName, wt.DataName)
-	w("\traw, err := os.ReadFile(path)")
-	w("\tif err != nil { return nil, err }")
-	w("\tvar _rows []map[string]any")
-	w("\tif err := yaml.Unmarshal(raw, &_rows); err != nil { return nil, err }")
-	w("\td := &%s{}", wt.DataName)
-	if collection.IsMap {
-		w("\td.Items = make(map[%s]%s, len(_rows))", collection.MapKeyGoType, collection.ElemGoType)
-	}
-	w("\tfor _, _row := range _rows {")
-	w("\t\t_elem := %s{}", collection.ElemGoType)
-	for _, cf := range ct.Fields {
-		w("\t\tif _fv, _ok := _row[%q]; _ok {", cf.SnakeName)
-		w("\t\t\t%s", catalogYAMLConvert(cf.ProtoType, "_elem."+cf.GoName, "_fv"))
-		w("\t\t}")
-	}
-	if !collection.IsMap {
-		w("\t\td.Items = append(d.Items, _elem)")
-	} else {
-		keyGoName := wt.Catalog.Key.GoName
-		w("\t\td.Items[_elem.%s] = _elem", keyGoName)
-	}
-	w("\t}")
-	w("\treturn d, nil")
-	w("}")
-}
-
-// catalogYAMLConvert returns a Go statement that reads a YAML-decoded any value
-// and assigns it to the target variable with appropriate type conversion.
-func catalogYAMLConvert(protoType, target, src string) string {
-	switch protoType {
-	case "string":
-		return fmt.Sprintf("if _s, _ok := %s.(string); _ok { %s = _s }", src, target)
-	case "bool":
-		return fmt.Sprintf("if _bv, _ok := %s.(bool); _ok { %s = _bv }", src, target)
-	case "double":
-		return fmt.Sprintf("switch _tv := %s.(type) { case float64: %s = _tv; case int: %s = float64(_tv); case string: if _n, _e := strconv.ParseFloat(_tv, 64); _e == nil { %s = _n } }", src, target, target, target)
-	case "float":
-		return fmt.Sprintf("switch _tv := %s.(type) { case float64: %s = float32(_tv); case int: %s = float32(_tv); case string: if _n, _e := strconv.ParseFloat(_tv, 32); _e == nil { %s = float32(_n) } }", src, target, target, target)
-	case "int32", "sint32":
-		return fmt.Sprintf("switch _tv := %s.(type) { case int: %s = int32(_tv); case int64: %s = int32(_tv); case float64: %s = int32(_tv); case string: if _n, _e := strconv.ParseInt(_tv, 10, 32); _e == nil { %s = int32(_n) } }", src, target, target, target, target)
-	case "int64", "sint64":
-		return fmt.Sprintf("switch _tv := %s.(type) { case int: %s = int64(_tv); case int64: %s = _tv; case float64: %s = int64(_tv); case string: if _n, _e := strconv.ParseInt(_tv, 10, 64); _e == nil { %s = _n } }", src, target, target, target, target)
-	case "uint32":
-		return fmt.Sprintf("switch _tv := %s.(type) { case int: %s = uint32(_tv); case int64: %s = uint32(_tv); case float64: %s = uint32(_tv); case string: if _n, _e := strconv.ParseUint(_tv, 10, 32); _e == nil { %s = uint32(_n) } }", src, target, target, target, target)
-	case "uint64":
-		return fmt.Sprintf("switch _tv := %s.(type) { case int: %s = uint64(_tv); case int64: %s = uint64(_tv); case float64: %s = uint64(_tv); case string: if _n, _e := strconv.ParseUint(_tv, 10, 64); _e == nil { %s = _n } }", src, target, target, target, target)
-	default:
-		return fmt.Sprintf("_ = %s // unsupported catalog field type %s", src, protoType)
-	}
-}
-
 // goSourcePropertyExpr converts either a Tiled property or an LDtk field through
 // their matching typed accessors. Catalog YAML conversions have a different contract.
 func goSourcePropertyExpr(protoType, varName string) string {
@@ -618,7 +563,14 @@ func writeGoCustomTypeStruct(b *strings.Builder, ct schema.CustomTypeData) {
 	w("func (m *%s) Marshal() []byte {", ct.Name)
 	w("\tw := &pb.Writer{}")
 	for _, f := range ct.Fields {
-		writeGoFieldEncode(b, f.GoName, f.ProtoType, f.ProtoTag, false)
+		switch {
+		case f.IsRepeated:
+			writeGoCollectionMarshal(b, goCustomFieldCollection(f), f.ProtoTag, false)
+		case f.IsCustom:
+			w("\tif _b := m.%s.Marshal(); len(_b) > 0 { w.Tag(%d, 2).Bytes(_b) }", f.GoName, f.ProtoTag)
+		default:
+			writeGoFieldEncode(b, f.GoName, f.ProtoType, f.ProtoTag, false)
+		}
 	}
 	w("\treturn w.Finish()")
 	w("}")
@@ -632,7 +584,17 @@ func writeGoCustomTypeStruct(b *strings.Builder, ct schema.CustomTypeData) {
 	w("\t\tfield, wire := rd.Tag()")
 	w("\t\tswitch field {")
 	for _, f := range ct.Fields {
-		w("\t\tcase %d: m.%s = rd.%s()", f.ProtoTag, f.GoName, goWriterMethod[f.ProtoType])
+		switch {
+		case f.IsRepeated:
+			writeGoCollectionUnmarshal(b, goCustomFieldCollection(f), f.ProtoTag, false)
+		case f.IsCustom:
+			w("\t\tcase %d:", f.ProtoTag)
+			w("\t\t\tvar _sub %s", f.GoType)
+			w("\t\t\tif _err := _sub.Unmarshal(rd.Bytes()); _err != nil { return _err }")
+			w("\t\t\tm.%s = _sub", f.GoName)
+		default:
+			w("\t\tcase %d: m.%s = rd.%s()", f.ProtoTag, f.GoName, goWriterMethod[f.ProtoType])
+		}
 	}
 	w("\t\tdefault: rd.Skip(wire)")
 	w("\t\t}")

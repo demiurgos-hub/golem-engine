@@ -242,7 +242,7 @@ func TestResolutionGeneratedCSharpConsumer(t *testing.T) {
 }
 
 const goCodecContract = `package generated
-import("bytes";"testing"; "github.com/demiurgos-hub/golem-engine/golem/pb")
+import("bytes";"reflect";"testing"; "github.com/demiurgos-hub/golem-engine/golem/pb")
 func TestWireContract(t *testing.T) {
  zero:=float32(0); health:=int32(-3)
  d:=&ActorDelta{EntityId:7,Revision:11,PosX:&zero,Health:&health,Items:[]Item{},Scores:map[string]int32{}}
@@ -272,6 +272,12 @@ func TestWireContract(t *testing.T) {
  patchEvent:=&HitEvent{EntityId:7,Patch:Patch{Id:2,Data:[]byte{6,7}}}
  var decodedPatch HitEvent
  if err:=decodedPatch.Unmarshal(patchEvent.Marshal());err!=nil||!bytes.Equal(decodedPatch.Patch.Data,[]byte{6,7}) { t.Fatalf("event custom bytes field: %+v %v",decodedPatch,err) }
+ recipeEvent:=&HitEvent{EntityId:7,Recipe:Recipe{Id:7,Inputs:[]Stack{{ItemId:1,Count:2}},Output:Stack{ItemId:9,Count:1},Tags:[]string{"w"},Weights:[]float32{0.5}}}
+ if !bytes.Equal(recipeEvent.Marshal(),[]byte{8,7,50,24,8,7,26,4,8,1,16,2,34,4,8,9,16,1,42,2,1,119,50,4,0,0,0,63}) { t.Fatalf("event with nested type: %v",recipeEvent.Marshal()) }
+ var decodedRecipe HitEvent
+ if err:=decodedRecipe.Unmarshal(recipeEvent.Marshal());err!=nil||!reflect.DeepEqual(decodedRecipe.Recipe,recipeEvent.Recipe) { t.Fatalf("event nested type: %+v %v",decodedRecipe,err) }
+ yielded:=&MoveCommand{EntityId:7,Blob:[]byte{1,2},Item:Item{Id:3},Speed:1.5,Yield:Stack{ItemId:4,Count:5}}
+ if !bytes.Equal(yielded.Marshal(),[]byte{8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,50,4,8,4,16,5}) { t.Fatalf("command with nested type: %v",yielded.Marshal()) }
  event:=&HitEvent{EntityId:7,Amount:-9,Blob:[]byte{4},Item:Item{Id:2}}
  var decodedEvent HitEvent
  if err:=decodedEvent.Unmarshal(event.Marshal());err!=nil || decodedEvent.Amount!=-9 || decodedEvent.Item.Id!=2 { t.Fatalf("event: %+v %v",decodedEvent,err) }
@@ -309,7 +315,7 @@ func TestWireContract(t *testing.T) {
 `
 
 const goWorldContract = `package generated
-import("bytes";"os";"path/filepath";"testing")
+import("bytes";"os";"path/filepath";"reflect";"strings";"testing")
 func TestWorldSources(t *testing.T) {
  dir:=t.TempDir()
  write:=func(name,body string)string{p:=filepath.Join(dir,name);if err:=os.WriteFile(p,[]byte(body),0600);err!=nil{t.Fatal(err)};return p}
@@ -327,6 +333,28 @@ func TestWorldSources(t *testing.T) {
  blobArena:=&ArenaData{Raw:[]byte{1},Layers:[][]byte{{2},{}},Patches:map[string]Patch{"p":{Id:1,Data:[]byte{3}}}}
  if got:=blobArena.Marshal();!bytes.Equal(got,[]byte{26,2,1,2,26,1,0,42,10,10,1,112,18,5,8,1,18,1,3,50,1,1}){t.Fatalf("world bytes fields: %v",got)}
  var blobDecoded ArenaData;if err:=blobDecoded.Unmarshal(blobArena.Marshal());err!=nil||!bytes.Equal(blobDecoded.Raw,[]byte{1})||len(blobDecoded.Layers)!=2||!bytes.Equal(blobDecoded.Patches["p"].Data,[]byte{3}){t.Fatalf("world bytes decode: %+v %v",blobDecoded,err)}
+ // Catalog entries with nested and list fields, loaded strictly.
+ path=write("recipes.yaml","- id: 7\n  name: plank\n  inputs:\n    - item_id: 1\n      count: 2\n    - {item_id: 3, count: '4'}\n  output: {item_id: 9, count: 1}\n  tags: [wood, basic]\n  weights: [0.5, 2]\n- id: 8\n  name: empty\n  output: ~\n")
+ recipes,err:=LoadRecipesData(path);if err!=nil{t.Fatal(err)}
+ plank:=recipes.Items[7]
+ if plank.Name!="plank"||len(plank.Inputs)!=2||plank.Inputs[1]!=(Stack{ItemId:3,Count:4})||plank.Output!=(Stack{ItemId:9,Count:1})||!reflect.DeepEqual(plank.Tags,[]string{"wood","basic"})||!reflect.DeepEqual(plank.Weights,[]float32{0.5,2}){t.Fatalf("nested catalog entry: %+v",plank)}
+ if empty:=recipes.Items[8];empty.Inputs!=nil||empty.Output!=(Stack{}){t.Fatalf("absent and null fields: %+v",empty)}
+ var recipesBack RecipesData;if err:=recipesBack.Unmarshal(recipes.Marshal());err!=nil||!reflect.DeepEqual(&recipesBack,recipes){t.Fatalf("nested catalog round trip: %+v %v",recipesBack,err)}
+ one:=(&RecipesData{Items:map[int32]Recipe{7:plank}}).Marshal()
+ if !bytes.Equal(one,[]byte{10,58,8,7,18,54,8,7,18,5,112,108,97,110,107,26,4,8,1,16,2,26,4,8,3,16,4,34,4,8,9,16,1,42,5,4,119,111,111,100,42,6,5,98,97,115,105,99,50,4,0,0,0,63,50,4,0,0,0,64}){t.Fatalf("nested catalog bytes: %v",one)}
+ for yaml,want:=range map[string]string{
+  "- id: 1\n  colour: red\n":"entry 1.colour: Recipe has no field \"colour\"",
+  "- id: 1\n  inputs: 3\n":"entry 1.inputs: want a list, got a number",
+  "- id: 1\n  inputs:\n    - item_id: x\n":"entry 1.inputs[0].item_id: want an integer",
+  "- id: 1\n  output: {item_id: 1, extra: 2}\n":"entry 1.output.extra: Stack has no field \"extra\"",
+  "- id: 1\n  name: 5\n":"entry 1.name: want a string, got a number",
+  "- id: 1\n  output: {count: -1}\n":"entry 1.output.count: -1 is negative",
+  "- id: 1\n- id: 3000000000\n":"entry 2.id: 3000000000 is out of range",
+  "- id: 1\n  weights: [heavy]\n":"entry 1.weights[0]: want a number",
+  "- 5\n":"entry 1: want a mapping of Recipe fields, got a number",
+ }{
+  if _,err:=LoadRecipesData(write("bad.yaml",yaml));err==nil||!strings.Contains(err.Error(),want){t.Errorf("%q: %v, want %q",yaml,err,want)}
+ }
  raw,err:=arena.MarshalUpdate();if err!=nil{t.Fatal(err)}
  var update WorldUpdate;if err:=update.Unmarshal(raw);err!=nil{t.Fatal(err)}
  if _,ok:=update.Payload.(*WorldUpdate_ArenaData);!ok{t.Fatalf("world envelope: %T",update.Payload)}
@@ -425,7 +453,7 @@ const jsCodecContract = `import assert from 'node:assert/strict';
 import {PbWriter} from 'golem-engine';
 import {ActorState,ActorDelta,EntityUpdate,MoveCommand,PingCommand,ClientMessage} from './out/entities_pb.js';
 import {HitEvent} from './out/events_pb.js';
-import {ArenaData} from './out/world_pb.js';
+import {ArenaData,RecipesData} from './out/world_pb.js';
 import {SyncedActor} from './out/ActorSynced.js';
 const d=Object.assign(new ActorDelta(),{entityId:7,revision:11,posX:0,health:-3,items:[],scores:{}});
 const want=[8,7,21,0,0,0,0,192,62,11,32,5,82,0,90,0];
@@ -457,6 +485,16 @@ const upgraded=Object.assign(new MoveCommand(),{entityId:7,blob:Uint8Array.from(
 assert.deepEqual([...MoveCommand.encode(upgraded)],[8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,42,5,8,1,18,1,5]);
 const arena=ArenaData.decode(Uint8Array.from([26,2,1,2,26,1,0,42,10,10,1,112,18,5,8,1,18,1,3,50,1,1]));
 assert.deepEqual([...arena.raw],[1]);assert.equal(arena.layers.length,2);assert.deepEqual([...arena.layers[0]],[2]);assert.deepEqual([...arena.patches.p.data],[3]);
+// Nested custom types and their lists, as the Go server encodes them.
+const recipes=RecipesData.decode(Uint8Array.from([10,58,8,7,18,54,8,7,18,5,112,108,97,110,107,26,4,8,1,16,2,26,4,8,3,16,4,34,4,8,9,16,1,42,5,4,119,111,111,100,42,6,5,98,97,115,105,99,50,4,0,0,0,63,50,4,0,0,0,64]));
+const plank=recipes.items[7];
+assert.equal(plank.name,'plank');assert.deepEqual(plank.inputs,[{itemId:1,count:2},{itemId:3,count:4}]);assert.deepEqual(plank.output,{itemId:9,count:1});
+assert.deepEqual(plank.tags,['wood','basic']);assert.deepEqual(plank.weights,[0.5,2]);
+const recipeEvent=HitEvent.decode(Uint8Array.from([8,7,50,24,8,7,26,4,8,1,16,2,34,4,8,9,16,1,42,2,1,119,50,4,0,0,0,63]));
+assert.deepEqual(recipeEvent.recipe,{id:7,name:'',inputs:[{itemId:1,count:2}],output:{itemId:9,count:1},tags:['w'],weights:[0.5]});
+assert.deepEqual(new HitEvent().recipe,{id:0,name:'',inputs:[],output:{itemId:0,count:0},tags:[],weights:[]});
+const yielded=Object.assign(new MoveCommand(),{entityId:7,blob:Uint8Array.from([1,2]),item:{id:3,label:'',value:0},speed:1.5,yield:{itemId:4,count:5}});
+assert.deepEqual([...MoveCommand.encode(yielded)],[8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,50,4,8,4,16,5]);
 const blobModel=new SyncedActor(7);blobModel.applyState(blobs);assert.deepEqual([...blobModel.blob],[1,2]);blobModel.applyDelta(blobDelta);assert.equal(blobModel.blob.length,0);assert.deepEqual([...blobModel.namedBlobs.a],[4]);
 console.log('generated JS codec contracts passed');
 `
@@ -489,6 +527,11 @@ class Program {
  var blobDelta=ActorDelta.Decode(new byte[]{114,0});Check(blobDelta.Blob!=null&&blobDelta.Blob.Length==0&&blobDelta.SecretBlob==null,"empty bytes delta");
  var upgraded=new MoveCommand{EntityId=7,Blob=new byte[]{1,2},Item=new Item{Id=3},Speed=1.5f,Upgrade=new Patch{Id=1,Data=new byte[]{5}}};Check(MoveCommand.Encode(upgraded).SequenceEqual(new byte[]{8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,42,5,8,1,18,1,5}),"command custom bytes field");
  var arena=ArenaData.Decode(new byte[]{26,2,1,2,26,1,0,42,10,10,1,112,18,5,8,1,18,1,3,50,1,1});Check(arena.Raw.SequenceEqual(new byte[]{1})&&arena.Layers.Count==2&&arena.Layers[0].SequenceEqual(new byte[]{2})&&arena.Patches["p"].Data.SequenceEqual(new byte[]{3}),"world bytes fields");
+ var recipes=RecipesData.Decode(new byte[]{10,58,8,7,18,54,8,7,18,5,112,108,97,110,107,26,4,8,1,16,2,26,4,8,3,16,4,34,4,8,9,16,1,42,5,4,119,111,111,100,42,6,5,98,97,115,105,99,50,4,0,0,0,63,50,4,0,0,0,64});var plank=recipes.Items[7];
+ Check(plank.Name=="plank"&&plank.Inputs.Count==2&&plank.Inputs[1].ItemId==3&&plank.Inputs[1].Count==4&&plank.Output.ItemId==9&&plank.Tags.SequenceEqual(new[]{"wood","basic"})&&plank.Weights.SequenceEqual(new[]{0.5f,2f}),"nested catalog entry");
+ var recipeEvent=HitEvent.Decode(new byte[]{8,7,50,24,8,7,26,4,8,1,16,2,34,4,8,9,16,1,42,2,1,119,50,4,0,0,0,63});Check(recipeEvent.Recipe.Inputs[0].Count==2&&recipeEvent.Recipe.Output.ItemId==9&&recipeEvent.Recipe.Tags[0]=="w","event nested type");
+ Check(new HitEvent().Recipe.Inputs.Count==0&&new HitEvent().Recipe.Output!=null,"nested defaults");
+ var yielded=new MoveCommand{EntityId=7,Blob=new byte[]{1,2},Item=new Item{Id=3},Speed=1.5f,Yield=new Stack{ItemId=4,Count=5}};Check(MoveCommand.Encode(yielded).SequenceEqual(new byte[]{8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,50,4,8,4,16,5}),"command nested type");
  var blobModel=new SyncedActor(7);blobModel.ApplyState(blobs);Check(blobModel.Blob.SequenceEqual(new byte[]{1,2}),"bytes state");blobModel.ApplyDelta(blobDelta);Check(blobModel.Blob.Length==0&&blobModel.NamedBlobs["a"].SequenceEqual(new byte[]{4}),"bytes delta application");
  Console.WriteLine("generated C# codec contracts passed");
  }

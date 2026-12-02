@@ -74,6 +74,10 @@ func goVarCollection(v schema.VarInfo) goCollectionField {
 	return goCollectionField{c, v.GoName, custom}
 }
 
+func goCustomFieldCollection(f schema.CustomFieldInfo) goCollectionField {
+	return goCollectionField{*f.Collection, f.GoName, f.ElemIsCustom}
+}
+
 func goWorldCollection(v schema.WorldFieldInfo) goCollectionField {
 	return goVarCollection(schema.VarInfo{Collection: v.Collection, IsRepeated: v.IsRepeated, IsMap: v.IsMap, GoName: v.GoName, GoType: v.GoType, ElemProtoType: v.ElemProtoType, MapKeyProtoType: v.MapKeyProtoType, ElemGoType: v.ElemGoType, MapKeyGoType: v.MapKeyGoType, ElemIsCustom: v.ElemIsCustom})
 }

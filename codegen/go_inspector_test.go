@@ -129,3 +129,35 @@ func TestGenerateGoInspectorSchemaFile(t *testing.T) {
 		}
 	}
 }
+
+// Fields of custom types keep their kind: a list of a nested type, a list of
+// scalars and a single nested type.
+func TestBuildInspectorSchemaNestedCustomTypes(t *testing.T) {
+	pd := resolutionFixture(2)
+	s, err := buildInspectorSchema(pd.Entities, pd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recipe *wire.CustomType
+	for i := range s.Types {
+		if s.Types[i].Name == "Recipe" {
+			recipe = &s.Types[i]
+		}
+	}
+	if recipe == nil {
+		t.Fatal("no Recipe type")
+	}
+	kinds := map[string]wire.Field{}
+	for _, f := range recipe.Fields {
+		kinds[f.Name] = f
+	}
+	if f := kinds["inputs"]; f.Kind != wire.KindList || f.Type != "Stack" {
+		t.Fatalf("inputs: %+v", f)
+	}
+	if f := kinds["tags"]; f.Kind != wire.KindList || f.Type != "string" {
+		t.Fatalf("tags: %+v", f)
+	}
+	if f := kinds["output"]; f.Kind != wire.KindCustom || f.Type != "Stack" {
+		t.Fatalf("output: %+v", f)
+	}
+}
