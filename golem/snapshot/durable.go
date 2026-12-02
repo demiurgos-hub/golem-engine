@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // ErrNotDurable matches (errors.Is) the error of a write that replaced the
@@ -30,13 +31,19 @@ func (e *NotDurableError) Error() string {
 func (e *NotDurableError) Unwrap() []error { return []error{ErrNotDurable, e.Err} }
 
 // MkdirAll creates dir and any missing parents, as os.MkdirAll does, and
-// syncs the directory holding each directory it creates, so the new
-// directories survive a power loss: a write into dir that reports success
-// is then durable even when dir did not exist before. Existing directories
-// are left as they are. On Windows, where directories cannot be synced, it
-// relies on the file system's journal like the rename of a write does.
+// makes the entries of dir and of every ancestor durable by syncing the
+// directory holding each one, up to the root, so the directories survive a
+// power loss: a write into dir that reports success is then durable even
+// when dir did not exist before. It syncs them again on every call until one
+// call has synced the whole chain, so a retry after a failed sync, or a
+// directory someone else created, is synced too. On Windows, where
+// directories cannot be synced, it relies on the file system's journal like
+// the rename of a write does.
 func MkdirAll(dir string, perm os.FileMode) error {
-	dir = filepath.Clean(dir)
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
 	var missing []string
 	for d := dir; ; {
 		info, err := os.Stat(d)
@@ -58,12 +65,48 @@ func MkdirAll(dir string, perm os.FileMode) error {
 	}
 	for i := len(missing) - 1; i >= 0; i-- {
 		d := missing[i]
-		if err := os.Mkdir(d, perm); err != nil && !errors.Is(err, fs.ErrExist) {
+		err := os.Mkdir(d, perm)
+		if err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
-		if err := syncDir(filepath.Dir(d)); err != nil {
+		// A directory made now was not durable before, whatever an earlier
+		// directory at the same path was.
+		durableDirs.Delete(d)
+	}
+	return syncDirChain(dir)
+}
+
+// durableDirs holds the absolute paths of directories whose entry, and the
+// entries of all their ancestors, were synced by this process.
+var durableDirs sync.Map
+
+// syncDirChain makes the entries of dir and of its ancestors durable: it
+// syncs the directory holding each one, up to the root or the first
+// directory already known durable. Directories are recorded as durable only
+// once the whole chain synced, so a failure leaves the next call to sync it
+// all again.
+func syncDirChain(dir string) error {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	var synced []string
+	for d := dir; ; {
+		if _, ok := durableDirs.Load(d); ok {
+			break
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			break // a root is held by no directory
+		}
+		if err := syncDir(parent); err != nil {
 			return fmt.Errorf("snapshot: syncing the directory holding %s: %w", d, err)
 		}
+		synced = append(synced, d)
+		d = parent
+	}
+	for _, d := range synced {
+		durableDirs.Store(d, struct{}{})
 	}
 	return nil
 }

@@ -103,8 +103,9 @@ func captureThenWrite(path string, capture func() ([]byte, error)) <-chan error 
 // channel receives exactly one value: nil on success or a non-nil error on
 // failure. A *NotDurableError (matching ErrNotDurable) means path was
 // replaced but the rename could not be made durable; any other error means
-// path was not replaced. The durability also needs path's directory to be
-// durable: create a new one with MkdirAll.
+// path was not replaced. The first write into a directory in this process
+// also syncs the entries of the directory and its ancestors, so a directory
+// created beforehand, by any means, is durable too.
 //
 // A temporary file is removed when its write fails. One left behind by a
 // process that crashed mid-write stays on disk: the writer never deletes a
@@ -195,6 +196,11 @@ func write(path string, encoded []byte) (err error) {
 	// which a NotDurableError tells callers apart from a write that failed
 	// before the rename.
 	if serr := syncDir(filepath.Dir(path)); serr != nil {
+		return &NotDurableError{Path: path, Err: serr}
+	}
+	// The directory itself must be durable too: on the first write into it
+	// in this process, sync the entries of it and its ancestors.
+	if serr := syncDirChain(filepath.Dir(path)); serr != nil {
 		return &NotDurableError{Path: path, Err: serr}
 	}
 	return nil

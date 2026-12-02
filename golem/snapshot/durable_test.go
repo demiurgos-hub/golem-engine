@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -73,44 +75,59 @@ func TestDurableReplaceOnThisPlatform(t *testing.T) {
 	}
 }
 
-// TestMkdirAllSyncsEachNewDirectory records the directory syncs: creating
-// a/b/c under an existing directory syncs the directory holding each new
-// one, parents first, and existing directories are not synced again.
-func TestMkdirAllSyncsEachNewDirectory(t *testing.T) {
-	root := t.TempDir()
+// chainOf lists the directories whose holding directory syncDirChain syncs
+// for dir: dir and each ancestor below the root, child first.
+func chainOf(t *testing.T, dir string) []string {
+	t.Helper()
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for d := dir; filepath.Dir(d) != d; d = filepath.Dir(d) {
+		out = append(out, filepath.Dir(d))
+	}
+	return out
+}
+
+// recordSyncs replaces syncDir with one that records the directories it
+// syncs and fails for those in fail, and forgets which directories are known
+// durable.
+func recordSyncs(t *testing.T, fail map[string]bool) *[]string {
+	t.Helper()
+	durableDirs.Clear()
 	var synced []string
 	syncDir = func(d string) error {
-		if _, err := os.Stat(d); err != nil {
-			t.Errorf("synced %s before creating it: %v", d, err)
+		d = filepath.Clean(d)
+		synced = append(synced, d)
+		if fail[d] {
+			return errors.New("disk gone")
 		}
-		synced = append(synced, filepath.Clean(d))
 		return nil
 	}
-	t.Cleanup(func() { syncDir = syncDirOS })
+	t.Cleanup(func() { syncDir = syncDirOS; durableDirs.Clear() })
+	return &synced
+}
+
+// TestMkdirAllSyncsTheWholeChain records the directory syncs: creating
+// a/b/c syncs the directory holding each of c, b, a and every ancestor up to
+// the root, and a second call syncs nothing.
+func TestMkdirAllSyncsTheWholeChain(t *testing.T) {
+	root := t.TempDir()
+	synced := recordSyncs(t, nil)
 	target := filepath.Join(root, "a", "b", "c")
 	if err := MkdirAll(target, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{filepath.Clean(root), filepath.Join(root, "a"), filepath.Join(root, "a", "b")}
-	if len(synced) != len(want) {
-		t.Fatalf("synced %q, want %q", synced, want)
-	}
-	for i := range want {
-		if synced[i] != want[i] {
-			t.Fatalf("synced %q, want %q", synced, want)
-		}
+	if want := chainOf(t, target); !slices.Equal(*synced, want) {
+		t.Fatalf("synced %q, want %q", *synced, want)
 	}
 	if info, err := os.Stat(target); err != nil || !info.IsDir() {
 		t.Fatalf("target not created: %v", err)
 	}
-	synced = nil
-	if err := MkdirAll(target, 0o755); err != nil || len(synced) != 0 {
-		t.Fatalf("existing directory: err %v, synced %q", err, synced)
-	}
-
-	syncDir = func(string) error { return errors.New("disk gone") }
-	if err := MkdirAll(filepath.Join(root, "d"), 0o755); err == nil || !bytes.Contains([]byte(err.Error()), []byte("disk gone")) {
-		t.Fatalf("sync failure reported as %v", err)
+	*synced = nil
+	if err := MkdirAll(target, 0o755); err != nil || len(*synced) != 0 {
+		t.Fatalf("existing durable directory: err %v, synced %q", err, *synced)
 	}
 	file := filepath.Join(root, "file")
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
@@ -118,6 +135,62 @@ func TestMkdirAllSyncsEachNewDirectory(t *testing.T) {
 	}
 	if err := MkdirAll(filepath.Join(file, "x"), 0o755); err == nil {
 		t.Fatal("created a directory under a file")
+	}
+}
+
+// A sync that fails after the directory was made leaves the chain to sync
+// again: the retry finds the directory but must not report it durable
+// without syncing its entry.
+func TestMkdirAllRetrySyncsAgain(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "snaps")
+	synced := recordSyncs(t, map[string]bool{filepath.Clean(root): true})
+	if err := MkdirAll(target, 0o755); err == nil || !strings.Contains(err.Error(), "disk gone") {
+		t.Fatalf("sync failure reported as %v", err)
+	}
+	syncDir = func(d string) error { *synced = append(*synced, filepath.Clean(d)); return nil }
+	*synced = nil
+	if err := MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(*synced, filepath.Clean(root)) {
+		t.Fatalf("retry synced %q, not the directory holding %s", *synced, target)
+	}
+}
+
+// A directory someone else created (a game that makes it before the host
+// starts) is synced on the first write into it: its entry and its
+// ancestors', besides the file's. Later writes sync only the directory.
+func TestFirstWriteSyncsAPreexistingDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "made-elsewhere")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	synced := recordSyncs(t, nil)
+	path := filepath.Join(dir, "world.snap")
+	if err := <-WriteAsync(path, []byte("one")); err != nil {
+		t.Fatal(err)
+	}
+	if want := append([]string{filepath.Clean(dir)}, chainOf(t, dir)...); !slices.Equal(*synced, want) {
+		t.Fatalf("first write synced %q, want %q", *synced, want)
+	}
+	*synced = nil
+	if err := <-WriteAsync(path, []byte("two")); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{filepath.Clean(dir)}; !slices.Equal(*synced, want) {
+		t.Fatalf("second write synced %q, want %q", *synced, want)
+	}
+	// A failing chain sync is a not-durable write: the file is replaced.
+	durableDirs.Clear()
+	syncDir = func(d string) error {
+		if filepath.Clean(d) != filepath.Clean(dir) {
+			return errors.New("disk gone")
+		}
+		return nil
+	}
+	if err := <-WriteAsync(path, []byte("three")); !errors.Is(err, ErrNotDurable) {
+		t.Fatalf("chain sync failure = %v", err)
 	}
 }
 
