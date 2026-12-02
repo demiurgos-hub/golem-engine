@@ -38,6 +38,7 @@ type Listener struct {
 	interestEnabled         bool // when true, skip entity snapshot on connect (interest system handles it)
 	onUpgrade               func(*http.Request) (any, error)
 	onUpgradeAbandoned      func(data any)
+	admitSession            func() (release func(), ok bool)
 	onConnect               func(*Session)
 	onMessage               func(*Session, []byte)
 	onDatagram              func(*Session, []byte)
@@ -155,6 +156,19 @@ func (l *Listener) OnUpgrade(fn func(*http.Request) (any, error)) { l.onUpgrade 
 // handler goroutine before that handler returns, so CloseSessions returns
 // only after every such call. Call it before serving.
 func (l *Listener) OnUpgradeAbandoned(fn func(data any)) { l.onUpgradeAbandoned = fn }
+
+// SetSessionAdmission installs admit, which every session request that passed
+// the origin check must pass before OnUpgrade runs; returning false refuses
+// the request with HTTP 503. When admit returns true, exactly one party
+// later calls release: the listener, when the request ends with no hook
+// to report it (OnUpgrade refused it, or it failed before OnConnect while
+// OnUpgrade or OnUpgradeAbandoned is unset); otherwise the owner of
+// OnUpgradeAbandoned for an abandoned upgrade, or of OnConnect and
+// OnDisconnect for a session, once it has handled the terminal event. Call it
+// before serving.
+func (l *Listener) SetSessionAdmission(admit func() (release func(), ok bool)) {
+	l.admitSession = admit
+}
 
 // SetWebTransportCheckOrigin overrides the WebTransport origin policy.
 // Rejected requests receive HTTP 403 before OnUpgrade runs. Passing nil
@@ -834,10 +848,13 @@ func (l *Listener) handleWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "websocket origin not allowed", http.StatusForbidden)
 		return
 	}
-	sessionData, ok := l.authorizeSessionRequest(w, r, TransportWebSocket)
+	attempt, ok := l.beginAttempt(w, r, TransportWebSocket)
 	if !ok {
 		return
 	}
+	// Reports the upgrade on any exit before the session is handed off,
+	// including a panic, which net/http recovers.
+	defer attempt.abandon()
 
 	// A caller-owned HTTP server may use finite ReadTimeout/WriteTimeout values
 	// for ordinary requests. Those connection deadlines otherwise survive the
@@ -851,17 +868,16 @@ func (l *Listener) handleWS(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		logSessionRequest("websocket accept failed", r, TransportWebSocket, "error=%v", err)
-		l.abandonUpgrade(sessionData)
 		return
 	}
 
 	ctx := r.Context()
 	id := l.nextID.Add(1)
 	sess := newWebSocketSession(id, conn)
-	sess.Data = sessionData
+	sess.Data = attempt.data
 	sess.RemoteAddr = r.RemoteAddr
 	sess.Transport = TransportWebSocket
-	l.serveAcceptedSession(ctx, sess, r)
+	l.serveAcceptedSession(ctx, sess, r, attempt)
 }
 
 func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
@@ -877,10 +893,11 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "webtransport origin not allowed", http.StatusForbidden)
 		return
 	}
-	sessionData, ok := l.authorizeSessionRequest(w, r, TransportWebTransport)
+	attempt, ok := l.beginAttempt(w, r, TransportWebTransport)
 	if !ok {
 		return
 	}
+	defer attempt.abandon()
 
 	server := l.WebTransportServer(nil)
 	// Upgrade checks the origin again; give it this decision, so a policy is
@@ -890,7 +907,6 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		logSessionRequest("webtransport upgrade failed", r, TransportWebTransport, "error=%v", err)
 		http.Error(w, "webtransport_upgrade_failed", http.StatusInternalServerError)
-		l.abandonUpgrade(sessionData)
 		return
 	}
 	acceptCtx, cancel := context.WithTimeout(r.Context(), webTransportAcceptStreamTimeout)
@@ -899,15 +915,14 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		logSessionRequest("webtransport accept stream failed", r, TransportWebTransport, "error=%v", err)
 		_ = wtSession.CloseWithError(0, "stream_accept_timeout")
-		l.abandonUpgrade(sessionData)
 		return
 	}
 	id := l.nextID.Add(1)
 	sess := newWebTransportSession(id, wtSession, stream)
-	sess.Data = sessionData
+	sess.Data = attempt.data
 	sess.RemoteAddr = r.RemoteAddr
 	sess.Transport = TransportWebTransport
-	l.serveAcceptedSession(wtSession.Context(), sess, r)
+	l.serveAcceptedSession(wtSession.Context(), sess, r, attempt)
 }
 
 // sendSnapshot writes world data (if any) then entity state to a newly
@@ -1032,26 +1047,69 @@ func (l *Listener) removeSession(s *Session) {
 	s.shutdown()
 }
 
-func (l *Listener) authorizeSessionRequest(w http.ResponseWriter, r *http.Request, transport Transport) (any, bool) {
-	if l.onUpgrade == nil {
-		return nil, true
-	}
-	data, err := l.onUpgrade(r)
-	if err != nil {
-		logSessionRequest("refused session upgrade", r, transport, "error=%v", err)
-		http.Error(w, err.Error(), http.StatusUnauthorized)
-		return nil, false
-	}
-	return data, true
+// sessionAttempt follows one admitted session request from its admission to
+// the point where it is handed off as a session or abandoned.
+type sessionAttempt struct {
+	l       *Listener
+	data    any // what OnUpgrade returned
+	release func()
+	done    bool
 }
 
-// abandonUpgrade reports an upgrade OnUpgrade accepted that will not become
-// a session. Without OnUpgrade nothing was accepted, so nothing is reported.
-func (l *Listener) abandonUpgrade(data any) {
-	if l.onUpgrade != nil && l.onUpgradeAbandoned != nil {
-		l.onUpgradeAbandoned(data)
+// beginAttempt admits the request (HTTP 503 when admission refuses it) and
+// runs OnUpgrade (HTTP 401 when it refuses). Every attempt it returns must
+// end in abandon or handOff.
+func (l *Listener) beginAttempt(w http.ResponseWriter, r *http.Request, transport Transport) (*sessionAttempt, bool) {
+	a := &sessionAttempt{l: l}
+	if l.admitSession != nil {
+		release, ok := l.admitSession()
+		if !ok {
+			logSessionRequest("refused session: no session capacity", r, transport, "")
+			http.Error(w, "realtime server busy", http.StatusServiceUnavailable)
+			return nil, false
+		}
+		a.release = release
+	}
+	authorized := false
+	defer func() {
+		// Also when OnUpgrade panics.
+		if !authorized && a.release != nil {
+			a.release()
+		}
+	}()
+	if l.onUpgrade != nil {
+		data, err := l.onUpgrade(r)
+		if err != nil {
+			logSessionRequest("refused session upgrade", r, transport, "error=%v", err)
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return nil, false
+		}
+		a.data = data
+	}
+	authorized = true
+	return a, true
+}
+
+// abandon ends an attempt that will not become a session, once: it reports
+// what OnUpgrade accepted to OnUpgradeAbandoned, whose owner then releases
+// the admission, or releases it itself when there is nothing to report.
+func (a *sessionAttempt) abandon() {
+	if a.done {
+		return
+	}
+	a.done = true
+	if a.l.onUpgrade != nil && a.l.onUpgradeAbandoned != nil {
+		a.l.onUpgradeAbandoned(a.data)
+		return
+	}
+	if a.release != nil {
+		a.release()
 	}
 }
+
+// handOff passes the attempt to the session lifecycle: from here OnConnect
+// and OnDisconnect report it.
+func (a *sessionAttempt) handOff() { a.done = true }
 
 func logSessionRequest(prefix string, r *http.Request, transport Transport, extra string, args ...any) {
 	origin := ""
@@ -1069,12 +1127,12 @@ func logSessionRequest(prefix string, r *http.Request, transport Transport, extr
 	log.Print(msg)
 }
 
-func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *http.Request) {
+func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *http.Request, attempt *sessionAttempt) {
 	if !l.beginAcceptedSession(sess) {
 		sess.beginClose("")
 		sess.abortClose()
 		sess.closeNow()
-		l.abandonUpgrade(sess.Data)
+		attempt.abandon()
 		return
 	}
 	defer l.removeSession(sess)
@@ -1082,7 +1140,7 @@ func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *h
 	// The abandoned hook runs before the close, which may wait for the client.
 	if err := l.sendSnapshot(ctx, sess); err != nil {
 		log.Printf("golem/net: session %d setup failed: snapshot remote=%q transport=%q error=%v", sess.ID, sess.RemoteAddr, sess.TransportKind(), err)
-		l.abandonUpgrade(sess.Data)
+		attempt.abandon()
 		sess.Close()
 		return
 	}
@@ -1093,11 +1151,12 @@ func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *h
 		host = r.Host
 	}
 	if !l.addSession(sess) {
-		l.abandonUpgrade(sess.Data)
+		attempt.abandon()
 		sess.Close()
 		return
 	}
 	log.Printf("golem/net: session %d accepted remote=%q origin=%q host=%q transport=%q", sess.ID, sess.RemoteAddr, origin, host, sess.TransportKind())
+	attempt.handOff()
 	if l.onConnect != nil {
 		l.onConnect(sess)
 	}

@@ -2,8 +2,10 @@ package golem
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -185,5 +187,115 @@ func TestShutdownReportsUpgradesInFlight(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("OnUpgrade calls = %d", calls.Load())
+	}
+}
+
+// TestPanickingHookKeepsTheBatchTail panics in a game message hook while an
+// abandoned upgrade and a connect wait behind it in the same batch: Run's
+// shutdown cleanup must still report both.
+func TestPanickingHookKeepsTheBatchTail(t *testing.T) {
+	srv := NewServer(ServerConfig{Transport: golemnet.TransportWebSocket, StateUpdateLane: StateUpdateLaneStream})
+	srv.OnUpgrade(func(*http.Request) (any, error) { return nil, nil })
+	var abandoned []any
+	srv.OnUpgradeAbandoned(func(d any) { abandoned = append(abandoned, d) })
+	srv.OnMessage(func(*Session, []byte) { panic("game hook") })
+	srv.enqueueMessage(&Session{ID: 1}, []byte{1})
+	srv.enqueueUpgradeAbandoned("char-9")
+	srv.enqueueConnect(&Session{ID: 2, Data: "char-10"})
+	func() {
+		defer func() { _ = recover() }()
+		srv.drainMessages()
+	}()
+	srv.finishSessionEvents()
+	if !slices.Equal(abandoned, []any{"char-9", "char-10"}) {
+		t.Fatalf("abandoned %v, want [char-9 char-10]", abandoned)
+	}
+}
+
+// TestSessionReservationsBoundTheQueue stalls the tick (no Run) and fills the
+// session reservations: the next request is refused before OnUpgrade, and a
+// reservation returns once the tick delivers the session's disconnect.
+func TestSessionReservationsBoundTheQueue(t *testing.T) {
+	srv := NewServer(ServerConfig{Transport: golemnet.TransportWebSocket, StateUpdateLane: StateUpdateLaneStream})
+	var upgrades atomic.Int32
+	srv.OnUpgrade(func(*http.Request) (any, error) { upgrades.Add(1); return "c", nil })
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+	wsURL := "ws" + httpServer.URL[4:]
+	reservations := func() int { srv.msgMu.Lock(); defer srv.msgMu.Unlock(); return srv.sessionReservations }
+	srv.msgMu.Lock()
+	srv.sessionReservations = maxSessionReservations - 1
+	srv.msgMu.Unlock()
+
+	c, _, err := websocket.Dial(context.Background(), wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "queued connect", func() bool { return len(srv.msgQueue) > 0 })
+	_, resp, err := websocket.Dial(context.Background(), wsURL, nil)
+	if err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable || upgrades.Load() != 1 {
+		t.Fatalf("second request: err %v resp %v upgrades %d; want 503 before OnUpgrade", err, resp, upgrades.Load())
+	}
+	c.CloseNow()
+	waitUntil(t, "queued disconnect", func() bool { return len(srv.msgQueue) == 2 })
+	srv.drainMessages()
+	if got := reservations(); got != maxSessionReservations-1 {
+		t.Fatalf("reservations after the disconnect = %d, want %d", got, maxSessionReservations-1)
+	}
+}
+
+// blockingWriter blocks every write until released.
+type blockingWriter struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return len(p), nil
+}
+
+// TestDroppedEventLogDoesNotHoldTheQueue blocks the log while a full queue
+// drops a message: taking events must not wait for the log.
+func TestDroppedEventLogDoesNotHoldTheQueue(t *testing.T) {
+	srv := NewServer(ServerConfig{Transport: golemnet.TransportWebSocket, StateUpdateLane: StateUpdateLaneStream})
+	for i := 0; i < msgQueueCap; i++ {
+		srv.msgQueue <- pendingMsg{kind: msgMessage, sess: &Session{ID: 1}}
+	}
+	w := &blockingWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	log.SetOutput(w)
+	defer log.SetOutput(os.Stderr)
+	defer close(w.release)
+	go srv.enqueue(pendingMsg{kind: msgMessage, sess: &Session{ID: 1}})
+	<-w.entered
+	took := make(chan int, 1)
+	go func() { took <- len(srv.takeSessionEvents()) }()
+	select {
+	case n := <-took:
+		if n != msgQueueCap {
+			t.Fatalf("took %d events", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("taking events waited for the log")
+	}
+}
+
+// TestQueueReleasesBurstCapacity drains a burst far larger than the queue:
+// the scratch and overflow slices must not keep its capacity.
+func TestQueueReleasesBurstCapacity(t *testing.T) {
+	srv := NewServer(ServerConfig{Transport: golemnet.TransportWebSocket, StateUpdateLane: StateUpdateLaneStream})
+	for i := 0; i < 4*msgQueueCap; i++ {
+		srv.enqueueConnect(&Session{ID: int64(i + 1)})
+	}
+	if len(srv.msgOverflow) != 3*msgQueueCap {
+		t.Fatalf("overflow holds %d", len(srv.msgOverflow))
+	}
+	connects := 0
+	srv.OnConnect(func(*Session) { connects++ })
+	srv.drainMessages()
+	if connects != 4*msgQueueCap || cap(srv.msgScratch) > msgRetainCap || cap(srv.msgOverflow) > msgRetainCap {
+		t.Fatalf("connects %d, scratch cap %d, overflow cap %d", connects, cap(srv.msgScratch), cap(srv.msgOverflow))
 	}
 }

@@ -60,6 +60,17 @@ type pendingMsg struct {
 
 const msgQueueCap = 4096
 
+// maxSessionReservations bounds the session requests and sessions that can
+// hold a lifecycle reservation at once: one per request from admission until
+// the tick delivers its disconnect or abandoned upgrade. Requests beyond it
+// get HTTP 503 before OnUpgrade, so the lifecycle events waiting in the
+// overflow stay bounded (two per reservation) even while the tick stalls.
+const maxSessionReservations = 16384
+
+// msgRetainCap is the capacity the queue's scratch slices keep after a drain;
+// a burst that grew them further is released.
+const msgRetainCap = msgQueueCap
+
 // StateUpdateLane selects the transport lane used for incremental entity
 // updates during integrated networking.
 type StateUpdateLane string
@@ -236,9 +247,16 @@ type Server struct {
 	// wait in msgOverflow instead of being dropped; while it holds any, every
 	// later event goes there too (or is dropped, if not lifecycle), so the
 	// channel always holds the older events.
-	msgMu              sync.Mutex
-	msgOverflow        []pendingMsg
-	msgScratch         []pendingMsg
+	msgMu       sync.Mutex
+	msgOverflow []pendingMsg
+	msgScratch  []pendingMsg
+	// sessionReservations counts admitted requests whose disconnect or
+	// abandoned upgrade has not been delivered yet (under msgMu).
+	sessionReservations int
+	// msgPending is the undispatched rest of the batch drainMessages is
+	// dispatching, so a hook that panics does not lose it: Run's
+	// finishSessionEvents reads it first. Tick goroutine only.
+	msgPending         []pendingMsg
 	replicationScratch replicationScratch
 	eventualScratch    eventualStateSendScratch
 	eventualTrackers   map[int64]*eventualStateTracker
@@ -482,6 +500,7 @@ func NewServer(cfg ServerConfig) *Server {
 	s.listener.OnEntityResync(s.enqueueEntityResync)
 	s.listener.OnDisconnect(s.enqueueDisconnect)
 	s.listener.OnUpgradeAbandoned(s.enqueueUpgradeAbandoned)
+	s.listener.SetSessionAdmission(s.admitSession)
 	return s
 }
 
@@ -1536,25 +1555,54 @@ func isNilWorldData(data WorldData) bool {
 // the overflow instead, so the game always learns that a session began or
 // ended. Order is kept: once the overflow holds an event, later events follow
 // it there until the next take.
+//
+// The overflow stays bounded: every lifecycle event belongs to a request
+// that holds a session reservation (admitSession), at most two each.
 func (s *Server) enqueue(m pendingMsg) {
 	s.msgMu.Lock()
-	defer s.msgMu.Unlock()
 	if len(s.msgOverflow) == 0 {
 		select {
 		case s.msgQueue <- m:
+			s.msgMu.Unlock()
 			return
 		default:
 		}
 	}
 	if m.kind.lifecycle() {
 		s.msgOverflow = append(s.msgOverflow, m)
+		s.msgMu.Unlock()
 		return
 	}
+	s.msgMu.Unlock()
+	// Logged outside the lock, so slow log output cannot hold up the tick.
 	sessID := int64(0)
 	if m.sess != nil {
 		sessID = m.sess.ID
 	}
 	log.Printf("golem: msgQueue full, dropping %d event for session %d", m.kind, sessID)
+}
+
+// admitSession is the listener's session admission: it reserves room for one
+// request's lifecycle events, or refuses when maxSessionReservations are
+// held. The reservation is released when the tick delivers the request's
+// disconnect or abandoned upgrade, or by the listener when the request ends
+// without either.
+func (s *Server) admitSession() (func(), bool) {
+	s.msgMu.Lock()
+	defer s.msgMu.Unlock()
+	if s.sessionReservations >= maxSessionReservations {
+		return nil, false
+	}
+	s.sessionReservations++
+	return s.releaseSessionReservation, true
+}
+
+func (s *Server) releaseSessionReservation() {
+	s.msgMu.Lock()
+	if s.sessionReservations > 0 {
+		s.sessionReservations--
+	}
+	s.msgMu.Unlock()
 }
 
 // takeSessionEvents returns every queued session event in arrival order: the
@@ -1575,8 +1623,22 @@ func (s *Server) takeSessionEvents() []pendingMsg {
 	batch = append(batch, s.msgOverflow...)
 	clear(s.msgOverflow)
 	s.msgOverflow = s.msgOverflow[:0]
+	if cap(s.msgOverflow) > msgRetainCap {
+		s.msgOverflow = nil
+	}
 	s.msgScratch = batch
 	return batch
+}
+
+// doneWithBatch clears a batch takeSessionEvents returned and lets a scratch
+// slice that grew past msgRetainCap go.
+func (s *Server) doneWithBatch(batch []pendingMsg) {
+	clear(batch)
+	if cap(batch) > msgRetainCap {
+		s.msgMu.Lock()
+		s.msgScratch = nil
+		s.msgMu.Unlock()
+	}
 }
 
 // enqueueUpgradeAbandoned is installed on the Listener as the
@@ -1590,27 +1652,45 @@ func (s *Server) enqueueUpgradeAbandoned(data any) {
 // every connection handler, so no event can follow. Connects the loop never
 // delivered become abandoned upgrades, and the events queued behind them for
 // those sessions are skipped; the rest are dropped as before.
+//
+// It also runs when Run unwinds from a panic, including one in a session hook:
+// the batch that hook was dispatched from continues here, so an abandoned
+// upgrade or connect queued behind it is still reported.
 func (s *Server) finishSessionEvents() {
 	undelivered := map[*Session]bool{}
+	finish := func(m pendingMsg) {
+		switch m.kind {
+		case msgUpgradeAbandoned:
+			s.releaseSessionReservation()
+			if s.onUpgradeAbandoned != nil {
+				s.onUpgradeAbandoned(m.upgradeData)
+			}
+		case msgConnect:
+			if !undelivered[m.sess] {
+				undelivered[m.sess] = true
+				if s.upgradeHooked && s.onUpgradeAbandoned != nil {
+					s.onUpgradeAbandoned(m.sess.Data)
+				}
+			}
+		case msgDisconnect:
+			s.releaseSessionReservation()
+		}
+	}
+	// Copied first: the next take reuses the slice it points into.
+	tail := slices.Clone(s.msgPending)
+	s.msgPending = nil
+	for _, m := range tail {
+		finish(m)
+	}
 	for {
 		batch := s.takeSessionEvents()
 		if len(batch) == 0 {
 			return
 		}
 		for _, m := range batch {
-			switch {
-			case m.kind == msgUpgradeAbandoned:
-				if s.onUpgradeAbandoned != nil {
-					s.onUpgradeAbandoned(m.upgradeData)
-				}
-			case m.kind == msgConnect && !undelivered[m.sess]:
-				undelivered[m.sess] = true
-				if s.upgradeHooked && s.onUpgradeAbandoned != nil {
-					s.onUpgradeAbandoned(m.sess.Data)
-				}
-			}
+			finish(m)
 		}
-		clear(batch)
+		s.doneWithBatch(batch)
 	}
 }
 
@@ -1688,10 +1768,12 @@ func (s *Server) drainMessages() {
 		if len(batch) == 0 {
 			break
 		}
-		for _, m := range batch {
+		for i, m := range batch {
+			s.msgPending = batch[i+1:]
 			s.dispatchSessionEvent(m)
 		}
-		clear(batch)
+		s.msgPending = nil
+		s.doneWithBatch(batch)
 	}
 	s.applySpaceAcks()
 	s.drainPreparedSpaceChanges()
@@ -1723,6 +1805,8 @@ func (s *Server) dispatchSessionEvent(m pendingMsg) {
 	case msgEventualFeedback:
 		s.applyEventualStateFeedback(m.sess.ID, m.eventualFeedback)
 	case msgDisconnect:
+		// The session's terminal event: its reservation ends here.
+		s.releaseSessionReservation()
 		// Listener disconnect events always carry a non-nil *Session.
 		if s.eventualTrackers != nil {
 			delete(s.eventualTrackers, m.sess.ID)
@@ -1736,6 +1820,7 @@ func (s *Server) dispatchSessionEvent(m pendingMsg) {
 		s.cleanupAvatarOnDisconnect(m.sess.ID)
 		s.cleanupVisibilityOnDisconnect(m.sess.ID)
 	case msgUpgradeAbandoned:
+		s.releaseSessionReservation()
 		if s.onUpgradeAbandoned != nil {
 			s.onUpgradeAbandoned(m.upgradeData)
 		}

@@ -398,3 +398,141 @@ func TestWebTransportAsksTheOriginPolicyOnce(t *testing.T) {
 		t.Fatal("upgrade reported abandoned")
 	}
 }
+
+// TestUpgradeAbandonedOnPanic panics in the initial snapshot after auth: the
+// handler unwinds (net/http and http3 recover it) and the upgrade must still
+// be reported once.
+func TestUpgradeAbandonedOnPanic(t *testing.T) {
+	panicky := func(l *Listener) {
+		l.SetEntitySnapshotFunc(func(int64) ([]EntitySnapshot, error) { panic("snapshot serializer") })
+	}
+	t.Run("websocket", func(t *testing.T) {
+		l := NewListener(registry.NewRegistry(), Config{})
+		u := watchUpgrades(l, "char-1")
+		panicky(l)
+		s := httptest.NewServer(l.WebSocketHandler())
+		defer s.Close()
+		if c, _, err := websocket.Dial(context.Background(), "ws"+s.URL[4:], nil); err == nil {
+			defer c.CloseNow()
+		}
+		u.waitAbandoned(t, "char-1")
+	})
+	t.Run("webtransport", func(t *testing.T) {
+		l := NewListener(registry.NewRegistry(), Config{Transport: TransportWebTransport})
+		u := watchUpgrades(l, "char-2")
+		panicky(l)
+		url := startTestWebTransportListener(t, l)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		d := &webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Test-only self-signed certificate.
+		_, s, err := d.Dial(ctx, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.CloseWithError(0, "")
+		if stream, err := s.OpenStreamSync(ctx); err == nil {
+			_, _ = stream.Write(nil)
+		}
+		u.waitAbandoned(t, "char-2")
+	})
+}
+
+// admissionLedger counts session admissions and their releases.
+type admissionLedger struct {
+	mu                sync.Mutex
+	admitted, release int
+	refuse            bool
+}
+
+func (a *admissionLedger) admit() (func(), bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.refuse {
+		return nil, false
+	}
+	a.admitted++
+	return func() { a.mu.Lock(); a.release++; a.mu.Unlock() }, true
+}
+
+func (a *admissionLedger) counts() (admitted, released int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.admitted, a.release
+}
+
+// TestSessionAdmission checks that the listener releases an admission itself
+// exactly when no hook reports the request, and refuses requests admission
+// refuses before OnUpgrade.
+func TestSessionAdmission(t *testing.T) {
+	plainGet := func(t *testing.T, l *Listener) {
+		s := httptest.NewServer(l.WebSocketHandler())
+		defer s.Close()
+		// A panicking hook resets the connection, so the GET may fail.
+		if resp, err := http.Get(s.URL); err == nil {
+			resp.Body.Close()
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		upgrade      func(*http.Request) (any, error)
+		abandonHook  bool
+		wantReleased int
+	}{
+		{"refused by OnUpgrade", func(*http.Request) (any, error) { return nil, errors.New("no") }, true, 1},
+		{"OnUpgrade panics", func(*http.Request) (any, error) { panic("auth") }, true, 1},
+		{"no OnUpgrade, accept fails", nil, true, 1},
+		{"abandoned and reported", func(*http.Request) (any, error) { return "c", nil }, true, 0},
+		{"abandoned without a hook", func(*http.Request) (any, error) { return "c", nil }, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := NewListener(registry.NewRegistry(), Config{})
+			a := &admissionLedger{}
+			l.SetSessionAdmission(a.admit)
+			l.OnUpgrade(tc.upgrade)
+			reported := 0
+			if tc.abandonHook {
+				l.OnUpgradeAbandoned(func(any) { reported++ })
+			}
+			plainGet(t, l)
+			waitFor(t, "handler", func() bool { _, r := a.counts(); return r == tc.wantReleased && (r == 1 || reported == 1) })
+			time.Sleep(20 * time.Millisecond)
+			if admitted, released := a.counts(); admitted != 1 || released != tc.wantReleased {
+				t.Fatalf("admitted %d released %d, want 1 and %d", admitted, released, tc.wantReleased)
+			}
+		})
+	}
+
+	t.Run("refused admission", func(t *testing.T) {
+		l := NewListener(registry.NewRegistry(), Config{})
+		l.SetSessionAdmission((&admissionLedger{refuse: true}).admit)
+		called := false
+		l.OnUpgrade(func(*http.Request) (any, error) { called = true; return nil, nil })
+		s := httptest.NewServer(l.WebSocketHandler())
+		defer s.Close()
+		_, resp, err := websocket.Dial(context.Background(), "ws"+s.URL[4:], nil)
+		if err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable || called {
+			t.Fatalf("err %v status %v OnUpgrade called %v; want 503 before OnUpgrade", err, resp, called)
+		}
+	})
+
+	t.Run("connected session", func(t *testing.T) {
+		l := NewListener(registry.NewRegistry(), Config{})
+		a := &admissionLedger{}
+		l.SetSessionAdmission(a.admit)
+		connected := make(chan struct{})
+		l.OnConnect(func(*Session) { close(connected) })
+		s := httptest.NewServer(l.WebSocketHandler())
+		defer s.Close()
+		c, _, err := websocket.Dial(context.Background(), "ws"+s.URL[4:], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-connected
+		c.CloseNow()
+		time.Sleep(50 * time.Millisecond)
+		// The OnDisconnect owner releases it, not the listener.
+		if admitted, released := a.counts(); admitted != 1 || released != 0 {
+			t.Fatalf("admitted %d released %d", admitted, released)
+		}
+	})
+}
