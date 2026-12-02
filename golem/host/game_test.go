@@ -248,6 +248,14 @@ func TestRunGameSnapshotLifecycle(t *testing.T) {
 	t.Setenv(EnvSnapshotInterval, "20ms")
 	t.Setenv(EnvAdminAddr, "127.0.0.1:0")
 	const fp = "fingerprint-v1"
+	// The missing directory is created durably (snapshot.MkdirAll), so the
+	// first save into it is as durable as later ones.
+	made := make(chan string, 4)
+	makeSnapshotDir = func(d string, perm os.FileMode) error {
+		made <- d
+		return snapshot.MkdirAll(d, perm)
+	}
+	t.Cleanup(func() { makeSnapshotDir = snapshot.MkdirAll })
 
 	// First start: nothing to restore, so the game seeds its world.
 	srv := newTestServer()
@@ -260,6 +268,14 @@ func TestRunGameSnapshotLifecycle(t *testing.T) {
 		return srv.CreateEntity(seeded)
 	}})
 	waitReady(t, h.adminURL)
+	select {
+	case got := <-made:
+		if got != dir {
+			t.Fatalf("created snapshot directory %q, want %q", got, dir)
+		}
+	default:
+		t.Fatal("the snapshot directory was not created through snapshot.MkdirAll")
+	}
 	waitFor(t, "autosave file", func() bool {
 		_, err := os.Stat(path)
 		return err == nil

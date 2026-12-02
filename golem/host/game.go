@@ -351,13 +351,18 @@ func (g *game) realtimeHandler() http.Handler {
 	return g.srv.RealtimeConfigHandler(g.realtime)
 }
 
+// makeSnapshotDir is snapshot.MkdirAll; tests replace it to see it used.
+var makeSnapshotDir = snapshot.MkdirAll
+
 // restore creates the snapshot directory and loads the snapshot when it
 // exists. It reports whether a snapshot was loaded.
 func (g *game) restore() (bool, error) {
 	if g.path == "" {
 		return false, nil
 	}
-	if err := os.MkdirAll(g.snaps.Dir, 0o755); err != nil {
+	// Created durably, so the first save into a new directory is as durable
+	// as later ones.
+	if err := makeSnapshotDir(g.snaps.Dir, 0o755); err != nil {
 		return false, fmt.Errorf("golem/host: snapshot directory: %w", err)
 	}
 	restored, err := g.b.LoadSnapshotIfExists(g.path)

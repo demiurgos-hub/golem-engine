@@ -101,7 +101,10 @@ func captureThenWrite(path string, capture func() ([]byte, error)) <-chan error 
 // cleaned absolute paths) run one at a time in the order of their WriteAsync
 // calls, so the file ends with the bytes of the last call. The returned
 // channel receives exactly one value: nil on success or a non-nil error on
-// failure.
+// failure. A *NotDurableError (matching ErrNotDurable) means path was
+// replaced but the rename could not be made durable; any other error means
+// path was not replaced. The durability also needs path's directory to be
+// durable: create a new one with MkdirAll.
 //
 // A temporary file is removed when its write fails. One left behind by a
 // process that crashed mid-write stays on disk: the writer never deletes a
@@ -188,9 +191,11 @@ func write(path string, encoded []byte) (err error) {
 		return fmt.Errorf("snapshot: renaming snapshot file: %w", err)
 	}
 	// The data was synced before the rename; make the rename itself durable
-	// before the write reports success.
-	if err = syncDir(filepath.Dir(path)); err != nil {
-		return fmt.Errorf("snapshot: syncing snapshot directory: %w", err)
+	// before the write reports success. The destination is replaced already,
+	// which a NotDurableError tells callers apart from a write that failed
+	// before the rename.
+	if serr := syncDir(filepath.Dir(path)); serr != nil {
+		return &NotDurableError{Path: path, Err: serr}
 	}
 	return nil
 }
