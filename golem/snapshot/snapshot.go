@@ -102,8 +102,10 @@ func captureThenWrite(path string, capture func() ([]byte, error)) <-chan error 
 // calls, so the file ends with the bytes of the last call. The returned
 // channel receives exactly one value: nil on success or a non-nil error on
 // failure. A *NotDurableError (matching ErrNotDurable) means path was
-// replaced but the rename could not be made durable; any other error means
-// path was not replaced. The first write into a directory in this process
+// replaced but the rename could not be made durable; an *UnknownOutcomeError
+// (matching ErrOutcomeUnknown) means the rename reported an error, so path
+// may hold either snapshot (read it to reconcile); any other error means the
+// write failed before the rename and path was not replaced. The first write into a directory in this process
 // also syncs the entries of the directory and its ancestors, so a directory
 // created beforehand, by any means, is durable too.
 //
@@ -188,8 +190,11 @@ func write(path string, encoded []byte) (err error) {
 	if err = file.Close(); err != nil {
 		return fmt.Errorf("snapshot: closing temp file: %w", err)
 	}
-	if err = replaceFile(tmp, path); err != nil {
-		return fmt.Errorf("snapshot: renaming snapshot file: %w", err)
+	if rerr := replace(tmp, path); rerr != nil {
+		// A rename can complete and still report an error (a lost reply on
+		// NFS), so the destination may hold either snapshot.
+		err = &UnknownOutcomeError{Path: path, Err: rerr}
+		return err
 	}
 	// The data was synced before the rename; make the rename itself durable
 	// before the write reports success. The destination is replaced already,
@@ -209,6 +214,10 @@ func write(path string, encoded []byte) (err error) {
 // syncDir syncs a directory after a rename into it; a variable so tests can
 // observe the order of completion.
 var syncDir = syncDirOS
+
+// replace renames the temporary file over the destination; a variable so
+// tests can make it report an error after renaming.
+var replace = replaceFile
 
 // Capture synchronously captures persistent entity state into owned snapshot
 // bytes. Call on the simulation owner for a coherent tick, then write off-thread.

@@ -9,12 +9,39 @@ import (
 	"sync"
 )
 
+// A write's error tells what happened to the destination:
+//
+//   - ErrNotDurable: the destination holds the new snapshot, but after a
+//     power loss it may hold the previous one;
+//   - ErrOutcomeUnknown: the rename reported an error, yet it may have
+//     happened (on NFS a rename can complete and still fail, for one); read
+//     the file to find out which snapshot it holds;
+//   - any other error: the write failed before the rename, and the
+//     destination is untouched.
+
 // ErrNotDurable matches (errors.Is) the error of a write that replaced the
 // destination with the new snapshot but could not make the replacement
-// durable: the file holds the new snapshot now, but after a power loss it
-// may hold the previous one. Any other write error means the destination
-// was not replaced.
+// durable.
 var ErrNotDurable = errors.New("snapshot: replaced but not durable")
+
+// ErrOutcomeUnknown matches (errors.Is) the error of a write whose rename
+// over the destination reported an error: the destination may hold the new
+// snapshot or the previous one.
+var ErrOutcomeUnknown = errors.New("snapshot: replacement outcome unknown")
+
+// UnknownOutcomeError is the error of a write whose rename over Path
+// reported Err. It matches ErrOutcomeUnknown and unwraps to Err.
+type UnknownOutcomeError struct {
+	Path string
+	Err  error
+}
+
+func (e *UnknownOutcomeError) Error() string {
+	return fmt.Sprintf("snapshot: renaming the new snapshot over %s failed, so it may hold the new or the previous snapshot: %v", e.Path, e.Err)
+}
+
+// Unwrap returns ErrOutcomeUnknown and the rename error.
+func (e *UnknownOutcomeError) Unwrap() []error { return []error{ErrOutcomeUnknown, e.Err} }
 
 // NotDurableError is the error of a write that replaced Path but failed to
 // sync its directory. It matches ErrNotDurable and unwraps to the sync error.

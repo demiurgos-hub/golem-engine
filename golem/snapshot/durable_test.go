@@ -214,3 +214,50 @@ func TestWriteTellsNotDurableFromNotReplaced(t *testing.T) {
 		t.Fatalf("failure before the rename = %v", err)
 	}
 }
+
+// A rename that reports an error has an unknown outcome, whether it renamed
+// (a lost NFS reply) or not, and is told apart from a not-durable write and
+// from a failure before the rename.
+func TestWriteReportsAnUnknownRenameOutcome(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "world.snap")
+	if err := <-WriteAsync(path, []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { replace = replaceFile })
+
+	// Renamed, then failed.
+	replace = func(tmp, dst string) error {
+		if err := replaceFile(tmp, dst); err != nil {
+			return err
+		}
+		return errors.New("lost reply")
+	}
+	err := <-WriteAsync(path, []byte("new"))
+	var uo *UnknownOutcomeError
+	if !errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrNotDurable) || !errors.As(err, &uo) || uo.Path != path {
+		t.Fatalf("rename that renamed and failed = %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "new" {
+		t.Fatalf("file holds %q", got)
+	}
+	replace = replaceFile
+
+	// A real rename failure: the destination is a non-empty directory.
+	blocked := filepath.Join(dir, "blocked")
+	if err := os.MkdirAll(filepath.Join(blocked, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-WriteAsync(blocked, []byte("new")); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("failed rename = %v", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
+		t.Fatalf("directory holds %d entries, want the snapshot and the blocking directory only", len(entries))
+	}
+
+	// A failure before the rename is neither.
+	err = <-WriteAsync(filepath.Join(dir, "missing", "world.snap"), []byte("new"))
+	if err == nil || errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, ErrNotDurable) {
+		t.Fatalf("failure before the rename = %v", err)
+	}
+}
