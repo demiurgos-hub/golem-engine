@@ -85,8 +85,8 @@ func TestTickAllFollowsEveryPublicationPath(t *testing.T) {
 }
 
 // TestTickAllLetsTickersChangeTheRegistry checks that a Tick may add and
-// delete entities: the ticks of one TickAll go to the tickers published when
-// it started.
+// delete entities: the ticks of one TickAll go to exactly the tickers
+// published when it started.
 func TestTickAllLetsTickersChangeTheRegistry(t *testing.T) {
 	r := NewRegistry()
 	var ticked []int64
@@ -108,8 +108,11 @@ func TestTickAllLetsTickersChangeTheRegistry(t *testing.T) {
 		}
 	}
 	r.TickAll(1)
-	if slices.Contains(ticked, 3) || !slices.Contains(ticked, 1) {
-		t.Fatalf("first tick = %v, want 1 and maybe 2, not 3", ticked)
+	// The captured set ticks whole: 2 ticks even when 1 deleted it first,
+	// and 3, added during the pass, waits for the next one.
+	slices.Sort(ticked)
+	if !slices.Equal(ticked, []int64{1, 2}) {
+		t.Fatalf("first tick = %v, want [1 2]", ticked)
 	}
 	ticked = ticked[:0]
 	r.TickAll(1)
