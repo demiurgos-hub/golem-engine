@@ -231,6 +231,19 @@ func TestAdminSnapshotBodyLimit(t *testing.T) {
 	}
 }
 
+// TestAdminSnapshotInstantSuccess runs a snapshot that returns at once many
+// times: the handler must report each success, even when the snapshot
+// goroutine has already cancelled its context by the time the handler looks.
+func TestAdminSnapshotInstantSuccess(t *testing.T) {
+	a, _ := newTestAdmin(t, AdminOptions{Token: testToken, Snapshot: func(context.Context) error { return nil }}, nil)
+	a.ready.Store(true)
+	for i := 0; i < 2000; i++ {
+		if resp := serveAdmin(t, a, http.MethodPost, "/snapshot", testToken); resp.status != http.StatusOK {
+			t.Fatalf("request %d = %d %s", i, resp.status, resp.raw)
+		}
+	}
+}
+
 func TestAdminSnapshot(t *testing.T) {
 	t.Run("not configured", func(t *testing.T) {
 		a, _ := newTestAdmin(t, AdminOptions{Token: testToken}, nil)

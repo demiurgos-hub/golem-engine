@@ -459,9 +459,13 @@ func (a *adminServer) handleSnapshot(w http.ResponseWriter) {
 	start := time.Now()
 	result := make(chan error, 1)
 	go func() {
-		defer func() { <-a.snapshotSem }()
+		// Release the single-flight token before reporting the result, so a
+		// request that follows the response is not refused as in progress;
+		// cancel last, so the handler never sees ctx done without the result.
 		defer cancel()
-		result <- runSnapshot(ctx, snapshot)
+		err := runSnapshot(ctx, snapshot)
+		<-a.snapshotSem
+		result <- err
 	}()
 
 	var err error
@@ -470,7 +474,14 @@ func (a *adminServer) handleSnapshot(w http.ResponseWriter) {
 	case err = <-result:
 		finished = true
 	case <-ctx.Done():
-		err = ctx.Err()
+		// The snapshot goroutine cancels ctx right after sending its result,
+		// so both cases can be ready: a result that is there wins.
+		select {
+		case err = <-result:
+			finished = true
+		default:
+			err = ctx.Err()
+		}
 	}
 	elapsed := time.Since(start)
 	switch {
