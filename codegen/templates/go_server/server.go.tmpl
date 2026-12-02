@@ -409,6 +409,56 @@ func (s *Synced{{.Name}}) deltaFromMaskLocked(mask uint64) *{{.Name}}Delta {
 	return d
 }
 
+{{- if .HasBytesVars}}
+
+// flushDeltaShared is FlushDelta with bytes shared with the entity, for
+// serialization that reads them before returning: setters replace bytes and
+// never write into them, so sharing is safe as long as nothing else does.
+func (s *Synced{{.Name}}) flushDeltaShared() *{{.Name}}Delta {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mask := s.dirty
+	s.lastFlushMask = mask
+	d := s.deltaFromMaskLocked(mask)
+	s.dirty = 0
+	return d
+}
+
+// FlushDelta returns and clears the fields changed since the previous flush.
+// Its bytes are copies the caller owns.
+func (s *Synced{{.Name}}) FlushDelta() *{{.Name}}Delta {
+	d := s.flushDeltaShared()
+	if d == nil {
+		return nil
+	}
+{{- range .TickVars}}{{if .IsBytes}}
+	if d.{{.GoName}} != nil {
+		_c := _bytes.Clone(*d.{{.GoName}})
+		d.{{.GoName}} = &_c
+	}
+{{- end}}{{end}}
+	return d
+}
+
+// fullStateShared is FullState with bytes shared with the entity, for
+// serialization only (see flushDeltaShared).
+func (s *Synced{{.Name}}) fullStateShared() *{{.Name}}State {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return {{template "fullStateLiteral" (FullStateProjection . true)}}
+}
+
+// FullState returns the entity's full state. Its bytes are copies the caller
+// owns; list and dict vars are shared with the entity.
+func (s *Synced{{.Name}}) FullState() *{{.Name}}State {
+	st := s.fullStateShared()
+{{- range .AllVars}}{{if .IsBytes}}
+	st.{{.GoName}} = _bytes.Clone(st.{{.GoName}})
+{{- end}}{{end}}
+	return st
+}
+{{- else}}
+
 // FlushDelta returns and clears the fields changed since the previous flush.
 func (s *Synced{{.Name}}) FlushDelta() *{{.Name}}Delta {
 	s.mu.Lock()
@@ -425,9 +475,10 @@ func (s *Synced{{.Name}}) FullState() *{{.Name}}State {
 	defer s.mu.Unlock()
 	return {{template "fullStateLiteral" (FullStateProjection . true)}}
 }
+{{- end}}
 
 func (s *Synced{{.Name}}) FlushUpdate() ([]byte, error) {
-	d := s.FlushDelta()
+	d := s.{{if .HasBytesVars}}flushDeltaShared{{else}}FlushDelta{{end}}()
 	if d == nil {
 		return nil, nil
 	}
@@ -472,7 +523,7 @@ func (s *Synced{{.Name}}) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
 }
 
 func (s *Synced{{.Name}}) FullUpdate() ([]byte, error) {
-	st := s.FullState()
+	st := s.{{if .HasBytesVars}}fullStateShared{{else}}FullState{{end}}()
 	msg := &EntityUpdate{
 		Payload: &EntityUpdate_{{.Name}}State{{"{"}}{{.Name}}State: st},
 	}
@@ -502,7 +553,8 @@ func (s *Synced{{.Name}}) PublicReplicationMask(mask uint64) uint64 {
 {{- end}}
 
 // ApplyState sets all entity fields from a full state snapshot, clearing dirty bits.
-// Used by RestoreEntity to hydrate entities loaded from a snapshot file.
+// Used by RestoreEntity to hydrate entities loaded from a snapshot file.{{if .HasBytesVars}}
+// Bytes are copied, so the caller keeps ownership of st.{{end}}
 func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -514,7 +566,11 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 {{- end}}
 	s.revision = st.Revision
 {{- range .AllVars}}
+{{- if .IsBytes}}
+	s.{{.FieldName}} = _bytes.Clone(st.{{.GoName}})
+{{- else}}
 	s.{{.FieldName}} = st.{{.GoName}}
+{{- end}}
 {{- end}}
 	s.dirty = 0
 	s.lastFlushMask = 0

@@ -84,7 +84,7 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 		// must still compile with it as a parameter.
 		entities := append(pd.Entities, schema.BuildEntityData(schema.SchemaFile{Entity: "Badge", Vars: map[string]schema.SchemaVarDef{"id": {Type: "int32", Tag: 1}}}, 2, types))
 		// A var named bytes must not shadow the bytes package the setters use.
-		entities = append(entities, schema.BuildEntityData(schema.SchemaFile{Entity: "Blobby", Vars: map[string]schema.SchemaVarDef{"bytes": {Type: "bytes", Tag: 1}}}, 2, types))
+		entities = append(entities, schema.BuildEntityData(schema.SchemaFile{Entity: "Blobby", SnapshotReuse: true, Vars: map[string]schema.SchemaVarDef{"bytes": {Type: "bytes", Tag: 1}}}, 2, types))
 		pd = schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: 2}}, entities, pd.Commands, worlds, pd.CustomTypes, pd.Events)
 		out := filepath.Join(dir, target)
 		imp := "github.com/demiurgos-hub/golem-engine/golem"
@@ -142,7 +142,14 @@ func actorConstructorArgs(actor schema.EntityData) string {
 
 const goBadgeContract = `package generated
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+
+	"github.com/demiurgos-hub/golem-engine/golem"
+	"github.com/demiurgos-hub/golem-engine/golem/registry"
+	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
+)
 
 func TestVarNamedBytes(t *testing.T) {
 	in := []byte{1, 2}
@@ -151,6 +158,53 @@ func TestVarNamedBytes(t *testing.T) {
 	b.SetBytes([]byte{3})
 	if got := b.Bytes(); len(got) != 1 || got[0] != 3 {
 		t.Fatalf("Bytes() = %v", got)
+	}
+}
+
+// Public state methods hand out and take copies of bytes, so writing through
+// them cannot change the entity behind its revision or an earlier delta.
+func TestBytesOwnership(t *testing.T) {
+	st := &BlobbyState{EntityId: 3, Bytes: []byte{1}}
+	b := &SyncedBlobby{}
+	b.ApplyState(st)
+	st.Bytes[0] = 9
+	if b.Bytes()[0] != 1 {
+		t.Fatal("ApplyState kept the caller's slice")
+	}
+	b.SetBytes([]byte{2})
+	d := b.FlushDelta()
+	full := b.FullState()
+	full.Bytes[0] = 7
+	if b.Bytes()[0] != 2 || (*d.Bytes)[0] != 2 {
+		t.Fatalf("FullState shared bytes with the entity or the delta: %v %v", b.Bytes(), *d.Bytes)
+	}
+	(*d.Bytes)[0] = 8
+	if b.Bytes()[0] != 2 {
+		t.Fatal("FlushDelta shared bytes with the entity")
+	}
+
+	// A cached capture equals a full one after writes through those copies.
+	srv := golem.NewServer(golem.ServerConfig{ReuseSnapshotRecords: true})
+	c := NewSyncedBlobby(0, 0, []byte{5}, 11)
+	if err := srv.CreateEntity(c); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.CaptureSnapshot("fp"); err != nil {
+		t.Fatal(err)
+	}
+	c.FullState().Bytes[0] = 6
+	cached, err := srv.CaptureSnapshot("fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	full2, err := snapshot.CaptureSpaced([]registry.SpacedEntity{{Entity: c}}, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := snapshot.Decode(cached, "fp")
+	z, _ := snapshot.Decode(full2, "fp")
+	if len(a) != 1 || len(z) != 1 || !bytes.Equal(a[0].StateData, z[0].StateData) {
+		t.Fatal("cached capture differs from a full capture after a write through FullState")
 	}
 }
 
