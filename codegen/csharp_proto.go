@@ -386,6 +386,14 @@ func writeCSCollectionDecode(b *strings.Builder, f msgField) {
 		w("                        m.%s ??= new List<%s>();", f.Name, f.ElemType)
 	}
 	w("                        var payload = r.Bytes();")
+	if f.ElemIsCustom && !f.IsOptional {
+		// An all-default element encodes as an empty message; only
+		// optional (delta) lists use an empty entry as their clear marker.
+		w("                        m.%s.Add(%s.Decode(payload));", f.Name, f.ElemProtoType)
+		w("                        break;")
+		w("                    }")
+		return
+	}
 	w("                        if (payload.Length > 0)")
 	w("                        {")
 	if f.ElemIsCustom {

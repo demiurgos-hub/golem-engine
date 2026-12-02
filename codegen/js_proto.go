@@ -366,6 +366,14 @@ func writeJSCollectionDecode(b *strings.Builder, f msgField) {
 		w("          if (m.%s === undefined) m.%s = [];", f.Name, f.Name)
 	}
 	w("          const _b = r.bytes();")
+	if f.ElemIsCustom && !f.IsOptional {
+		// An all-default element encodes as an empty message; only
+		// optional (delta) lists use an empty entry as their clear marker.
+		w("          m.%s.push(decode%s(_b));", f.Name, f.ElemProtoType)
+		w("          break;")
+		w("        }")
+		return
+	}
 	w("          if (_b.length > 0) {")
 	if f.ElemIsCustom {
 		w("            m.%s.push(decode%s(_b));", f.Name, f.ElemProtoType)

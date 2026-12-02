@@ -277,6 +277,12 @@ func TestWireContract(t *testing.T) {
  if !bytes.Equal(recipeEvent.Marshal(),[]byte{8,7,50,24,8,7,26,4,8,1,16,2,34,4,8,9,16,1,42,2,1,119,50,4,0,0,0,63}) { t.Fatalf("event with nested type: %v",recipeEvent.Marshal()) }
  var decodedRecipe HitEvent
  if err:=decodedRecipe.Unmarshal(recipeEvent.Marshal());err!=nil||!reflect.DeepEqual(decodedRecipe.Recipe,recipeEvent.Recipe) { t.Fatalf("event nested type: %+v %v",decodedRecipe,err) }
+ var stateDefaults ActorState
+ if err:=stateDefaults.Unmarshal((&ActorState{Items:[]Item{{},{Id:2}}}).Marshal());err!=nil||len(stateDefaults.Items)!=2||stateDefaults.Items[0]!=(Item{}) { t.Fatalf("default element in a state list: %+v %v",stateDefaults.Items,err) }
+ defaultEvent:=&HitEvent{EntityId:7,Recipe:Recipe{Inputs:[]Stack{{},{Count:2}}}}
+ if !bytes.Equal(defaultEvent.Marshal(),[]byte{8,7,50,6,26,0,26,2,16,2}) { t.Fatalf("event with a default list element: %v",defaultEvent.Marshal()) }
+ var decodedDefaults HitEvent
+ if err:=decodedDefaults.Unmarshal(defaultEvent.Marshal());err!=nil||len(decodedDefaults.Recipe.Inputs)!=2 { t.Fatalf("default list element in an event: %+v %v",decodedDefaults.Recipe,err) }
  yielded:=&MoveCommand{EntityId:7,Blob:[]byte{1,2},Item:Item{Id:3},Speed:1.5,Yield:Stack{ItemId:4,Count:5}}
  if !bytes.Equal(yielded.Marshal(),[]byte{8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,50,4,8,4,16,5}) { t.Fatalf("command with nested type: %v",yielded.Marshal()) }
  event:=&HitEvent{EntityId:7,Amount:-9,Blob:[]byte{4},Item:Item{Id:2}}
@@ -343,6 +349,10 @@ func TestWorldSources(t *testing.T) {
  var recipesBack RecipesData;if err:=recipesBack.Unmarshal(recipes.Marshal());err!=nil||!reflect.DeepEqual(&recipesBack,recipes){t.Fatalf("nested catalog round trip: %+v %v",recipesBack,err)}
  one:=(&RecipesData{Items:map[int32]Recipe{7:plank}}).Marshal()
  if !bytes.Equal(one,[]byte{10,58,8,7,18,54,8,7,18,5,112,108,97,110,107,26,4,8,1,16,2,26,4,8,3,16,4,34,4,8,9,16,1,42,5,4,119,111,111,100,42,6,5,98,97,115,105,99,50,4,0,0,0,63,50,4,0,0,0,64}){t.Fatalf("nested catalog bytes: %v",one)}
+ // An element with every field at its default survives load and the wire.
+ defaults,err:=LoadRecipesData(write("defaults.yaml","- id: 1\n  inputs: [{}, {count: 2}]\n"));if err!=nil{t.Fatal(err)}
+ if in:=defaults.Items[1].Inputs;len(in)!=2||in[0]!=(Stack{})||in[1].Count!=2{t.Fatalf("default list element on load: %+v",in)}
+ var defaultsBack RecipesData;if err:=defaultsBack.Unmarshal(defaults.Marshal());err!=nil||len(defaultsBack.Items[1].Inputs)!=2{t.Fatalf("default list element on the wire: %+v %v",defaultsBack.Items[1].Inputs,err)}
  for yaml,want:=range map[string]string{
   "- id: 1\n  colour: red\n":"entry 1.colour: Recipe has no field \"colour\"",
   "- id: 1\n  inputs: 3\n":"entry 1.inputs: want a list, got a number",
@@ -515,6 +525,7 @@ assert.deepEqual(plank.tags,['wood','basic']);assert.deepEqual(plank.weights,[0.
 const recipeEvent=HitEvent.decode(Uint8Array.from([8,7,50,24,8,7,26,4,8,1,16,2,34,4,8,9,16,1,42,2,1,119,50,4,0,0,0,63]));
 assert.deepEqual(recipeEvent.recipe,{id:7,name:'',inputs:[{itemId:1,count:2}],output:{itemId:9,count:1},tags:['w'],weights:[0.5]});
 assert.deepEqual(new HitEvent().recipe,{id:0,name:'',inputs:[],output:{itemId:0,count:0},tags:[],weights:[]});
+assert.deepEqual(HitEvent.decode(Uint8Array.from([8,7,50,6,26,0,26,2,16,2])).recipe.inputs,[{itemId:0,count:0},{itemId:0,count:2}]);
 const yielded=Object.assign(new MoveCommand(),{entityId:7,blob:Uint8Array.from([1,2]),item:{id:3,label:'',value:0},speed:1.5,yield:{itemId:4,count:5}});
 assert.deepEqual([...MoveCommand.encode(yielded)],[8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,50,4,8,4,16,5]);
 const blobModel=new SyncedActor(7);blobModel.applyState(blobs);assert.deepEqual([...blobModel.blob],[1,2]);blobModel.applyDelta(blobDelta);assert.equal(blobModel.blob.length,0);assert.deepEqual([...blobModel.namedBlobs.a],[4]);
@@ -553,6 +564,7 @@ class Program {
  Check(plank.Name=="plank"&&plank.Inputs.Count==2&&plank.Inputs[1].ItemId==3&&plank.Inputs[1].Count==4&&plank.Output.ItemId==9&&plank.Tags.SequenceEqual(new[]{"wood","basic"})&&plank.Weights.SequenceEqual(new[]{0.5f,2f}),"nested catalog entry");
  var recipeEvent=HitEvent.Decode(new byte[]{8,7,50,24,8,7,26,4,8,1,16,2,34,4,8,9,16,1,42,2,1,119,50,4,0,0,0,63});Check(recipeEvent.Recipe.Inputs[0].Count==2&&recipeEvent.Recipe.Output.ItemId==9&&recipeEvent.Recipe.Tags[0]=="w","event nested type");
  Check(new HitEvent().Recipe.Inputs.Count==0&&new HitEvent().Recipe.Output!=null,"nested defaults");
+ var defaultsEvent=HitEvent.Decode(new byte[]{8,7,50,6,26,0,26,2,16,2});Check(defaultsEvent.Recipe.Inputs.Count==2&&defaultsEvent.Recipe.Inputs[0].Count==0&&defaultsEvent.Recipe.Inputs[1].Count==2,"default list element");
  var yielded=new MoveCommand{EntityId=7,Blob=new byte[]{1,2},Item=new Item{Id=3},Speed=1.5f,Yield=new Stack{ItemId=4,Count=5}};Check(MoveCommand.Encode(yielded).SequenceEqual(new byte[]{8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,50,4,8,4,16,5}),"command nested type");
  var blobModel=new SyncedActor(7);blobModel.ApplyState(blobs);Check(blobModel.Blob.SequenceEqual(new byte[]{1,2}),"bytes state");blobModel.ApplyDelta(blobDelta);Check(blobModel.Blob.Length==0&&blobModel.NamedBlobs["a"].SequenceEqual(new byte[]{4}),"bytes delta application");
  Console.WriteLine("generated C# codec contracts passed");

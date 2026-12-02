@@ -682,9 +682,16 @@ func writeGoCollectionUnmarshal(b *strings.Builder, v goCollectionField, tag int
 			w("\t\t\tif m.%s == nil { m.%s = %s{} }", v.GoName, v.GoName, v.GoType)
 		}
 		w("\t\t\t_b := rd.Bytes()")
-		w("\t\t\tif len(_b) > 0 {")
-		emitGoCollectionElemUnmarshal(b, v, "\t\t\t\t")
-		w("\t\t\t}")
+		if !optional && v.ElemIsCustom {
+			// An element with every field at its default encodes as an
+			// empty message; only optional (delta) lists use an empty
+			// entry as their clear marker.
+			emitGoCollectionElemUnmarshal(b, v, "\t\t\t")
+		} else {
+			w("\t\t\tif len(_b) > 0 {")
+			emitGoCollectionElemUnmarshal(b, v, "\t\t\t\t")
+			w("\t\t\t}")
+		}
 	} else { // IsMap
 		w("\t\t\t_b := rd.Bytes()")
 		w("\t\t\tif len(_b) > 0 {")
