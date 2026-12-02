@@ -95,6 +95,10 @@ integrations:
 	writeConsumerFile(t, dir, "schemas/commands/craft.yaml", "command: Craft\ntarget: entity\nentity_type: Crafter\nfields:\n  patch: Patch\n  cost: Stack\n")
 	writeConsumerFile(t, dir, "schemas/events/crafted.yaml", "event: Crafted\ntarget: global\nfields:\n  recipe: Recipe\n")
 	writeConsumerFile(t, dir, "schemas/world/recipes.yaml", "world: Recipes\nsource:\n  format: catalog\n  file: data/recipes.yaml\n  type: Recipe\n  key: id\n")
+	// A catalog type named like a scalar converter must not collide with it.
+	writeConsumerFile(t, dir, "schemas/types/string.yaml", "type: String\nfields:\n  id: { type: int32, tag: 1 }\n  value: { type: string, tag: 2 }\n")
+	writeConsumerFile(t, dir, "schemas/world/strings.yaml", "world: Strings\nsource:\n  format: catalog\n  file: data/strings.yaml\n  type: String\n  key: id\n")
+	writeConsumerFile(t, dir, "data/strings.yaml", "- id: 1\n  value: one\n")
 	writeConsumerFile(t, dir, "data/recipes.yaml", "- id: 1\n  inputs: [{item_id: 2, count: 3}]\n  output: {item_id: 4, count: 1}\n")
 	if err := Bake(dir); err != nil {
 		t.Fatal(err)
