@@ -354,7 +354,7 @@ func writeJSCollectionElemEncode(b *strings.Builder, f msgField, indent string) 
 			fmt.Fprintf(b, indent+"w.tag(%d, 2).%s(_e);\n", f.Tag, wm)
 		} else {
 			// encode the scalar into a sub-writer, as Go does, so every element
-		// carries its own value framing inside the length-delimited field
+			// carries its own value framing inside the length-delimited field
 			fmt.Fprintf(b, indent+"{ const _inner = new PbWriter(); _inner.%s(_e); w.tag(%d, 2).bytes(_inner.finish()); }\n", wm, f.Tag)
 		}
 	}
