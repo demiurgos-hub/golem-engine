@@ -2,6 +2,7 @@ package registry
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -27,8 +28,11 @@ type FlushResult struct {
 // lifecycle events to connected clients. It also tracks entity ownership for
 // command authority validation.
 type Registry struct {
-	mu                sync.RWMutex
-	entities          map[int64]Entity
+	mu       sync.RWMutex
+	entities map[int64]Entity
+	// tickers holds the published entities that implement Ticker, kept with
+	// entities so TickAll visits only them.
+	tickers           map[int64]Ticker
 	provisional       map[int64]Entity
 	owners            map[int64]int64   // entityID → ownerSessionID
 	spaces            map[int64]SpaceID // entityID → space; non-zero entries only
@@ -121,6 +125,7 @@ func (r *Registry) insert(space SpaceID, e Entity, ownerSessionID int64, hasOwne
 		return fmt.Errorf("entity %d is being prepared", id)
 	}
 	r.entities[id] = e
+	r.trackTickerLocked(id, e)
 	if hasOwner {
 		r.owners[id] = ownerSessionID
 	}
@@ -203,6 +208,7 @@ func (r *Registry) DeleteEntity(id int64) {
 	e, exists := r.entities[id]
 	if exists {
 		delete(r.entities, id)
+		delete(r.tickers, id)
 		delete(r.owners, id)
 		delete(r.incarnation, id)
 		delete(r.moveGen, id)
@@ -250,14 +256,47 @@ func (r *Registry) All() []Entity {
 	return out
 }
 
+// AppendAll appends every published entity to dst, excluding provisional
+// entries, and returns the extended slice; callers can reuse dst between
+// calls to avoid allocating.
+func (r *Registry) AppendAll(dst []Entity) []Entity {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	dst = slices.Grow(dst, len(r.entities))
+	for _, e := range r.entities {
+		dst = append(dst, e)
+	}
+	return dst
+}
+
 // TickAll calls Tick(dt) on every entity that implements Ticker.
-// The entity map is snapshotted under a read-lock; individual Tick calls
+// The tickers are snapshotted under a read-lock; individual Tick calls
 // run outside the lock so they may safely call Add/Remove on the registry.
+// Entities without Tick cost nothing: the registry keeps the tickers apart.
 func (r *Registry) TickAll(dt float64) {
-	for _, e := range r.All() {
-		if t, ok := e.(Ticker); ok {
-			t.Tick(dt)
+	r.mu.RLock()
+	if len(r.tickers) == 0 {
+		r.mu.RUnlock()
+		return
+	}
+	tickers := make([]Ticker, 0, len(r.tickers))
+	for _, t := range r.tickers {
+		tickers = append(tickers, t)
+	}
+	r.mu.RUnlock()
+	for _, t := range tickers {
+		t.Tick(dt)
+	}
+}
+
+// trackTickerLocked records a published entity that implements Ticker.
+// Caller holds r.mu.
+func (r *Registry) trackTickerLocked(id int64, e Entity) {
+	if t, ok := e.(Ticker); ok {
+		if r.tickers == nil {
+			r.tickers = make(map[int64]Ticker)
 		}
+		r.tickers[id] = t
 	}
 }
 

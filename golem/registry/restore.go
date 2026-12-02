@@ -54,6 +54,10 @@ func (r *Registry) ReplaceWithoutHooks(entries []RestoreEntry) error {
 		}
 	}
 	r.entities, r.owners, r.spawned = entities, owners, spawned
+	r.tickers = nil
+	for id, e := range entities {
+		r.trackTickerLocked(id, e)
+	}
 	r.incarnation = make(map[int64]uint64, len(entities))
 	for id := range entities {
 		r.assignIncarnationLocked(id)
