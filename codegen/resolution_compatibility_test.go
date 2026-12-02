@@ -98,7 +98,7 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 			"id": {Type: "int32", Tag: 1}, "label": {Type: "string", Tag: 3}, "value": {Type: "float", Tag: 5},
 		}},
 		{Type: "Patch", Fields: map[string]schema.TypeFieldDef{
-			"id": {Type: "int32", Tag: 1}, "data": {Type: "bytes", Tag: 2},
+			"id": {Type: "int32", Tag: 1}, "data": {Type: "bytes", Tag: 2}, "chunks": {Type: "list<bytes>", Tag: 3},
 		}},
 		// Recipe nests Stack once and in a list, beside scalar lists.
 		{Type: "Recipe", Fields: map[string]schema.TypeFieldDef{
@@ -138,6 +138,10 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 		"speed": {Type: "float"}, "item": {Type: "Item"}, "blob": {Type: "bytes"}, "upgrade": {Type: "Patch"}, "yield": {Type: "Stack"},
 	}}, types)
 	ping := schema.BuildCommandData(schema.CommandSchemaFile{Command: "Ping"}, types)
+	// Clients encode Craft: its recipe holds a string list.
+	craft := schema.BuildCommandData(schema.CommandSchemaFile{Command: "Craft", Fields: map[string]schema.CommandFieldDef{
+		"recipe": {Type: "Recipe"}, "patch": {Type: "Patch"},
+	}}, types)
 	hit := schema.BuildEventData(schema.EventSchemaFile{Event: "Hit", Target: "entity", EntityType: "Actor", Fields: map[string]schema.EventFieldDef{
 		"amount": {Type: "int32"}, "item": {Type: "Item"}, "blob": {Type: "bytes"}, "patch": {Type: "Patch"}, "recipe": {Type: "Recipe"},
 	}}, types)
@@ -149,5 +153,5 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 	catalog := schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "Catalog", Source: &schema.WorldSourceDef{Format: "catalog", File: "items.yaml", Type: "Item", Key: "id"}}, types)
 	recipes := schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "Recipes", Source: &schema.WorldSourceDef{Format: "catalog", File: "recipes.yaml", Type: "Recipe", Key: "id"}}, types)
 	serials := schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "Serials", Source: &schema.WorldSourceDef{Format: "catalog", File: "serials.yaml", Type: "Serial", Key: "id"}}, types)
-	return schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: dimensions}}, []schema.EntityData{actor, beacon}, []schema.CommandData{move, ping}, []schema.WorldTypeData{world, catalog, recipes, serials}, customTypes, []schema.EventData{hit, notice})
+	return schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: dimensions}}, []schema.EntityData{actor, beacon}, []schema.CommandData{move, ping, craft}, []schema.WorldTypeData{world, catalog, recipes, serials}, customTypes, []schema.EventData{hit, notice})
 }

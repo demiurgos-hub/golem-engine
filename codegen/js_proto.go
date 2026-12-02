@@ -322,6 +322,7 @@ func customFieldToMsgField(f schema.CustomFieldInfo, elemType string) msgField {
 	return msgField{
 		Name: f.FieldName, Tag: f.ProtoTag, IsRepeated: true,
 		ElemProtoType: f.ElemProtoType, ElemIsCustom: f.ElemIsCustom, ElemType: elemType,
+		InnerFraming: true,
 	}
 }
 
@@ -348,11 +349,12 @@ func writeJSCollectionElemEncode(b *strings.Builder, f msgField, indent string) 
 	} else {
 		wt := scalarWireType(f.ElemProtoType)
 		wm := protoWriterMethod[f.ElemProtoType]
-		if wt == 2 {
-			// string or bytes: no sub-writer needed, length-delimited natively
+		if wt == 2 && !f.InnerFraming {
+			// legacy entity-class framing: the element is the field's payload
 			fmt.Fprintf(b, indent+"w.tag(%d, 2).%s(_e);\n", f.Tag, wm)
 		} else {
-			// numeric: encode scalar into a sub-writer so all elements use wire type 2
+			// encode the scalar into a sub-writer, as Go does, so every element
+		// carries its own value framing inside the length-delimited field
 			fmt.Fprintf(b, indent+"{ const _inner = new PbWriter(); _inner.%s(_e); w.tag(%d, 2).bytes(_inner.finish()); }\n", wm, f.Tag)
 		}
 	}

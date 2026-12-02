@@ -101,9 +101,9 @@ func TestNestedCustomTypesInPayloadsAndCatalogs(t *testing.T) {
 		types[ct.Name] = ct
 	}
 
-	// JS and C# clients frame string list elements differently from what the
-	// Go server reads, so commands cannot carry them; events can.
-	if _, err := resolvePayloadFields("command", "Craft", "session", map[string]payloadFieldDef{"recipe": {Type: "Recipe"}}, types); err == nil || !strings.Contains(err.Error(), "list of strings or bytes") {
+	// Every client encodes custom types the way Go reads them, so commands
+	// may carry string lists as events do.
+	if _, err := resolvePayloadFields("command", "Craft", "session", map[string]payloadFieldDef{"recipe": {Type: "Recipe"}}, types); err != nil {
 		t.Fatalf("command with a string list: %v", err)
 	}
 	if _, err := resolvePayloadFields("command", "Craft", "session", map[string]payloadFieldDef{"cost": {Type: "Stack"}}, types); err != nil {

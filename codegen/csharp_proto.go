@@ -342,6 +342,7 @@ func csCustomFieldToMsgField(f schema.CustomFieldInfo) msgField {
 	return msgField{
 		Name: schema.SnakeToPascal(f.SnakeName), Tag: f.ProtoTag, IsRepeated: true,
 		ElemProtoType: f.ElemProtoType, ElemIsCustom: f.ElemIsCustom, ElemType: f.Collection.ElemCSType,
+		InnerFraming: true,
 	}
 }
 
@@ -371,7 +372,7 @@ func writeCSCollectionElemEncode(b *strings.Builder, f msgField, indent string) 
 	}
 	wt := scalarWireType(f.ElemProtoType)
 	wm := protoCSWriterMethod[f.ElemProtoType]
-	if wt == 2 {
+	if wt == 2 && !f.InnerFraming {
 		fmt.Fprintf(b, "%sw.Tag(%d, 2).%s(item);\n", indent, f.Tag, wm)
 	} else {
 		fmt.Fprintf(b, "%s{ var inner = new PbWriter(); inner.%s(item); w.Tag(%d, 2).Bytes(inner.Finish()); }\n", indent, wm, f.Tag)

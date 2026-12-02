@@ -349,6 +349,14 @@ func TestWireContract(t *testing.T) {
  if !bytes.Equal(defaultEvent.Marshal(),[]byte{8,7,50,6,26,0,26,2,16,2}) { t.Fatalf("event with a default list element: %v",defaultEvent.Marshal()) }
  var decodedDefaults HitEvent
  if err:=decodedDefaults.Unmarshal(defaultEvent.Marshal());err!=nil||len(decodedDefaults.Recipe.Inputs)!=2 { t.Fatalf("default list element in an event: %+v %v",decodedDefaults.Recipe,err) }
+ // Commands and events whose custom types hold string and bytes lists, as
+ // every client must encode them.
+ craft:=&CraftCommand{Recipe:Recipe{Id:7,Tags:[]string{"oak"},Inputs:[]Stack{{ItemId:1,Count:2}}},Patch:Patch{Chunks:[][]byte{{4}}}}
+ if !bytes.Equal(craft.Marshal(),[]byte{10,4,26,2,1,4,18,14,8,7,26,4,8,1,16,2,42,4,3,111,97,107}) { t.Fatalf("command with string and bytes lists: %v",craft.Marshal()) }
+ var decodedCraft CraftCommand
+ if err:=decodedCraft.Unmarshal(craft.Marshal());err!=nil||!reflect.DeepEqual(decodedCraft,*craft) { t.Fatalf("command lists: %+v %v",decodedCraft,err) }
+ tagEvent:=&HitEvent{EntityId:7,Recipe:Recipe{Tags:[]string{"oak"}},Patch:Patch{Chunks:[][]byte{{4}}}}
+ if !bytes.Equal(tagEvent.Marshal(),[]byte{8,7,42,4,26,2,1,4,50,6,42,4,3,111,97,107}) { t.Fatalf("event with string and bytes lists: %v",tagEvent.Marshal()) }
  yielded:=&MoveCommand{EntityId:7,Blob:[]byte{1,2},Item:Item{Id:3},Speed:1.5,Yield:Stack{ItemId:4,Count:5}}
  if !bytes.Equal(yielded.Marshal(),[]byte{8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,50,4,8,4,16,5}) { t.Fatalf("command with nested type: %v",yielded.Marshal()) }
  event:=&HitEvent{EntityId:7,Amount:-9,Blob:[]byte{4},Item:Item{Id:2}}
@@ -569,7 +577,7 @@ func TestFullStateProjection(t *testing.T) {
 
 const jsCodecContract = `import assert from 'node:assert/strict';
 import {PbWriter} from 'golem-engine';
-import {ActorState,ActorDelta,EntityUpdate,MoveCommand,PingCommand,ClientMessage} from './out/entities_pb.js';
+import {ActorState,ActorDelta,EntityUpdate,MoveCommand,PingCommand,CraftCommand,ClientMessage} from './out/entities_pb.js';
 import {HitEvent} from './out/events_pb.js';
 import {ArenaData,RecipesData} from './out/world_pb.js';
 import {SyncedActor} from './out/ActorSynced.js';
@@ -599,7 +607,7 @@ const map=new PbWriter().tag(11,2).bytes(Uint8Array.from([10,1,97,24,16,16,7])).
 const blobs=ActorState.decode(Uint8Array.from([114,2,1,2,138,1,2,1,1,138,1,1,0,146,1,6,10,1,97,18,1,4]));
 assert.deepEqual([...blobs.blob],[1,2]);assert.equal(blobs.chunks.length,2);assert.deepEqual([...blobs.chunks[0]],[1]);assert.equal(blobs.chunks[1].length,0);assert.deepEqual([...blobs.namedBlobs.a],[4]);
 const blobDelta=ActorDelta.decode(Uint8Array.from([114,0]));assert.equal(blobDelta.blob.length,0);assert.equal(blobDelta.secretBlob,undefined);
-const upgraded=Object.assign(new MoveCommand(),{entityId:7,blob:Uint8Array.from([1,2]),item:{id:3,label:'',value:0},speed:1.5,upgrade:{id:1,data:Uint8Array.from([5])}});
+const upgraded=Object.assign(new MoveCommand(),{entityId:7,blob:Uint8Array.from([1,2]),item:{id:3,label:'',value:0},speed:1.5,upgrade:{id:1,data:Uint8Array.from([5]),chunks:[]}});
 assert.deepEqual([...MoveCommand.encode(upgraded)],[8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,42,5,8,1,18,1,5]);
 const arena=ArenaData.decode(Uint8Array.from([26,2,1,2,26,1,0,42,10,10,1,112,18,5,8,1,18,1,3,50,1,1]));
 assert.deepEqual([...arena.raw],[1]);assert.equal(arena.layers.length,2);assert.deepEqual([...arena.layers[0]],[2]);assert.deepEqual([...arena.patches.p.data],[3]);
@@ -612,6 +620,13 @@ const recipeEvent=HitEvent.decode(Uint8Array.from([8,7,50,24,8,7,26,4,8,1,16,2,3
 assert.deepEqual(recipeEvent.recipe,{id:7,name:'',inputs:[{itemId:1,count:2}],output:{itemId:9,count:1},tags:['w'],weights:[0.5]});
 assert.deepEqual(new HitEvent().recipe,{id:0,name:'',inputs:[],output:{itemId:0,count:0},tags:[],weights:[]});
 assert.deepEqual(HitEvent.decode(Uint8Array.from([8,7,50,6,26,0,26,2,16,2])).recipe.inputs,[{itemId:0,count:0},{itemId:0,count:2}]);
+// Clients encode string and bytes lists in custom types as Go does.
+const recipe={id:7,name:'',inputs:[{itemId:1,count:2}],output:{itemId:0,count:0},tags:['oak'],weights:[]};
+const craft=Object.assign(new CraftCommand(),{recipe,patch:{id:0,data:new Uint8Array(),chunks:[Uint8Array.from([4])]}});
+assert.deepEqual([...CraftCommand.encode(craft)],[10,4,26,2,1,4,18,14,8,7,26,4,8,1,16,2,42,4,3,111,97,107]);
+const tagEvent=Object.assign(new HitEvent(),{entityId:7,recipe:{...recipe,id:0,inputs:[]},patch:{id:0,data:new Uint8Array(),chunks:[Uint8Array.from([4])]}});
+assert.deepEqual([...HitEvent.encode(tagEvent)],[8,7,42,4,26,2,1,4,50,6,42,4,3,111,97,107]);
+assert.deepEqual(HitEvent.decode(HitEvent.encode(tagEvent)).recipe.tags,['oak']);
 const yielded=Object.assign(new MoveCommand(),{entityId:7,blob:Uint8Array.from([1,2]),item:{id:3,label:'',value:0},speed:1.5,yield:{itemId:4,count:5}});
 assert.deepEqual([...MoveCommand.encode(yielded)],[8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,50,4,8,4,16,5]);
 const blobModel=new SyncedActor(7);blobModel.applyState(blobs);assert.deepEqual([...blobModel.blob],[1,2]);blobModel.applyDelta(blobDelta);assert.equal(blobModel.blob.length,0);assert.deepEqual([...blobModel.namedBlobs.a],[4]);
@@ -651,6 +666,10 @@ class Program {
  var recipeEvent=HitEvent.Decode(new byte[]{8,7,50,24,8,7,26,4,8,1,16,2,34,4,8,9,16,1,42,2,1,119,50,4,0,0,0,63});Check(recipeEvent.Recipe.Inputs[0].Count==2&&recipeEvent.Recipe.Output.ItemId==9&&recipeEvent.Recipe.Tags[0]=="w","event nested type");
  Check(new HitEvent().Recipe.Inputs.Count==0&&new HitEvent().Recipe.Output!=null,"nested defaults");
  var defaultsEvent=HitEvent.Decode(new byte[]{8,7,50,6,26,0,26,2,16,2});Check(defaultsEvent.Recipe.Inputs.Count==2&&defaultsEvent.Recipe.Inputs[0].Count==0&&defaultsEvent.Recipe.Inputs[1].Count==2,"default list element");
+ var craftRecipe=new Recipe{Id=7,Inputs=new List<Stack>{new Stack{ItemId=1,Count=2}},Tags=new List<string>{"oak"}};
+ var craft=new CraftCommand{Recipe=craftRecipe,Patch=new Patch{Chunks=new List<byte[]>{new byte[]{4}}}};Check(CraftCommand.Encode(craft).SequenceEqual(new byte[]{10,4,26,2,1,4,18,14,8,7,26,4,8,1,16,2,42,4,3,111,97,107}),"command string and bytes lists");
+ var tagEvent=new HitEvent{EntityId=7,Recipe=new Recipe{Tags=new List<string>{"oak"}},Patch=new Patch{Chunks=new List<byte[]>{new byte[]{4}}}};Check(HitEvent.Encode(tagEvent).SequenceEqual(new byte[]{8,7,42,4,26,2,1,4,50,6,42,4,3,111,97,107}),"event string and bytes lists");
+ Check(HitEvent.Decode(HitEvent.Encode(tagEvent)).Recipe.Tags[0]=="oak","event lists round trip");
  var yielded=new MoveCommand{EntityId=7,Blob=new byte[]{1,2},Item=new Item{Id=3},Speed=1.5f,Yield=new Stack{ItemId=4,Count=5}};Check(MoveCommand.Encode(yielded).SequenceEqual(new byte[]{8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,50,4,8,4,16,5}),"command nested type");
  var blobModel=new SyncedActor(7);blobModel.ApplyState(blobs);Check(blobModel.Blob.SequenceEqual(new byte[]{1,2}),"bytes state");blobModel.ApplyDelta(blobDelta);Check(blobModel.Blob.Length==0&&blobModel.NamedBlobs["a"].SequenceEqual(new byte[]{4}),"bytes delta application");
  Console.WriteLine("generated C# codec contracts passed");

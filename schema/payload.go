@@ -108,11 +108,6 @@ func resolvePayloadFields(kind, name, target string, fields map[string]payloadFi
 			fi.CSType = csType
 			fi.CSDefault = csDefaults[csType]
 		} else if ct, ok := customTypes[def.Type]; ok {
-			// Commands are encoded by JS and C# clients, whose string and
-			// bytes list elements are framed differently from what Go reads.
-			if kind == "command" && CustomTypeHasLengthDelimitedList(def.Type, customTypes) {
-				return nil, fmt.Errorf("%s %q: field %q: custom type %q has a list of strings or bytes, which commands cannot carry", kind, name, k, def.Type)
-			}
 			fi.GoType = def.Type
 			fi.ProtoType = def.Type
 			fi.TSType = def.Type

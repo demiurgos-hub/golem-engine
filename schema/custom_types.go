@@ -177,28 +177,3 @@ func buildCustomType(tf TypeSchemaFile, resolved map[string]CustomTypeData) Cust
 	}
 	return ct
 }
-
-// CustomTypeHasLengthDelimitedList reports whether the named custom type has
-// a list of strings or bytes, directly or in a nested custom type.
-func CustomTypeHasLengthDelimitedList(name string, types map[string]CustomTypeData) bool {
-	seen := map[string]bool{}
-	var walk func(string) bool
-	walk = func(n string) bool {
-		if seen[n] {
-			return false
-		}
-		seen[n] = true
-		for _, f := range types[n].Fields {
-			switch {
-			case f.IsRepeated && (f.ElemProtoType == "string" || f.ElemProtoType == "bytes"):
-				return true
-			case f.IsRepeated && f.ElemIsCustom && walk(f.ElemProtoType):
-				return true
-			case f.IsCustom && walk(f.ProtoType):
-				return true
-			}
-		}
-		return false
-	}
-	return walk(name)
-}
