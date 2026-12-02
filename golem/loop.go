@@ -124,8 +124,8 @@ type ServerConfig struct {
 	// SendServerTicks sends each session the server tick and tick rate: the
 	// first reliable stream message a session gets in a tick starts with a
 	// ServerTick frame (ServerMessage field 7, a few bytes) for that tick,
-	// whatever queued the message (replication, world data, stream events,
-	// Send) and on whichever goroutine, and once per second each session that
+	// whatever queued the message (the connect snapshot, replication, world
+	// data, stream events, Send) and on whichever goroutine, and once per second each session that
 	// got nothing on the stream in that tick receives the frame alone. Every
 	// stream message therefore follows the ServerTick of the tick it was
 	// queued in (between ticks, of the tick that began last). Datagrams carry

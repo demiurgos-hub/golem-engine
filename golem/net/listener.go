@@ -937,67 +937,104 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 // When interest management is enabled, entity snapshots are skipped;
 // the interest system sends initial visibility on the first tick.
 // Entity known-state callbacks fire only after every entity frame succeeds.
+//
+// With a tick stamp set (SetTickStamp), the snapshot is captured together
+// with the stamp of the tick it reads (captured again once if a tick began
+// meanwhile) and written after that stamp, which becomes the session's last
+// stamp: the session is not yet listed, so nothing else is queued for it
+// until the snapshot is written.
 func (l *Listener) sendSnapshot(ctx context.Context, sess *Session) error {
-	if l.worldSnapshotFunc != nil {
-		worldFrames, err := l.worldSnapshotFunc()
+	var (
+		st           *tickStamp
+		worldFrames  [][]byte
+		entities     [][]byte
+		deliveredIDs []int64
+	)
+	for attempt := 0; ; attempt++ {
+		var before *tickStamp
+		if sess.tickStamps != nil {
+			before = sess.tickStamps.Load()
+		}
+		var err error
+		worldFrames, entities, deliveredIDs, err = l.captureSnapshot(sess.ID)
 		if err != nil {
 			return err
 		}
-		for _, frame := range worldFrames {
-			if err := validateReliableMessageSize(frame); err != nil {
-				return err
-			}
-			if err := sess.writeBatch(ctx, [][]byte{frame}); err != nil {
-				return err
-			}
+		if sess.tickStamps != nil {
+			st = sess.tickStamps.Load()
+		}
+		if st == before || attempt == 1 {
+			break
 		}
 	}
-
+	if st != nil {
+		sess.streamMu.Lock()
+		sess.lastStamp = st
+		sess.streamMu.Unlock()
+		if err := sess.writeBatch(ctx, [][]byte{st.frame}); err != nil {
+			return err
+		}
+	}
+	for _, frame := range worldFrames {
+		if err := sess.writeBatch(ctx, [][]byte{frame}); err != nil {
+			return err
+		}
+	}
 	if l.interestEnabled {
 		return nil
 	}
-
-	var (
-		deliveredIDs []int64
-		err          error
-	)
-	if l.entitySnapshotFunc != nil {
-		var snaps []EntitySnapshot
-		snaps, err = l.entitySnapshotFunc(sess.ID)
-		if err != nil {
+	for _, frame := range entities {
+		if err := sess.writeBatch(ctx, [][]byte{frame}); err != nil {
 			return err
-		}
-		deliveredIDs = make([]int64, 0, len(snaps))
-		for _, snap := range snaps {
-			wrapped := l.wrap(snap.Data)
-			if err := validateReliableMessageSize(wrapped); err != nil {
-				return err
-			}
-			if err := sess.writeBatch(ctx, [][]byte{wrapped}); err != nil {
-				return err
-			}
-			deliveredIDs = append(deliveredIDs, snap.EntityID)
-		}
-	} else {
-		var snapshots [][]byte
-		snapshots, err = l.registry.SnapshotAll()
-		if err != nil {
-			return err
-		}
-		for _, data := range snapshots {
-			wrapped := l.wrap(data)
-			if err := validateReliableMessageSize(wrapped); err != nil {
-				return err
-			}
-			if err := sess.writeBatch(ctx, [][]byte{wrapped}); err != nil {
-				return err
-			}
 		}
 	}
 	if l.entitySnapshotComplete != nil {
 		l.entitySnapshotComplete(sess.ID, deliveredIDs)
 	}
 	return nil
+}
+
+// captureSnapshot reads the world frames and the wrapped entity frames of a
+// connect snapshot, checking their sizes, and the IDs of the entities from
+// entitySnapshotFunc. It writes nothing.
+func (l *Listener) captureSnapshot(sessionID int64) (worldFrames, entities [][]byte, deliveredIDs []int64, err error) {
+	if l.worldSnapshotFunc != nil {
+		worldFrames, err = l.worldSnapshotFunc()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for _, frame := range worldFrames {
+			if err := validateReliableMessageSize(frame); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+	}
+	if l.interestEnabled {
+		return worldFrames, nil, nil, nil
+	}
+	var raw [][]byte
+	if l.entitySnapshotFunc != nil {
+		snaps, err := l.entitySnapshotFunc(sessionID)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		deliveredIDs = make([]int64, 0, len(snaps))
+		for _, snap := range snaps {
+			raw = append(raw, snap.Data)
+			deliveredIDs = append(deliveredIDs, snap.EntityID)
+		}
+	} else if raw, err = l.registry.SnapshotAll(); err != nil {
+		return nil, nil, nil, err
+	}
+	entities = make([][]byte, 0, len(raw))
+	for _, data := range raw {
+		wrapped := l.wrap(data)
+		if err := validateReliableMessageSize(wrapped); err != nil {
+			return nil, nil, nil, err
+		}
+		entities = append(entities, wrapped)
+	}
+	return worldFrames, entities, deliveredIDs, nil
 }
 
 // wrap applies the messageWrapper if one is set, otherwise returns data as-is.

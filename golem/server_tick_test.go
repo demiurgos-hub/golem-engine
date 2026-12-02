@@ -270,3 +270,53 @@ func TestServerTicksStampEveryStreamMessage(t *testing.T) {
 		t.Fatalf("saw fields %v", seen)
 	}
 }
+
+// TestServerTicksStampTheConnectSnapshot connects to a running server that
+// already holds world data and an entity: the initial snapshot, written
+// before the session is listed, must follow a ServerTick too, so the
+// client's first world and entity callbacks know the tick.
+func TestServerTicksStampTheConnectSnapshot(t *testing.T) {
+	srv := NewServer(ServerConfig{TickRate: 20, Transport: golemnet.TransportWebSocket, StateUpdateLane: StateUpdateLaneStream, SendServerTicks: true})
+	srv.World.Set(&sessionWorldData{name: "Weather", payload: []byte{1}})
+	httpSrv := httptest.NewServer(srv.Handler())
+	t.Cleanup(httpSrv.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	for deadline := time.Now().Add(5 * time.Second); !srv.Running(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("server not running")
+		}
+	}
+	created := make(chan uint64, 1)
+	if err := srv.Post(func(s *Server) {
+		_ = s.CreateEntity(&worldOrderEntity{id: 1, full: []byte{3}})
+		created <- s.Tick()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after := <-created
+	time.Sleep(100 * time.Millisecond) // a few ticks later
+	conn := mustDialGameClient(t, "ws"+httpSrv.URL[4:])
+	t.Cleanup(func() { conn.CloseNow() })
+	var stamp uint64
+	seen := map[int]bool{}
+	for _, msg := range readMessagesFor(t, conn, 300*time.Millisecond) {
+		fields, payloads := serverMessageFields(t, msg)
+		for i, field := range fields {
+			switch field {
+			case serverMessageServerTickField:
+				stamp, _ = decodeTestServerTick(t, payloads[i])
+			case serverMessageWorldField, serverMessageEntityField:
+				if !seen[field] && stamp <= after {
+					t.Fatalf("first field %d follows ServerTick %d, want a tick after %d", field, stamp, after)
+				}
+				seen[field] = true
+			}
+		}
+	}
+	if !seen[serverMessageWorldField] || !seen[serverMessageEntityField] {
+		t.Fatalf("saw fields %v", seen)
+	}
+}
