@@ -215,6 +215,15 @@ func (s *Synced{{.Name}}) IsGlobal() bool { return {{.Global}} }
 
 // IsPersistent reports whether this entity type is included in world snapshots.
 func (s *Synced{{.Name}}) IsPersistent() bool { return {{.Persistent}} }
+{{- if .SnapshotReuse}}
+
+// ReusableSnapshotRecord reports that snapshot captures may reuse this
+// entity's encoded state while StateRevision is unchanged (snapshot_reuse in
+// the entity schema). Every setter advances the revision and bytes are copied
+// on the way in. Never modify bytes a getter returned, and never call
+// ApplyState on an entity that is registered.
+func (s *Synced{{.Name}}) ReusableSnapshotRecord() bool { return true }
+{{- end}}
 
 // Position returns the entity's current 2D world-space coordinates.
 func (s *Synced{{.Name}}) Position() (float32, float32) {

@@ -129,7 +129,7 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 	}}, dimensions, types)
 	actor.GoPackage = "generated"
 	actor.GolemImport = "github.com/demiurgos-hub/golem-engine/golem"
-	beacon := schema.BuildEntityData(schema.SchemaFile{Entity: "Beacon", Tag: &explicit}, dimensions, types)
+	beacon := schema.BuildEntityData(schema.SchemaFile{Entity: "Beacon", Tag: &explicit, SnapshotReuse: true}, dimensions, types)
 	move := schema.BuildCommandData(schema.CommandSchemaFile{Command: "Move", Target: "entity", EntityType: "Actor", Fields: map[string]schema.CommandFieldDef{
 		"speed": {Type: "float"}, "item": {Type: "Item"}, "blob": {Type: "bytes"}, "upgrade": {Type: "Patch"}, "yield": {Type: "Stack"},
 	}}, types)

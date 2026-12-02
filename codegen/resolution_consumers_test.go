@@ -112,6 +112,7 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 		} else {
 			writeConsumerFile(t, out, "state_test.go", goFullStateContract)
 			writeConsumerFile(t, out, "badge_test.go", goBadgeContract)
+			writeConsumerFile(t, out, "snapshot_reuse_test.go", goSnapshotReuseContract)
 			writeConsumerFile(t, out, "bytes_test.go", strings.ReplaceAll(goBytesContract, "ACTOR_NEW_ARGS", actorConstructorArgs(pd.Entities[0])))
 		}
 	}
@@ -370,6 +371,27 @@ func TestClientPresence(t *testing.T) {
  s.ApplyState(&ActorState{EntityId:7,Blob:[]byte{1,2},SecretBlob:[]byte{3}})
  empty:=[]byte{};s.ApplyDelta(&ActorDelta{Revision:10,Blob:&empty})
  if len(s.Blob())!=0 || string(s.SecretBlob())!="" { t.Fatalf("bytes delta application: %v %v",s.Blob(),s.SecretBlob()) }
+}
+`
+
+// goSnapshotReuseContract checks which generated types opt in to snapshot
+// record reuse, and that a type that cannot (it has a dict var) is captured
+// again after its constructor map changes behind its revision.
+const goSnapshotReuseContract = `package generated
+import("context";"testing";"github.com/demiurgos-hub/golem-engine/golem";"github.com/demiurgos-hub/golem-engine/golem/snapshot")
+func TestSnapshotReuseOptIn(t *testing.T) {
+ if _,ok:=any(&SyncedActor{}).(snapshot.ReusableRecord);ok { t.Fatal("Actor has list and dict vars and must not opt in") }
+ if r,ok:=any(&SyncedBeacon{}).(snapshot.ReusableRecord);!ok||!r.ReusableSnapshotRecord() { t.Fatal("Beacon sets snapshot_reuse") }
+ srv:=golem.NewServer(golem.ServerConfig{ReuseSnapshotRecords:true})
+ scores:=map[string]int32{"a":1}
+ a:=&SyncedActor{entityID:7,scores:scores}
+ if err:=srv.CreateEntity(a);err!=nil { t.Fatal(err) }
+ if _,err:=srv.CaptureSnapshot("fp");err!=nil { t.Fatal(err) }
+ scores["a"]=9
+ data,err:=srv.CaptureSnapshotOnTick(context.Background(),"fp");if err!=nil { t.Fatal(err) }
+ records,err:=snapshot.Decode(data,"fp");if err!=nil||len(records)!=1 { t.Fatal(records,err) }
+ var u EntityUpdate;if err:=u.Unmarshal(records[0].StateData);err!=nil { t.Fatal(err) }
+ if got:=u.Payload.(*EntityUpdate_ActorState).ActorState.Scores["a"];got!=9 { t.Fatalf("cached capture kept the old map value %d", got) }
 }
 `
 

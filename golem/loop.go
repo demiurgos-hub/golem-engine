@@ -136,12 +136,15 @@ type ServerConfig struct {
 	// visible as TaskStats.QueuedCompletions (approximate).
 	TaskCompletionQueueCapacity int
 	// ReuseSnapshotRecords makes entity snapshot captures (SaveSnapshot,
-	// SaveSnapshotOnTick, CaptureSnapshotOnTick and SaveContentSnapshot) keep
-	// each persistent entity's encoded state and reuse it while the entity's
-	// StateRevision is unchanged (see snapshot.RecordCache), so a capture of
-	// a large, mostly unchanged world calls FullUpdate only for the entities
-	// that changed. The snapshot content is the same as without it. It costs
-	// one copy of every reused state in memory. Off by default.
+	// SaveSnapshotOnTick, CaptureSnapshot, CaptureSnapshotOnTick and
+	// SaveContentSnapshot) keep the encoded state of each entity that opts in
+	// and reuse it while the entity's StateRevision is unchanged (see
+	// snapshot.RecordCache), so a capture of a large, mostly unchanged world
+	// calls FullUpdate only for the entities that changed. Generated entities
+	// opt in per type with snapshot_reuse in the entity schema; every other
+	// entity is encoded at every capture. The snapshot content is the same as
+	// without it. It costs one copy of every reused state in memory. Off by
+	// default.
 	ReuseSnapshotRecords bool
 }
 

@@ -12,12 +12,16 @@ import (
 
 // SchemaFile is the YAML model for one entity schema (e.g. schemas/entities/player.yaml).
 type SchemaFile struct {
-	Entity     string                  `yaml:"entity"`
-	Tag        *int                    `yaml:"tag"`                  // optional EntityUpdate state tag; delta uses tag+1
-	Global     bool                    `yaml:"global"`               // true = always replicated to every client (bypasses FOI)
-	Persistent *bool                   `yaml:"persistent,omitempty"` // nil = default true; false = omit from snapshots
-	Collider   *ColliderDef            `yaml:"collider,omitempty"`   // optional; bake-time / runtime only (not on the wire)
-	Vars       map[string]SchemaVarDef `yaml:"vars"`
+	Entity     string       `yaml:"entity"`
+	Tag        *int         `yaml:"tag"`                  // optional EntityUpdate state tag; delta uses tag+1
+	Global     bool         `yaml:"global"`               // true = always replicated to every client (bypasses FOI)
+	Persistent *bool        `yaml:"persistent,omitempty"` // nil = default true; false = omit from snapshots
+	Collider   *ColliderDef `yaml:"collider,omitempty"`   // optional; bake-time / runtime only (not on the wire)
+	// SnapshotReuse lets snapshot captures reuse the encoded state of an
+	// unchanged entity of this type (golem.ServerConfig.ReuseSnapshotRecords).
+	// Only types whose vars are scalars or bytes may set it.
+	SnapshotReuse bool                    `yaml:"snapshot_reuse,omitempty"`
+	Vars          map[string]SchemaVarDef `yaml:"vars"`
 }
 
 // SchemaVarDef defines a single synced variable in a schema.
@@ -99,6 +103,7 @@ type EntityData struct {
 	Is3D            bool
 	Global          bool                // always replicated to every client (bypasses FOI)
 	Persistent      bool                // false = omit this entity type from world snapshots
+	SnapshotReuse   bool                // generated entity implements snapshot.ReusableRecord
 	Collider        *ColliderData       // optional schema collider; not part of wire/snapshot state
 	Physics         *PhysicsBindingData // optional physics writer bindings to ordinary explicit vars
 	AllVars         []VarInfo
@@ -455,6 +460,7 @@ func BuildEntityData(sf SchemaFile, dimensions int, customTypes map[string]Custo
 		Persistent: persistent,
 		Collider:   collider,
 	}
+	ed.SnapshotReuse = sf.SnapshotReuse
 
 	usedTypes := make(map[string]CustomTypeData)
 	customTypeNames := make(map[string]bool)
@@ -568,10 +574,34 @@ func BuildEntityData(sf SchemaFile, dimensions int, customTypes map[string]Custo
 	if err != nil {
 		log.Fatal(err)
 	}
+	if err := validateSnapshotReuse(ed); err != nil {
+		log.Fatal(err)
+	}
 	layout := buildEntityWireLayout(ed, dimensions)
 	ed.Wire = &layout
 
 	return ed
+}
+
+// validateSnapshotReuse allows snapshot_reuse only on persistent types whose
+// vars are scalars or bytes. Every way generated code changes such a var
+// advances the state revision and no caller keeps a reference it can change
+// in place (bytes are copied on the way in), so an unchanged revision proves
+// unchanged state. List and dict vars break that: the constructor, setters
+// and getters share the slice or map with the caller.
+func validateSnapshotReuse(ed EntityData) error {
+	if !ed.SnapshotReuse {
+		return nil
+	}
+	if !ed.Persistent {
+		return fmt.Errorf("entity %q: snapshot_reuse needs a persistent entity type", ed.Name)
+	}
+	for _, v := range ed.AllVars {
+		if v.IsRepeated || v.IsMap {
+			return fmt.Errorf("entity %q: snapshot_reuse allows only scalar and bytes vars; var %q is a list or dict", ed.Name, v.SnakeName)
+		}
+	}
+	return nil
 }
 
 // LoadCommands reads all .yaml files from the command schemas directory and returns

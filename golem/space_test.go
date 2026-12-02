@@ -666,7 +666,8 @@ type revisionedSnapshotTestEntity struct {
 	encoded  int
 }
 
-func (e *revisionedSnapshotTestEntity) StateRevision() uint64 { return e.revision }
+func (e *revisionedSnapshotTestEntity) StateRevision() uint64        { return e.revision }
+func (e *revisionedSnapshotTestEntity) ReusableSnapshotRecord() bool { return true }
 func (e *revisionedSnapshotTestEntity) FullUpdate() ([]byte, error) {
 	e.encoded++
 	return append([]byte{byte(e.revision)}, e.state...), nil

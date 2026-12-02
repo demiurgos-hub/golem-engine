@@ -81,6 +81,7 @@ func (e *generatedBenchEntity) Position() (float32, float32) { return e.state.Po
 func (e *generatedBenchEntity) IsGlobal() bool               { return false }
 func (e *generatedBenchEntity) FlushUpdate() ([]byte, error) { return nil, nil }
 func (e *generatedBenchEntity) IsPersistent() bool           { return true }
+func (e *generatedBenchEntity) ReusableSnapshotRecord() bool { return true }
 
 func (e *generatedBenchEntity) StateRevision() uint64 {
 	e.mu.Lock()

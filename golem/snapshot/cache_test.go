@@ -29,6 +29,7 @@ func (e *revisionedEntity) IsGlobal() bool               { return false }
 func (e *revisionedEntity) FlushUpdate() ([]byte, error) { return nil, nil }
 func (e *revisionedEntity) IsPersistent() bool           { return !e.transient }
 func (e *revisionedEntity) StateRevision() uint64        { return e.revision }
+func (e *revisionedEntity) ReusableSnapshotRecord() bool { return true }
 func (e *revisionedEntity) FullUpdate() ([]byte, error) {
 	e.calls.Add(1)
 	e.buf = append(e.buf[:0], byte(e.revision))
@@ -55,6 +56,7 @@ func (e valueEntity) Position() (float32, float32) { return 0, 0 }
 func (e valueEntity) IsGlobal() bool               { return false }
 func (e valueEntity) FlushUpdate() ([]byte, error) { return nil, nil }
 func (e valueEntity) StateRevision() uint64        { return 1 }
+func (e valueEntity) ReusableSnapshotRecord() bool { return true }
 func (e valueEntity) FullUpdate() ([]byte, error) {
 	e.calls.Add(1)
 	return append([]byte(nil), e.state...), nil
@@ -270,6 +272,45 @@ func TestRecordCacheConcurrentCaptures(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// aliasedEntity has a StateRevision but does not opt in to reuse: its state
+// is a map the caller keeps and changes without a new revision, like a
+// generated entity with a dict var built from the caller's map.
+type aliasedEntity struct {
+	id     int64
+	scores map[string]byte
+}
+
+func (e *aliasedEntity) EntityID() int64              { return e.id }
+func (e *aliasedEntity) TypeName() string             { return "Aliased" }
+func (e *aliasedEntity) Position() (float32, float32) { return 0, 0 }
+func (e *aliasedEntity) IsGlobal() bool               { return false }
+func (e *aliasedEntity) FlushUpdate() ([]byte, error) { return nil, nil }
+func (e *aliasedEntity) StateRevision() uint64        { return 1 }
+func (e *aliasedEntity) FullUpdate() ([]byte, error)  { return []byte{e.scores["a"]}, nil }
+
+// Entities that do not opt in are encoded at every capture, even with a
+// StateRevision, so state changed behind their revision is still captured.
+func TestRecordCacheSkipsEntitiesWithoutOptIn(t *testing.T) {
+	scores := map[string]byte{"a": 1}
+	entities := []registry.SpacedEntity{{Entity: &aliasedEntity{id: 1, scores: scores}}}
+	c := &RecordCache{}
+	if _, err := c.CaptureSpaced(entities, "fp"); err != nil {
+		t.Fatal(err)
+	}
+	scores["a"] = 9
+	data, err := c.CaptureSpaced(entities, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, _ := Decode(data, "fp")
+	if len(records) != 1 || records[0].StateData[0] != 9 {
+		t.Fatalf("cached capture %+v, want the changed state 9", records)
+	}
+	if len(c.entries) != 0 {
+		t.Fatalf("cache holds %d entries for an entity that did not opt in", len(c.entries))
+	}
 }
 
 // The cached state is a copy: an entity reusing the buffer FullUpdate

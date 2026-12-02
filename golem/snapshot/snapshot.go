@@ -224,17 +224,12 @@ func capture(n int, at func(int) (registry.Entity, registry.SpaceID), fingerprin
 // changed. Its CaptureSpaced returns bytes with the same records as the
 // package-level CaptureSpaced (only the informational timestamp differs).
 //
-// An entity's state is reused when it is the same entity (the same pointer)
-// as at the previous capture and its StateRevision (registry.StateRevisioner)
-// is unchanged; the record's ID, type name and space are read again at every
-// capture, so moving an entity to another space does not need a new
-// revision. Entities that do not implement StateRevision, and entities that
-// are not pointers, are encoded every time. Generated entities advance their revision on every
-// setter; reuse is only correct when StateRevision changes whenever
-// FullUpdate's output would, so an entity whose FullUpdate reports state that
-// its revision does not track (for example a slice or map changed in place
-// through a getter, or ApplyState on a registered entity) must not be
-// captured through a cache.
+// Only entities that opt in are reused: they implement ReusableRecord
+// (reporting true) and registry.StateRevisioner, and are pointers. An
+// entity's state is reused when it is the same entity as at the previous
+// capture and its StateRevision is unchanged; the record's ID, type name and
+// space are read again at every capture, so moving an entity to another space
+// does not need a new revision. Every other entity is encoded every time.
 //
 // The cache holds a copy of every reused state and a reference to its entity
 // until a capture no longer sees that entity. The zero value is ready to use
@@ -246,6 +241,26 @@ type RecordCache struct {
 	// Scratch reused between captures.
 	slots []Record
 	meta  []cacheSlot
+}
+
+// ReusableRecord is implemented by entities whose encoded snapshot state a
+// RecordCache may reuse while their StateRevision is unchanged. Implement it
+// (returning true) only when StateRevision advances whenever FullUpdate's
+// output would change, and no caller can change that state in place without
+// it. Generated entities implement it for entity types with snapshot_reuse
+// set in their schema, which golem-bake allows only when every var is a
+// scalar or bytes.
+type ReusableRecord interface {
+	ReusableSnapshotRecord() bool
+}
+
+// reusable returns e's revision source when its record may be reused.
+func reusable(e registry.Entity) (registry.StateRevisioner, bool) {
+	if o, ok := e.(ReusableRecord); !ok || !o.ReusableSnapshotRecord() {
+		return nil, false
+	}
+	r, ok := e.(registry.StateRevisioner)
+	return r, ok
 }
 
 // cachedRecord is the state captured for one entity.
@@ -358,7 +373,7 @@ func captureRecords(n int, at func(int) (registry.Entity, registry.SpaceID), c *
 				continue
 			}
 			if c != nil {
-				if r, ok := e.(registry.StateRevisioner); ok {
+				if r, ok := reusable(e); ok {
 					// Read the revision before FullUpdate: a change racing the
 					// capture then leaves a newer revision on the entity than
 					// the cached one, and the next capture encodes it again.
