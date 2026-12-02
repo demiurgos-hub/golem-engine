@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -270,34 +269,7 @@ func TestCheckConfigurationErrorsWriteNothing(t *testing.T) {
 // node_modules sits above the output directory, then checks that the scratch
 // compile resolves the same packages and emits identical JS/declarations.
 func TestCheckJSClientMirrorsModuleResolution(t *testing.T) {
-	engine, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	typescript := filepath.Join(engine, "golem-js", "node_modules", "typescript")
-	runtime := filepath.Join(engine, "golem-js", "dist", "index.d.ts")
-	for _, file := range []string{filepath.Join(typescript, "lib", "tsc.js"), runtime} {
-		if _, err := os.Stat(file); err != nil {
-			if os.Getenv("GOLEM_REQUIRE_CONSUMERS") == "1" {
-				t.Fatal(err)
-			}
-			t.Skip("build golem-js and install its dependencies first")
-		}
-	}
-	if _, err := exec.LookPath("node"); err != nil {
-		if os.Getenv("GOLEM_REQUIRE_CONSUMERS") == "1" {
-			t.Fatal(err)
-		}
-		t.Skip("Node.js required")
-	}
-
-	dir := t.TempDir()
-	copyTree(t, filepath.Join(engine, "golem-js", "dist"), filepath.Join(dir, "node_modules", "golem-engine", "dist"), nil)
-	copyTree(t, filepath.Join(engine, "golem-js", "package.json"), filepath.Join(dir, "node_modules", "golem-engine", "package.json"), nil)
-	copyTree(t, filepath.Join(typescript, "package.json"), filepath.Join(dir, "node_modules", "typescript", "package.json"), nil)
-	copyTree(t, filepath.Join(typescript, "lib"), filepath.Join(dir, "node_modules", "typescript", "lib"), func(name string) bool {
-		return name == "tsc.js" || name == "_tsc.js" || strings.HasPrefix(name, "lib.") && strings.HasSuffix(name, ".d.ts")
-	})
+	dir := prepareJSBakeProject(t)
 	writeConsumerFile(t, dir, "golem.yaml", `entity_schema: entities
 command_schema: commands
 event_schema: events

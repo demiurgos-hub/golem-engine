@@ -3,6 +3,9 @@ import { GameClient } from "{{.GolemImport}}";
 export type { EntityLifecycle } from "{{.GolemImport}}";
 import { EntityManager{{range .Commands}}, build{{.Name}}Command{{end}} } from "./EntityManager.js";
 import { EntityUpdate{{if .Commands}}, ClientMessage, ClientPacket{{end}} } from "./entities_pb.js";
+{{- with .CommandCustomTypeNames}}
+import type { {{range $i, $name := .}}{{if $i}}, {{end}}{{$name}}{{end}} } from "./entities_pb.js";
+{{- end}}
 {{- if .WorldTypes}}
 import { WorldManager } from "./WorldManager.js";
 import { WorldUpdate } from "./world_pb.js";

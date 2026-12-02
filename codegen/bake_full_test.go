@@ -1,0 +1,108 @@
+package codegen
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// prepareJSBakeProject returns a temporary project directory whose
+// node_modules holds the built golem-js runtime and the TypeScript compiler,
+// so a js-client bake compiles its output. It skips when they are missing.
+func prepareJSBakeProject(t *testing.T) string {
+	t.Helper()
+	engine, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	typescript := filepath.Join(engine, "golem-js", "node_modules", "typescript")
+	runtime := filepath.Join(engine, "golem-js", "dist", "index.d.ts")
+	for _, file := range []string{filepath.Join(typescript, "lib", "tsc.js"), runtime} {
+		if _, err := os.Stat(file); err != nil {
+			if os.Getenv("GOLEM_REQUIRE_CONSUMERS") == "1" {
+				t.Fatal(err)
+			}
+			t.Skip("build golem-js and install its dependencies first")
+		}
+	}
+	if _, err := exec.LookPath("node"); err != nil {
+		if os.Getenv("GOLEM_REQUIRE_CONSUMERS") == "1" {
+			t.Fatal(err)
+		}
+		t.Skip("Node.js required")
+	}
+	dir := t.TempDir()
+	copyTree(t, filepath.Join(engine, "golem-js", "dist"), filepath.Join(dir, "node_modules", "golem-engine", "dist"), nil)
+	copyTree(t, filepath.Join(engine, "golem-js", "package.json"), filepath.Join(dir, "node_modules", "golem-engine", "package.json"), nil)
+	copyTree(t, filepath.Join(typescript, "package.json"), filepath.Join(dir, "node_modules", "typescript", "package.json"), nil)
+	copyTree(t, filepath.Join(typescript, "lib"), filepath.Join(dir, "node_modules", "typescript", "lib"), func(name string) bool {
+		return name == "tsc.js" || name == "_tsc.js" || strings.HasPrefix(name, "lib.") && strings.HasSuffix(name, ".d.ts")
+	})
+	return dir
+}
+
+// writeGoConsumerModule writes a go.mod that builds dir against this engine's
+// source.
+func writeGoConsumerModule(t *testing.T, dir, module string) {
+	t.Helper()
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root = filepath.ToSlash(root)
+	writeConsumerFile(t, dir, "go.mod", fmt.Sprintf(`module %s
+go 1.25.4
+require github.com/demiurgos-hub/golem-engine v0.0.0
+replace github.com/demiurgos-hub/golem-engine => %s
+replace github.com/demiurgos-hub/golem-engine/golem/collision => %s/golem/collision
+replace github.com/demiurgos-hub/golem-engine/golem/nav => %s/golem/nav
+replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %s/golem/physics3d
+`, module, root, root, root, root))
+}
+
+// TestBakeFullProjectCompiles runs the whole bake, as the golem-bake CLI does,
+// for a project that uses custom types in commands, events, entity lists and
+// catalogs, nested custom types, lists in custom types and bytes vars, then
+// compiles every generated TypeScript file (Bake runs tsc for js-client) and
+// builds and vets the generated Go.
+func TestBakeFullProjectCompiles(t *testing.T) {
+	dir := prepareJSBakeProject(t)
+	writeConsumerFile(t, dir, "golem.yaml", `entity_schema: schemas/entities
+types_schema: schemas/types
+command_schema: schemas/commands
+event_schema: schemas/events
+world_schema: schemas/world
+simulation:
+  dimensions: 2
+proto:
+  package: fullbake
+  out: generated/entities.proto
+integrations:
+  go-server:
+    out: generated
+    package: generated
+  js-client:
+    out: web/generated
+`)
+	writeConsumerFile(t, dir, "schemas/types/stack.yaml", "type: Stack\nfields:\n  item_id: { type: int32, tag: 1 }\n  count: { type: uint32, tag: 2 }\n")
+	writeConsumerFile(t, dir, "schemas/types/patch.yaml", "type: Patch\nfields:\n  id: { type: int32, tag: 1 }\n  data: { type: bytes, tag: 2 }\n")
+	writeConsumerFile(t, dir, "schemas/types/recipe.yaml", "type: Recipe\nfields:\n  id: { type: int32, tag: 1 }\n  inputs: { type: list<Stack>, tag: 2 }\n  output: { type: Stack, tag: 3 }\n  tags: { type: list<string>, tag: 4 }\n")
+	writeConsumerFile(t, dir, "schemas/entities/tile.yaml", "entity: Tile\nsnapshot_reuse: true\nvars:\n  ground: { type: bytes, tag: 1, visibility: owner }\n  height: { type: float, tag: 2 }\n")
+	writeConsumerFile(t, dir, "schemas/entities/crafter.yaml", "entity: Crafter\nvars:\n  known: { type: list<Recipe>, tag: 1 }\n")
+	writeConsumerFile(t, dir, "schemas/commands/craft.yaml", "command: Craft\ntarget: entity\nentity_type: Crafter\nfields:\n  patch: Patch\n  cost: Stack\n")
+	writeConsumerFile(t, dir, "schemas/events/crafted.yaml", "event: Crafted\ntarget: global\nfields:\n  recipe: Recipe\n")
+	writeConsumerFile(t, dir, "schemas/world/recipes.yaml", "world: Recipes\nsource:\n  format: catalog\n  file: data/recipes.yaml\n  type: Recipe\n  key: id\n")
+	writeConsumerFile(t, dir, "data/recipes.yaml", "- id: 1\n  inputs: [{item_id: 2, count: 3}]\n  output: {item_id: 4, count: 1}\n")
+	if err := Bake(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "web/generated/client.d.ts")); err != nil {
+		t.Fatal("js-client output did not compile:", err)
+	}
+	writeGoConsumerModule(t, dir, "fullbake")
+	runConsumer(t, dir, "go", "mod", "tidy")
+	runConsumer(t, dir, "go", "vet", "./...")
+}

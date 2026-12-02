@@ -271,6 +271,23 @@ type SharedData struct {
 	Fingerprint             string   // SHA-256 of all entity schemas at bake time
 }
 
+// CommandCustomTypeNames returns the sorted custom type names that command
+// fields use, for templates whose command helpers name those types.
+func (sd SharedData) CommandCustomTypeNames() []string {
+	seen := map[string]bool{}
+	var names []string
+	for _, cmd := range sd.Commands {
+		for _, f := range cmd.Fields {
+			if f.IsCustom && !seen[f.ProtoType] {
+				seen[f.ProtoType] = true
+				names = append(names, f.ProtoType)
+			}
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
 // WorldCatalogCustomTypeNames returns the deduplicated, sorted list of custom
 // type names (e.g. "ItemType") referenced as catalog item types across all
 // world types. Used by templates that need to import those names from entities_pb.
