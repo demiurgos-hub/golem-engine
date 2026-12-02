@@ -13,6 +13,12 @@ const customVarAckDelta = `[]byte{8, 7, 192, 62, 1, 170, 1, 12, 8, 5, 21, 0, 0, 
 // field is present with an empty message.
 const customVarDefaultDelta = `[]byte{8, 7, 192, 62, 2, 170, 1, 0}`
 
+// customVarDefaultItemDelta is ActorDelta{EntityId: 7, Revision: 1, Items:
+// []Item{{}}}: the all-default element is written as the default-element
+// marker (field 19000 = 0), not as the empty entry that clears the list
+// (82 0, as for Items: []Item{}).
+const customVarDefaultItemDelta = `[]byte{8, 7, 192, 62, 1, 82, 4, 192, 163, 9, 0}`
+
 // customVarPlanState is ActorState{EntityId: 7, Plan: customVarPlan}.
 const customVarPlanState = `[]byte{8, 7, 178, 1, 24, 8, 4, 26, 4, 8, 1, 16, 2, 34, 4, 8, 3, 16, 1, 42, 2, 1, 97, 50, 4, 0, 0, 0, 63}`
 
@@ -119,6 +125,23 @@ func TestCustomVarNaNEqualsNaN(t *testing.T) {
 	}
 }
 
+// A delta list holding one all-default element keeps it; an emptied list
+// still clears.
+func TestDeltaKeepsDefaultElement(t *testing.T) {
+	d := &ActorDelta{EntityId: 7, Revision: 1, Items: []Item{{}}}
+	if got := d.Marshal(); !bytes.Equal(got, ` + customVarDefaultItemDelta + `) {
+		t.Fatalf("default element delta bytes: %v", got)
+	}
+	var back ActorDelta
+	if err := back.Unmarshal(d.Marshal()); err != nil || len(back.Items) != 1 || back.Items[0] != (Item{}) {
+		t.Fatalf("decoded %+v, %v", back.Items, err)
+	}
+	var cleared ActorDelta
+	if err := cleared.Unmarshal((&ActorDelta{EntityId: 7, Items: []Item{}}).Marshal()); err != nil || cleared.Items == nil || len(cleared.Items) != 0 {
+		t.Fatalf("cleared %+v, %v", cleared.Items, err)
+	}
+}
+
 func decodeActorState(t *testing.T, raw []byte) *ActorState {
 	t.Helper()
 	var u EntityUpdate
@@ -195,6 +218,14 @@ func TestCustomVarClient(t *testing.T) {
 	if s.Ack() != (MoveAck{}) {
 		t.Fatalf("default delta left %+v", s.Ack())
 	}
+	var items ActorDelta
+	if err := items.Unmarshal(` + customVarDefaultItemDelta + `); err != nil {
+		t.Fatal(err)
+	}
+	s.ApplyDelta(&items)
+	if len(s.Items()) != 1 || s.Items()[0] != (Item{}) {
+		t.Fatalf("default element delta left items %+v", s.Items())
+	}
 	var st ActorState
 	if err := st.Unmarshal(` + customVarPlanState + `); err != nil {
 		t.Fatal(err)
@@ -231,13 +262,17 @@ model.applyDelta(d);
 assert.deepEqual(model.ack,{inputSeq:5,x:1.5,y:-2});assert.deepEqual(model.plan,plan);assert.equal(model.origin.itemId,9);
 model.applyDelta(ActorDelta.decode(Uint8Array.from(defaultDelta)));
 assert.deepEqual(model.ack,{inputSeq:0,x:0,y:0});assert.deepEqual(model.plan,plan);
+const itemDelta=` + jsBytes(customVarDefaultItemDelta) + `;
+assert.deepEqual([...ActorDelta.encode(Object.assign(new ActorDelta(),{entityId:7,revision:1,items:[{id:0,label:'',value:0}]}))],itemDelta);
+assert.deepEqual(ActorDelta.decode(Uint8Array.from(itemDelta)).items,[{id:0,label:'',value:0}]);
+assert.deepEqual(ActorDelta.decode(ActorDelta.encode(Object.assign(new ActorDelta(),{entityId:7,items:[]}))).items,[]);
 `
 
 func csBytes(goBytes string) string {
 	return "new byte[]{" + goBytes[len("[]byte{"):]
 }
 
-var csCustomVarContract = `using System;using System.Linq;using Generated;
+var csCustomVarContract = `using System;using System.Linq;using System.Collections.Generic;using Generated;
 static class CustomVarContract {
  static void Check(bool condition,string message){if(!condition)throw new Exception(message);}
  public static void Run(){
@@ -257,6 +292,10 @@ static class CustomVarContract {
   var model=new SyncedActor(7);st.Origin=new Stack{ItemId=9};model.ApplyState(st);model.ApplyDelta(d);
   Check(model.Ack.InputSeq==5&&model.Origin.ItemId==9&&model.Plan.Id==4,"model delta");
   model.ApplyDelta(zero);Check(model.Ack.InputSeq==0&&model.Plan.Id==4,"model default delta");
+  var itemDelta=` + csBytes(customVarDefaultItemDelta) + `;
+  Check(ActorDelta.Encode(new ActorDelta{EntityId=7,Revision=1,Items=new List<Item>{new Item()}}).SequenceEqual(itemDelta),"default element delta encode");
+  var items=ActorDelta.Decode(itemDelta);Check(items.Items!=null&&items.Items.Count==1&&items.Items[0].Id==0,"default element delta decode");
+  var cleared=ActorDelta.Decode(ActorDelta.Encode(new ActorDelta{EntityId=7,Items=new List<Item>()}));Check(cleared.Items!=null&&cleared.Items.Count==0,"cleared list");
  }
 }
 `

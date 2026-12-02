@@ -97,6 +97,11 @@ func ResolveCustomTypes(files []TypeSchemaFile) ([]CustomTypeData, error) {
 			if def.Tag == 0 {
 				return nil, fmt.Errorf("custom type %q: field %q: tag is required", tf.Type, k)
 			}
+			if def.Tag >= 19000 && def.Tag <= 19999 {
+				// Reserved by protobuf; delta lists mark an all-default element
+				// with field 19000 (codegen emitGoDeltaCustomElemMarshal).
+				return nil, fmt.Errorf("custom type %q: field %q: tags 19000 to 19999 are reserved", tf.Type, k)
+			}
 			if prev, ok := seenTags[def.Tag]; ok {
 				return nil, fmt.Errorf("custom type %q: fields %q and %q share tag %d", tf.Type, prev, k, def.Tag)
 			}

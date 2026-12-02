@@ -346,7 +346,13 @@ func writeJSCollectionEncode(b *strings.Builder, f msgField) {
 		w("    if (m.%s !== undefined) {", f.Name)
 		w("      if (m.%s.length === 0) { w.tag(%d, 2).bytes(new Uint8Array()); }", f.Name, f.Tag)
 		w("      else for (const _e of m.%s) {", f.Name)
-		writeJSCollectionElemEncode(b, f, "        ")
+		if f.ElemIsCustom {
+			// An all-default element gets the default-element marker, so it is
+			// not read as the clear marker (see emitGoDeltaCustomElemMarshal).
+			w("        { const _b = encode%s(_e); w.tag(%d, 2).bytes(_b.byteLength > 0 ? _b : Uint8Array.of(0xc0, 0xa3, 0x09, 0x00)); }", f.ElemProtoType, f.Tag)
+		} else {
+			writeJSCollectionElemEncode(b, f, "        ")
+		}
 		w("      }")
 		w("    }")
 	} else {

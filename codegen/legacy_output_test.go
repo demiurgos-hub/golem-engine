@@ -80,7 +80,8 @@ func legacyOutputHashes(t *testing.T, pd schema.ProtoTemplateData, dimensions in
 // feature. Regenerate it (GOLEM_UPDATE_LEGACY_OUTPUT=1) only for a change
 // meant for such projects too, and say so in the changelog; so far the
 // snapshot_reuse fixes (copied bytes getters, SnapshotRecordEpoch) and the
-// renamed private bytes helpers of entities with bytes vars.
+// renamed private bytes helpers of entities with bytes vars, and the
+// default-element marker of delta lists of custom elements.
 func TestOutputWithoutSingleCustomVarsUnchanged(t *testing.T) {
 	got := map[string]string{}
 	for _, dimensions := range []int{2, 3} {

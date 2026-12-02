@@ -167,9 +167,14 @@ func TestResolutionCollectionPrecedenceAndCatalog(t *testing.T) {
 
 func TestResolutionLegacyTagStrictnessAndLayouts(t *testing.T) {
 	for _, tag := range []int{-1, 19000, 1 << 29} {
-		ct := BuildCustomTypeData(TypeSchemaFile{Type: "Item", Fields: map[string]TypeFieldDef{"id": {Type: "int32", Tag: tag}}})
-		if ct.Fields[0].ProtoTag != tag {
-			t.Fatal("custom tag tightened")
+		// Custom type tags 19000 to 19999 are rejected now (protobuf
+		// reserves them and delta lists use 19000 to mark a default element;
+		// TestCustomTypeReservedTagsRejected); the others stay loose.
+		if tag != 19000 {
+			ct := BuildCustomTypeData(TypeSchemaFile{Type: "Item", Fields: map[string]TypeFieldDef{"id": {Type: "int32", Tag: tag}}})
+			if ct.Fields[0].ProtoTag != tag {
+				t.Fatal("custom tag tightened")
+			}
 		}
 		entity := BuildEntityData(SchemaFile{Entity: "Actor", Vars: map[string]SchemaVarDef{"id": {Type: "int32", Tag: tag}}}, 2, nil)
 		if entity.AllVars[0].ProtoTag != tag+3 {

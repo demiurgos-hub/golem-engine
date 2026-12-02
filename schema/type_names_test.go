@@ -71,6 +71,15 @@ func TestBoolCatalogKeyRejected(t *testing.T) {
 	}
 }
 
+func TestCustomTypeReservedTagsRejected(t *testing.T) {
+	for _, tag := range []int{19000, 19999} {
+		_, err := ResolveCustomTypes([]TypeSchemaFile{{Type: "Item", Fields: map[string]TypeFieldDef{"id": {Type: "int32", Tag: tag}}}})
+		if err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Errorf("tag %d: %v", tag, err)
+		}
+	}
+}
+
 func TestBoolMapKeyRejected(t *testing.T) {
 	if _, err := resolveCollection("dict<bool, bytes>", nil, scalarFirst); err == nil || !strings.Contains(err.Error(), `map key type "bool"`) {
 		t.Fatalf("dict<bool, bytes>: %v", err)

@@ -675,7 +675,11 @@ func writeGoCollectionMarshal(b *strings.Builder, v goCollectionField, tag int, 
 			w("\t\t\tw.Tag(%d, 2).Bytes(nil)", tag)
 			w("\t\t} else {")
 			w("\t\t\tfor _, _elem := range m.%s {", v.GoName)
-			emitGoCollectionElemMarshal(b, v, tag, "\t\t\t\t")
+			if v.ElemIsCustom {
+				emitGoDeltaCustomElemMarshal(b, tag, "\t\t\t\t")
+			} else {
+				emitGoCollectionElemMarshal(b, v, tag, "\t\t\t\t")
+			}
 			w("\t\t\t}")
 			w("\t\t}")
 			w("\t}")
@@ -701,6 +705,17 @@ func writeGoCollectionMarshal(b *strings.Builder, v goCollectionField, tag int, 
 			w("\t}")
 		}
 	}
+}
+
+// emitGoDeltaCustomElemMarshal emits the element encode of a delta list of
+// custom elements. An element whose fields all hold defaults would encode as
+// an empty entry, which is the marker that clears the list, so it is written
+// as the default-element marker c0 a3 09 00 instead: field 19000 (in
+// protobuf's reserved range, which custom types cannot use) set to varint 0.
+// Every decoder skips the unknown field and reads a default element. The JS
+// and C# encoders write the same bytes.
+func emitGoDeltaCustomElemMarshal(b *strings.Builder, tag int, indent string) {
+	fmt.Fprintf(b, indent+"if _b := _elem.Marshal(); len(_b) > 0 { w.Tag(%d, 2).Bytes(_b) } else { w.Tag(%d, 2).Bytes([]byte{0xc0, 0xa3, 0x09, 0x00}) }\n", tag, tag)
 }
 
 // emitGoCollectionElemMarshal emits the single-element encode call for a list field.

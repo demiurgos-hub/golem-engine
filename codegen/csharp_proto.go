@@ -367,7 +367,13 @@ func writeCSCollectionEncode(b *strings.Builder, f msgField) {
 		w("                if (m.%s.Count == 0) w.Tag(%d, 2).Bytes(Array.Empty<byte>());", f.Name, f.Tag)
 		w("                else foreach (var item in m.%s)", f.Name)
 		w("                {")
-		writeCSCollectionElemEncode(b, f, "                    ")
+		if f.ElemIsCustom {
+			// An all-default element gets the default-element marker, so it is
+			// not read as the clear marker (see emitGoDeltaCustomElemMarshal).
+			w("                    { var bytes = %s.Encode(item); w.Tag(%d, 2).Bytes(bytes.Length > 0 ? bytes : new byte[] { 0xc0, 0xa3, 0x09, 0x00 }); }", f.ElemProtoType, f.Tag)
+		} else {
+			writeCSCollectionElemEncode(b, f, "                    ")
+		}
 		w("                }")
 		w("            }")
 		return

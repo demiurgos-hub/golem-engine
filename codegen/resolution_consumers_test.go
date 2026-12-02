@@ -393,8 +393,10 @@ func TestWireContract(t *testing.T) {
  goStrings:=(&ActorState{Labels:[]string{"x"}}).Marshal()
  if !bytes.Equal(goStrings,[]byte{98,2,1,'x'}) { t.Fatalf("Go string framing: %x",goStrings) }
  if err:=(&ActorState{}).Unmarshal([]byte{98,1,'x'});err==nil { t.Fatal("legacy JS string framing unexpectedly accepted") }
+ // A delta's all-default element is written as the default-element marker
+ // and kept; an emptied list still clears (custom_var_consumers_test.go).
  var emptyCustom ActorDelta
- if err:=emptyCustom.Unmarshal((&ActorDelta{Items:[]Item{{}}}).Marshal());err!=nil || emptyCustom.Items==nil || len(emptyCustom.Items)!=0 { t.Fatal("empty custom element characterization changed") }
+ if err:=emptyCustom.Unmarshal((&ActorDelta{Items:[]Item{{}}}).Marshal());err!=nil || len(emptyCustom.Items)!=1 { t.Fatal("default custom element in a delta was not kept") }
  // Bytes vars: a single value, a list and a dict value, as servers send them.
  // List elements use the same inner framing as string lists.
  blobs:=(&ActorState{Blob:[]byte{1,2},Chunks:[][]byte{{1},{}},NamedBlobs:map[string][]byte{"a":{4}}}).Marshal()
@@ -639,7 +641,7 @@ assert.equal(model.health,-3);assert.equal(model.secret,'keep');assert.deepEqual
 // Deferred: JS string-list writes differ from Go and its own inner-reader decoder.
 const strings=ActorState.encode(Object.assign(new ActorState(),{labels:['x']}));assert.deepEqual([...strings],[98,1,120]);assert.throws(()=>ActorState.decode(strings));
 assert.deepEqual(ActorState.decode(Uint8Array.from([98,2,1,120])).labels,['x']);
-assert.deepEqual(ActorDelta.decode(ActorDelta.encode(Object.assign(new ActorDelta(),{items:[{id:0,label:'',value:0}]}))).items,[]);
+assert.deepEqual(ActorDelta.decode(ActorDelta.encode(Object.assign(new ActorDelta(),{items:[{id:0,label:'',value:0}]}))).items,[{id:0,label:'',value:0}]);
 const map=new PbWriter().tag(11,2).bytes(Uint8Array.from([10,1,97,24,16,16,7])).finish();assert.equal(ActorState.decode(map).scores.a,7);
 // Bytes vars as the Go server encodes them (see TestWireContract).
 const blobs=ActorState.decode(Uint8Array.from([114,2,1,2,138,1,2,1,1,138,1,1,0,146,1,6,10,1,97,18,1,4]));
@@ -693,7 +695,7 @@ class Program {
  var strings=ActorState.Encode(new ActorState{Labels=new List<string>{"x"}});Check(strings.SequenceEqual(new byte[]{98,1,120}),"legacy string framing");
  bool failed=false;try{ActorState.Decode(strings);}catch{failed=true;}Check(failed,"legacy string decoder");
  Check(ActorState.Decode(new byte[]{98,2,1,120}).Labels[0]=="x","Go string framing");
- Check(ActorDelta.Decode(ActorDelta.Encode(new ActorDelta{Items=new List<Item>{new Item()}})).Items.Count==0,"empty custom characterization");
+ Check(ActorDelta.Decode(ActorDelta.Encode(new ActorDelta{Items=new List<Item>{new Item()}})).Items.Count==1,"default custom element kept in a delta");
  var map=new PbWriter().Tag(11,2).Bytes(new byte[]{10,1,97,24,16,16,7}).Finish();Check(ActorState.Decode(map).Scores["a"]==7,"unknown map entry field");
  var blobs=ActorState.Decode(new byte[]{114,2,1,2,138,1,2,1,1,138,1,1,0,146,1,6,10,1,97,18,1,4});
  Check(blobs.Blob.SequenceEqual(new byte[]{1,2})&&blobs.Chunks.Count==2&&blobs.Chunks[0].SequenceEqual(new byte[]{1})&&blobs.Chunks[1].Length==0&&blobs.NamedBlobs["a"].SequenceEqual(new byte[]{4}),"bytes vars");
