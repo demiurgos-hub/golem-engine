@@ -396,6 +396,15 @@ func (s *Server) discardQueuedPostsLocked() { discardAsyncQueue(s.postQueue) }
 // discardQueuedCompletionsLocked drops queued completions. Caller holds lifeMu.
 func (s *Server) discardQueuedCompletionsLocked() { discardAsyncQueue(s.completionQueue) }
 
+// Running reports whether Run is executing the tick loop and accepting work
+// (Post, SubmitTask, SaveSnapshotOnTick, CaptureSnapshotOnTick): false before
+// Run and from the moment shutdown begins, which can be before Run returns.
+func (s *Server) Running() bool {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	return s.life == lifecycleRunning
+}
+
 // markLifecycleStopping transitions running → stopping under lifeMu so Post
 // and SubmitTask stop accepting as soon as shutdown is linearized.
 func (s *Server) markLifecycleStopping() {

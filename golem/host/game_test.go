@@ -736,3 +736,109 @@ func TestRunGameAdminSnapshotWinsOverSaveFunction(t *testing.T) {
 func inspectorTestSchema() *wire.Schema {
 	return &wire.Schema{Dimensions: 2, RemovedTag: 3, Entities: []wire.Entity{{Name: "Probe", StateTag: 1, DeltaTag: 2}}}
 }
+
+// TestRunGameSaveFunctionPanicIsRecovered panics in the first autosave and
+// in the final save: autosave logs the panic and saves again next interval,
+// and the final panic becomes RunGame's error instead of ending the process.
+func TestRunGameSaveFunctionPanicIsRecovered(t *testing.T) {
+	clearGameEnv(t)
+	t.Setenv(EnvSnapshotDir, t.TempDir())
+	t.Setenv(EnvSnapshotInterval, "2ms")
+	srv := newTestServer()
+	var calls atomic.Int32
+	save := func(ctx context.Context, path string, final bool) error {
+		if final {
+			panic("final save exploded")
+		}
+		if calls.Add(1) == 1 {
+			panic("autosave exploded")
+		}
+		_, err := captureCheckpoint(ctx, srv, "fp", false)
+		return err
+	}
+	logs := captureLog(t)
+	h := startGame(t, srv, saveOnlyBindings(srv, "fp"), GameOptions{Snapshots: SnapshotOptions{Save: save}})
+	waitFor(t, "autosave after the panic", func() bool { return calls.Load() >= 3 })
+	err := h.stop(t)
+	if err == nil || !strings.Contains(err.Error(), "final save exploded") {
+		t.Fatalf("RunGame = %v, want the final panic as an error", err)
+	}
+	if !strings.Contains(logs.String(), "autosave exploded") {
+		t.Fatalf("autosave panic not logged: %q", logs.String())
+	}
+}
+
+// flushFailEntity makes Server.Run fail at the next replication flush once
+// fail is set, a component failure that leaves RunGame's context alive.
+type flushFailEntity struct {
+	probe
+	fail atomic.Bool
+}
+
+func (e *flushFailEntity) FlushUpdate() ([]byte, error) {
+	if e.fail.Load() {
+		return nil, errors.New("flush failed")
+	}
+	return nil, nil
+}
+
+// TestRunGameStartsNoSaveAfterShutdownBegins reproduces a component failure
+// while an admin save runs: Run waits for that save before the final save,
+// and autosave, waiting its turn, must not start a non-final save of the
+// stopped server meanwhile.
+func TestRunGameStartsNoSaveAfterShutdownBegins(t *testing.T) {
+	clearGameEnv(t)
+	t.Setenv(EnvSnapshotDir, t.TempDir())
+	t.Setenv(EnvSnapshotInterval, "1ms")
+	t.Setenv(EnvAdminAddr, "127.0.0.1:0")
+	srv := newTestServer()
+	failing := &flushFailEntity{}
+	if err := srv.CreateEntity(failing); err != nil {
+		t.Fatal(err)
+	}
+	adminStarted, release := make(chan struct{}), make(chan struct{})
+	var adminOnce sync.Once
+	var lateSaves, finals atomic.Int32
+	save := func(ctx context.Context, path string, final bool) error {
+		if final {
+			finals.Add(1)
+			_, err := captureCheckpoint(ctx, srv, "fp", true)
+			return err
+		}
+		if srv.Post(func(*golem.Server) {}) == golem.ErrServerNotRunning {
+			lateSaves.Add(1) // a non-final save started on a stopped server
+		}
+		if _, admin := ctx.Deadline(); admin {
+			adminOnce.Do(func() { close(adminStarted) })
+			<-release // a slow store that ignores ctx
+		}
+		return nil
+	}
+	h := startGame(t, srv, saveOnlyBindings(srv, "fp"), GameOptions{Snapshots: SnapshotOptions{Save: save}})
+	waitReady(t, h.adminURL)
+	go func() {
+		if resp, err := http.Post(h.adminURL+"/snapshot", "", nil); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-adminStarted
+	failing.fail.Store(true)
+	waitFor(t, "server stopped", func() bool { return srv.Post(func(*golem.Server) {}) == golem.ErrServerNotRunning })
+	time.Sleep(20 * time.Millisecond) // autosave intervals pass while Run waits
+	close(release)
+	select {
+	case err := <-h.done:
+		h.done <- err
+		if err == nil || !strings.Contains(err.Error(), "flush failed") {
+			t.Fatalf("RunGame = %v, want the flush failure", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunGame did not return")
+	}
+	if n := lateSaves.Load(); n != 0 {
+		t.Fatalf("%d non-final saves started after the server stopped", n)
+	}
+	if finals.Load() != 1 {
+		t.Fatalf("final saves = %d, want 1", finals.Load())
+	}
+}

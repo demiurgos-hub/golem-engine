@@ -10,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/demiurgos-hub/golem-engine/golem"
@@ -60,7 +62,11 @@ type SnapshotOptions struct {
 	// admin POST /snapshot with final false, and the shutdown save with final
 	// true. A game that sets AdminOptions.Snapshot keeps it for POST
 	// /snapshot. RunGame never runs two Save calls at once: a call waits for
-	// the previous one to return.
+	// the previous one to return. Once shutdown has begun (or the server has
+	// stopped accepting work) no non-final call starts; a non-final call
+	// already running finishes before the final one. A panic in Save becomes
+	// its error: autosave logs it and saves again next interval, and the
+	// final save returns it.
 	//
 	// With final false the server is running (or beginning to stop) and Save
 	// runs on a goroutine of RunGame, never on the tick goroutine: touch the
@@ -68,10 +74,10 @@ type SnapshotOptions struct {
 	// Server.CaptureSnapshot and reads the other state in the same callback,
 	// wait for its result, store the other state, then write the bytes with
 	// snapshot.WriteAsync; Post fails with golem.ErrServerNotRunning once
-	// shutdown has begun. ctx ends when autosave stops, when the admin
-	// snapshot times out and when shutdown interrupts it. An autosave error
-	// is logged and the next interval saves again; golem.ErrServerNotRunning
-	// ends autosave.
+	// shutdown has begun. ctx ends when the admin snapshot times out and when
+	// shutdown begins, so a call waiting for a tick that will not come
+	// returns. An autosave error is logged and the next interval saves again;
+	// golem.ErrServerNotRunning ends autosave.
 	//
 	// With final true the tick loop has stopped and Server.Run has returned
 	// (RunOptions.AfterServerStop): no tick runs again, so Save calls
@@ -241,6 +247,9 @@ type game struct {
 	// saveSem holds a token while SnapshotOptions.Save runs, so calls never
 	// overlap.
 	saveSem chan struct{}
+	// stopping is set when Run begins shutting down; no non-final save
+	// starts afterwards.
+	stopping atomic.Bool
 
 	autosaveCancel context.CancelFunc
 	autosaveDone   chan struct{}
@@ -400,6 +409,7 @@ func (g *game) runOptions(restored bool) RunOptions {
 	if g.path != "" {
 		opts.AfterServerStop = g.finalSave
 	}
+	opts.shutdownStarted = g.beginShutdown
 	return opts
 }
 
@@ -413,15 +423,38 @@ func (g *game) saveOnTick(ctx context.Context) error {
 	}
 }
 
-// save calls SnapshotOptions.Save once the previous call has returned.
-func (g *game) save(ctx context.Context, final bool) error {
+// save calls SnapshotOptions.Save once the previous call has returned. Once
+// shutdown has begun it starts no non-final save, and a panic in Save becomes
+// its error, so autosave logs it and retries and the final save reports it.
+func (g *game) save(ctx context.Context, final bool) (err error) {
 	select {
 	case g.saveSem <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 	defer func() { <-g.saveSem }()
+	// The server can stop accepting work before Run reports the shutdown,
+	// so check both.
+	if !final && (g.stopping.Load() || !g.srv.Running()) {
+		return golem.ErrServerNotRunning
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("golem/host: snapshot save panicked: %v\n%s", p, debug.Stack())
+			err = fmt.Errorf("snapshot save panicked: %v", p)
+		}
+	}()
 	return g.snaps.Save(ctx, g.path, final)
+}
+
+// beginShutdown runs when Run starts shutting down, whatever started it: no
+// non-final save starts from here on, and autosave stops without waiting for
+// a save in flight, which finalSave awaits.
+func (g *game) beginShutdown() {
+	g.stopping.Store(true)
+	if g.autosaveCancel != nil {
+		g.autosaveCancel()
+	}
 }
 
 // finalSave stops autosave and saves the snapshot once the tick loop has

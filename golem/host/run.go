@@ -67,6 +67,11 @@ type RunOptions struct {
 	// Admin, when non-nil with a non-empty Addr, starts the operator-only
 	// admin HTTP listener (see AdminOptions); it requires Server.
 	Admin *AdminOptions
+
+	// shutdownStarted, when set, is called once as shutdown begins, right
+	// after the shared context is cancelled and before Run waits for
+	// anything; RunGame stops autosave there.
+	shutdownStarted func()
 }
 
 // componentError is one component's exit, recorded in arrival order.
@@ -184,6 +189,9 @@ func Run(ctx context.Context, opts RunOptions) error {
 
 	<-ctx.Done()
 	cancel()
+	if opts.shutdownStarted != nil {
+		opts.shutdownStarted()
+	}
 
 	if serverDone != nil {
 		<-serverDone
