@@ -78,7 +78,7 @@ func (s *Server) saveSnapshot(fingerprint, path string) <-chan error {
 // cache.
 func (s *Server) captureSnapshot(fingerprint string) ([]byte, error) {
 	if s.snapshotRecords != nil {
-		return s.snapshotRecords.CaptureSpaced(s.reg.AppendSpacedIncarnations(nil), fingerprint)
+		return s.snapshotRecords.Capture(s.reg.AppendIncarnated(nil), fingerprint)
 	}
 	return snapshot.CaptureSpaced(s.reg.AppendSpaced(nil), fingerprint)
 }

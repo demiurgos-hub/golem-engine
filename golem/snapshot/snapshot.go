@@ -210,10 +210,10 @@ var (
 	parallelCaptureGrain = 1024
 )
 
-// spacedAt returns entity i's entity, space and incarnation.
+// spacedAt returns entity i's entity and space, with no incarnation.
 func spacedAt(entities []registry.SpacedEntity) func(int) (registry.Entity, registry.SpaceID, uint64) {
 	return func(i int) (registry.Entity, registry.SpaceID, uint64) {
-		return entities[i].Entity, entities[i].Space, entities[i].Incarnation
+		return entities[i].Entity, entities[i].Space, 0
 	}
 }
 
@@ -228,12 +228,12 @@ func capture(n int, at func(int) (registry.Entity, registry.SpaceID, uint64), fi
 // RecordCache keeps the encoded state of each persistent entity between
 // captures and reuses it while the entity's state is unchanged, so a capture
 // of a large, mostly static world calls FullUpdate only for the entities that
-// changed. Its CaptureSpaced returns bytes with the same records as the
+// changed. Its Capture returns bytes with the same records as the
 // package-level CaptureSpaced (only the informational timestamp differs).
 //
 // Only entities that opt in are reused: they implement ReusableRecord
 // (reporting true) and registry.StateRevisioner, are pointers and come with a
-// non-zero SpacedEntity.Incarnation (Registry.AppendSpacedIncarnations). An
+// non-zero IncarnatedEntity.Incarnation (Registry.AppendIncarnated). An
 // entity's state is reused when it is the same entity in the same
 // incarnation as at the previous capture and its StateRevision is unchanged,
 // so an entity deleted, given new state and registered again is encoded
@@ -291,17 +291,20 @@ type cacheSlot struct {
 	revision    uint64 // revision read before that FullUpdate
 }
 
-// CaptureSpaced is the package-level CaptureSpaced through the cache: it
-// encodes only entities whose state changed since the previous capture
-// through c and drops the cached state of entities that are no longer in
-// entities. The same FullUpdate requirements apply.
-func (c *RecordCache) CaptureSpaced(entities []registry.SpacedEntity, fingerprint string) ([]byte, error) {
+// Capture is the package-level CaptureSpaced through the cache: it encodes
+// only entities whose state changed since the previous capture through c and
+// drops the cached state of entities that are no longer in entities. The
+// same FullUpdate requirements apply.
+func (c *RecordCache) Capture(entities []registry.IncarnatedEntity, fingerprint string) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// Drop the scratch's references to entities and state buffers until the
 	// next capture.
 	defer func() { clear(c.slots); clear(c.meta) }()
-	records, err := captureRecords(len(entities), spacedAt(entities), c)
+	at := func(i int) (registry.Entity, registry.SpaceID, uint64) {
+		return entities[i].Entity, entities[i].Space, entities[i].Incarnation
+	}
+	records, err := captureRecords(len(entities), at, c)
 	if err != nil {
 		return nil, err
 	}
