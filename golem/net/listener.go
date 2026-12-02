@@ -164,9 +164,21 @@ func (l *Listener) SetWebTransportCheckOrigin(fn func(*http.Request) bool) {
 	if l.wtCheckOrigin == nil {
 		l.wtCheckOrigin = newWebTransportCheckOrigin(l.config)
 	}
-	if l.wtServer != nil {
-		l.wtServer.CheckOrigin = l.wtCheckOrigin
+}
+
+// webTransportOriginKey marks a request whose origin handleWebTransport has
+// already allowed, so Upgrade does not ask the policy a second time.
+type webTransportOriginKey struct{}
+
+// upgradeCheckOrigin is the WebTransport server's CheckOrigin: it reuses the
+// decision handleWebTransport made before OnUpgrade, and asks the policy only
+// for requests that did not come through it (a caller-owned route using
+// WebTransportServer directly).
+func (l *Listener) upgradeCheckOrigin(r *http.Request) bool {
+	if allowed, ok := r.Context().Value(webTransportOriginKey{}).(bool); ok {
+		return allowed
 	}
+	return l.wtCheckOrigin(r)
 }
 
 // SetWebSocketCheckOrigin overrides the WebSocket origin policy used by
@@ -858,8 +870,8 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer l.sessionHandlers.Done()
-	// Check the origin before OnUpgrade, as handleWS does: Upgrade checks it
-	// again, but only after the auth hook could have admitted the player.
+	// Check the origin before OnUpgrade, as handleWS does, so a refused origin
+	// never reaches the auth hook.
 	if !l.wtCheckOrigin(r) {
 		logSessionRequest("refused webtransport origin", r, TransportWebTransport, "")
 		http.Error(w, "webtransport origin not allowed", http.StatusForbidden)
@@ -871,6 +883,9 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	server := l.WebTransportServer(nil)
+	// Upgrade checks the origin again; give it this decision, so a policy is
+	// asked once per request.
+	r = r.WithContext(context.WithValue(r.Context(), webTransportOriginKey{}, true))
 	wtSession, err := server.Upgrade(w, r)
 	if err != nil {
 		logSessionRequest("webtransport upgrade failed", r, TransportWebTransport, "error=%v", err)
@@ -1129,7 +1144,7 @@ func (l *Listener) ensureWebTransportServer(h3 *http3.Server) *webtransport.Serv
 	}
 	l.wtServer = &webtransport.Server{
 		H3:          ConfigureWebTransportHTTP3Server(h3),
-		CheckOrigin: l.wtCheckOrigin,
+		CheckOrigin: l.upgradeCheckOrigin,
 	}
 	return l.wtServer
 }

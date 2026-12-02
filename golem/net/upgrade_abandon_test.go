@@ -365,3 +365,36 @@ func TestUpgradeAbandonedWebTransport(t *testing.T) {
 		u.checkAbandonedOnce(t, "char-6")
 	})
 }
+
+// TestWebTransportAsksTheOriginPolicyOnce gives the listener a policy that
+// allows only its first call: the upgrade must still succeed, because the
+// decision made before OnUpgrade carries through Upgrade.
+func TestWebTransportAsksTheOriginPolicyOnce(t *testing.T) {
+	l := NewListener(registry.NewRegistry(), Config{Transport: TransportWebTransport})
+	u := watchUpgrades(l, "char-1")
+	var calls atomic.Int32
+	l.SetWebTransportCheckOrigin(func(*http.Request) bool { return calls.Add(1) == 1 })
+	url := startTestWebTransportListener(t, l)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d := &webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Test-only self-signed certificate.
+	_, s, err := d.Dial(ctx, url, nil)
+	if err != nil {
+		t.Fatalf("Dial: %v (policy calls %d)", err, calls.Load())
+	}
+	defer s.CloseWithError(0, "")
+	stream, err := s.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Write(nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "OnConnect", func() bool { n, _, _ := u.counts(); return n == 1 })
+	if calls.Load() != 1 {
+		t.Fatalf("origin policy called %d times, want 1", calls.Load())
+	}
+	if _, _, a := u.counts(); a != 0 {
+		t.Fatal("upgrade reported abandoned")
+	}
+}
