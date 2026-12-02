@@ -94,6 +94,13 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 		if err := generateGoProto(out, imp, "generated", pd.Entities, pd.Commands, pd.WorldTypes, pd.Events, pd); err != nil {
 			t.Fatal(err)
 		}
+		if target == "server" {
+			if err := generateGoInspectorSchema(out, imp, "generated", pd.Entities, pd); err != nil {
+				t.Fatal(err)
+			}
+			fixtures := filepath.ToSlash(filepath.Join(root, "golem-inspector/src/protocol/testdata"))
+			writeConsumerFile(t, out, "inspector_fixture_test.go", strings.ReplaceAll(goInspectorFixtureContract, "FIXTURE_DIR", fixtures))
+		}
 		for _, entity := range pd.Entities {
 			entity.GoPackage, entity.GolemImport = "generated", imp
 			name := "go_server/server.go.tmpl"

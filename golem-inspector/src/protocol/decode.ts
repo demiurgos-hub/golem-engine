@@ -3,7 +3,12 @@
  * Encoding rules follow golem's generated codecs: list elements are one
  * wire-type-2 entry each holding the bare scalar (or custom message), map
  * entries are {1: key, 2: value} messages, and a zero-length entry marks a
- * cleared collection.
+ * cleared collection. Scalar elements and map entries are never empty, but a
+ * custom element whose fields all hold defaults is: inside a nested message,
+ * or beside other elements, it is a default element, as the generated
+ * decoders read it. Only a lone empty entry of an entity field is the clear
+ * marker a delta sends (so a full state holding one default element shows an
+ * empty list, the documented limit of entity list deltas).
  */
 import { Reader, WireError, WIRE_BYTES, WIRE_FIXED32, WIRE_FIXED64, WIRE_VARINT, toSafeNumber } from './codec';
 import { FieldKind, type CustomType, type Schema, type SchemaEntity, type SchemaField } from './messages';
@@ -157,13 +162,15 @@ class Decoder {
     switch (field.kind) {
       case FieldKind.List: {
         const items: Value[] = [];
+        const custom = this.types.has(field.type);
+        const clearMarker = depth === 0 && entries.length === 1;
         for (const raw of entries) {
           const r = new Reader(raw);
           const key = r.tag();
           r.expect(key.field, key.wire, WIRE_BYTES);
           const inner = r.bytes();
-          if (inner.byteLength === 0) continue; // cleared-collection marker
-          if (this.types.has(field.type)) {
+          if (inner.byteLength === 0 && (!custom || clearMarker)) continue; // cleared-collection marker
+          if (custom) {
             items.push(this.message(field.type, inner, depth + 1));
           } else {
             items.push({ kind: 'scalar', type: field.type, value: readScalar(new Reader(inner), field.type) });

@@ -1,0 +1,69 @@
+R±
+baked*¥
+@fda297b9fa042e6985fe49069c66cc7383d85dff19ab062cffaf5684366553a5"³
+Actor* 
+	entity_id:int64Jidentity*
+pos_x:floatJposition*
+pos_y:floatJposition*!
+revisionè:uint64Jrevision*$
+health"tick:sint32Jvariable*&
+secret"tick(:stringJvariable*%
+token"once(:stringJvariable*#
+items
+"tick0:ItemJvariable*-
+scores
+"tick0:int32BstringJvariable*&
+labels"tick0:stringJvariable*#
+flags"tick0:boolJvariable*!
+blob"tick:bytesJvariable**
+secret_blob"tick(:bytesJvariable*!
+seed"once:bytesJvariable*%
+chunks"tick0:bytesJvariable*2
+named_blobs"tick0:bytesBstringJvariable*&
+patches"tick0:PatchJvariable*'
+recipes"tick0:RecipeJvariable*&
+ack"tick(0:MoveAckJvariable*$
+plan"tick0:RecipeJvariable*%
+origin"once0:StackJvariable"‹
+Beacon	* 
+	entity_id:int64Jidentity*
+pos_x:floatJposition*
+pos_y:floatJposition*!
+revisionè:uint64Jrevision"«
+Badge* 
+	entity_id:int64Jidentity*
+pos_x:floatJposition*
+pos_y:floatJposition*!
+revisionè:uint64Jrevision*
+id"tick:int32Jvariable"¯
+Blobby* 
+	entity_id:int64Jidentity*
+pos_x:floatJposition*
+pos_y:floatJposition*!
+revisionè:uint64Jrevision*"
+bytes"tick:bytesJvariable*@
+Item
+id:int32
+label:string
+value:float*B
+MoveAck
+	input_seq:uint32
+x:float
+y:float*B
+Patch
+id:int32
+data:bytes
+chunks0:bytes*‰
+Recipe
+id:int32
+name:string
+inputs0:Stack
+output0:Stack
+tags0:string
+weights0:float*/
+Serial
+id:uint64
+offset:int64*2
+Stack
+item_id:int32
+count:uint32

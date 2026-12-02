@@ -147,6 +147,38 @@ describe('decode', () => {
   });
 });
 
+// Written by the generated Go server code in codegen's resolution consumer test
+// (GOLEM_UPDATE_INSPECTOR_FIXTURES=1 rewrites them).
+describe('baked fixture', () => {
+  const bakedDir = fileURLToPath(new URL('./testdata/', import.meta.url));
+  const reg = decodeMessage(new Uint8Array(readFileSync(bakedDir + 'baked_register.bin')));
+  if (reg?.type !== 'register' || !reg.schema) throw new Error('baked register fixture');
+  const schema: Schema = reg.schema;
+  const actor = schema.entities.find((e) => e.name === 'Actor')!;
+  const state = EntityFields.parse(actor.stateTag, new Uint8Array(readFileSync(bakedDir + 'baked_actor_state.bin')));
+  const decoded = decodeEntity(schema, actor, state);
+  const field = (fields: { field: { name: string }; value: Value }[], name: string): Value => fields.find((f) => f.field.name === name)!.value;
+  const ids = (list: Value, name: string) => {
+    if (list.kind !== 'list') throw new Error('not a list');
+    return list.items.map((item) => {
+      if (item.kind !== 'message') throw new Error('not a message');
+      const v = field(item.fields, name);
+      return v.kind === 'scalar' ? v.value : undefined;
+    });
+  };
+
+  it('keeps default elements of entity lists beside other elements', () => {
+    expect(ids(field(decoded.fields, 'items'), 'id')).toEqual([0, 2]);
+  });
+
+  it('keeps default elements of lists inside nested messages', () => {
+    const recipes = field(decoded.fields, 'recipes');
+    if (recipes.kind !== 'list') throw new Error('recipes');
+    const inputs = recipes.items.map((r) => (r.kind === 'message' ? ids(field(r.fields, 'inputs'), 'count') : []));
+    expect(inputs).toEqual([[0, 2], [0]]);
+  });
+});
+
 describe('errors', () => {
   it('rejects malformed and foreign-version envelopes', () => {
     expect(() => decodeMessage(new Uint8Array())).toThrow(WireError);

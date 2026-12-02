@@ -260,3 +260,50 @@ static class CustomVarContract {
  }
 }
 `
+
+// goInspectorFixtureContract bakes the inspector's wire fixture with the
+// generated server code: an Actor state whose lists hold default (empty)
+// custom elements beside others, at the top level and inside nested
+// messages, and the generated inspector schema. golem-inspector decodes the
+// same files; GOLEM_UPDATE_INSPECTOR_FIXTURES=1 rewrites them.
+const goInspectorFixtureContract = `package generated
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/demiurgos-hub/golem-engine/golem/inspector/wire"
+)
+
+func TestInspectorFixture(t *testing.T) {
+	state := &ActorState{
+		EntityId: 7,
+		Items:    []Item{{}, {Id: 2}},
+		Recipes:  []Recipe{{Id: 1, Inputs: []Stack{{}, {Count: 2}}}, {Id: 2, Inputs: []Stack{{}}}},
+	}
+	files := map[string][]byte{
+		"baked_register.bin":    wire.Encode(&wire.Register{TargetID: "baked", Epoch: 1, Schema: InspectorSchema()}),
+		"baked_actor_state.bin": state.Marshal(),
+	}
+	for name, data := range files {
+		path := filepath.Join("FIXTURE_DIR", name)
+		if os.Getenv("GOLEM_UPDATE_INSPECTOR_FIXTURES") == "1" {
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		golden, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(golden, data) {
+			t.Errorf("%s changed: rerun with GOLEM_UPDATE_INSPECTOR_FIXTURES=1", name)
+		}
+	}
+}
+`
