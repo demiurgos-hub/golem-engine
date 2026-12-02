@@ -338,39 +338,30 @@ func (c *RecordCache) lookup(e registry.Entity, incarnation, revision uint64) *c
 
 // commit records the outcome of a successful fill: it marks reused entries
 // as seen, stores a copy of each newly encoded state (the entity may reuse
-// the buffer FullUpdate returned) and drops entries of entities the capture
-// did not see. seen counts entries, not slots, so a repeated ID cannot keep
-// a stale entry alive. Caller holds c.mu.
+// the buffer FullUpdate returned) and drops every entry this capture did not
+// mark. The sweep always runs: counting seen entries cannot tell when a hit
+// marked an entry that a miss for the same ID then replaced. Caller holds
+// c.mu.
 func (c *RecordCache) commit(slots []Record, meta []cacheSlot) {
 	c.gen++
-	seen := 0
 	for i := range meta {
 		m := &meta[i]
 		switch {
 		case m.hit != nil:
-			if m.hit.gen != c.gen {
-				m.hit.gen = c.gen
-				seen++
-			}
+			m.hit.gen = c.gen
 		case m.entity != nil && slots[i].StateData != nil:
 			if reflect.TypeOf(m.entity).Kind() != reflect.Pointer {
 				continue
 			}
-			id := slots[i].EntityID
-			if old := c.entries[id]; old == nil || old.gen != c.gen {
-				seen++
-			}
 			// make keeps an empty state non-nil: a nil StateData drops the record.
 			state := make([]byte, len(slots[i].StateData))
 			copy(state, slots[i].StateData)
-			c.entries[id] = &cachedRecord{entity: m.entity, incarnation: m.incarnation, revision: m.revision, state: state, gen: c.gen}
+			c.entries[slots[i].EntityID] = &cachedRecord{entity: m.entity, incarnation: m.incarnation, revision: m.revision, state: state, gen: c.gen}
 		}
 	}
-	if len(c.entries) > seen {
-		for id, entry := range c.entries {
-			if entry.gen != c.gen {
-				delete(c.entries, id)
-			}
+	for id, entry := range c.entries {
+		if entry.gen != c.gen {
+			delete(c.entries, id)
 		}
 	}
 }

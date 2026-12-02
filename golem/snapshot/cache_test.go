@@ -393,6 +393,19 @@ func TestRecordCacheRepeatedIDDropsUnseen(t *testing.T) {
 	}
 }
 
+// A capture that encodes one incarnation of an ID and reuses another still
+// drops entities it did not see.
+func TestRecordCacheMixedHitAndMissDropsUnseen(t *testing.T) {
+	one := &revisionedEntity{id: 1, state: []byte("a")}
+	two := &revisionedEntity{id: 2, state: []byte("b")}
+	c := &RecordCache{}
+	capturedState(t, c, []registry.IncarnatedEntity{inc(one, 0, 1), inc(two, 0, 2)}, 1)
+	capturedState(t, c, []registry.IncarnatedEntity{inc(one, 0, 3), inc(one, 0, 1)}, 1)
+	if _, kept := c.entries[2]; kept || len(c.entries) != 1 {
+		t.Fatalf("cache holds %d entries (entity 2 kept: %t), want only entity 1", len(c.entries), kept)
+	}
+}
+
 func inc(e registry.Entity, space registry.SpaceID, incarnation uint64) registry.IncarnatedEntity {
 	return registry.IncarnatedEntity{SpacedEntity: registry.SpacedEntity{Entity: e, Space: space}, Incarnation: incarnation}
 }
