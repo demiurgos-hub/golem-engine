@@ -442,3 +442,46 @@ func TestRecordCacheHonorsRecordEpoch(t *testing.T) {
 		t.Fatalf("captured %q after the epoch advanced, want the new state", got[1:])
 	}
 }
+
+// applyRaceEntity is a reusable entity with a record epoch whose StateRevision
+// can run a hook once, to place an ApplyState between the capture's reads.
+type applyRaceEntity struct {
+	id            int64
+	revision      uint64
+	epoch         uint64
+	state         string
+	afterRevision func()
+}
+
+func (e *applyRaceEntity) EntityID() int64              { return e.id }
+func (e *applyRaceEntity) TypeName() string             { return "Epoch" }
+func (e *applyRaceEntity) Position() (float32, float32) { return 0, 0 }
+func (e *applyRaceEntity) IsGlobal() bool               { return false }
+func (e *applyRaceEntity) FlushUpdate() ([]byte, error) { return nil, nil }
+func (e *applyRaceEntity) ReusableSnapshotRecord() bool { return true }
+func (e *applyRaceEntity) SnapshotRecordEpoch() uint64  { return e.epoch }
+func (e *applyRaceEntity) FullUpdate() ([]byte, error)  { return []byte(e.state), nil }
+func (e *applyRaceEntity) StateRevision() uint64 {
+	r := e.revision
+	if hook := e.afterRevision; hook != nil {
+		e.afterRevision = nil
+		hook()
+	}
+	return r
+}
+
+// An ApplyState between the capture's revision read and its encoding must
+// not leave the applied state cached under the revision read before it:
+// once a setter brings the entity back to that revision, the next capture
+// would reuse the applied, outdated state.
+func TestRecordCacheApplyStateDuringCapture(t *testing.T) {
+	e := &applyRaceEntity{id: 1, revision: 2, state: "rev2"}
+	e.afterRevision = func() { e.revision, e.state, e.epoch = 1, "applied", e.epoch+1 } // ApplyState
+	c := &RecordCache{}
+	entities := []registry.IncarnatedEntity{inc(e, 0, 1)}
+	capturedState(t, c, entities, 1)
+	e.revision, e.state = 2, "set after apply" // one setter
+	if got := capturedState(t, c, entities, 1); string(got) != "set after apply" {
+		t.Fatalf("captured %q, want the state after the setter", got)
+	}
+}

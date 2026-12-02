@@ -284,9 +284,10 @@ type RecordCache struct {
 // RecordCache may reuse while their StateRevision is unchanged. Implement it
 // (returning true) only when StateRevision advances whenever FullUpdate's
 // output would change, and no caller can change that state in place without
-// it. Generated entities implement it for entity types with snapshot_reuse
-// set in their schema, which golem-bake allows only when every var is a
-// scalar or bytes.
+// it. Generated entities implement it for persistent entity types with
+// snapshot_reuse set in their schema; their generated code copies bytes,
+// lists, dicts and custom values at every public boundary, so only their
+// setters and ApplyState change the state.
 type ReusableRecord interface {
 	ReusableSnapshotRecord() bool
 }
@@ -432,10 +433,14 @@ func captureRecords(n int, at func(int) (registry.Entity, registry.SpaceID, uint
 			}
 			if c != nil && incarnation != 0 {
 				if r, ok := reusable(e); ok {
-					// Read the revision before FullUpdate: a change racing the
-					// capture then leaves a newer revision on the entity than
-					// the cached one, and the next capture encodes it again.
-					revision, epoch := r.StateRevision(), recordEpoch(e)
+					// Read the epoch, then the revision, then FullUpdate. A
+					// setter racing the capture leaves a newer revision on
+					// the entity than the cached one, and an ApplyState a
+					// newer epoch (it may set an older revision, which the
+					// next setter can bring back to the one read here), so
+					// the next capture encodes it again either way.
+					epoch := recordEpoch(e)
+					revision := r.StateRevision()
 					if hit := c.lookup(e, incarnation, revision, epoch); hit != nil {
 						meta[i].hit = hit
 						slots[i] = Record{EntityID: e.EntityID(), TypeName: e.TypeName(), StateData: hit.state, Space: space}
