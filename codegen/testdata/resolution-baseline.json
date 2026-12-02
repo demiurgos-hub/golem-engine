@@ -11,7 +11,7 @@
   "2/js/entities_pb.ts": "407c312da626fb9fab81f6903b5a0a2008e9d7e803bf284d718411870ce05562",
   "2/js/events_pb.ts": "493e392b1f90b4cb87cdad36e8e1409418484650457f5d33009c1109b7353d77",
   "2/js/world_pb.ts": "f42df28583de152ff1afac7c9ced701fb9ec9520ead6bd4dfa666167edd2d09c",
-  "2/proto/entities.proto.tmpl": "8b711c34a62a3505052fda62808df62b4bbefed23d6accbeba9cb80d478fc9d0",
+  "2/proto/entities.proto.tmpl": "9e07a709335ec2a0b8b0f9d8eb511a9784580b724a1c2fae526449eaed1ad329",
   "3/cs/EntitiesPb.cs": "037c5aaa0d15cec3c54b7baab2ac4add3d8ce92a7a7d7dc0a1415a951f29925a",
   "3/cs/EventsPb.cs": "c091c8c9e1209dd65366713a4f7086a4eb935e3ec0881fd5e746be8b75d85a50",
   "3/cs/WorldPb.cs": "2b9c54c69e9ec9a397214f1adf2572031ed8e2167a6dbf19922781333374c1e9",
@@ -24,5 +24,5 @@
   "3/js/entities_pb.ts": "bf31b380d36420ce78dabad6dcce1292be8e843edb84c0fb73b9672d88475257",
   "3/js/events_pb.ts": "493e392b1f90b4cb87cdad36e8e1409418484650457f5d33009c1109b7353d77",
   "3/js/world_pb.ts": "f42df28583de152ff1afac7c9ced701fb9ec9520ead6bd4dfa666167edd2d09c",
-  "3/proto/entities.proto.tmpl": "33d3804a8fc6f196e933d1d570fd46265ac986681516bf80f325a6d18c6fd11a"
+  "3/proto/entities.proto.tmpl": "f37e68bb5b5684aacbed5bd3cb010c478cb290ed7124f02062a4a972e5bf540a"
 }

@@ -38,6 +38,8 @@ export {
 
 export { GolemConnectionLifecycle, type GolemConnectionConfig, type GolemConnectionStatus, type GolemConnectionSnapshot } from "./connection.js";
 
+export { ServerTickClock } from "./server_clock.js";
+
 export { combineUnsubscribers, type Unsubscribe } from "./subscriptions.js";
 
 export {

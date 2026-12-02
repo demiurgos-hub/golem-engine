@@ -141,6 +141,14 @@ message WorldCleared {
   string name = 1;
 }
 
+// The server tick a replication batch was produced in and the server's ticks
+// per second (ServerConfig.SendServerTicks). Leads the batch; also sent alone
+// about once per second.
+message ServerTick {
+  uint64 tick = 1;
+  uint32 tick_rate = 2;
+}
+
 message ServerMessage {
   oneof payload {
     EntityUpdate entity_update = 1;
@@ -153,5 +161,6 @@ message ServerMessage {
     SpaceChanged space_changed = 4;
     SpaceSettled space_settled = 5;
     WorldCleared world_cleared = 6;
+    ServerTick server_tick = 7;
   }
 }

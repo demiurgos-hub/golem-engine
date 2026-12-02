@@ -24,6 +24,7 @@ const (
 	serverMessageSpaceChangedField = 4
 	serverMessageSpaceSettledField = 5
 	serverMessageWorldClearedField = 6
+	serverMessageServerTickField   = 7
 )
 
 // ServerMessage contains one decoded server envelope field. A stream frame
@@ -42,7 +43,7 @@ func decodeServerMessages(data []byte) ([]ServerMessage, error) {
 	r := pb.NewReader(data)
 	for !r.Done() {
 		field, wire := r.Tag()
-		if wire != 2 || field < serverMessageEntityField || field > serverMessageWorldClearedField {
+		if wire != 2 || field < serverMessageEntityField || field > serverMessageServerTickField {
 			r.Skip(wire)
 			continue
 		}

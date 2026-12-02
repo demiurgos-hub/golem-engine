@@ -116,6 +116,8 @@ func TestEntitiesProtoRendersSpaceEnvelopeMessages(t *testing.T) {
 		"SpaceChanged space_changed = 4;",
 		"SpaceSettled space_settled = 5;",
 		"WorldCleared world_cleared = 6;",
+		"message ServerTick {\n  uint64 tick = 1;\n  uint32 tick_rate = 2;\n}",
+		"ServerTick server_tick = 7;",
 	} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("generated entities.proto missing %q\n%s", want, content)

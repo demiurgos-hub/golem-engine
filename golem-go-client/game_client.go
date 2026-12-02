@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
@@ -122,6 +123,8 @@ type GameClient struct {
 	connectedTransport TransportKind
 	affinityKey        string
 	affinityTransport  TransportKind
+	now                func() time.Time
+	serverClock        ServerTickClock
 }
 
 // NewGameClient creates a client wired to generated managers and codecs.
@@ -145,6 +148,10 @@ func NewGameClient(options GameClientOptions) *GameClient {
 		createChannel: create,
 		supports:      supports,
 		closedCh:      make(chan struct{}),
+		now:           options.Now,
+	}
+	if c.now == nil {
+		c.now = time.Now
 	}
 	if notifier, ok := options.EntityManager.(EntityResyncNotifier); ok {
 		notifier.OnResyncNeeded(c.requestEntityResync)
@@ -361,6 +368,7 @@ func (c *GameClient) installChannel(generation uint64, channel ReliableMessageCh
 			}
 			c.connectedTransport = ""
 			c.space = 0
+			c.serverClock.Reset()
 			shouldNotify = true
 			c.lastErr = info.Err
 			closeOnce(&c.closedCh)
@@ -425,6 +433,7 @@ func (c *GameClient) installChannel(generation uint64, channel ReliableMessageCh
 	c.inbound = inbound
 	c.connectedTransport = options.Transport
 	c.space = 0
+	c.serverClock.Reset()
 	c.lastErr = nil
 	c.closedCh = make(chan struct{})
 	installed = true
@@ -462,6 +471,7 @@ func (c *GameClient) Disconnect() {
 	c.inbound = nil
 	c.connectedTransport = ""
 	c.space = 0
+	c.serverClock.Reset()
 	shouldNotify := channel != nil
 	onClose := c.onClose
 	if shouldNotify {
@@ -503,6 +513,7 @@ func (c *GameClient) failConnection(d *inboundDispatcher, err error) {
 	c.inbound = nil
 	c.connectedTransport = ""
 	c.space = 0
+	c.serverClock.Reset()
 	c.lastErr = err
 	closeOnce(&c.closedCh)
 	onClose := c.onClose
@@ -634,6 +645,8 @@ func (c *GameClient) handleMessage(d *inboundDispatcher, data []byte) {
 			c.applySpaceSettled(d, decodeSpaceSettled(msg.Payload))
 		case serverMessageWorldClearedField:
 			c.applyWorldCleared(decodeWorldCleared(msg.Payload))
+		case serverMessageServerTickField:
+			c.applyServerTick(d, msg.Payload)
 		case serverMessageEntityField:
 			// Entity, world and event fields with an empty payload carry nothing.
 			if len(msg.Payload) > 0 && c.decodeEntity != nil && c.entities != nil {

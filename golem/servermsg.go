@@ -9,6 +9,7 @@ const (
 	serverMessageSpaceChangedField = 4
 	serverMessageSpaceSettledField = 5
 	serverMessageWorldClearedField = 6
+	serverMessageServerTickField   = 7
 )
 
 func wrapServerMessage(field int, data []byte) []byte {
@@ -64,6 +65,22 @@ func WrapSpaceSettled(transition uint64) []byte {
 		w.Tag(1, 0).Uint64(transition)
 	}
 	return wrapServerMessage(serverMessageSpaceSettledField, w.Finish())
+}
+
+// WrapServerTick returns a ServerMessage envelope carrying
+// ServerTick{uint64 tick = 1; uint32 tick_rate = 2} (proto field 7): the
+// tick a replication batch was produced in and the server's ticks per
+// second, from which clients estimate the current server tick
+// (ServerConfig.SendServerTicks). Clients that do not know field 7 skip it.
+func WrapServerTick(tick uint64, tickRate int) []byte {
+	w := &pb.Writer{}
+	if tick != 0 {
+		w.Tag(1, 0).Uint64(tick)
+	}
+	if tickRate > 0 {
+		w.Tag(2, 0).Uint32(uint32(tickRate))
+	}
+	return wrapServerMessage(serverMessageServerTickField, w.Finish())
 }
 
 // WrapWorldCleared returns a ServerMessage envelope carrying

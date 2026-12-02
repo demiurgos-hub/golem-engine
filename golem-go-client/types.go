@@ -173,4 +173,8 @@ type GameClientOptions struct {
 	// SupportsTransport overrides runtime capability detection. It is useful
 	// for custom channel factories; nil uses the built-in platform predicate.
 	SupportsTransport func(TransportKind) bool
+
+	// Now is the clock that stamps received server ticks for
+	// EstimateServerTick; nil uses time.Now.
+	Now func() time.Time
 }

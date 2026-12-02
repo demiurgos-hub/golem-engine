@@ -341,6 +341,7 @@ const (
 // sendReplicationStream preserves the caller's validation/counting order.
 // These are submission counts; physical-success accounting belongs to net.
 func (s *Server) sendReplicationStream(sessionID int64, transport golemnet.Transport, frames [][]byte, order streamCountOrder) (eventualStateSendStats, error) {
+	frames = s.withServerTick(sessionID, frames)
 	var stats eventualStateSendStats
 	var count int
 	if order == countBeforeSend {

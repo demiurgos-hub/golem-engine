@@ -2,6 +2,7 @@ import { cloneCertificateHash } from "./certificate_hash.js";
 import { classifyAckInterval, isAllowedFallbackPair } from "./realtime_policy.js";
 import { redactURL } from "./credential_sanitization.js";
 import { PbReader } from "./codec.js";
+import { ServerTickClock } from "./server_clock.js";
 import {
   clientCloseControlFrame,
   decodeReliableBatchPayload,
@@ -230,6 +231,11 @@ export interface GameClientOptions {
    * factories check the corresponding browser global.
    */
   supportsTransport?: (transport: TransportKind) => boolean;
+  /**
+   * Monotonic clock in milliseconds for the server tick estimate. Defaults to
+   * `performance.now()`.
+   */
+  now?: () => number;
 }
 
 function isConnectPlan(input: ConnectInput): input is ConnectPlan {
@@ -433,6 +439,8 @@ export class GameClient {
   private _currentTransition = 0;
   private _heldBatches: Uint8Array[] = [];
   private _heldBytes = 0;
+  private readonly _serverClock = new ServerTickClock();
+  private readonly _now: () => number;
 
   constructor(options: GameClientOptions) {
     this.entities = options.entityManager;
@@ -448,6 +456,7 @@ export class GameClient {
         ? builtInSupportsTransport
         : () => true
     );
+    this._now = options.now ?? (() => performance.now());
     this.entities.onResyncNeeded?.((entityId) => this._requestEntityResync(entityId));
   }
 
@@ -1010,6 +1019,44 @@ export class GameClient {
   }
 
   /**
+   * Server tick of the last applied stream batch: a server with
+   * `ServerConfig.SendServerTicks` leads every replication batch on the
+   * reliable stream with its tick, so while entity and world updates of a
+   * batch apply, this is the tick they come from. Idle sessions get the tick
+   * about once per second. Undefined until the first tick on a connection,
+   * and always for servers that do not send ticks.
+   */
+  get serverTick(): number | undefined {
+    return this._serverClock.tick;
+  }
+
+  /** The server's ticks per second, once a tick has arrived. */
+  get serverTickRate(): number | undefined {
+    return this._serverClock.tickRate;
+  }
+
+  /**
+   * Estimated current server tick, fractional (12.5 is half way through tick
+   * 12): smoothed against network jitter and never decreasing on a
+   * connection. It trails the server by about the one-way latency, like the
+   * updates themselves, and is never behind `serverTick`. Undefined until the
+   * first tick on a connection. `now` is a time from the client's clock
+   * (`GameClientOptions.now`, by default `performance.now()`).
+   */
+  estimateServerTick(now: number = this._now()): number | undefined {
+    return this._serverClock.estimate(now);
+  }
+
+  /**
+   * Time on the client's clock at which `estimateServerTick` reaches `tick`
+   * (in the past for a tick already reached), at the current estimate.
+   * Undefined until the first tick on a connection.
+   */
+  serverTickTime(tick: number): number | undefined {
+    return this._serverClock.tickTime(tick);
+  }
+
+  /**
    * Observe space changes. Listeners run synchronously when the server's
    * SpaceChanged message is applied, before any entity, world or event frame
    * that follows it. Connect and disconnect resets are not reported.
@@ -1152,6 +1199,11 @@ export class GameClient {
       worldCleared: payload => {
         if (live()) this._applyWorldCleared(decodeWorldCleared(payload));
       },
+      serverTick: payload => {
+        if (!live()) return;
+        const { tick, tickRate } = decodeServerTick(payload);
+        this._serverClock.observe(tick, tickRate, this._now());
+      },
     });
   }
 
@@ -1263,6 +1315,7 @@ export class GameClient {
   /** Drop per-connection replica state: entities, space, transitions and any open transition. */
   private _clearSessionState(): void {
     this._space = 0;
+    this._serverClock.reset();
     this._currentTransition = 0;
     this._clearSpaceTransition();
     this.entities.clear?.();
@@ -1415,6 +1468,7 @@ type ServerMessageHandlers = {
   spaceChanged?: (payload: Uint8Array) => void;
   spaceSettled?: (payload: Uint8Array) => void;
   worldCleared?: (payload: Uint8Array) => void;
+  serverTick?: (payload: Uint8Array) => void;
 };
 
 function visitServerMessage(bytes: Uint8Array, handlers: ServerMessageHandlers): void {
@@ -1426,7 +1480,8 @@ function visitServerMessage(bytes: Uint8Array, handlers: ServerMessageHandlers):
       : field === 3 ? handlers.serverEvent
       : field === 4 ? handlers.spaceChanged
       : field === 5 ? handlers.spaceSettled
-      : field === 6 ? handlers.worldCleared : undefined;
+      : field === 6 ? handlers.worldCleared
+      : field === 7 ? handlers.serverTick : undefined;
     if (wire === 2 && handler) handler(r.bytes());
     else r.skip(wire);
   }
@@ -1479,6 +1534,20 @@ function decodeEventRecord(frame: Uint8Array): { transition: number; event: Uint
     scale *= 128;
   }
   return undefined;
+}
+
+/** Decode ServerTick{uint64 tick = 1; uint32 tick_rate = 2}; absent fields are zero. */
+function decodeServerTick(bytes: Uint8Array): { tick: number; tickRate: number } {
+  let tick = 0;
+  let tickRate = 0;
+  const r = new PbReader(bytes);
+  while (!r.done) {
+    const { field, wire } = r.tag();
+    if (field === 1 && wire === 0) tick = r.uint64();
+    else if (field === 2 && wire === 0) tickRate = r.uint32();
+    else r.skip(wire);
+  }
+  return { tick, tickRate };
 }
 
 /** Decode WorldCleared{string name = 1}. */

@@ -121,6 +121,18 @@ type ServerConfig struct {
 	// The environment variable GOLEM_LOG_REPLICATION_STATS=1 (or "true", case
 	// insensitive) also turns this on for quick debugging without recompiling.
 	LogReplicationStats bool
+	// SendServerTicks sends each session the server tick and tick rate: a
+	// ServerTick frame (ServerMessage field 7, a few bytes) leads the first
+	// reliable-stream replication batch a session gets in a tick, so the
+	// updates in it are known to come from that tick, and once per second each
+	// session that got no stream batch in that tick receives the frame alone.
+	// The golem-js GameClient and the Go client turn it into ServerTick and an
+	// estimate of the current server tick, for example to draw the progress of
+	// an action whose start tick the game replicates. Updates sent as datagrams
+	// carry no tick, so sessions on the datagram lane learn the tick from
+	// stream batches and the once-per-second frames. Clients that predate it
+	// skip the frame.
+	SendServerTicks bool
 	// WorldSnapshotExclude lists world data names omitted from the connect
 	// snapshot. Entries remain in Server.World; callers own on-demand delivery
 	// (typically via SendWorldData / SendStoredWorldData). NewServer copies and
@@ -242,6 +254,7 @@ type Server struct {
 	onDisconnect         func(*Session)
 	onUpgradeAbandoned   func(data any)
 	upgradeHooked        bool // OnUpgrade set: undelivered connects count as abandoned upgrades
+	serverTicks          serverTickClock
 	msgQueue             chan pendingMsg
 	// msgMu orders enqueue and take. Lifecycle events that find msgQueue full
 	// wait in msgOverflow instead of being dropped; while it holds any, every
@@ -2005,6 +2018,7 @@ func (s *Server) runTick(dt float64, interval time.Duration) error {
 		}
 	}
 
+	s.sendServerTickHeartbeats()
 	s.drainSnapshotRequests()
 
 	wall := time.Since(start)

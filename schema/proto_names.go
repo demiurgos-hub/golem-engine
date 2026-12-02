@@ -9,6 +9,7 @@ import "fmt"
 var fixedProtoMessages = []string{
 	"EntityRemoved", "EntityUpdate", "ClientMessage", "ClientPacket", "WorldUpdate",
 	"ServerEvent", "SpaceChanged", "SpaceSettled", "WorldCleared", "ServerMessage",
+	"ServerTick",
 }
 
 // generatedTypeNames are package-level identifiers the generated Go, JS and C#
