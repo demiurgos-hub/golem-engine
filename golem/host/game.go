@@ -433,10 +433,16 @@ func (g *game) save(ctx context.Context, final bool) (err error) {
 		return ctx.Err()
 	}
 	defer func() { <-g.saveSem }()
-	// The server can stop accepting work before Run reports the shutdown,
-	// so check both.
-	if !final && (g.stopping.Load() || !g.srv.Running()) {
-		return golem.ErrServerNotRunning
+	if !final {
+		if g.stopping.Load() {
+			return golem.ErrServerNotRunning
+		}
+		// Not running yet (Run is still starting) or no longer (it stops
+		// accepting work before Run reports the shutdown, which then cancels
+		// autosave): skip this save either way.
+		if !g.srv.Running() {
+			return errServerNotAccepting
+		}
 	}
 	defer func() {
 		if p := recover(); p != nil {
@@ -446,6 +452,10 @@ func (g *game) save(ctx context.Context, final bool) (err error) {
 	}()
 	return g.snaps.Save(ctx, g.path, final)
 }
+
+// errServerNotAccepting is save's result when the server does not accept work
+// while shutdown has not begun: autosave skips the interval.
+var errServerNotAccepting = errors.New("golem/host: server not accepting work")
 
 // beginShutdown runs when Run starts shutting down, whatever started it: no
 // non-final save starts from here on, and autosave stops without waiting for
@@ -509,7 +519,8 @@ func (g *game) startAutosave(ctx context.Context) {
 }
 
 // runSaveAutosave calls SnapshotOptions.Save every Interval until ctx ends or
-// a save reports that the server is no longer running.
+// shutdown begins. Intervals that end while the server does not accept work,
+// such as during startup, are skipped.
 func (g *game) runSaveAutosave(ctx context.Context) {
 	ticker := time.NewTicker(g.snaps.Interval)
 	defer ticker.Stop()
@@ -523,7 +534,7 @@ func (g *game) runSaveAutosave(ctx context.Context) {
 			return
 		}
 		err := g.save(ctx, false)
-		if err == nil {
+		if err == nil || errors.Is(err, errServerNotAccepting) {
 			continue
 		}
 		if ctx.Err() != nil || errors.Is(err, golem.ErrServerNotRunning) {

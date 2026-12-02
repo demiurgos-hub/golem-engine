@@ -842,3 +842,33 @@ func TestRunGameStartsNoSaveAfterShutdownBegins(t *testing.T) {
 		t.Fatalf("final saves = %d, want 1", finals.Load())
 	}
 }
+
+// TestRunGameAutosaveSurvivesSlowStartup lets the first autosave intervals
+// pass while Run is still starting (the server does not accept work yet):
+// a custom Save autosave must keep going once the server runs.
+func TestRunGameAutosaveSurvivesSlowStartup(t *testing.T) {
+	clearGameEnv(t)
+	t.Setenv(EnvSnapshotDir, t.TempDir())
+	t.Setenv(EnvSnapshotInterval, "1ms")
+	t.Setenv(EnvAdminAddr, "127.0.0.1:0")
+	srv := newTestServer()
+	rec := &saveRecorder{srv: srv, fp: "fp"}
+	opts := GameOptions{Snapshots: SnapshotOptions{Save: rec.save}}
+	addrCh := make(chan string, 1)
+	// Called by Run after autosave started and before Server.Run.
+	opts.Admin.listening = func(a net.Addr) {
+		time.Sleep(40 * time.Millisecond)
+		addrCh <- a.String()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- RunGame(ctx, srv, saveOnlyBindings(srv, "fp"), opts) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("RunGame = %v", err)
+		}
+	}()
+	waitReady(t, "http://"+<-addrCh)
+	waitFor(t, "autosaves after startup", func() bool { return rec.count(false) >= 3 })
+}

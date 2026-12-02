@@ -239,6 +239,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- `RunGame` with `SnapshotOptions.Save` no longer stops autosaving for good when an interval ends while the server is still starting: such intervals are skipped, and autosave ends only once shutdown begins.
+
 - **The schema fingerprint covers the custom types entity vars hold.** The fingerprint recorded a var's tag and proto type, which for a var holding a custom type was only its name (single vars) or nothing (lists and dicts). Changing a field's type inside such a type, for example `MoveAck.sequence` from `uint32` to `int32`, kept the fingerprint, so a snapshot captured before loaded without error and restored wrong values (4294967295 came back as -1). Such vars now record the type's wire layout: every field's tag and type, nested types and lists included (type and field names stay out, so renaming changes nothing). **Projects whose entity vars hold a custom type (`T`, `list<T>`, `dict<K, T>`) get a new `SchemaFingerprint` at their next bake, so snapshots saved before it fail to load with `snapshot.ErrFingerprintMismatch`.** Other projects keep their fingerprint. Lists and dicts of scalars still record only their tag, so changing their element type is not detected; fixing that would change the fingerprint of every project with such a var.
 
 - Connect and disconnect events are no longer dropped when the server's session event queue is full: they wait, in order, while messages behind them are still dropped as before. A flood of messages from one client could make the game miss another player's `OnConnect` or `OnDisconnect`.
