@@ -3,7 +3,8 @@ package {{.GoPackage}}
 
 import (
 {{- if .HasBytesVars}}
-	"bytes"
+	// Aliased so a var named bytes cannot shadow it: SnakeToCamel never emits _.
+	_bytes "bytes"
 {{- end}}
 	"sync"
 
@@ -80,7 +81,7 @@ func NewSynced{{.Name}}(posX float32, posY float32{{if .Is3D}}, posZ float32{{en
 {{- end}}
 {{- range .AllVars}}
 {{- if .IsBytes}}
-		{{.FieldName}}: bytes.Clone({{.FieldName}}),
+		{{.FieldName}}: _bytes.Clone({{.FieldName}}),
 {{- else}}
 		{{.FieldName}}: {{.FieldName}},
 {{- end}}
@@ -324,8 +325,8 @@ func (s *Synced{{$.Name}}) {{.GoName}}() []byte {
 func (s *Synced{{$.Name}}) Set{{.GoName}}(v []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !bytes.Equal(s.{{.FieldName}}, v) {
-		s.{{.FieldName}} = bytes.Clone(v)
+	if !_bytes.Equal(s.{{.FieldName}}, v) {
+		s.{{.FieldName}} = _bytes.Clone(v)
 		s.dirty |= {{$.LowerName}}Field{{.GoName}}
 		s.revision++
 	}

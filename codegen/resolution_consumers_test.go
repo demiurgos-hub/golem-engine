@@ -83,6 +83,8 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 		// Badge's var "id" shares its name with no generated member; NewSyncedBadge
 		// must still compile with it as a parameter.
 		entities := append(pd.Entities, schema.BuildEntityData(schema.SchemaFile{Entity: "Badge", Vars: map[string]schema.SchemaVarDef{"id": {Type: "int32", Tag: 1}}}, 2, types))
+		// A var named bytes must not shadow the bytes package the setters use.
+		entities = append(entities, schema.BuildEntityData(schema.SchemaFile{Entity: "Blobby", Vars: map[string]schema.SchemaVarDef{"bytes": {Type: "bytes", Tag: 1}}}, 2, types))
 		pd = schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: 2}}, entities, pd.Commands, worlds, pd.CustomTypes, pd.Events)
 		out := filepath.Join(dir, target)
 		imp := "github.com/demiurgos-hub/golem-engine/golem"
@@ -141,6 +143,16 @@ func actorConstructorArgs(actor schema.EntityData) string {
 const goBadgeContract = `package generated
 
 import "testing"
+
+func TestVarNamedBytes(t *testing.T) {
+	in := []byte{1, 2}
+	b := NewSyncedBlobby(0, 0, in)
+	in[0] = 9
+	b.SetBytes([]byte{3})
+	if got := b.Bytes(); len(got) != 1 || got[0] != 3 {
+		t.Fatalf("Bytes() = %v", got)
+	}
+}
 
 func TestVarNamedIDConstructor(t *testing.T) {
 	b := NewSyncedBadge(1, 2, 7, 42)
