@@ -108,6 +108,10 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 		{Type: "Stack", Fields: map[string]schema.TypeFieldDef{
 			"item_id": {Type: "int32", Tag: 1}, "count": {Type: "uint32", Tag: 2},
 		}},
+		// MoveAck is held whole by an owner-only entity var.
+		{Type: "MoveAck", Fields: map[string]schema.TypeFieldDef{
+			"input_seq": {Type: "uint32", Tag: 1}, "x": {Type: "float", Tag: 2}, "y": {Type: "float", Tag: 3},
+		}},
 		// Serial holds 64-bit integers, whose catalog text must load exactly.
 		{Type: "Serial", Fields: map[string]schema.TypeFieldDef{
 			"id": {Type: "uint64", Tag: 1}, "offset": {Type: "int64", Tag: 2},
@@ -130,6 +134,9 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 		"seed": {Type: "bytes", Tag: 13, Sync: "once"}, "chunks": {Type: "list<bytes>", Tag: 14},
 		"named_blobs": {Type: "dict<string, bytes>", Tag: 15}, "patches": {Type: "list<Patch>", Tag: 16},
 		"recipes": {Type: "list<Recipe>", Tag: 17},
+		// Single custom-type vars: owner-only, with nested types and lists, and once.
+		"ack": {Type: "MoveAck", Tag: 18, Visibility: "owner"}, "plan": {Type: "Recipe", Tag: 19},
+		"origin": {Type: "Stack", Tag: 20, Sync: "once"},
 	}}, dimensions, types)
 	actor.GoPackage = "generated"
 	actor.GolemImport = "github.com/demiurgos-hub/golem-engine/golem"

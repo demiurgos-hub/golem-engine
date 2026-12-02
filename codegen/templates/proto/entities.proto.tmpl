@@ -35,7 +35,7 @@ message {{.Name}}Delta {
 {{- else if .IsMap}}
   map<{{.MapKeyProtoType}}, {{.ElemProtoType}}> {{.SnakeName}} = {{.ProtoTag}};
 {{- else}}
-  {{if .Optional}}optional {{end}}{{.ProtoType}} {{.SnakeName}} = {{.ProtoTag}};
+  {{if and .Optional (not .IsCustom)}}optional {{end}}{{.ProtoType}} {{.SnakeName}} = {{.ProtoTag}};
 {{- end}}
 {{- end}}
 }

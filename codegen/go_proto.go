@@ -72,6 +72,9 @@ func generateGoProto(
 	for _, ct := range proto.CustomTypes {
 		writeGoCustomTypeStruct(&b, ct)
 	}
+	for _, ct := range schema.CustomVarTypes(entities) {
+		writeGoCustomTypeEqual(&b, ct)
+	}
 
 	for _, ent := range entities {
 		writeGoStateStruct(&b, ent)
@@ -601,6 +604,52 @@ func writeGoCustomTypeStruct(b *strings.Builder, ct schema.CustomTypeData) {
 	w("\t\t}")
 	w("\t}")
 	w("\treturn nil")
+	w("}")
+}
+
+// writeGoCustomTypeEqual emits the golemEqual method generated server
+// entities use to tell whether a custom type var changed. It compares field
+// by field without allocating: scalars with ==, bytes by content (nil and
+// empty alike, as the wire does), lists element by element and nested types
+// through their own golemEqual.
+func writeGoCustomTypeEqual(b *strings.Builder, ct schema.CustomTypeData) {
+	w := func(f string, a ...any) { fmt.Fprintf(b, f+"\n", a...) }
+	w("")
+	w("// golemEqual reports whether m and o hold the same %s value.", ct.Name)
+	w("func (m *%s) golemEqual(o *%s) bool {", ct.Name, ct.Name)
+	for _, f := range ct.Fields {
+		switch {
+		case f.IsRepeated:
+			w("\tif len(m.%s) != len(o.%s) {", f.GoName, f.GoName)
+			w("\t\treturn false")
+			w("\t}")
+			w("\tfor _i := range m.%s {", f.GoName)
+			switch {
+			case f.ElemIsCustom:
+				w("\t\tif !m.%s[_i].golemEqual(&o.%s[_i]) {", f.GoName, f.GoName)
+			case f.ElemProtoType == "bytes":
+				w("\t\tif string(m.%s[_i]) != string(o.%s[_i]) {", f.GoName, f.GoName)
+			default:
+				w("\t\tif m.%s[_i] != o.%s[_i] {", f.GoName, f.GoName)
+			}
+			w("\t\t\treturn false")
+			w("\t\t}")
+			w("\t}")
+		case f.IsCustom:
+			w("\tif !m.%s.golemEqual(&o.%s) {", f.GoName, f.GoName)
+			w("\t\treturn false")
+			w("\t}")
+		case f.ProtoType == "bytes":
+			w("\tif string(m.%s) != string(o.%s) {", f.GoName, f.GoName)
+			w("\t\treturn false")
+			w("\t}")
+		default:
+			w("\tif m.%s != o.%s {", f.GoName, f.GoName)
+			w("\t\treturn false")
+			w("\t}")
+		}
+	}
+	w("\treturn true")
 	w("}")
 }
 

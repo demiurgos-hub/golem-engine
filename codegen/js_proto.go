@@ -170,6 +170,8 @@ func varInfoToMsgField(v schema.VarInfo, isDelta bool) msgField {
 		ElemType:        v.ElemTSType,
 		MapKeyType:      v.MapKeyTSType,
 		IsOptional:      isDelta,
+		IsCustom:        v.IsCustom,
+		CustomDefault:   v.TSDefault,
 	}
 	if c := v.Collection; c != nil {
 		mf.useCollection(c, c.ElemTSType, c.MapKeyTSType)
@@ -205,6 +207,10 @@ func writeMessageClass(b *strings.Builder, name string, fields []msgField, _ boo
 			} else {
 				w("  %s: Record<%s, %s> = {};", f.Name, f.MapKeyType, f.ElemType)
 			}
+		case f.IsCustom && f.IsOptional:
+			w("  %s?: %s;", f.Name, f.ProtoType)
+		case f.IsCustom:
+			w("  %s: %s = %s;", f.Name, f.ProtoType, f.CustomDefault)
 		case f.IsOptional && !isEntityId:
 			w("  %s?: %s;", f.Name, tsType(f.ProtoType))
 		default:
@@ -223,6 +229,11 @@ func writeMessageClass(b *strings.Builder, name string, fields []msgField, _ boo
 			writeJSCollectionEncode(b, f)
 		case f.IsMap:
 			writeJSMapEncode(b, f)
+		case f.IsCustom && f.IsOptional:
+			// A delta carries a present value even when it is all default.
+			w("    if (m.%s !== undefined) w.tag(%d, 2).bytes(encode%s(m.%s));", f.Name, f.Tag, f.ProtoType, f.Name)
+		case f.IsCustom:
+			w("    { const _b = encode%s(m.%s); if (_b.byteLength > 0) w.tag(%d, 2).bytes(_b); }", f.ProtoType, f.Name, f.Tag)
 		default:
 			writeJSScalarEncode(b, f.Name, f.ProtoType, f.Tag, f.IsOptional && !isEntityId, "    ")
 		}
@@ -244,6 +255,8 @@ func writeMessageClass(b *strings.Builder, name string, fields []msgField, _ boo
 			writeJSCollectionDecode(b, f)
 		case f.IsMap:
 			writeJSMapDecode(b, f)
+		case f.IsCustom:
+			w("        case %d: m.%s = decode%s(r.bytes()); break;", f.Tag, f.Name, f.ProtoType)
 		default:
 			rm := protoReaderMethod[f.ProtoType]
 			w("        case %d: m.%s = r.%s(); break;", f.Tag, f.Name, rm)

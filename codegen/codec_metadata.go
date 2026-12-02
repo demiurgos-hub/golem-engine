@@ -16,6 +16,10 @@ type msgField struct {
 	ElemIsCustom                   bool
 	ElemType, MapKeyType           string
 	CSPresence                     schema.CSDeltaPresence
+	// IsCustom marks one value of the custom type named by ProtoType;
+	// CustomDefault is its default in the target language.
+	IsCustom      bool
+	CustomDefault string
 	// InnerFraming wraps each string or bytes list element in its own
 	// length, as Go encodes and every decoder reads. Entity classes keep the
 	// legacy JS/C# framing (characterized in the resolution tests).

@@ -161,3 +161,31 @@ func TestBuildInspectorSchemaNestedCustomTypes(t *testing.T) {
 		t.Fatalf("output: %+v", f)
 	}
 }
+
+// A var holding one custom type value is described as a custom field the
+// inspector decodes with the type's descriptor, with its dirty bit.
+func TestBuildInspectorSchemaCustomVar(t *testing.T) {
+	pd := resolutionFixture(2)
+	s, err := buildInspectorSchema(pd.Entities, pd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := map[string]wire.Field{}
+	for _, e := range s.Entities {
+		if e.Name == "Actor" {
+			for _, f := range e.Fields {
+				fields[f.Name] = f
+			}
+		}
+	}
+	ack, plan, origin := fields["ack"], fields["plan"], fields["origin"]
+	if ack.Kind != wire.KindCustom || ack.Type != "MoveAck" || ack.Tag != 21 || !ack.OwnerOnly || ack.Bit < 0 || ack.Sync != "tick" {
+		t.Fatalf("ack: %+v", ack)
+	}
+	if plan.Kind != wire.KindCustom || plan.Type != "Recipe" || plan.Tag != 22 || plan.OwnerOnly {
+		t.Fatalf("plan: %+v", plan)
+	}
+	if origin.Kind != wire.KindCustom || origin.Type != "Stack" || origin.Bit != -1 || origin.Sync != "once" {
+		t.Fatalf("origin: %+v", origin)
+	}
+}

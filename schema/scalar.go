@@ -54,7 +54,8 @@ type CSDeltaPresence string
 const (
 	// NullableValue uses HasValue/Value for a nullable C# value type.
 	NullableValue CSDeltaPresence = "nullable-value"
-	// Reference uses a null check for strings, bytes, and collections.
+	// Reference uses a null check for strings, bytes, collections and
+	// custom types.
 	Reference CSDeltaPresence = "reference"
 )
 
@@ -63,7 +64,7 @@ func (v VarInfo) DeltaPresenceCS() CSDeltaPresence {
 	if v.CSPresence != "" {
 		return v.CSPresence
 	}
-	if v.IsRepeated || v.IsMap {
+	if v.IsRepeated || v.IsMap || v.IsCustom {
 		return Reference
 	}
 	info, _ := LookupScalar(v.ProtoType)

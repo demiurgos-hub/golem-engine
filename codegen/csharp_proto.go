@@ -173,6 +173,8 @@ func varInfoToCSMsgField(v schema.VarInfo, isDelta bool) msgField {
 		ElemType:        v.ElemCSType,
 		MapKeyType:      v.MapKeyCSType,
 		IsOptional:      isDelta,
+		IsCustom:        v.IsCustom,
+		CustomDefault:   v.CSDefault,
 	}
 	if c := v.Collection; c != nil {
 		mf.useCollection(c, c.ElemCSType, c.MapKeyCSType)
@@ -215,6 +217,10 @@ func writeCSMessageClass(b *strings.Builder, name string, fields []msgField) {
 			} else {
 				w("        public %s %s { get; set; } = new %s();", t, f.Name, t)
 			}
+		case f.IsCustom && f.IsOptional:
+			w("        public %s %s { get; set; }", f.ProtoType, f.Name)
+		case f.IsCustom:
+			w("        public %s %s { get; set; } = %s;", f.ProtoType, f.Name, f.CustomDefault)
 		case f.IsOptional && !isEntityID:
 			w("        public %s %s { get; set; }", nullableCSType(f.ProtoType, f.csPresence()), f.Name)
 		default:
@@ -241,6 +247,11 @@ func writeCSMessageEncode(b *strings.Builder, name string, fields []msgField) {
 			writeCSCollectionEncode(b, f)
 		case f.IsMap:
 			writeCSMapEncode(b, f)
+		case f.IsCustom && f.IsOptional:
+			// A delta carries a present value even when it is all default.
+			w("            if (m.%s != null) w.Tag(%d, 2).Bytes(%s.Encode(m.%s));", f.Name, f.Tag, f.ProtoType, f.Name)
+		case f.IsCustom:
+			w("            if (m.%s != null) { var bytes = %s.Encode(m.%s); if (bytes.Length > 0) w.Tag(%d, 2).Bytes(bytes); }", f.Name, f.ProtoType, f.Name, f.Tag)
 		default:
 			var presence schema.CSDeltaPresence
 			if f.IsOptional && !isEntityID {
@@ -270,6 +281,8 @@ func writeCSMessageDecode(b *strings.Builder, name string, fields []msgField) {
 			writeCSCollectionDecode(b, f)
 		case f.IsMap:
 			writeCSMapDecode(b, f)
+		case f.IsCustom:
+			w("                    case %d: m.%s = %s.Decode(r.Bytes()); break;", f.Tag, f.Name, f.ProtoType)
 		default:
 			rm := protoCSReaderMethod[f.ProtoType]
 			w("                    case %d: m.%s = r.%s(); break;", f.Tag, f.Name, rm)

@@ -200,6 +200,10 @@ func buildCustomType(tf TypeSchemaFile, resolved map[string]CustomTypeData) Cust
 			f.GoType, f.TSType, f.CSType, f.TSDefault, f.CSDefault = c.GoType, c.TSType, c.CSType, c.TSDefault, c.CSDefault
 		} else {
 			f.ProtoType, f.IsCustom = elem, !isScalar
+			if !isScalar {
+				nested := resolved[elem]
+				f.Custom = &nested
+			}
 			f.GoType, f.TSType, f.CSType, f.TSDefault, f.CSDefault = goType, tsType, csType, tsDefault, csDefault
 		}
 		ct.Fields = append(ct.Fields, f)

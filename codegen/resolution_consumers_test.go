@@ -109,12 +109,14 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 			writeConsumerFile(t, out, "client_test.go", goClientContract)
 			writeConsumerFile(t, out, "manager_test.go", goManagerContract)
 			writeConsumerFile(t, out, "owner_revision_test.go", goOwnerRevisionContract)
+			writeConsumerFile(t, out, "custom_var_test.go", goCustomVarClientContract)
 			renderConsumerTemplate(t, out, "go_client/world_manager.go.tmpl", "world_manager.go", schema.SharedData{GoPackage: "generated", WorldTypes: pd.WorldTypes})
 			writeConsumerFile(t, out, "world_manager_test.go", goWorldManagerContract)
 		} else {
 			writeConsumerFile(t, out, "state_test.go", goFullStateContract)
 			writeConsumerFile(t, out, "badge_test.go", goBadgeContract)
 			writeConsumerFile(t, out, "snapshot_reuse_test.go", goSnapshotReuseContract)
+			writeConsumerFile(t, out, "custom_var_test.go", goCustomVarServerContract)
 			writeConsumerFile(t, out, "bytes_test.go", strings.ReplaceAll(goBytesContract, "ACTOR_NEW_ARGS", actorConstructorArgs(pd.Entities[0])))
 		}
 	}
@@ -260,8 +262,10 @@ func TestResolutionGeneratedJSConsumer(t *testing.T) {
 
 	writeConsumerFile(t, dir, "manager.mjs", jsManagerContract)
 	writeConsumerFile(t, dir, "contract.mjs", jsCodecContract)
+	writeConsumerFile(t, dir, "custom_var.mjs", jsCustomVarContract)
 	runConsumer(t, dir, "node", tsc, "-p", "tsconfig.json")
 	runConsumer(t, dir, "node", "contract.mjs")
+	runConsumer(t, dir, "node", "custom_var.mjs")
 	runConsumer(t, dir, "node", "manager.mjs")
 	runConsumer(t, dir, "node", "events.mjs")
 	runConsumer(t, dir, "node", "world.mjs")
@@ -304,6 +308,7 @@ func TestResolutionGeneratedCSharpConsumer(t *testing.T) {
 	writeConsumerFile(t, dir, "ManagerContract.cs", csManagerContract)
 	renderConsumerTemplate(t, dir, "csharp/world_manager.cs.tmpl", "WorldManager.cs", schema.SharedData{GoPackage: "Generated", WorldTypes: pd.WorldTypes})
 	writeConsumerFile(t, dir, "WorldContract.cs", csWorldManagerContract)
+	writeConsumerFile(t, dir, "CustomVarContract.cs", csCustomVarContract)
 	writeConsumerFile(t, dir, "Program.cs", csCodecContract)
 	runConsumer(t, dir, "dotnet", "run", "--project", "consumer.csproj", "--nologo")
 }
@@ -639,6 +644,7 @@ class Program {
  static void Main(){
  ManagerContract.Run();
  WorldContract.Run();
+ CustomVarContract.Run();
  var d=new ActorDelta{EntityId=7,Revision=11,PosX=0,Health=-3,Items=new List<Item>(),Scores=new Dictionary<string,int>()};
  var want=new byte[]{8,7,21,0,0,0,0,192,62,11,32,5,82,0,90,0};Check(ActorDelta.Encode(d).SequenceEqual(want),"delta bytes");
  var decoded=ActorDelta.Decode(want);Check(decoded.Secret==null&&decoded.PosX==0&&decoded.Items.Count==0&&decoded.Scores.Count==0,"presence");

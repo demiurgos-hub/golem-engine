@@ -331,6 +331,28 @@ func (s *Synced{{$.Name}}) Set{{.GoName}}(v []byte) {
 		s.revision++
 	}
 }
+{{- else if .IsCustom}}
+// {{.GoName}} returns a copy of the current value. Lists and bytes inside it
+// are shared with the entity: do not modify them; call Set{{.GoName}} with a
+// new value instead.
+func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.{{.FieldName}}
+}
+
+// Set{{.GoName}} replaces the whole value at once. A value equal to the
+// current one, field by field, changes nothing. Lists and bytes inside v are
+// kept, not copied: do not modify them afterwards.
+func (s *Synced{{$.Name}}) Set{{.GoName}}(v {{.GoType}}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.{{.FieldName}}.golemEqual(&v) {
+		s.{{.FieldName}} = v
+		s.dirty |= {{$.LowerName}}Field{{.GoName}}
+		s.revision++
+	}
+}
 {{- else}}
 func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
 	s.mu.Lock()
@@ -353,6 +375,9 @@ func (s *Synced{{$.Name}}) Set{{.GoName}}(v {{.GoType}}) {
 {{- if .IsBytes}}
 // {{.GoName}} returns the bytes set at construction. They are shared with the
 // entity: do not modify them.
+{{- else if .IsCustom}}
+// {{.GoName}} returns a copy of the value set at construction. Lists and
+// bytes inside it are shared with the entity: do not modify them.
 {{- end}}
 func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
 	s.mu.Lock()
@@ -396,8 +421,8 @@ func (s *Synced{{.Name}}) deltaFromMaskLocked(mask uint64) *{{.Name}}Delta {
 			_cp[_k] = _v
 		}
 		d.{{.GoName}} = _cp
-{{- else if .IsBytes}}
-		// Setters replace the slice and never modify it, so the delta can
+{{- else if or .IsBytes .IsCustom}}
+		// Setters replace the value and never modify it, so the delta can
 		// share it.
 		_v := s.{{.FieldName}}
 		d.{{.GoName}} = &_v

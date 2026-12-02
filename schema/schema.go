@@ -59,6 +59,10 @@ type VarInfo struct {
 	Sync          string
 	OwnerOnly     bool   // true when visibility: owner — replicated only to the owning session
 	Physics       string // optional physics component role; does not alter wire layout
+	// IsCustom marks a var holding one value of a custom type (ProtoType,
+	// GoType, TSType and CSType are the type name; CustomType resolves it).
+	IsCustom   bool
+	CustomType *CustomTypeData
 	// Collection fields (non-zero when IsRepeated or IsMap is true)
 	IsRepeated      bool
 	IsMap           bool
@@ -121,6 +125,48 @@ type EntityData struct {
 func (ed EntityData) HasOwnerVars() bool {
 	for _, v := range ed.AllVars {
 		if v.OwnerOnly {
+			return true
+		}
+	}
+	return false
+}
+
+// CustomVarTypes returns the custom types held by single custom-type vars of
+// any entity, with every custom type they nest, in first-use order. The
+// generated Go codec gives each a golemEqual method for change detection.
+func CustomVarTypes(entities []EntityData) []CustomTypeData {
+	var out []CustomTypeData
+	seen := map[string]bool{}
+	var visit func(ct CustomTypeData)
+	visit = func(ct CustomTypeData) {
+		if seen[ct.Name] {
+			return
+		}
+		seen[ct.Name] = true
+		out = append(out, ct)
+		for _, f := range ct.Fields {
+			switch {
+			case f.IsCustom && f.Custom != nil:
+				visit(*f.Custom)
+			case f.ElemIsCustom && f.Collection != nil && f.Collection.CustomType != nil:
+				visit(*f.Collection.CustomType)
+			}
+		}
+	}
+	for _, ed := range entities {
+		for _, v := range ed.AllVars {
+			if v.IsCustom && v.CustomType != nil {
+				visit(*v.CustomType)
+			}
+		}
+	}
+	return out
+}
+
+// HasCustomVars reports whether any var holds a single custom type value.
+func (ed EntityData) HasCustomVars() bool {
+	for _, v := range ed.AllVars {
+		if v.IsCustom {
 			return true
 		}
 	}
@@ -332,7 +378,8 @@ type CustomFieldInfo struct {
 	CSType     string
 	CSDefault  string
 	ProtoTag   int
-	IsCustom   bool // single nested custom type
+	IsCustom   bool            // single nested custom type
+	Custom     *CustomTypeData // the nested type when IsCustom
 	// List fields (IsRepeated true)
 	IsRepeated    bool
 	ElemProtoType string // scalar or custom type name
@@ -546,6 +593,12 @@ func BuildEntityData(sf SchemaFile, dimensions int, customTypes map[string]Custo
 				usedTypes[c.ElemProtoType] = *c.CustomType
 			}
 
+		} else if ct, custom := customTypes[strings.TrimSpace(def.Type)]; custom {
+			name := ct.Name
+			vi.IsCustom, vi.CustomType = true, &ct
+			vi.GoType, vi.ProtoType, vi.TSType, vi.CSType = name, name, name, name
+			vi.TSDefault, vi.CSDefault = ct.TSDefault(), "new "+name+"()"
+			usedTypes[name] = ct
 		} else {
 			goType, ok := protoToGo[def.Type]
 			if !ok {
@@ -605,7 +658,9 @@ func BuildEntityData(sf SchemaFile, dimensions int, customTypes map[string]Custo
 // advances the state revision and no caller keeps a reference it can change
 // in place (bytes are copied on the way in), so an unchanged revision proves
 // unchanged state. List and dict vars break that: the constructor, setters
-// and getters share the slice or map with the caller.
+// and getters share the slice or map with the caller. A custom type var
+// qualifies only when its type holds no list or bytes field at any depth, so
+// copying the value copies all of it.
 func validateSnapshotReuse(ed EntityData) error {
 	if !ed.SnapshotReuse {
 		return nil
@@ -617,8 +672,27 @@ func validateSnapshotReuse(ed EntityData) error {
 		if v.IsRepeated || v.IsMap {
 			return fmt.Errorf("entity %q: snapshot_reuse allows only scalar and bytes vars; var %q is a list or dict", ed.Name, v.SnakeName)
 		}
+		if v.IsCustom && v.CustomType != nil && !customTypeIsFlat(*v.CustomType) {
+			return fmt.Errorf("entity %q: snapshot_reuse allows custom type vars only when the type holds no list or bytes field; var %q is a %s", ed.Name, v.SnakeName, v.CustomType.Name)
+		}
 	}
 	return nil
+}
+
+// customTypeIsFlat reports whether a custom type holds only non-bytes
+// scalars and nested types that do, so a Go value copy shares nothing.
+func customTypeIsFlat(ct CustomTypeData) bool {
+	for _, f := range ct.Fields {
+		switch {
+		case f.IsRepeated, f.ProtoType == "bytes":
+			return false
+		case f.IsCustom:
+			if f.Custom == nil || !customTypeIsFlat(*f.Custom) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // LoadCommands reads all .yaml files from the command schemas directory and returns

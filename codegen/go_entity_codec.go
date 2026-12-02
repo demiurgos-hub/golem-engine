@@ -24,9 +24,16 @@ func writeGoEntityMessage(b *strings.Builder, name string, fields []schema.Entit
 	w("func (m *%s) Marshal() []byte {", name)
 	w("\tw := &pb.Writer{}")
 	for _, f := range fields {
-		if f.IsRepeated || f.IsMap {
+		switch {
+		case f.IsRepeated || f.IsMap:
 			writeGoCollectionMarshal(b, goVarCollection(f.VarInfo), f.ProtoTag, f.Optional)
-		} else {
+		case f.IsCustom && f.Optional:
+			// A delta always carries a present value, even an all-default
+			// one: the empty message then sets the var to its default.
+			w("\tif m.%s != nil { w.Tag(%d, 2).Bytes(m.%s.Marshal()) }", f.GoName, f.ProtoTag, f.GoName)
+		case f.IsCustom:
+			w("\tif _b := m.%s.Marshal(); len(_b) > 0 { w.Tag(%d, 2).Bytes(_b) }", f.GoName, f.ProtoTag)
+		default:
 			writeGoFieldEncode(b, f.GoName, f.ProtoType, f.ProtoTag, f.Optional)
 		}
 	}
@@ -43,6 +50,15 @@ func writeGoEntityMessage(b *strings.Builder, name string, fields []schema.Entit
 	for _, f := range fields {
 		if f.IsRepeated || f.IsMap {
 			writeGoCollectionUnmarshal(b, goVarCollection(f.VarInfo), f.ProtoTag, f.Optional)
+		} else if f.IsCustom {
+			w("\t\tcase %d:", f.ProtoTag)
+			w("\t\t\tvar _sub %s", f.GoType)
+			w("\t\t\tif _err := _sub.Unmarshal(rd.Bytes()); _err != nil { return _err }")
+			if f.Optional {
+				w("\t\t\tm.%s = &_sub", f.GoName)
+			} else {
+				w("\t\t\tm.%s = _sub", f.GoName)
+			}
 		} else if f.Optional {
 			w("\t\tcase %d:", f.ProtoTag)
 			w("\t\t\tv := rd.%s()", goWriterMethod[f.ProtoType])
