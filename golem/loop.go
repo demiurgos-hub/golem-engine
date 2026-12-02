@@ -1741,50 +1741,59 @@ func (s *Server) runLoop(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			s.tick++
-			start := time.Now()
-			for _, fn := range s.onTickStart {
-				fn(s.tick)
-			}
-			if err := s.drainPhysics(); err != nil {
+			if err := s.runTick(dt, interval); err != nil {
 				return err
-			}
-
-			s.drainAsyncCallbacks()
-			s.drainMessages()
-			s.prepareNavigation()
-
-			s.reg.TickAll(dt)
-
-			if s.onTick != nil {
-				s.onTick(dt, s)
-			}
-			if err := s.stepSpaces(dt); err != nil {
-				return err
-			}
-
-			s.stepCollision(dt)
-
-			s.reconcileNavigation()
-			if s.interest != nil {
-				if err := s.runInterestTick(); err != nil {
-					return err
-				}
-			} else {
-				if err := s.runBroadcastTick(); err != nil {
-					return err
-				}
-			}
-
-			s.drainSnapshotRequests()
-
-			wall := time.Since(start)
-			s.tickStats.record(s.tick, wall, interval, s.config.TickRate)
-			for _, fn := range s.onTickEnd {
-				fn(s.tick, wall)
 			}
 		}
 	}
+}
+
+// runTick runs one tick: callbacks, simulation, replication and snapshot
+// requests, then records the tick's wall time.
+func (s *Server) runTick(dt float64, interval time.Duration) error {
+	s.tick++
+	start := time.Now()
+	for _, fn := range s.onTickStart {
+		fn(s.tick)
+	}
+	if err := s.drainPhysics(); err != nil {
+		return err
+	}
+
+	s.drainAsyncCallbacks()
+	s.drainMessages()
+	s.prepareNavigation()
+
+	s.reg.TickAll(dt)
+
+	if s.onTick != nil {
+		s.onTick(dt, s)
+	}
+	if err := s.stepSpaces(dt); err != nil {
+		return err
+	}
+
+	s.stepCollision(dt)
+
+	s.reconcileNavigation()
+	if s.interest != nil {
+		if err := s.runInterestTick(); err != nil {
+			return err
+		}
+	} else {
+		if err := s.runBroadcastTick(); err != nil {
+			return err
+		}
+	}
+
+	s.drainSnapshotRequests()
+
+	wall := time.Since(start)
+	s.tickStats.record(s.tick, wall, interval, s.config.TickRate)
+	for _, fn := range s.onTickEnd {
+		fn(s.tick, wall)
+	}
+	return nil
 }
 
 // runBroadcastTick replicates entities when interest management is not enabled.
