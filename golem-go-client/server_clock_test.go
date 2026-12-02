@@ -53,7 +53,7 @@ func TestServerTickClockFollowsTheServer(t *testing.T) {
 }
 
 // Frames arrive 30-150 ms late; the estimate follows the least-delayed one,
-// never goes back and is never behind the last tick.
+// never goes back and trails the last tick by less than a tick.
 func TestServerTickClockSmoothsJitter(t *testing.T) {
 	var c ServerTickClock
 	random := rand.New(rand.NewPCG(7, 7))
@@ -73,8 +73,11 @@ func TestServerTickClockSmoothsJitter(t *testing.T) {
 				near(t, "estimate", estimate, (now+10000-30)/50, 0.75)
 			}
 		}
-		if mustEstimate(t, &c, at(arrived)) < float64(n) {
-			t.Fatalf("estimate behind tick %d", n)
+		if n > 60 && mustEstimate(t, &c, at(arrived)) <= float64(n)-1 {
+			t.Fatalf("estimate a tick or more behind tick %d", n)
+		}
+		if c.Stale(at(arrived)) {
+			t.Fatalf("stale while ticks arrive, at tick %d", n)
 		}
 	}
 }
@@ -102,10 +105,13 @@ func TestServerTickClockSnapsAndResets(t *testing.T) {
 	c.Observe(100, 20, at(0))
 	c.Observe(160, 20, at(100))
 	near(t, "estimate after a 3 s step", mustEstimate(t, &c, at(100)), 160, 1e-9)
+	// A small step ahead is approached smoothly: the estimate stays below the
+	// newest tick, which a floor at the last received tick would not allow.
 	c.Observe(164, 20, at(200))
-	if got := mustEstimate(t, &c, at(200)); got <= 162 || got > 164+1e-9 {
+	if got := mustEstimate(t, &c, at(200)); got <= 162 || got >= 163.5 {
 		t.Fatalf("estimate after a small step = %v", got)
 	}
+	near(t, "estimate a second later", mustEstimate(t, &c, at(1200)), 184, 0.05)
 	c.Observe(5, 0, at(250))
 	if tick, _ := c.Tick(); tick != 164 {
 		t.Fatalf("a frame without rate changed the tick to %d", tick)
@@ -119,6 +125,47 @@ func TestServerTickClockSnapsAndResets(t *testing.T) {
 	if _, ok := c.Estimate(at(400)); ok {
 		t.Fatal("estimate after Reset")
 	}
+}
+
+// Reviewer's case: tick 100 at 20 Hz, a minute without ticks, then ticks
+// resume at 120. The estimate holds two seconds past tick 100, reports
+// stale, and re-anchors on 120 instead of staying ahead.
+func TestServerTickClockHoldsAndReanchorsAfterSilence(t *testing.T) {
+	var c ServerTickClock
+	c.Observe(100, 20, at(0))
+	if c.Stale(at(1999)) {
+		t.Fatal("stale within two seconds")
+	}
+	near(t, "estimate after a second", mustEstimate(t, &c, at(1000)), 120, 1e-9)
+	if !c.Stale(at(60000)) {
+		t.Fatal("not stale after a minute")
+	}
+	near(t, "estimate after a minute", mustEstimate(t, &c, at(60000)), 140, 1e-9)
+	c.Observe(120, 20, at(60000))
+	if c.Stale(at(60000)) {
+		t.Fatal("stale right after a tick")
+	}
+	near(t, "estimate when ticks resume", mustEstimate(t, &c, at(60000)), 120, 1e-9)
+	for n := 121; n <= 130; n++ {
+		c.Observe(uint64(n), 20, at(60000+float64(n-120)*50))
+	}
+	near(t, "estimate following the resumed ticks", mustEstimate(t, &c, at(60500)), 130, 0.5)
+}
+
+// A delayed receive queue delivers thirty seconds of ticks at once; a clock
+// that goes back re-anchors on the next tick.
+func TestServerTickClockReanchorsAfterABurstAndAClockStep(t *testing.T) {
+	var c ServerTickClock
+	c.Observe(100, 20, at(0))
+	for n := 101; n <= 700; n++ {
+		c.Observe(uint64(n), 20, at(30000))
+	}
+	if got := mustEstimate(t, &c, at(30000)); got < 680 || got > 700 {
+		t.Fatalf("estimate right after the burst = %v", got)
+	}
+	near(t, "estimate after catching up", mustEstimate(t, &c, at(31250)), 725, 0.2)
+	c.Observe(726, 20, at(1000))
+	near(t, "estimate after the clock went back", mustEstimate(t, &c, at(1000)), 726, 1e-9)
 }
 
 func serverTickField(tick uint64, rate uint32) []byte {
@@ -189,6 +236,9 @@ func TestGameClientServerTickLeadsTheBatch(t *testing.T) {
 		t.Fatal("no estimate")
 	}
 	near(t, "EstimateServerTick", estimate, 42, 0.2)
+	if client.ServerTickStale(at(1100)) || !client.ServerTickStale(at(4000)) {
+		t.Fatal("ServerTickStale")
+	}
 	when, _ := client.ServerTickTime(41)
 	near(t, "ServerTickTime(41)", float64(when.Sub(clockBase))/1e6, 1050, 1e-3)
 

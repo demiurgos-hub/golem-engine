@@ -49,7 +49,10 @@ test("ServerTickClock smooths jittered arrivals to the least-delayed one and nev
         near(estimate, (now + 10000 - minDelay) / 50, 0.75, `tick ${n}`);
       }
     }
-    assert.ok(clock.estimate(arrived) >= n, "never behind the last tick");
+    if (n > 60) {
+      assert.ok(clock.estimate(arrived) > n - 1, "trails the last tick by less than a tick");
+    }
+    assert.equal(clock.stale(arrived), false);
   }
 });
 
@@ -69,15 +72,48 @@ test("ServerTickClock never decreases when the offset falls or time goes back", 
   assert.equal(clock.estimate(500), last, "an earlier time returns the last estimate");
 });
 
-test("ServerTickClock takes a target more than a second ahead at once", () => {
+test("ServerTickClock takes a target more than a second ahead at once and approaches a near one", () => {
   const clock = new ServerTickClock();
   clock.observe(100, 20, 0);
   clock.observe(160, 20, 100); // 3 s of server time in 100 ms
-  near(clock.estimate(100), 160, 1e-9);
-  // A small step ahead is approached smoothly instead.
+  near(clock.estimate(100), 160, 1e-9, "snapped");
+  // A small step ahead is approached smoothly: the estimate stays below the
+  // newest tick, which a floor at the last received tick would not allow.
   clock.observe(164, 20, 200);
   const estimate = clock.estimate(200);
-  assert.ok(estimate > 162 && estimate < 164 + 1e-9, `${estimate}`);
+  assert.ok(estimate > 162 && estimate < 163.5, `smoothed estimate ${estimate}`);
+  near(clock.estimate(1200), 164 + 20, 0.05, "converged a second later");
+});
+
+test("ServerTickClock holds and turns stale after two silent seconds, then re-anchors", () => {
+  const clock = new ServerTickClock();
+  clock.observe(100, 20, 0);
+  assert.equal(clock.stale(1999), false);
+  near(clock.estimate(1000), 120, 1e-9, "runs on while ticks may still come");
+  // A minute without ticks: the estimate stops two seconds past tick 100.
+  assert.equal(clock.stale(60000), true);
+  near(clock.estimate(60000), 140, 1e-9, "capped two seconds past the last tick");
+  // Ticks resume at 120: the estimate re-anchors there instead of staying
+  // at 140, and follows the new ticks.
+  clock.observe(120, 20, 60000);
+  assert.equal(clock.stale(60000), false);
+  near(clock.estimate(60000), 120, 1e-9, "re-anchored on the resumed tick");
+  for (let n = 121; n <= 130; n++) clock.observe(n, 20, 60000 + (n - 120) * 50);
+  near(clock.estimate(60500), 130, 0.5, "follows the resumed ticks");
+});
+
+test("ServerTickClock re-anchors after a delayed receive queue and a clock step back", () => {
+  const clock = new ServerTickClock();
+  clock.observe(100, 20, 0);
+  // A background tab: thirty seconds of ticks arrive at once.
+  for (let n = 101; n <= 700; n++) clock.observe(n, 20, 30000);
+  const caught = clock.estimate(30000);
+  assert.ok(caught >= 680 && caught <= 700, `within a second of the burst at once: ${caught}`);
+  near(clock.estimate(31250), 725, 0.2, "caught up smoothly");
+  // The local clock goes back (another clock source after a reconnect of
+  // the page's timer): the next tick re-anchors.
+  clock.observe(726, 20, 1000);
+  near(clock.estimate(1000), 726, 1e-9, "re-anchored after the clock went back");
 });
 
 test("ServerTickClock restarts on a new rate and on reset, and ignores a missing rate", () => {
@@ -135,6 +171,8 @@ test("GameClient exposes the tick of the batch while its updates apply", () => {
   near(client.estimateServerTick(), 41, 1e-9);
   near(client.estimateServerTick(1100), 42, 0.2);
   near(client.serverTickTime(41), 1050, 1e-9);
+  assert.equal(client.isServerTickStale(), false);
+  assert.equal(client.isServerTickStale(4000), true);
   // A heartbeat on its own moves serverTick too.
   setNow(2050);
   receive(message([7, serverTick(61, 20)]));
@@ -149,6 +187,7 @@ test("GameClient forgets the server tick on disconnect and reconnect", () => {
   client.disconnect();
   assert.equal(client.serverTick, undefined);
   assert.equal(client.estimateServerTick(), undefined);
+  assert.equal(client.isServerTickStale(), true);
   client.connect("wss://example.test");
   assert.equal(client.serverTick, undefined);
   assert.equal(client.serverTickRate, undefined);

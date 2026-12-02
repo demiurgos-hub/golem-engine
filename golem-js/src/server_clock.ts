@@ -1,17 +1,22 @@
 /**
  * Estimates the server's current tick from the ServerTick frames a Golem
- * server sends with `ServerConfig.SendServerTicks`: one leads every
- * replication batch on the reliable stream, and an idle session gets one
- * about once per second.
+ * server sends with `ServerConfig.SendServerTicks`: one starts the first
+ * reliable stream message of each tick, and an idle session gets one about
+ * once per second.
  *
  * Each frame is a sample of the server clock as seen by the client. The
  * least-delayed sample of the last two seconds sets the target offset between
- * the server and the local clock, so network and frame jitter do not move it;
- * the estimate then approaches the target smoothly (time constant 250 ms) and
- * never goes back. The estimate tracks the server with the least delay seen
- * recently, so it trails the server's real tick by about the one-way network
- * latency, the same delay with which its updates arrive; it never runs behind
- * the last received tick.
+ * the server and the local clock, so network and frame jitter do not move it.
+ * The estimate approaches the target smoothly (time constant 250 ms), or
+ * jumps to it when it is more than a second ahead, and never decreases while
+ * ticks keep arriving. It trails the server by about the one-way network
+ * latency, the same delay with which its updates arrive.
+ *
+ * Without ticks the estimate runs on for at most two seconds past the last
+ * received tick and then holds; `stale` reports this. The first tick after
+ * such a gap, or after the local clock went back, re-anchors the estimate on
+ * that tick, which may move it back: a paused server, a delayed receive queue
+ * (a background browser tab) or a clock step never leaves it ahead.
  *
  * Times are milliseconds from any monotonic clock (GameClient uses
  * `performance.now()`); a caller must pass every method times from the same
@@ -20,6 +25,8 @@
 export class ServerTickClock {
   private _tick: number | undefined;
   private _rate = 0;
+  /** Local time the last ServerTick arrived. */
+  private _arrived = 0;
   /** Samples (local time, server ms minus local ms) whose offsets decrease. */
   private _window: { at: number; offset: number }[] = [];
   /** Estimated server ms at _at local ms. */
@@ -49,27 +56,32 @@ export class ServerTickClock {
       this._rate = tickRate;
     }
     const serverMs = (tick * 1000) / tickRate;
+    const known = this._tick !== undefined;
+    if (!known || now - this._arrived > maxSilenceMs || now < this._arrived) {
+      // First tick, or the first after a gap or a clock step: anchor here.
+      this._window = [{ at: now, offset: serverMs - now }];
+      this._server = serverMs;
+      this._at = now;
+      this._tick = known ? Math.max(this._tick!, tick) : tick;
+      this._arrived = now;
+      return;
+    }
     const offset = serverMs - now;
     const window = this._window;
     while (window.length > 0 && window[window.length - 1].offset <= offset) {
       window.pop();
     }
     window.push({ at: now, offset });
-    if (this._tick === undefined) {
-      this._server = serverMs;
-      this._at = now;
-    } else {
-      this._advance(now);
-    }
-    this._tick = this._tick === undefined ? tick : Math.max(this._tick, tick);
-    // The server has reached every tick it sent.
-    this._server = Math.max(this._server, (this._tick * 1000) / tickRate);
+    this._tick = Math.max(this._tick!, tick);
+    this._arrived = now;
+    this._advance(now);
   }
 
   /**
    * Estimated server tick at local time `now`, fractional (12.5 is half way
    * through tick 12), or undefined before the first ServerTick. Successive
-   * calls never return a smaller value, also when `now` goes back.
+   * calls never return a smaller value, also when `now` goes back, until a
+   * tick re-anchors the estimate.
    */
   estimate(now: number): number | undefined {
     if (this._tick === undefined) {
@@ -77,6 +89,15 @@ export class ServerTickClock {
     }
     this._advance(now);
     return (this._server * this._rate) / 1000;
+  }
+
+  /**
+   * Whether no ServerTick arrived in the two seconds before `now`, so the
+   * estimate holds at most two seconds past the last tick instead of
+   * following the server. True before the first ServerTick.
+   */
+  stale(now: number): boolean {
+    return this._tick === undefined || now - this._arrived > maxSilenceMs;
   }
 
   /**
@@ -95,6 +116,7 @@ export class ServerTickClock {
   reset(): void {
     this._tick = undefined;
     this._rate = 0;
+    this._arrived = 0;
     this._window = [];
     this._server = 0;
     this._at = 0;
@@ -102,7 +124,9 @@ export class ServerTickClock {
 
   private _advance(now: number): void {
     const dt = now - this._at;
-    if (!(dt > 0)) {
+    // Time going back changes nothing; no time passing can still snap, as
+    // when a burst of ticks arrives at once.
+    if (!(dt >= 0)) {
       return;
     }
     const window = this._window;
@@ -112,9 +136,11 @@ export class ServerTickClock {
     const target = now + window[0].offset;
     const predicted = this._server + dt;
     const error = target - predicted;
-    const next = error > snapMs
+    let next = error > snapMs
       ? target
       : predicted + error * (1 - Math.exp(-dt / smoothingMs));
+    // Run on at most maxSilenceMs past the last tick.
+    next = Math.min(next, (this._tick! * 1000) / this._rate + maxSilenceMs);
     this._server = Math.max(this._server, next);
     this._at = now;
   }
@@ -126,3 +152,8 @@ const offsetWindowMs = 2000;
 const smoothingMs = 250;
 /** A target further ahead than this is taken at once. */
 const snapMs = 1000;
+/**
+ * How far the estimate runs past the last tick, and how long without a tick
+ * makes it stale and re-anchors it on the next one.
+ */
+const maxSilenceMs = 2000;

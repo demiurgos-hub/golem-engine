@@ -1039,14 +1039,26 @@ export class GameClient {
 
   /**
    * Estimated current server tick, fractional (12.5 is half way through tick
-   * 12): smoothed against network jitter and never decreasing on a
-   * connection. It trails the server by about the one-way latency, like the
-   * updates themselves, and is never behind `serverTick`. Undefined until the
-   * first tick on a connection. `now` is a time from the client's clock
-   * (`GameClientOptions.now`, by default `performance.now()`).
+   * 12): smoothed against network jitter and never decreasing while ticks
+   * arrive. It trails the server by about the one-way latency, like the
+   * updates themselves. Without ticks it runs on for at most two seconds past
+   * the last one and holds (`isServerTickStale`); the next tick re-anchors it,
+   * which may move it back. Undefined until the first tick on a connection.
+   * `now` is a time from the client's clock (`GameClientOptions.now`, by
+   * default `performance.now()`).
    */
   estimateServerTick(now: number = this._now()): number | undefined {
     return this._serverClock.estimate(now);
+  }
+
+  /**
+   * Whether no server tick arrived in the two seconds before `now`, so
+   * `estimateServerTick` no longer follows the server: the server is paused
+   * or unreachable, or this tab did not receive for a while. True until the
+   * first tick on a connection.
+   */
+  isServerTickStale(now: number = this._now()): boolean {
+    return this._serverClock.stale(now);
   }
 
   /**
