@@ -11,6 +11,7 @@ const goSnapshotReuseListsContract = `package generated
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/demiurgos-hub/golem-engine/golem"
@@ -105,6 +106,32 @@ func TestSnapshotReuseListsShareNothing(t *testing.T) {
 	st.Harvest[0].Id, st.Counts[0], st.Chunks[0][0], st.Seed[0].ItemId = 9, 9, 9, 9
 	st.Named["b"].Inputs[0].Count, st.Plan.Inputs[0].Count = 9, 9
 	check("writing into the state given to ApplyState")
+}
+
+// A float list element going from +0 to -0 is a change: it reaches the wire.
+// The same NaN again is not.
+func TestCustomVarFloatListElementsCompareBits(t *testing.T) {
+	e := &SyncedTerrain{entityID: 42}
+	e.SetPlan(Recipe{Weights: []float32{0}})
+	rev := e.StateRevision()
+	before, _ := e.FullUpdate()
+	e.SetPlan(Recipe{Weights: []float32{float32(math.Copysign(0, -1))}})
+	if e.StateRevision() == rev {
+		t.Fatal("setting -0 over +0 left the revision unchanged")
+	}
+	if after, _ := e.FullUpdate(); bytes.Equal(after, before) {
+		t.Fatal("the full update does not carry -0")
+	}
+	if w := e.Plan().Weights[0]; !math.Signbit(float64(w)) {
+		t.Fatalf("stored weight %v lost its sign", w)
+	}
+	nan := float32(math.NaN())
+	e.SetPlan(Recipe{Weights: []float32{nan}})
+	rev = e.StateRevision()
+	e.SetPlan(Recipe{Weights: []float32{nan}})
+	if e.StateRevision() != rev {
+		t.Fatal("setting the same NaN again changed the revision")
+	}
 }
 
 // An empty list in a shared delta still clears the list on the wire.

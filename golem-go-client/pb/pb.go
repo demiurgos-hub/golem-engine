@@ -35,3 +35,10 @@ func Bool(v bool) *bool { return serverpb.Bool(v) }
 
 // String returns a pointer to v.
 func String(v string) *string { return serverpb.String(v) }
+
+// Float32BitsEqual reports whether a and b have the same bits, which is
+// whether they encode alike on the wire.
+func Float32BitsEqual(a, b float32) bool { return serverpb.Float32BitsEqual(a, b) }
+
+// Float64BitsEqual is Float32BitsEqual for float64.
+func Float64BitsEqual(a, b float64) bool { return serverpb.Float64BitsEqual(a, b) }

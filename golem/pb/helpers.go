@@ -1,5 +1,7 @@
 package pb
 
+import "math"
+
 // Pointer helpers for optional protobuf fields (used by generated Delta structs).
 
 // Float32 returns a pointer to v.
@@ -25,3 +27,12 @@ func Bool(v bool) *bool { return &v }
 
 // String returns a pointer to v.
 func String(v string) *string { return &v }
+
+// Float32BitsEqual reports whether a and b have the same bits, which is
+// whether they encode alike on the wire: +0 and -0 differ, and a NaN equals
+// a NaN with the same bits. Generated code uses it to tell whether a float
+// in a list changed.
+func Float32BitsEqual(a, b float32) bool { return math.Float32bits(a) == math.Float32bits(b) }
+
+// Float64BitsEqual is Float32BitsEqual for float64.
+func Float64BitsEqual(a, b float64) bool { return math.Float64bits(a) == math.Float64bits(b) }

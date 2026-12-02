@@ -615,10 +615,12 @@ func writeGoCustomTypeStruct(b *strings.Builder, ct schema.CustomTypeData) {
 
 // writeGoCustomTypeEqual emits the golemEqual method generated server
 // entities use to tell whether a custom type var changed. It compares field
-// by field without allocating: scalars with ==, bytes by content (nil and
-// empty alike, as the wire does), lists element by element and nested types
-// through their own golemEqual. Two NaN floats are equal, so assigning NaN
-// again does not mark the var dirty.
+// by field without allocating, as the wire tells values apart: scalars with
+// ==, bytes by content (nil and empty alike), lists element by element and
+// nested types through their own golemEqual. A float field equal to zero is
+// not encoded, so +0 and -0 are alike there and two NaN floats are equal;
+// every list element is encoded, so float elements compare by their bits
+// (+0 and -0 differ, a NaN equals the same NaN).
 func writeGoCustomTypeEqual(b *strings.Builder, ct schema.CustomTypeData) {
 	w := func(f string, a ...any) { fmt.Fprintf(b, f+"\n", a...) }
 	w("")
@@ -636,8 +638,11 @@ func writeGoCustomTypeEqual(b *strings.Builder, ct schema.CustomTypeData) {
 				w("\t\tif !m.%s[_i].golemEqual(&o.%s[_i]) {", f.GoName, f.GoName)
 			case f.ElemProtoType == "bytes":
 				w("\t\tif string(m.%s[_i]) != string(o.%s[_i]) {", f.GoName, f.GoName)
-			case isGoFloat(f.ElemProtoType):
-				w("\t\tif _a, _b := m.%s[_i], o.%s[_i]; _a != _b && (_a == _a || _b == _b) {", f.GoName, f.GoName)
+			case f.ElemProtoType == "float":
+				// Every list element is encoded, so -0 reaches the wire.
+				w("\t\tif !pb.Float32BitsEqual(m.%s[_i], o.%s[_i]) {", f.GoName, f.GoName)
+			case f.ElemProtoType == "double":
+				w("\t\tif !pb.Float64BitsEqual(m.%s[_i], o.%s[_i]) {", f.GoName, f.GoName)
 			default:
 				w("\t\tif m.%s[_i] != o.%s[_i] {", f.GoName, f.GoName)
 			}
