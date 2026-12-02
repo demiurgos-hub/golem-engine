@@ -27,7 +27,7 @@ func writeCSPayload(b *strings.Builder, p payloadSpec) {
 	for _, f := range p.Fields {
 		name := schema.SnakeToPascal(f.SnakeName)
 		if f.IsCustom {
-			w("            { var bytes = %s.Encode(m.%s); if (bytes.Length > 0) w.Tag(%d, 2).Bytes(bytes); }", f.ProtoType, name, f.ProtoTag)
+			w("            { var bytes = %s.Encode(m.%s); if (bytes.Length > 0) w.Tag(%d, 2).Bytes(bytes); }", csCodecRef(f.ProtoType), name, f.ProtoTag)
 			continue
 		}
 		writeCSScalarEncode(b, name, f.ProtoType, f.ProtoTag, "")
@@ -51,7 +51,7 @@ func writeCSPayload(b *strings.Builder, p payloadSpec) {
 		for _, f := range p.Fields {
 			name := schema.SnakeToPascal(f.SnakeName)
 			if f.IsCustom {
-				w("                    case %d: m.%s = %s.Decode(r.Bytes()); break;", f.ProtoTag, name, f.ProtoType)
+				w("                    case %d: m.%s = %s.Decode(r.Bytes()); break;", f.ProtoTag, name, csCodecRef(f.ProtoType))
 			} else {
 				w("                    case %d: m.%s = r.%s(); break;", f.ProtoTag, name, protoCSReaderMethod[f.ProtoType])
 			}

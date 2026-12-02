@@ -108,3 +108,38 @@ func TestResolveProtoDataRejectsNamesThatAreNotProtoIdentifiers(t *testing.T) {
 		}
 	}
 }
+
+// Names that would break the generated Go are rejected: a custom type named
+// like any predeclared identifier (len shadows the builtin every codec
+// calls), a var whose camelCase field is a Go keyword, and command or event
+// fields named like a Go keyword or like a parameter or package the
+// generated sender already uses.
+func TestNamesThatWouldBreakGeneratedGo(t *testing.T) {
+	for _, name := range []string{"len", "append", "make", "new", "copy", "panic", "nil", "int32"} {
+		_, err := ResolveCustomTypes([]TypeSchemaFile{{Type: name, Fields: map[string]TypeFieldDef{"id": {Type: "int32", Tag: 1}}}})
+		if err == nil || !strings.Contains(err.Error(), "built-in Go") {
+			t.Errorf("custom type %q: %v", name, err)
+		}
+	}
+	for _, name := range []string{"type", "map", "func", "range"} {
+		err := checkReservedGeneratedNames("Thing", 2, map[string]SchemaVarDef{name: {Type: "int32", Tag: 1}}, false)
+		if err == nil || !strings.Contains(err.Error(), "Go keyword") {
+			t.Errorf("var %q: %v", name, err)
+		}
+	}
+	thing := BuildEntityData(SchemaFile{Entity: "Thing", Vars: map[string]SchemaVarDef{"hp": {Type: "int32", Tag: 1}}}, 2, nil)
+	for field, want := range map[string]string{"type": "Go keyword", "client": "already uses", "data": ""} {
+		cmd := BuildCommandData(CommandSchemaFile{Command: "Act", Target: "entity", EntityType: "Thing", Fields: map[string]CommandFieldDef{field: {Type: "int32"}}}, nil)
+		err := ValidateCommands([]CommandData{cmd}, []EntityData{thing})
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("command field %q: %v, want %q", field, err, want)
+		}
+	}
+	for field, want := range map[string]string{"map": "Go keyword", "golem": "already uses", "errors": "already uses", "sessionID": "already uses", "data": "", "b": ""} {
+		ev := BuildEventData(EventSchemaFile{Event: "Hit", Target: "global", Fields: map[string]EventFieldDef{field: {Type: "int32"}}}, nil)
+		err := ValidateEvents([]EventData{ev}, []EntityData{thing})
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("event field %q: %v, want %q", field, err, want)
+		}
+	}
+}

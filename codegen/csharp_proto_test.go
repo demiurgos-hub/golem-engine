@@ -132,7 +132,8 @@ func TestGenerateCSharpWorldProtoIncludesMapCustomTypes(t *testing.T) {
 		"public Dictionary<uint, ItemType> Items { get; set; } = new Dictionary<uint, ItemType>();",
 		"uint key = 0;",
 		"case 1: key = itemReader.Uint32(); break;",
-		"kv.Tag(2, 2).Bytes(ItemType.Encode(pair.Value));",
+		"using _ItemType = global::Game.Generated.ItemType;",
+		"kv.Tag(2, 2).Bytes(_ItemType.Encode(pair.Value));",
 		"case 1: m.ItemListData = ItemListData.Decode(r.Bytes()); break;",
 	} {
 		if !strings.Contains(content, want) {

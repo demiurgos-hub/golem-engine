@@ -830,6 +830,11 @@ func ValidateCommands(commands []CommandData, entities []EntityData) error {
 		entityNames[e.Name] = true
 	}
 	for _, c := range commands {
+		for _, f := range c.Fields {
+			if err := validPayloadFieldName("command", c.Name, PayloadFieldInfo(f)); err != nil {
+				return err
+			}
+		}
 		if c.Target != "entity" {
 			continue
 		}
@@ -989,6 +994,11 @@ func ValidateEvents(events []EventData, entities []EntityData) error {
 		entityNames[e.Name] = true
 	}
 	for _, ev := range events {
+		for _, f := range ev.Fields {
+			if err := validPayloadFieldName("event", ev.Name, PayloadFieldInfo(f)); err != nil {
+				return err
+			}
+		}
 		switch ev.Target {
 		case "global", "session", "entity":
 			// valid

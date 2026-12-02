@@ -2,6 +2,7 @@ package schema
 
 import (
 	"fmt"
+	"go/token"
 	"strings"
 )
 
@@ -98,6 +99,10 @@ func checkReservedGeneratedNames(entity string, dimensions int, vars map[string]
 	}
 	for _, k := range SortedKeys(vars) {
 		goName := SnakeToPascal(k)
+		// The camelCase name is a struct field and a constructor parameter.
+		if camel := SnakeToCamel(k); token.IsKeyword(camel) {
+			return fmt.Errorf("entity %q: var %q becomes the Go identifier %s, which is a Go keyword", entity, k, camel)
+		}
 		type generatedName struct {
 			names map[string]claim
 			name  string

@@ -82,8 +82,8 @@ func legacyOutputHashes(t *testing.T, pd schema.ProtoTemplateData, dimensions in
 // snapshot_reuse fixes (copied bytes getters, SnapshotRecordEpoch) and the
 // renamed private bytes helpers of entities with bytes vars, the
 // default-element marker of delta lists of custom elements, the
-// ServerTick message of entities.proto and the constructor body that no var
-// name can shadow.
+// ServerTick message of entities.proto, the constructor body that no var
+// name can shadow and the C# codec aliases of message types.
 func TestOutputWithoutSingleCustomVarsUnchanged(t *testing.T) {
 	got := map[string]string{}
 	for _, dimensions := range []int{2, 3} {

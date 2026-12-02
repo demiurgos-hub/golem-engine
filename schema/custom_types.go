@@ -8,13 +8,39 @@ import (
 	"strings"
 )
 
-// goPredeclaredTypes are Go's predeclared identifiers that name types or
-// would be shadowed by a generated type of the same name.
+// goPredeclaredTypes are Go's predeclared identifiers: types, constants, nil
+// and the built-in functions. A generated type of the same name would shadow
+// one the generated code uses (len, append, make and others in every codec).
 var goPredeclaredTypes = []string{
 	"any", "bool", "byte", "comparable", "complex64", "complex128", "error",
 	"float32", "float64", "int", "int8", "int16", "int32", "int64", "rune",
 	"string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
 	"true", "false", "iota", "nil",
+	"append", "cap", "clear", "close", "complex", "copy", "delete", "imag",
+	"len", "make", "max", "min", "new", "panic", "print", "println", "real",
+	"recover",
+}
+
+// payloadParamNames are the names of the generated parameters and the
+// packages the bodies of generated command senders and event broadcasters
+// use besides the parameters named after the fields: a field with one of
+// these names (in its camelCase form) would redeclare or shadow it. Locals in
+// those bodies start with an underscore, which no field name produces.
+var payloadParamNames = map[string][]string{
+	"command": {"client", "entityID"},
+	"event":   {"sessionID", "entityID", "golem", "errors"},
+}
+
+// validPayloadFieldName rejects a command or event field whose Go parameter
+// name would not compile: a Go keyword or a name in payloadParamNames.
+func validPayloadFieldName(kind, owner string, field PayloadFieldInfo) error {
+	if token.IsKeyword(field.FieldName) {
+		return fmt.Errorf("%s %q: field %q becomes the Go parameter %s, which is a Go keyword", kind, owner, field.SnakeName, field.FieldName)
+	}
+	if slices.Contains(payloadParamNames[kind], field.FieldName) {
+		return fmt.Errorf("%s %q: field %q becomes the Go parameter %s, which the generated %s sender already uses", kind, owner, field.SnakeName, field.FieldName, kind)
+	}
+	return nil
 }
 
 // validCustomTypeName rejects names that are not Go identifiers, Go keywords
@@ -25,7 +51,7 @@ func validCustomTypeName(name string) error {
 	case !token.IsIdentifier(name):
 		return fmt.Errorf("custom type %q: the name must be an identifier", name)
 	case slices.Contains(goPredeclaredTypes, name):
-		return fmt.Errorf("custom type %q: the name is a built-in Go type or value", name)
+		return fmt.Errorf("custom type %q: the name is a built-in Go type, value or function", name)
 	}
 	if _, scalar := LookupScalar(name); scalar {
 		return fmt.Errorf("custom type %q: the name is a scalar type", name)

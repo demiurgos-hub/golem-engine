@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/demiurgos-hub/golem-engine/schema"
@@ -108,7 +110,7 @@ func generateCSharpEntitiesProto(outDir, golemImport, namespace string, entities
 	writeCSharpFooter(&b, namespace)
 
 	outPath := filepath.Join(outDir, codecOutputName("csharp-client", entityCodecOutput))
-	if err := os.WriteFile(outPath, []byte(b.String()), 0o644); err != nil {
+	if err := os.WriteFile(outPath, []byte(withCSharpCodecAliases(b.String(), namespace)), 0o644); err != nil {
 		return err
 	}
 	logf("  wrote %s\n", outPath)
@@ -137,6 +139,45 @@ func writeCSharpHeader(b *strings.Builder, golemImport, namespace string) {
 	w("")
 	w("namespace %s", namespace)
 	w("{")
+}
+
+// csCodecRef is the alias through which generated codec code calls the
+// static Encode and Decode of message type name: inside a class, a member
+// named like the type (a Cell property beside a list<Cell>) would hide it in
+// an expression, and no generated member starts with '_'.
+// withCSharpCodecAliases declares the aliases a file uses.
+func csCodecRef(name string) string { return "_" + name }
+
+var csCodecRefPattern = regexp.MustCompile(`\b_([A-Za-z][A-Za-z0-9_]*)\.(?:Encode|Decode)\(`)
+
+// withCSharpCodecAliases declares, right after the namespace's opening brace,
+// a using alias for every message type the file's codec calls through
+// csCodecRef.
+func withCSharpCodecAliases(file, namespace string) string {
+	seen := map[string]bool{}
+	var names []string
+	for _, m := range csCodecRefPattern.FindAllStringSubmatch(file, -1) {
+		if !seen[m[1]] {
+			seen[m[1]] = true
+			names = append(names, m[1])
+		}
+	}
+	if len(names) == 0 {
+		return file
+	}
+	slices.Sort(names)
+	var aliases strings.Builder
+	for _, name := range names {
+		fmt.Fprintf(&aliases, "    using %s = global::%s.%s;\n", csCodecRef(name), namespace, name)
+	}
+	aliases.WriteString("\n")
+	open := "namespace " + namespace + "\n{\n"
+	i := strings.Index(file, open)
+	if i < 0 {
+		return file
+	}
+	i += len(open)
+	return file[:i] + aliases.String() + file[i:]
 }
 
 func writeCSharpFooter(b *strings.Builder, namespace string) {
@@ -249,9 +290,9 @@ func writeCSMessageEncode(b *strings.Builder, name string, fields []msgField) {
 			writeCSMapEncode(b, f)
 		case f.IsCustom && f.IsOptional:
 			// A delta carries a present value even when it is all default.
-			w("            if (m.%s != null) w.Tag(%d, 2).Bytes(%s.Encode(m.%s));", f.Name, f.Tag, f.ProtoType, f.Name)
+			w("            if (m.%s != null) w.Tag(%d, 2).Bytes(%s.Encode(m.%s));", f.Name, f.Tag, csCodecRef(f.ProtoType), f.Name)
 		case f.IsCustom:
-			w("            if (m.%s != null) { var bytes = %s.Encode(m.%s); if (bytes.Length > 0) w.Tag(%d, 2).Bytes(bytes); }", f.Name, f.ProtoType, f.Name, f.Tag)
+			w("            if (m.%s != null) { var bytes = %s.Encode(m.%s); if (bytes.Length > 0) w.Tag(%d, 2).Bytes(bytes); }", f.Name, csCodecRef(f.ProtoType), f.Name, f.Tag)
 		default:
 			var presence schema.CSDeltaPresence
 			if f.IsOptional && !isEntityID {
@@ -282,7 +323,7 @@ func writeCSMessageDecode(b *strings.Builder, name string, fields []msgField) {
 		case f.IsMap:
 			writeCSMapDecode(b, f)
 		case f.IsCustom:
-			w("                    case %d: m.%s = %s.Decode(r.Bytes()); break;", f.Tag, f.Name, f.ProtoType)
+			w("                    case %d: m.%s = %s.Decode(r.Bytes()); break;", f.Tag, f.Name, csCodecRef(f.ProtoType))
 		default:
 			rm := protoCSReaderMethod[f.ProtoType]
 			w("                    case %d: m.%s = r.%s(); break;", f.Tag, f.Name, rm)
@@ -312,7 +353,7 @@ func writeCSCustomType(b *strings.Builder, ct schema.CustomTypeData) {
 		case f.IsRepeated:
 			writeCSCollectionEncode(b, csCustomFieldToMsgField(f))
 		case f.IsCustom:
-			w("            { var bytes = %s.Encode(m.%s); if (bytes.Length > 0) w.Tag(%d, 2).Bytes(bytes); }", f.ProtoType, name, f.ProtoTag)
+			w("            { var bytes = %s.Encode(m.%s); if (bytes.Length > 0) w.Tag(%d, 2).Bytes(bytes); }", csCodecRef(f.ProtoType), name, f.ProtoTag)
 		default:
 			writeCSScalarEncode(b, name, f.ProtoType, f.ProtoTag, "")
 		}
@@ -335,7 +376,7 @@ func writeCSCustomType(b *strings.Builder, ct schema.CustomTypeData) {
 		case f.IsRepeated:
 			writeCSCollectionDecode(b, csCustomFieldToMsgField(f))
 		case f.IsCustom:
-			w("                    case %d: m.%s = %s.Decode(r.Bytes()); break;", f.ProtoTag, name, f.ProtoType)
+			w("                    case %d: m.%s = %s.Decode(r.Bytes()); break;", f.ProtoTag, name, csCodecRef(f.ProtoType))
 		default:
 			w("                    case %d: m.%s = r.%s(); break;", f.ProtoTag, name, protoCSReaderMethod[f.ProtoType])
 		}
@@ -370,7 +411,7 @@ func writeCSCollectionEncode(b *strings.Builder, f msgField) {
 		if f.ElemIsCustom {
 			// An all-default element gets the default-element marker, so it is
 			// not read as the clear marker (see emitGoDeltaCustomElemMarshal).
-			w("                    { var bytes = %s.Encode(item); w.Tag(%d, 2).Bytes(bytes.Length > 0 ? bytes : new byte[] { 0xc0, 0xa3, 0x09, 0x00 }); }", f.ElemProtoType, f.Tag)
+			w("                    { var bytes = %s.Encode(item); w.Tag(%d, 2).Bytes(bytes.Length > 0 ? bytes : new byte[] { 0xc0, 0xa3, 0x09, 0x00 }); }", csCodecRef(f.ElemProtoType), f.Tag)
 		} else {
 			writeCSCollectionElemEncode(b, f, "                    ")
 		}
@@ -386,7 +427,7 @@ func writeCSCollectionEncode(b *strings.Builder, f msgField) {
 
 func writeCSCollectionElemEncode(b *strings.Builder, f msgField, indent string) {
 	if f.ElemIsCustom {
-		fmt.Fprintf(b, "%sw.Tag(%d, 2).Bytes(%s.Encode(item));\n", indent, f.Tag, f.ElemProtoType)
+		fmt.Fprintf(b, "%sw.Tag(%d, 2).Bytes(%s.Encode(item));\n", indent, f.Tag, csCodecRef(f.ElemProtoType))
 		return
 	}
 	wt := scalarWireType(f.ElemProtoType)
@@ -409,7 +450,7 @@ func writeCSCollectionDecode(b *strings.Builder, f msgField) {
 	if f.ElemIsCustom && !f.IsOptional {
 		// An all-default element encodes as an empty message; only
 		// optional (delta) lists use an empty entry as their clear marker.
-		w("                        m.%s.Add(%s.Decode(payload));", f.Name, f.ElemProtoType)
+		w("                        m.%s.Add(%s.Decode(payload));", f.Name, csCodecRef(f.ElemProtoType))
 		w("                        break;")
 		w("                    }")
 		return
@@ -417,7 +458,7 @@ func writeCSCollectionDecode(b *strings.Builder, f msgField) {
 	w("                        if (payload.Length > 0)")
 	w("                        {")
 	if f.ElemIsCustom {
-		w("                            m.%s.Add(%s.Decode(payload));", f.Name, f.ElemProtoType)
+		w("                            m.%s.Add(%s.Decode(payload));", f.Name, csCodecRef(f.ElemProtoType))
 	} else {
 		w("                            var inner = new PbReader(payload);")
 		w("                            m.%s.Add(inner.%s());", f.Name, protoCSReaderMethod[f.ElemProtoType])
@@ -450,7 +491,7 @@ func writeCSMapEntryEncode(b *strings.Builder, f msgField, indent string) {
 	fmt.Fprintf(b, "%svar kv = new PbWriter();\n", indent)
 	fmt.Fprintf(b, "%skv.Tag(1, %d).%s(pair.Key);\n", indent, scalarWireType(f.MapKeyProtoType), protoCSWriterMethod[f.MapKeyProtoType])
 	if f.ElemIsCustom {
-		fmt.Fprintf(b, "%skv.Tag(2, 2).Bytes(%s.Encode(pair.Value));\n", indent, f.ElemProtoType)
+		fmt.Fprintf(b, "%skv.Tag(2, 2).Bytes(%s.Encode(pair.Value));\n", indent, csCodecRef(f.ElemProtoType))
 	} else {
 		fmt.Fprintf(b, "%skv.Tag(2, %d).%s(pair.Value);\n", indent, scalarWireType(f.ElemProtoType), protoCSWriterMethod[f.ElemProtoType])
 	}
@@ -474,7 +515,7 @@ func writeCSMapDecode(b *strings.Builder, f msgField) {
 	w("                                {")
 	w("                                    case 1: key = itemReader.%s(); break;", protoCSReaderMethod[f.MapKeyProtoType])
 	if f.ElemIsCustom {
-		w("                                    case 2: value = %s.Decode(itemReader.Bytes()); break;", f.ElemProtoType)
+		w("                                    case 2: value = %s.Decode(itemReader.Bytes()); break;", csCodecRef(f.ElemProtoType))
 	} else {
 		w("                                    case 2: value = itemReader.%s(); break;", protoCSReaderMethod[f.ElemProtoType])
 	}
@@ -538,7 +579,7 @@ func generateCSharpWorldProto(outDir, golemImport, namespace string, proto schem
 	writeCSWorldUpdateClass(&b, proto)
 	writeCSharpFooter(&b, namespace)
 	outPath := filepath.Join(outDir, codecOutputName("csharp-client", worldCodecOutput))
-	if err := os.WriteFile(outPath, []byte(b.String()), 0o644); err != nil {
+	if err := os.WriteFile(outPath, []byte(withCSharpCodecAliases(b.String(), namespace)), 0o644); err != nil {
 		return err
 	}
 	logf("  wrote %s\n", outPath)
@@ -585,7 +626,7 @@ func generateCSharpEventProto(outDir, golemImport, namespace string, proto schem
 	writeCSServerEventClass(&b, proto)
 	writeCSharpFooter(&b, namespace)
 	outPath := filepath.Join(outDir, codecOutputName("csharp-client", eventCodecOutput))
-	if err := os.WriteFile(outPath, []byte(b.String()), 0o644); err != nil {
+	if err := os.WriteFile(outPath, []byte(withCSharpCodecAliases(b.String(), namespace)), 0o644); err != nil {
 		return err
 	}
 	logf("  wrote %s\n", outPath)

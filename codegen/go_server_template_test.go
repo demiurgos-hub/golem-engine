@@ -800,7 +800,7 @@ func TestGenerateGoSharedTemplateSkipsSessionNotFoundDuringFOIEventFanout(t *tes
 	for _, want := range []string{
 		"import (",
 		"\"errors\"",
-		"if errors.Is(err, golem.ErrSessionNotFound) {",
+		"if errors.Is(_err, golem.ErrSessionNotFound) {",
 		"continue",
 	} {
 		if !strings.Contains(content, want) {
@@ -840,13 +840,13 @@ func TestGenerateGoSharedTemplateRoutesDatagramEventDeliveries(t *testing.T) {
 	content := out.String()
 
 	for _, want := range []string{
-		"if err := b.srv.SendServerEvent(sid, golem.EventUnreliable, data); err != nil {",
-		"if err := b.srv.BroadcastServerEvent(golem.EventReliableOrdered, data); err != nil {",
-		"return b.srv.SendServerEvent(sessionID, golem.EventReliableUnordered, se.Marshal())",
-		"return b.srv.BroadcastServerEvent(golem.EventStream, se.Marshal())",
-		"if err := b.srv.SendServerEvent(sid, golem.EventStream, data); err != nil {",
-		"return b.srv.SendServerEvent(sessionID, golem.EventStream, se.Marshal())",
-		"if err := b.srv.BroadcastServerEvent(golem.EventStream, data); err != nil {",
+		"if _err := _b.srv.SendServerEvent(_sid, golem.EventUnreliable, _data); _err != nil {",
+		"if _err := _b.srv.BroadcastServerEvent(golem.EventReliableOrdered, _data); _err != nil {",
+		"return _b.srv.SendServerEvent(sessionID, golem.EventReliableUnordered, _se.Marshal())",
+		"return _b.srv.BroadcastServerEvent(golem.EventStream, _se.Marshal())",
+		"if _err := _b.srv.SendServerEvent(_sid, golem.EventStream, _data); _err != nil {",
+		"return _b.srv.SendServerEvent(sessionID, golem.EventStream, _se.Marshal())",
+		"if _err := _b.srv.BroadcastServerEvent(golem.EventStream, _data); _err != nil {",
 	} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("generated event senders missing %q\n%s", want, content)
@@ -854,7 +854,7 @@ func TestGenerateGoSharedTemplateRoutesDatagramEventDeliveries(t *testing.T) {
 	}
 	// Stream events use the server event APIs too, so a space switch can hold
 	// them behind its transition instead of raw sends bypassing it.
-	for _, bypass := range []string{"golem.WrapServerEvent(", "b.srv.Send(", "b.srv.BroadcastEvent("} {
+	for _, bypass := range []string{"golem.WrapServerEvent(", "_b.srv.Send(", "_b.srv.BroadcastEvent("} {
 		if strings.Contains(content, bypass) {
 			t.Fatalf("generated event senders still use %q\n%s", bypass, content)
 		}

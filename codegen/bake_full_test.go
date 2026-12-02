@@ -159,3 +159,50 @@ func TestBakeVarNamesNeverShadowGeneratedCode(t *testing.T) {
 	runConsumer(t, dir, "go", "mod", "tidy")
 	runConsumer(t, dir, "go", "vet", "./...")
 }
+
+// TestBakePayloadFieldsNeverShadowGeneratedCode bakes events of every target
+// and commands whose fields are named like the locals of the generated
+// senders (b, evt, se, data, sid, err): the generated Go must build and vet.
+// It also compiles the C# codec of a type holding a scalar named like a
+// custom type (cell beside list<Cell>), whose property would hide the type
+// in the codec's Encode and Decode calls.
+func TestBakePayloadFieldsNeverShadowGeneratedCode(t *testing.T) {
+	dir := t.TempDir()
+	writeConsumerFile(t, dir, "golem.yaml", "entity_schema: schemas/entities\ntypes_schema: schemas/types\ncommand_schema: schemas/commands\nevent_schema: schemas/events\nproto:\n  package: payload\n  out: generated/entities.proto\nintegrations:\n  go-server:\n    out: generated\n    package: generated\n  go-client:\n    out: client\n    package: client\n  csharp-client:\n    out: csharp\n    package: Payload.Generated\n")
+	writeConsumerFile(t, dir, "schemas/types/cell.yaml", "type: Cell\nfields:\n  id: { type: int32, tag: 1 }\n")
+	writeConsumerFile(t, dir, "schemas/types/plot.yaml", "type: Plot\nfields:\n  cell: { type: int32, tag: 1 }\n  cells: { type: list<Cell>, tag: 2 }\n")
+	writeConsumerFile(t, dir, "schemas/entities/thing.yaml", "entity: Thing\nvars:\n  cell: { type: int32, tag: 1 }\n  cells: { type: list<Cell>, tag: 2 }\n  by_id: { type: \"dict<int32, Cell>\", tag: 3 }\n  one: { type: Cell, tag: 4 }\n")
+	fields := "fields:\n  b: int32\n  evt: int32\n  se: int32\n  data: int32\n  sid: int32\n  err: int32\n  cell: int32\n  spot: Cell\n"
+	writeConsumerFile(t, dir, "schemas/commands/act.yaml", "command: Act\ntarget: entity\nentity_type: Thing\n"+fields)
+	writeConsumerFile(t, dir, "schemas/commands/say.yaml", "command: Say\n"+fields)
+	writeConsumerFile(t, dir, "schemas/events/hit.yaml", "event: Hit\ntarget: entity\nentity_type: Thing\n"+fields)
+	writeConsumerFile(t, dir, "schemas/events/near.yaml", "event: Near\ntarget: entity\nentity_type: Thing\nfoi_only: true\n"+fields)
+	writeConsumerFile(t, dir, "schemas/events/note.yaml", "event: Note\ntarget: session\n"+fields)
+	writeConsumerFile(t, dir, "schemas/events/all.yaml", "event: All\ntarget: global\n"+fields)
+	if err := Bake(dir); err != nil {
+		t.Fatal(err)
+	}
+	writeGoConsumerModule(t, dir, "payload")
+	runConsumer(t, dir, "go", "mod", "tidy")
+	runConsumer(t, dir, "go", "vet", "./...")
+
+	// The C# codec files with the runtime's reader and writer.
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := filepath.Join(dir, "cscheck")
+	matches, _ := filepath.Glob(filepath.Join(dir, "csharp", "*Pb.cs"))
+	if len(matches) == 0 {
+		t.Fatal("no C# codec files generated")
+	}
+	for _, path := range append(matches, filepath.Join(root, "golem-unity/Runtime/Codec/PbReader.cs"), filepath.Join(root, "golem-unity/Runtime/Codec/PbWriter.cs")) {
+		contents, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeConsumerFile(t, cs, filepath.Base(path), string(contents))
+	}
+	writeConsumerFile(t, cs, "check.csproj", `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Library</OutputType><TargetFramework>net8.0</TargetFramework><Nullable>disable</Nullable><TreatWarningsAsErrors>false</TreatWarningsAsErrors></PropertyGroup></Project>`)
+	runConsumer(t, cs, "dotnet", "build", "check.csproj", "--nologo")
+}

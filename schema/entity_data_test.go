@@ -71,7 +71,7 @@ func TestBuildEntityData_ownerVisibility(t *testing.T) {
 			"health":  {Type: "int32", Tag: 1},
 			"secret":  {Type: "int32", Tag: 2, Visibility: "owner"},
 			"public":  {Type: "string", Tag: 3, Visibility: "all"},
-			"default": {Type: "int32", Tag: 4},
+			"plain":   {Type: "int32", Tag: 4}, // default visibility
 			"token":   {Type: "string", Tag: 5, Sync: "once", Visibility: "owner"},
 		},
 	}, 2, nil)
@@ -83,7 +83,7 @@ func TestBuildEntityData_ownerVisibility(t *testing.T) {
 	for _, v := range ed.AllVars {
 		byName[v.SnakeName] = v
 	}
-	for _, name := range []string{"health", "public", "default"} {
+	for _, name := range []string{"health", "public", "plain"} {
 		if byName[name].OwnerOnly {
 			t.Fatalf("%s: OwnerOnly = true, want false", name)
 		}
