@@ -283,68 +283,97 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 // with its space under one registry lock, moves entities between grids and
 // global sets when their space changes, and drops empty non-zero grids. Once
 // every entity is back in space 0 the next UpdateGrid uses the fast loop.
+//
+// Like the single-space loop it writes only for entities that moved, appeared,
+// changed space or changed global state, and sweeps for deleted entities only
+// when the counts show that one is gone.
 func (m *Manager) updateGridSpaced(reg *registry.Registry) {
 	m.spacedBuf = reg.AppendSpaced(m.spacedBuf[:0])
 
-	alive := m.alive
-	clear(alive)
 	clear(m.removedGlobals)
+	before := len(m.tracked) + len(m.globals)
+	for _, set := range m.globalsBySpace {
+		before += len(set)
+	}
+	added := 0
 	for i := range m.spacedBuf {
 		e, space := m.spacedBuf[i].Entity, m.spacedBuf[i].Space
 		id := e.EntityID()
-		alive[id] = struct{}{}
-		prev := m.entitySpace[id]
-		_, wasTracked := m.tracked[id]
 
 		if e.IsGlobal() {
-			if wasTracked {
+			// A global is in the set of its space only, so a hit means that
+			// neither its space nor its global state changed.
+			if _, ok := m.globalsIn(space)[id]; ok {
+				continue
+			}
+			prev := m.entitySpace[id]
+			if _, wasTracked := m.tracked[id]; wasTracked {
 				m.removeFromGrid(id, prev)
 				delete(m.tracked, id)
-			} else if prev != space {
-				m.removeGlobal(id, prev)
+			} else if !m.removeGlobal(id, prev) {
+				added++
 			}
 			m.addGlobal(id, space)
 			m.setEntitySpace(id, space)
 			continue
 		}
 
-		if wasTracked {
-			if prev != space {
-				m.removeFromGrid(id, prev)
+		x, y := interestPosition(e)
+		// A tracked entity is on the grid of its space only, so a hit means
+		// that neither its space nor its global state changed.
+		if g := m.gridIn(space); g != nil {
+			if px, py, ok := g.Position(id); ok {
+				if px != x || py != y {
+					g.Move(id, x, y)
+				}
+				continue
 			}
-		} else {
-			m.removeGlobal(id, prev)
+		}
+		prev := m.entitySpace[id]
+		if _, wasTracked := m.tracked[id]; wasTracked {
+			m.removeFromGrid(id, prev)
+		} else if !m.removeGlobal(id, prev) {
+			added++
 		}
 		m.setEntitySpace(id, space)
-		x, y := interestPosition(e)
 		m.gridFor(space).Insert(id, x, y)
 		m.tracked[id] = struct{}{}
 	}
 
-	for id := range m.tracked {
-		if _, ok := alive[id]; !ok {
-			m.removeFromGrid(id, m.entitySpace[id])
-			delete(m.tracked, id)
-			delete(m.entitySpace, id)
+	// Entities new to every set were counted: when the sets then hold more
+	// than the live entities, some were deleted and a sweep finds them.
+	if before+added != len(m.spacedBuf) {
+		alive := m.alive
+		clear(alive)
+		for i := range m.spacedBuf {
+			alive[m.spacedBuf[i].Entity.EntityID()] = struct{}{}
 		}
-	}
-	for id := range m.globals {
-		if _, ok := alive[id]; !ok {
-			m.removedGlobals[id] = struct{}{}
-			delete(m.globals, id)
-		}
-	}
-	for space, set := range m.globalsBySpace {
-		for id := range set {
+		for id := range m.tracked {
 			if _, ok := alive[id]; !ok {
-				m.removedGlobals[id] = struct{}{}
-				delete(set, id)
+				m.removeFromGrid(id, m.entitySpace[id])
+				delete(m.tracked, id)
 				delete(m.entitySpace, id)
 			}
 		}
-		if len(set) == 0 {
-			delete(m.globalsBySpace, space)
+		for id := range m.globals {
+			if _, ok := alive[id]; !ok {
+				m.removedGlobals[id] = struct{}{}
+				delete(m.globals, id)
+			}
 		}
+		for space, set := range m.globalsBySpace {
+			for id := range set {
+				if _, ok := alive[id]; !ok {
+					m.removedGlobals[id] = struct{}{}
+					delete(set, id)
+					delete(m.entitySpace, id)
+				}
+			}
+			if len(set) == 0 {
+				delete(m.globalsBySpace, space)
+			}
+		}
+		clear(alive)
 	}
 	for space, g := range m.grids {
 		if len(g.positions) == 0 {
@@ -352,7 +381,6 @@ func (m *Manager) updateGridSpaced(reg *registry.Registry) {
 		}
 	}
 	m.spaced = len(m.entitySpace) > 0
-	clear(alive)
 	// Keep the capacity but not the entity pointers until the next call.
 	clear(m.spacedBuf)
 	m.spacedBuf = m.spacedBuf[:0]
@@ -398,17 +426,25 @@ func (m *Manager) addGlobal(id int64, space registry.SpaceID) {
 	set[id] = struct{}{}
 }
 
-func (m *Manager) removeGlobal(id int64, space registry.SpaceID) {
+// removeGlobal removes id from the global set of space and reports whether it
+// was there.
+func (m *Manager) removeGlobal(id int64, space registry.SpaceID) bool {
 	if space == 0 {
-		delete(m.globals, id)
-		return
-	}
-	if set := m.globalsBySpace[space]; set != nil {
-		delete(set, id)
-		if len(set) == 0 {
-			delete(m.globalsBySpace, space)
+		if _, ok := m.globals[id]; !ok {
+			return false
 		}
+		delete(m.globals, id)
+		return true
 	}
+	set := m.globalsBySpace[space]
+	if _, ok := set[id]; !ok {
+		return false
+	}
+	delete(set, id)
+	if len(set) == 0 {
+		delete(m.globalsBySpace, space)
+	}
+	return true
 }
 
 // globalsIn returns the global set of space; nil when it has none.
