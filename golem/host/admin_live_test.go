@@ -30,6 +30,21 @@ func TestAdminInfoReportsLiveFacts(t *testing.T) {
 	}
 }
 
+// A Live callback that succeeds with no facts reports "live": {}, so a
+// monitor can tell it from a game without the callback.
+func TestAdminInfoReportsEmptyLiveFacts(t *testing.T) {
+	for name, facts := range map[string]map[string]string{"empty": {}, "nil": nil} {
+		t.Run(name, func(t *testing.T) {
+			a := liveAdmin(t, func(context.Context) (map[string]string, error) { return facts, nil }, 0)
+			info := serveAdmin(t, a, http.MethodGet, "/info", testToken)
+			live, ok := info.body["live"].(map[string]any)
+			if info.status != http.StatusOK || !ok || len(live) != 0 || info.body["live_error"] != nil {
+				t.Fatalf("/info = %s", info.raw)
+			}
+		})
+	}
+}
+
 func TestAdminInfoWithoutLiveIsUnchanged(t *testing.T) {
 	a, _ := newTestAdmin(t, AdminOptions{Token: testToken}, nil)
 	info := serveAdmin(t, a, http.MethodGet, "/info", testToken)

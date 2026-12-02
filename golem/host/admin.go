@@ -96,8 +96,8 @@ type AdminInfo struct {
 	Extra map[string]string
 	// Live, when set, supplies facts that change while the game runs, such
 	// as whether its checkpoints succeed. GET /info calls it on every request
-	// and reports its result as "live" (or the failure as "live_error",
-	// keeping every other field). It runs on a goroutine of its own, never
+	// and reports its result as "live" ({} when it returns no facts), or the
+	// failure as "live_error", keeping every other field. It runs on a goroutine of its own, never
 	// the tick goroutine: read state the game publishes for it (atomics or a
 	// mutex), or use Server.Post and wait no longer than ctx allows. ctx ends
 	// after LiveTimeout or when the request goes away; a call still running
@@ -330,8 +330,10 @@ type adminInfoResponse struct {
 	HTTPCertificateHashes         []adminCertificateHash `json:"http_certificate_hashes"`
 	Profiling                     bool                   `json:"profiling"`
 	Extra                         map[string]string      `json:"extra"`
-	Live                          map[string]string      `json:"live,omitempty"`
-	LiveError                     string                 `json:"live_error,omitempty"`
+	// Live is a pointer so that an empty result still encodes as "live": {};
+	// it is absent without an AdminInfo.Live or when the call failed.
+	Live      *map[string]string `json:"live,omitempty"`
+	LiveError string             `json:"live_error,omitempty"`
 }
 
 // liveInfo runs AdminInfo.Live on its own goroutine and waits at most
@@ -400,7 +402,11 @@ func (a *adminServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 	if resp.Extra == nil {
 		resp.Extra = map[string]string{}
 	}
-	resp.Live, resp.LiveError = a.liveInfo(r.Context())
+	live, liveErr := a.liveInfo(r.Context())
+	if live != nil {
+		resp.Live = &live
+	}
+	resp.LiveError = liveErr
 	writeAdminJSON(w, http.StatusOK, resp)
 }
 
