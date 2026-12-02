@@ -14,8 +14,10 @@ import (
 // ValidateCatalogKeys checks the catalog file at path the way the generated
 // loader reads its key: every entry is a mapping with keyField, each key is a
 // value of keyType (a scalar proto type) and no two keys are equal once
-// normalized, so 1 and '1' collide for an integer key. An empty keyField
-// only checks that the file is a list of entries.
+// normalized, so 1 and '1' collide for an integer key, and 0.0 and '-0'
+// for a float key, as they do as Go map keys (NaN keys never collide, as in
+// a Go map). An empty keyField checks only that the file is a list of
+// mappings, which the loader requires of every entry.
 func ValidateCatalogKeys(path, keyField, keyType string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -35,15 +37,17 @@ func ValidateCatalogKeys(path, keyField, keyType string) error {
 	if root.Kind != yaml.SequenceNode {
 		return fmt.Errorf("want a list of entries")
 	}
+	for i, entry := range root.Content {
+		if catalogNode(entry).Kind != yaml.MappingNode {
+			return fmt.Errorf("entry %d is not a mapping", i+1)
+		}
+	}
 	if keyField == "" {
 		return nil
 	}
 	seen := make(map[string]int, len(root.Content))
 	for i, entry := range root.Content {
 		entry = catalogNode(entry)
-		if entry.Kind != yaml.MappingNode {
-			return fmt.Errorf("entry %d is not a mapping", i+1)
-		}
 		var value *yaml.Node
 		for j := 0; j+1 < len(entry.Content); j += 2 {
 			if catalogNode(entry.Content[j]).Value == keyField {
@@ -56,6 +60,9 @@ func ValidateCatalogKeys(path, keyField, keyType string) error {
 		key, err := NormalizeCatalogKey(value, keyType)
 		if err != nil {
 			return fmt.Errorf("entry %d: key field %q: %w", i+1, keyField, err)
+		}
+		if key == "NaN" {
+			continue // never equal to another key, as in a Go map
 		}
 		if prev, exists := seen[key]; exists {
 			return fmt.Errorf("duplicate key %s at entries %d and %d (field %q)", key, prev, i+1, keyField)
@@ -131,6 +138,9 @@ func NormalizeCatalogKey(n *yaml.Node, keyType string) (string, error) {
 				return "", fmt.Errorf("%s is out of range for float", n.Value)
 			}
 			f = float64(float32(f))
+		}
+		if f == 0 {
+			f = 0 // -0 and 0 are one Go map key
 		}
 		return strconv.FormatFloat(f, 'g', -1, 64), nil
 	}

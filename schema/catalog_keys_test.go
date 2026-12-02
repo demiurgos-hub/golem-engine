@@ -69,4 +69,19 @@ func TestValidateCatalogKeys(t *testing.T) {
 	if err := ValidateCatalogFile(write("- key: {invalid: value}\n- key: {invalid: value}\n"), "key"); err == nil || !strings.Contains(err.Error(), "must be a scalar") {
 		t.Fatalf("legacy check with a mapping key: %v", err)
 	}
+	// The loader requires every entry to be a mapping, keyed or not.
+	for _, body := range []string{"- 5\n", "- id: 1\n- \n", "- [1]\n"} {
+		if err := ValidateCatalogKeys(write(body), "", "int32"); err == nil || !strings.Contains(err.Error(), "is not a mapping") {
+			t.Errorf("unkeyed %q: %v", body, err)
+		}
+	}
+	// -0 and 0 are one Go map key; NaN keys never equal one another.
+	for _, body := range []string{"- id: 0.0\n- id: '-0'\n", "- id: -0.0\n- id: 0\n"} {
+		if err := ValidateCatalogKeys(write(body), "id", "double"); err == nil || !strings.Contains(err.Error(), "duplicate key 0") {
+			t.Errorf("signed zero %q: %v", body, err)
+		}
+	}
+	if err := ValidateCatalogKeys(write("- id: .nan\n- id: .nan\n"), "id", "float"); err != nil {
+		t.Errorf("NaN keys: %v", err)
+	}
 }
