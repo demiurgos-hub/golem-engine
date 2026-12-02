@@ -8,13 +8,15 @@
  * least-delayed sample of the last two seconds sets the target offset between
  * the server and the local clock, so network and frame jitter do not move it.
  * The estimate approaches the target smoothly (time constant 250 ms), or
- * jumps to it when it is more than a second ahead, and never decreases while
- * ticks keep arriving. It trails the server by about the one-way network
- * latency, the same delay with which its updates arrive.
+ * jumps to it when it is more than a second ahead, never decreases while
+ * ticks keep arriving and is never more than one tick behind the last
+ * received tick. It trails the server by about the one-way network latency,
+ * the same delay with which its updates arrive.
  *
  * Without ticks the estimate runs on for at most two seconds past the last
  * received tick and then holds; `stale` reports this. The first tick after
- * such a gap, or after the local clock went back, re-anchors the estimate on
+ * two seconds or more without one, or at a local time more than 250 ms
+ * before one the estimator already reached (the clock went back), re-anchors the estimate on
  * that tick, which may move it back: a paused server, a delayed receive queue
  * (a background browser tab) or a clock step never leaves it ahead.
  *
@@ -57,7 +59,9 @@ export class ServerTickClock {
     }
     const serverMs = (tick * 1000) / tickRate;
     const known = this._tick !== undefined;
-    if (!known || now - this._arrived > maxSilenceMs || now < this._arrived) {
+    // _at is the latest local time the estimator reached (>= _arrived); a
+    // read slightly ahead of a tick's arrival stamp is not a clock step.
+    if (!known || now - this._arrived >= maxSilenceMs || now < this._at - rollbackMs) {
       // First tick, or the first after a gap or a clock step: anchor here.
       this._window = [{ at: now, offset: serverMs - now }];
       this._server = serverMs;
@@ -75,6 +79,9 @@ export class ServerTickClock {
     this._tick = Math.max(this._tick!, tick);
     this._arrived = now;
     this._advance(now);
+    // At most one tick behind the last received tick: a target less than a
+    // second ahead is approached smoothly, but not from further back.
+    this._server = Math.max(this._server, ((this._tick - 1) * 1000) / this._rate);
   }
 
   /**
@@ -92,12 +99,12 @@ export class ServerTickClock {
   }
 
   /**
-   * Whether no ServerTick arrived in the two seconds before `now`, so the
+   * Whether no ServerTick arrived in the two seconds up to `now`, so the
    * estimate holds at most two seconds past the last tick instead of
    * following the server. True before the first ServerTick.
    */
   stale(now: number): boolean {
-    return this._tick === undefined || now - this._arrived > maxSilenceMs;
+    return this._tick === undefined || now - this._arrived >= maxSilenceMs;
   }
 
   /**
@@ -157,3 +164,5 @@ const snapMs = 1000;
  * makes it stale and re-anchors it on the next one.
  */
 const maxSilenceMs = 2000;
+/** A tick this much before the time the estimator reached is a clock step. */
+const rollbackMs = 250;

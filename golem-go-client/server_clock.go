@@ -16,13 +16,15 @@ import (
 // least-delayed sample of the last two seconds sets the target offset between
 // the server and the local clock, so network and scheduling jitter do not move
 // it. The estimate approaches the target smoothly (time constant 250 ms), or
-// jumps to it when it is more than a second ahead, and never decreases while
-// ticks keep arriving. It trails the server by about the one-way network
-// latency, the same delay with which its updates arrive.
+// jumps to it when it is more than a second ahead, never decreases while
+// ticks keep arriving and is never more than one tick behind the last
+// received tick. It trails the server by about the one-way network latency,
+// the same delay with which its updates arrive.
 //
 // Without ticks the estimate runs on for at most two seconds past the last
-// received tick and then holds; Stale reports this. The first tick after such
-// a gap, or after the local clock went back, re-anchors the estimate on that
+// received tick and then holds; Stale reports this. The first tick after two
+// seconds or more without one, or at a local time more than 250 ms before
+// one the estimator already reached (the clock went back), re-anchors the estimate on that
 // tick, which may move it back: a paused server, a delayed receive queue or a
 // clock step never leaves it ahead.
 //
@@ -48,6 +50,8 @@ const (
 	// How far the estimate runs past the last tick, and how long without a
 	// tick makes it stale and re-anchors it on the next one.
 	serverTickMaxSilenceMs = 2000.0
+	// A tick this much before the time the estimator reached is a clock step.
+	serverTickRollbackMs = 250.0
 )
 
 // Tick returns the tick of the last received ServerTick, and false before the
@@ -79,7 +83,9 @@ func (c *ServerTickClock) Observe(tick uint64, tickRate int, now time.Time) {
 	local := c.ms(now)
 	serverMs := float64(tick) * 1000 / float64(tickRate)
 	offset := serverMs - local
-	if !c.known || local-c.arrived > serverTickMaxSilenceMs || local < c.arrived {
+	// c.at is the latest local time the estimator reached (>= c.arrived); a
+	// read slightly ahead of a tick's arrival stamp is not a clock step.
+	if !c.known || local-c.arrived >= serverTickMaxSilenceMs || local < c.at-serverTickRollbackMs {
 		// First tick, or the first after a gap or a clock step: anchor here.
 		c.window = append(c.window[:0], tickSample{at: local, offset: offset})
 		c.server, c.at = serverMs, local
@@ -96,6 +102,9 @@ func (c *ServerTickClock) Observe(tick uint64, tickRate int, now time.Time) {
 	c.tick = max(c.tick, tick)
 	c.arrived = local
 	c.advance(local)
+	// At most one tick behind the last received tick: a target less than a
+	// second ahead is approached smoothly, but not from further back.
+	c.server = max(c.server, float64(c.tick-1)*1000/float64(c.rate))
 }
 
 // Estimate returns the estimated server tick at local time now, fractional
@@ -110,11 +119,11 @@ func (c *ServerTickClock) Estimate(now time.Time) (float64, bool) {
 	return c.server * float64(c.rate) / 1000, true
 }
 
-// Stale reports whether no ServerTick arrived in the two seconds before now,
+// Stale reports whether no ServerTick arrived in the two seconds up to now,
 // so the estimate holds at most two seconds past the last tick instead of
 // following the server. It is true before the first ServerTick.
 func (c *ServerTickClock) Stale(now time.Time) bool {
-	return !c.known || c.ms(now)-c.arrived > serverTickMaxSilenceMs
+	return !c.known || c.ms(now)-c.arrived >= serverTickMaxSilenceMs
 }
 
 // TickTime returns the local time at which the estimate reaches tick at the

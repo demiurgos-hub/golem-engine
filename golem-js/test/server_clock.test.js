@@ -102,18 +102,39 @@ test("ServerTickClock holds and turns stale after two silent seconds, then re-an
   near(clock.estimate(60500), 130, 0.5, "follows the resumed ticks");
 });
 
-test("ServerTickClock re-anchors after a delayed receive queue and a clock step back", () => {
-  const clock = new ServerTickClock();
+test("ServerTickClock re-anchors at the edges and stays within a tick of the newest tick", () => {
+  let clock = new ServerTickClock();
   clock.observe(100, 20, 0);
+  near(clock.estimate(2000), 140, 1e-9, "at the cap");
+  clock.observe(101, 20, 2000);
+  near(clock.estimate(2000), 101, 1e-9, "re-anchored after exactly two silent seconds");
+
+  clock = new ServerTickClock();
+  clock.observe(100, 20, 0);
+  near(clock.estimate(1900), 138, 1e-9, "read at 1900 ms");
+  clock.observe(101, 20, 1000);
+  near(clock.estimate(1000), 101, 1e-9, "re-anchored after the clock went back to 1000 ms");
+
+  clock = new ServerTickClock();
+  clock.observe(100, 20, 0);
+  for (let n = 101; n <= 120; n++) clock.observe(n, 20, 0);
+  const burst = clock.estimate(0);
+  assert.ok(burst >= 119 && burst <= 120, `same-time burst through 120: ${burst}`);
+
+  // A step back of less than 250 ms is a late read, not a clock step.
+  clock = new ServerTickClock();
+  clock.observe(100, 20, 0);
+  const read = clock.estimate(1900);
+  clock.observe(101, 20, 1800);
+  assert.ok(clock.estimate(1800) >= read, "a late read held the estimate");
+
   // A background tab: thirty seconds of ticks arrive at once.
+  clock = new ServerTickClock();
+  clock.observe(100, 20, 0);
   for (let n = 101; n <= 700; n++) clock.observe(n, 20, 30000);
   const caught = clock.estimate(30000);
-  assert.ok(caught >= 680 && caught <= 700, `within a second of the burst at once: ${caught}`);
+  assert.ok(caught >= 699 && caught <= 700, `background burst: ${caught}`);
   near(clock.estimate(31250), 725, 0.2, "caught up smoothly");
-  // The local clock goes back (another clock source after a reconnect of
-  // the page's timer): the next tick re-anchors.
-  clock.observe(726, 20, 1000);
-  near(clock.estimate(1000), 726, 1e-9, "re-anchored after the clock went back");
 });
 
 test("ServerTickClock restarts on a new rate and on reset, and ignores a missing rate", () => {

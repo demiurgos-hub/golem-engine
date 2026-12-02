@@ -152,20 +152,51 @@ func TestServerTickClockHoldsAndReanchorsAfterSilence(t *testing.T) {
 	near(t, "estimate following the resumed ticks", mustEstimate(t, &c, at(60500)), 130, 0.5)
 }
 
-// A delayed receive queue delivers thirty seconds of ticks at once; a clock
-// that goes back re-anchors on the next tick.
-func TestServerTickClockReanchorsAfterABurstAndAClockStep(t *testing.T) {
+// Re-anchoring at the edges: a tick exactly two seconds after the last one,
+// a tick at a local time before one the estimate was already read at, and
+// a burst arriving at one instant (the estimate stays within a tick of the
+// newest tick). A step back of less than 250 ms is a late read, not a clock
+// step, and holds the estimate.
+func TestServerTickClockReanchorsAtTheEdges(t *testing.T) {
 	var c ServerTickClock
+	c.Observe(100, 20, at(0))
+	near(t, "estimate at the cap", mustEstimate(t, &c, at(2000)), 140, 1e-9)
+	c.Observe(101, 20, at(2000))
+	near(t, "estimate after exactly two silent seconds", mustEstimate(t, &c, at(2000)), 101, 1e-9)
+
+	c = ServerTickClock{}
+	c.Observe(100, 20, at(0))
+	near(t, "estimate read at 1900 ms", mustEstimate(t, &c, at(1900)), 138, 1e-9)
+	c.Observe(101, 20, at(1000))
+	near(t, "estimate after the clock went back to 1000 ms", mustEstimate(t, &c, at(1000)), 101, 1e-9)
+
+	c = ServerTickClock{}
+	c.Observe(100, 20, at(0))
+	for n := 101; n <= 120; n++ {
+		c.Observe(uint64(n), 20, at(0))
+	}
+	if got := mustEstimate(t, &c, at(0)); got < 119 || got > 120 {
+		t.Fatalf("estimate after a same-time burst through 120 = %v", got)
+	}
+
+	c = ServerTickClock{}
+	c.Observe(100, 20, at(0))
+	read := mustEstimate(t, &c, at(1900))
+	c.Observe(101, 20, at(1800))
+	if got := mustEstimate(t, &c, at(1800)); got < read {
+		t.Fatalf("a late read 100 ms ahead re-anchored the estimate from %v to %v", read, got)
+	}
+
+	// A background tab: thirty seconds of ticks arrive at once.
+	c = ServerTickClock{}
 	c.Observe(100, 20, at(0))
 	for n := 101; n <= 700; n++ {
 		c.Observe(uint64(n), 20, at(30000))
 	}
-	if got := mustEstimate(t, &c, at(30000)); got < 680 || got > 700 {
-		t.Fatalf("estimate right after the burst = %v", got)
+	if got := mustEstimate(t, &c, at(30000)); got < 699 || got > 700 {
+		t.Fatalf("estimate right after the background burst = %v", got)
 	}
 	near(t, "estimate after catching up", mustEstimate(t, &c, at(31250)), 725, 0.2)
-	c.Observe(726, 20, at(1000))
-	near(t, "estimate after the clock went back", mustEstimate(t, &c, at(1000)), 726, 1e-9)
 }
 
 func serverTickField(tick uint64, rate uint32) []byte {
