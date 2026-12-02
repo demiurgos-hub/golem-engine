@@ -16,6 +16,9 @@ type SpaceMove struct {
 type SpacedEntity struct {
 	Entity Entity
 	Space  SpaceID
+	// Incarnation is the lifetime of the entity's ID (Registry.Incarnation),
+	// filled by AppendSpacedIncarnations; zero when not known.
+	Incarnation uint64
 }
 
 // Space returns the space of a published or provisional entity, or (0, false)
@@ -144,6 +147,19 @@ func (r *Registry) AppendSpaced(dst []SpacedEntity) []SpacedEntity {
 	}
 	for id, e := range r.entities {
 		dst = append(dst, SpacedEntity{Entity: e, Space: r.spaces[id]})
+	}
+	return dst
+}
+
+// AppendSpacedIncarnations is AppendSpaced that also fills each entry's
+// Incarnation, so a caller can tell an entity deleted and registered again
+// (even the same pointer) from the lifetime it saw before.
+func (r *Registry) AppendSpacedIncarnations(dst []SpacedEntity) []SpacedEntity {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	dst = slices.Grow(dst, len(r.entities))
+	for id, e := range r.entities {
+		dst = append(dst, SpacedEntity{Entity: e, Space: r.spaces[id], Incarnation: r.incarnation[id]})
 	}
 	return dst
 }

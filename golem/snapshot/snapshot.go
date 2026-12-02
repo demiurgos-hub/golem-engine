@@ -192,14 +192,14 @@ func write(path string, encoded []byte) (err error) {
 // and must not share unsynchronized scratch state between entities. Records
 // keep the order of entities, and the first error in that order is returned.
 func Capture(entities []registry.Entity, fingerprint string) ([]byte, error) {
-	return capture(len(entities), func(i int) (registry.Entity, registry.SpaceID) { return entities[i], 0 }, fingerprint)
+	return capture(len(entities), func(i int) (registry.Entity, registry.SpaceID, uint64) { return entities[i], 0, 0 }, fingerprint)
 }
 
 // CaptureSpaced is Capture for entities paired with their space. It writes
 // version 1 when every persistent entity is in space 0 and version 2, which
 // adds a per-record space, otherwise.
 func CaptureSpaced(entities []registry.SpacedEntity, fingerprint string) ([]byte, error) {
-	return capture(len(entities), func(i int) (registry.Entity, registry.SpaceID) { return entities[i].Entity, entities[i].Space }, fingerprint)
+	return capture(len(entities), spacedAt(entities), fingerprint)
 }
 
 // Captures of at least parallelCaptureMin entities serialize on several
@@ -210,7 +210,14 @@ var (
 	parallelCaptureGrain = 1024
 )
 
-func capture(n int, at func(int) (registry.Entity, registry.SpaceID), fingerprint string) ([]byte, error) {
+// spacedAt returns entity i's entity, space and incarnation.
+func spacedAt(entities []registry.SpacedEntity) func(int) (registry.Entity, registry.SpaceID, uint64) {
+	return func(i int) (registry.Entity, registry.SpaceID, uint64) {
+		return entities[i].Entity, entities[i].Space, entities[i].Incarnation
+	}
+}
+
+func capture(n int, at func(int) (registry.Entity, registry.SpaceID, uint64), fingerprint string) ([]byte, error) {
 	records, err := captureRecords(n, at, nil)
 	if err != nil {
 		return nil, err
@@ -225,11 +232,15 @@ func capture(n int, at func(int) (registry.Entity, registry.SpaceID), fingerprin
 // package-level CaptureSpaced (only the informational timestamp differs).
 //
 // Only entities that opt in are reused: they implement ReusableRecord
-// (reporting true) and registry.StateRevisioner, and are pointers. An
-// entity's state is reused when it is the same entity as at the previous
-// capture and its StateRevision is unchanged; the record's ID, type name and
-// space are read again at every capture, so moving an entity to another space
-// does not need a new revision. Every other entity is encoded every time.
+// (reporting true) and registry.StateRevisioner, are pointers and come with a
+// non-zero SpacedEntity.Incarnation (Registry.AppendSpacedIncarnations). An
+// entity's state is reused when it is the same entity in the same
+// incarnation as at the previous capture and its StateRevision is unchanged,
+// so an entity deleted, given new state and registered again is encoded
+// again even as the same pointer at the same revision. The record's ID, type
+// name and space are read again at every capture, so moving an entity to
+// another space does not need a new revision. Every other entity is encoded
+// every time.
 //
 // The cache holds a copy of every reused state and a reference to its entity
 // until a capture no longer sees that entity. The zero value is ready to use
@@ -265,17 +276,19 @@ func reusable(e registry.Entity) (registry.StateRevisioner, bool) {
 
 // cachedRecord is the state captured for one entity.
 type cachedRecord struct {
-	entity   registry.Entity
-	revision uint64
-	state    []byte
-	gen      uint64 // last capture that saw the entity
+	entity      registry.Entity
+	incarnation uint64
+	revision    uint64
+	state       []byte
+	gen         uint64 // last capture that saw the entity
 }
 
 // cacheSlot is what a capture learned about the entity at one index.
 type cacheSlot struct {
-	hit      *cachedRecord   // reused entry
-	entity   registry.Entity // entity to cache, when its state was encoded
-	revision uint64          // revision read before that FullUpdate
+	hit         *cachedRecord   // reused entry
+	entity      registry.Entity // entity to cache, when its state was encoded
+	incarnation uint64
+	revision    uint64 // revision read before that FullUpdate
 }
 
 // CaptureSpaced is the package-level CaptureSpaced through the cache: it
@@ -288,7 +301,7 @@ func (c *RecordCache) CaptureSpaced(entities []registry.SpacedEntity, fingerprin
 	// Drop the scratch's references to entities and state buffers until the
 	// next capture.
 	defer func() { clear(c.slots); clear(c.meta) }()
-	records, err := captureRecords(len(entities), func(i int) (registry.Entity, registry.SpaceID) { return entities[i].Entity, entities[i].Space }, c)
+	records, err := captureRecords(len(entities), spacedAt(entities), c)
 	if err != nil {
 		return nil, err
 	}
@@ -308,12 +321,13 @@ func (c *RecordCache) prepare(n int) ([]Record, []cacheSlot) {
 	return c.slots, c.meta
 }
 
-// lookup returns the cached entry for e at revision, or nil. It only reads
-// the map and entries, so fill workers may call it concurrently.
-func (c *RecordCache) lookup(e registry.Entity, revision uint64) *cachedRecord {
+// lookup returns the cached entry for e in incarnation at revision, or nil.
+// It only reads the map and entries, so fill workers may call it
+// concurrently.
+func (c *RecordCache) lookup(e registry.Entity, incarnation, revision uint64) *cachedRecord {
 	hit := c.entries[e.EntityID()]
 	// Only pointers are cached, so == compares identities and cannot panic.
-	if hit == nil || hit.entity != e || hit.revision != revision {
+	if hit == nil || hit.entity != e || hit.incarnation != incarnation || hit.revision != revision {
 		return nil
 	}
 	return hit
@@ -322,7 +336,8 @@ func (c *RecordCache) lookup(e registry.Entity, revision uint64) *cachedRecord {
 // commit records the outcome of a successful fill: it marks reused entries
 // as seen, stores a copy of each newly encoded state (the entity may reuse
 // the buffer FullUpdate returned) and drops entries of entities the capture
-// did not see. Caller holds c.mu.
+// did not see. seen counts entries, not slots, so a repeated ID cannot keep
+// a stale entry alive. Caller holds c.mu.
 func (c *RecordCache) commit(slots []Record, meta []cacheSlot) {
 	c.gen++
 	seen := 0
@@ -330,17 +345,22 @@ func (c *RecordCache) commit(slots []Record, meta []cacheSlot) {
 		m := &meta[i]
 		switch {
 		case m.hit != nil:
-			m.hit.gen = c.gen
-			seen++
+			if m.hit.gen != c.gen {
+				m.hit.gen = c.gen
+				seen++
+			}
 		case m.entity != nil && slots[i].StateData != nil:
 			if reflect.TypeOf(m.entity).Kind() != reflect.Pointer {
 				continue
 			}
+			id := slots[i].EntityID
+			if old := c.entries[id]; old == nil || old.gen != c.gen {
+				seen++
+			}
 			// make keeps an empty state non-nil: a nil StateData drops the record.
 			state := make([]byte, len(slots[i].StateData))
 			copy(state, slots[i].StateData)
-			c.entries[slots[i].EntityID] = &cachedRecord{entity: m.entity, revision: m.revision, state: state, gen: c.gen}
-			seen++
+			c.entries[id] = &cachedRecord{entity: m.entity, incarnation: m.incarnation, revision: m.revision, state: state, gen: c.gen}
 		}
 	}
 	if len(c.entries) > seen {
@@ -354,7 +374,7 @@ func (c *RecordCache) commit(slots []Record, meta []cacheSlot) {
 
 // captureRecords serializes the persistent entities into records, in entity
 // order, reusing and updating c when it is not nil.
-func captureRecords(n int, at func(int) (registry.Entity, registry.SpaceID), c *RecordCache) ([]Record, error) {
+func captureRecords(n int, at func(int) (registry.Entity, registry.SpaceID, uint64), c *RecordCache) ([]Record, error) {
 	// One slot per entity, filled by index, so serializing in parallel keeps
 	// the order. A slot without StateData is skipped: the entity is not
 	// persistent or serialized to nothing. FullUpdate is called outside the
@@ -368,22 +388,22 @@ func captureRecords(n int, at func(int) (registry.Entity, registry.SpaceID), c *
 	}
 	fill := func(lo, hi int) (int, error) {
 		for i := lo; i < hi; i++ {
-			e, space := at(i)
+			e, space, incarnation := at(i)
 			if p, ok := e.(Persister); ok && !p.IsPersistent() {
 				continue
 			}
-			if c != nil {
+			if c != nil && incarnation != 0 {
 				if r, ok := reusable(e); ok {
 					// Read the revision before FullUpdate: a change racing the
 					// capture then leaves a newer revision on the entity than
 					// the cached one, and the next capture encodes it again.
 					revision := r.StateRevision()
-					if hit := c.lookup(e, revision); hit != nil {
+					if hit := c.lookup(e, incarnation, revision); hit != nil {
 						meta[i].hit = hit
 						slots[i] = Record{EntityID: e.EntityID(), TypeName: e.TypeName(), StateData: hit.state, Space: space}
 						continue
 					}
-					meta[i] = cacheSlot{entity: e, revision: revision}
+					meta[i] = cacheSlot{entity: e, incarnation: incarnation, revision: revision}
 				}
 			}
 			data, err := e.FullUpdate()

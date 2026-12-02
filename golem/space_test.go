@@ -673,6 +673,36 @@ func (e *revisionedSnapshotTestEntity) FullUpdate() ([]byte, error) {
 	return append([]byte{byte(e.revision)}, e.state...), nil
 }
 
+// TestReuseSnapshotRecordsAfterReregistration deletes an entity, gives the
+// detached object other state at the same revision and registers the same
+// pointer again under the same ID: the next capture must hold the new state.
+func TestReuseSnapshotRecordsAfterReregistration(t *testing.T) {
+	s := NewServer(ServerConfig{ReuseSnapshotRecords: true})
+	e := &revisionedSnapshotTestEntity{snapshotTestEntity: snapshotTestEntity{id: 5, typeName: "Tile", state: []byte{1}}, revision: 3}
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CaptureSnapshot("fp"); err != nil {
+		t.Fatal(err)
+	}
+	s.DeleteEntity(5)
+	if _, err := s.reg.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
+	e.state = []byte{2} // hydrated at the same revision
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	data, err := s.CaptureSnapshot("fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := decodeSnapshotRecords(t, data)
+	if len(records) != 1 || !bytes.Equal(records[0].StateData, []byte{3, 2}) {
+		t.Fatalf("captured %+v, want revision 3 with the new state 2", records)
+	}
+}
+
 // TestReuseSnapshotRecordsMatchesFullCapture captures a server with
 // ReuseSnapshotRecords after state changes, space moves and removals: every
 // capture holds the records of a server without it, and unchanged entities

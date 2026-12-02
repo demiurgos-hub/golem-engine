@@ -58,10 +58,6 @@ func forceCapture(t *testing.T, parallel bool) {
 	}
 }
 
-func spacedAt(entities []registry.SpacedEntity) func(int) (registry.Entity, registry.SpaceID) {
-	return func(i int) (registry.Entity, registry.SpaceID) { return entities[i].Entity, entities[i].Space }
-}
-
 // A capture spread over several goroutines yields the same records, in the
 // same order, and the same file bytes as a serial one.
 func TestCaptureParallelMatchesSerial(t *testing.T) {

@@ -91,9 +91,9 @@ func newCacheWorld(n int) *cacheWorld {
 func (w *cacheWorld) rebuild(space func(i int) registry.SpaceID) {
 	w.entities = w.entities[:0]
 	for i, e := range w.revisioned {
-		w.entities = append(w.entities, registry.SpacedEntity{Entity: e, Space: space(i)})
+		w.entities = append(w.entities, registry.SpacedEntity{Entity: e, Space: space(i), Incarnation: uint64(e.id)})
 	}
-	w.entities = append(w.entities, registry.SpacedEntity{Entity: w.plain}, registry.SpacedEntity{Entity: w.value, Space: 2})
+	w.entities = append(w.entities, registry.SpacedEntity{Entity: w.plain, Incarnation: 1}, registry.SpacedEntity{Entity: w.value, Space: 2, Incarnation: 2})
 }
 
 // checkSame captures w through c and without a cache and requires the same
@@ -294,7 +294,7 @@ func (e *aliasedEntity) FullUpdate() ([]byte, error)  { return []byte{e.scores["
 // StateRevision, so state changed behind their revision is still captured.
 func TestRecordCacheSkipsEntitiesWithoutOptIn(t *testing.T) {
 	scores := map[string]byte{"a": 1}
-	entities := []registry.SpacedEntity{{Entity: &aliasedEntity{id: 1, scores: scores}}}
+	entities := []registry.SpacedEntity{{Entity: &aliasedEntity{id: 1, scores: scores}, Incarnation: 1}}
 	c := &RecordCache{}
 	if _, err := c.CaptureSpaced(entities, "fp"); err != nil {
 		t.Fatal(err)
@@ -317,7 +317,7 @@ func TestRecordCacheSkipsEntitiesWithoutOptIn(t *testing.T) {
 // returned does not change later captures.
 func TestRecordCacheCopiesState(t *testing.T) {
 	e := &revisionedEntity{id: 1, state: []byte("abc")}
-	entities := []registry.SpacedEntity{{Entity: e}}
+	entities := []registry.SpacedEntity{{Entity: e, Incarnation: 1}}
 	c := &RecordCache{}
 	first, err := c.CaptureSpaced(entities, "fp")
 	if err != nil {
@@ -332,5 +332,63 @@ func TestRecordCacheCopiesState(t *testing.T) {
 	b, _ := Decode(second, "fp")
 	if len(a) != 1 || len(b) != 1 || !bytes.Equal(a[0].StateData, b[0].StateData) {
 		t.Fatalf("records changed with the entity's buffer: %v then %v", a, b)
+	}
+}
+
+// capturedState captures entities through c and returns the state of entity id.
+func capturedState(t *testing.T, c *RecordCache, entities []registry.SpacedEntity, id int64) []byte {
+	t.Helper()
+	data, err := c.CaptureSpaced(entities, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := Decode(data, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range records {
+		if rec.EntityID == id {
+			return rec.StateData
+		}
+	}
+	t.Fatalf("no record for entity %d", id)
+	return nil
+}
+
+// The same pointer registered again in a new incarnation is encoded again,
+// even when it was given new state at the revision it had before.
+func TestRecordCacheNewIncarnationEncodesAgain(t *testing.T) {
+	e := &revisionedEntity{id: 1, revision: 4, state: []byte("old")}
+	c := &RecordCache{}
+	capturedState(t, c, []registry.SpacedEntity{{Entity: e, Incarnation: 1}}, 1)
+	// Deleted, hydrated with other state at the same revision, registered
+	// again under the same ID.
+	e.state = []byte("new")
+	if got := capturedState(t, c, []registry.SpacedEntity{{Entity: e, Incarnation: 2}}, 1); !bytes.Equal(got[1:], []byte("new")) {
+		t.Fatalf("new incarnation captured %q, want the new state", got[1:])
+	}
+}
+
+// Without an incarnation an entity is encoded at every capture.
+func TestRecordCacheNeedsIncarnation(t *testing.T) {
+	e := &revisionedEntity{id: 1, state: []byte("a")}
+	entities := []registry.SpacedEntity{{Entity: e}}
+	c := &RecordCache{}
+	capturedState(t, c, entities, 1)
+	capturedState(t, c, entities, 1)
+	if e.calls.Load() != 2 || len(c.entries) != 0 {
+		t.Fatalf("encoded %d times with %d entries, want 2 and 0", e.calls.Load(), len(c.entries))
+	}
+}
+
+// A capture whose input repeats an ID still drops entities it did not see.
+func TestRecordCacheRepeatedIDDropsUnseen(t *testing.T) {
+	one := &revisionedEntity{id: 1, state: []byte("a")}
+	two := &revisionedEntity{id: 2, state: []byte("b")}
+	c := &RecordCache{}
+	capturedState(t, c, []registry.SpacedEntity{{Entity: one, Incarnation: 1}, {Entity: two, Incarnation: 2}}, 1)
+	capturedState(t, c, []registry.SpacedEntity{{Entity: one, Incarnation: 1}, {Entity: one, Incarnation: 1}}, 1)
+	if _, kept := c.entries[2]; kept || len(c.entries) != 1 {
+		t.Fatalf("cache holds %d entries (entity 2 kept: %t), want only entity 1", len(c.entries), kept)
 	}
 }
