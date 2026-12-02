@@ -129,3 +129,33 @@ func TestBakeChecksCatalogKeysLikeTheLoader(t *testing.T) {
 		}
 	}
 }
+
+// TestBakeVarNamesNeverShadowGeneratedCode bakes entities, plain and opted
+// into snapshot_reuse, whose vars are named like what the generated
+// constructor body could refer to: predeclared identifiers (len, nil, int64),
+// the clone helpers' former names and a lowercase custom type. The
+// constructor's parameters are named after the vars, so the body must refer
+// only to names no var can produce. The generated Go must build and vet.
+func TestBakeVarNamesNeverShadowGeneratedCode(t *testing.T) {
+	dir := t.TempDir()
+	writeConsumerFile(t, dir, "golem.yaml", "entity_schema: schemas/entities\ntypes_schema: schemas/types\nproto:\n  package: shadow\n  out: generated/entities.proto\nintegrations:\n  go-server:\n    out: generated\n    package: generated\n  go-client:\n    out: client\n    package: client\n")
+	writeConsumerFile(t, dir, "schemas/types/cell.yaml", "type: Cell\nfields:\n  id: { type: int32, tag: 1 }\n  data: { type: bytes, tag: 2 }\n  weights: { type: list<float>, tag: 3 }\n")
+	writeConsumerFile(t, dir, "schemas/types/item.yaml", "type: item\nfields:\n  id: { type: int32, tag: 1 }\n  tags: { type: list<string>, tag: 2 }\n  cells: { type: list<Cell>, tag: 3 }\n")
+	vars := "vars:\n" +
+		"  len: { type: int32, tag: 1 }\n  nil: { type: int32, tag: 2 }\n  int64: { type: int32, tag: 3 }\n" +
+		"  golem_clone_list: { type: int32, tag: 4 }\n  golem_clone_map: { type: int32, tag: 5 }\n  golem_clone_bytes: { type: int32, tag: 6 }\n" +
+		"  item: { type: int32, tag: 7 }\n  cell: { type: int32, tag: 8 }\n" +
+		"  cells: { type: list<Cell>, tag: 9 }\n  cell_map: { type: \"dict<int32, Cell>\", tag: 10 }\n" +
+		"  blobs: { type: list<bytes>, tag: 11 }\n  blob_map: { type: \"dict<string, bytes>\", tag: 12 }\n" +
+		"  ints: { type: list<int32>, tag: 13 }\n  int_map: { type: \"dict<int32, int64>\", tag: 14 }\n" +
+		"  items: { type: list<item>, tag: 15 }\n  item_map: { type: \"dict<string, item>\", tag: 16 }\n" +
+		"  one: { type: item, tag: 17 }\n  raw: { type: bytes, tag: 18 }\n"
+	writeConsumerFile(t, dir, "schemas/entities/plain.yaml", "entity: Plain\npersistent: true\n"+vars)
+	writeConsumerFile(t, dir, "schemas/entities/reused.yaml", "entity: Reused\npersistent: true\nsnapshot_reuse: true\n"+vars)
+	if err := Bake(dir); err != nil {
+		t.Fatal(err)
+	}
+	writeGoConsumerModule(t, dir, "shadow")
+	runConsumer(t, dir, "go", "mod", "tidy")
+	runConsumer(t, dir, "go", "vet", "./...")
+}

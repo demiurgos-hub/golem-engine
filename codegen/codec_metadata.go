@@ -65,7 +65,11 @@ func eventPayload(event schema.EventData) payloadSpec {
 // of var v, as opted-in snapshot_reuse entities hand it across their public
 // boundaries: bytes cloned, lists and dicts copied element by element with
 // custom elements and bytes cloned, custom values through golemClone. The
-// clone helpers live in the generated codec (writeGoCloneHelpers).
+// clone helpers live in the generated codec (writeGoCloneHelpers). The
+// expression runs in the constructor too, whose parameters are named after
+// the vars, so it uses no predeclared identifier (no nil) and only helpers
+// whose names start with an underscore, which no var or protocol message name
+// can produce.
 func goOwnedCopy(v schema.VarInfo, src string) string {
 	switch {
 	case v.IsBytes():
@@ -73,11 +77,11 @@ func goOwnedCopy(v schema.VarInfo, src string) string {
 	case v.IsCustom:
 		return src + ".golemClone()"
 	case v.IsRepeated || v.IsMap:
-		fn := "golemCloneList"
+		kind := "List"
 		if v.IsMap {
-			fn = "golemCloneMap"
+			kind = "Map"
 		}
-		return fn + "(" + src + ", " + goElemClone(v.ElemIsCustom, v.ElemProtoType, v.ElemGoType) + ")"
+		return goCollectionCopy(kind, src, v.ElemIsCustom, v.ElemProtoType)
 	default:
 		return src
 	}
@@ -89,22 +93,24 @@ func goElemCopy(v schema.VarInfo, src string) string {
 	case v.ElemIsCustom:
 		return src + ".golemClone()"
 	case v.ElemProtoType == "bytes":
-		return "golemCloneBytes(&" + src + ")"
+		return "_golemCloneBytes(&" + src + ")"
 	default:
 		return src
 	}
 }
 
-// goElemClone is the clone function a list or dict element needs, or nil
-// for a value copy.
-func goElemClone(custom bool, protoType, goType string) string {
+// goCollectionCopy returns an owned copy of src, a list (kind "List") or
+// dict ("Map"): custom elements cloned through their golemClone method
+// (the element type is inferred, so the expression names no type a parameter
+// could shadow), bytes elements cloned, other elements copied.
+func goCollectionCopy(kind, src string, elemCustom bool, elemProtoType string) string {
 	switch {
-	case custom:
-		return "(*" + goType + ").golemClone"
-	case protoType == "bytes":
-		return "golemCloneBytes"
+	case elemCustom:
+		return "_golemCloneCustom" + kind + "(" + src + ")"
+	case elemProtoType == "bytes":
+		return "_golemClone" + kind + "(" + src + ", _golemCloneBytes)"
 	default:
-		return "nil"
+		return "_golemCopy" + kind + "(" + src + ")"
 	}
 }
 

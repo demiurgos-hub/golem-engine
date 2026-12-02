@@ -85,3 +85,26 @@ func TestBoolMapKeyRejected(t *testing.T) {
 		t.Fatalf("dict<bool, bytes>: %v", err)
 	}
 }
+
+// Protocol message names must be protobuf identifiers. Starting with a letter
+// also keeps names with a leading underscore free for generated helpers.
+func TestResolveProtoDataRejectsNamesThatAreNotProtoIdentifiers(t *testing.T) {
+	actor := BuildEntityData(SchemaFile{Entity: "Actor", Vars: map[string]SchemaVarDef{"hp": {Type: "int32", Tag: 1}}}, 2, nil)
+	for _, name := range []string{"_golemCloneList", "_Item", "9Item", "Ité"} {
+		typ := CustomTypeData{Name: name, Fields: []CustomFieldInfo{{SnakeName: "id", GoName: "Id", FieldName: "id", GoType: "int32", ProtoType: "int32", ProtoTag: 1}}}
+		_, err := ResolveProtoData(&Config{Simulation: SimulationConfig{Dimensions: 2}}, []EntityData{actor}, nil, nil, []CustomTypeData{typ}, nil)
+		if err == nil || !strings.Contains(err.Error(), "not a protobuf identifier") {
+			t.Errorf("custom type %q: %v", name, err)
+		}
+	}
+	entity := BuildEntityData(SchemaFile{Entity: "_Actor", Vars: map[string]SchemaVarDef{"hp": {Type: "int32", Tag: 1}}}, 2, nil)
+	if _, err := ResolveProtoData(&Config{Simulation: SimulationConfig{Dimensions: 2}}, []EntityData{entity}, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "not a protobuf identifier") {
+		t.Errorf("entity _Actor: %v", err)
+	}
+	for _, name := range []string{"item", "Item_2", "a"} {
+		typ := CustomTypeData{Name: name}
+		if _, err := ResolveProtoData(&Config{Simulation: SimulationConfig{Dimensions: 2}}, []EntityData{actor}, nil, nil, []CustomTypeData{typ}, nil); err != nil {
+			t.Errorf("custom type %q: %v", name, err)
+		}
+	}
+}

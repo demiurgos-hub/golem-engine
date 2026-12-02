@@ -228,8 +228,8 @@ func SnapshotReuseCloneTypes(entities []EntityData) []CustomTypeData {
 }
 
 // NeedsCloneHelpers reports whether some opted-in snapshot_reuse entity has
-// a list, dict or custom var, so the Go codec emits golemCloneList,
-// golemCloneMap and golemCloneBytes.
+// a list, dict or custom var, so the Go codec emits its _golemCopy*, _golemClone*
+// and _golemCloneCustom* helpers.
 func NeedsCloneHelpers(entities []EntityData) bool {
 	for _, ed := range entities {
 		if ed.SnapshotReuse {

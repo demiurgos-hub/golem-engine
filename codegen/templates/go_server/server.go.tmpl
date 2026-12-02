@@ -71,13 +71,10 @@ type Synced{{.Name}} struct {
 }
 
 func NewSynced{{.Name}}(posX float32, posY float32{{if .Is3D}}, posZ float32{{end}}{{range .AllVars}}, {{.FieldName}} {{.GoType}}{{end}}, entityID ...int64) *Synced{{.Name}} {
-	// _id cannot clash with a var parameter: SnakeToCamel never emits '_'.
-	var _id int64
-	if len(entityID) > 0 {
-		_id = entityID[0]
-	}
-	return &Synced{{.Name}}{
-		entityID: _id,
+	// The parameters are named after the vars, so the body uses only names
+	// with an underscore, which SnakeToCamel never emits, and no predeclared
+	// identifier (a var may be named len, nil or int64).
+	_s := &Synced{{.Name}}{
 		posX:     posX,
 		posY:     posY,
 {{- if .Is3D}}
@@ -93,6 +90,11 @@ func NewSynced{{.Name}}(posX float32, posY float32{{if .Is3D}}, posZ float32{{en
 {{- end}}
 {{- end}}
 	}
+	for _, _id := range entityID {
+		_s.entityID = _id
+		break
+	}
+	return _s
 }
 
 func (s *Synced{{.Name}}) EntityID() int64 { return s.entityID }

@@ -35,18 +35,20 @@ type SyncedBeacon struct {
 }
 
 func NewSyncedBeacon(posX float32, posY float32, posZ float32, intensity float32, entityID ...int64) *SyncedBeacon {
-	// _id cannot clash with a var parameter: SnakeToCamel never emits '_'.
-	var _id int64
-	if len(entityID) > 0 {
-		_id = entityID[0]
-	}
-	return &SyncedBeacon{
-		entityID:  _id,
+	// The parameters are named after the vars, so the body uses only names
+	// with an underscore, which SnakeToCamel never emits, and no predeclared
+	// identifier (a var may be named len, nil or int64).
+	_s := &SyncedBeacon{
 		posX:      posX,
 		posY:      posY,
 		posZ:      posZ,
 		intensity: intensity,
 	}
+	for _, _id := range entityID {
+		_s.entityID = _id
+		break
+	}
+	return _s
 }
 
 func (s *SyncedBeacon) EntityID() int64 { return s.entityID }

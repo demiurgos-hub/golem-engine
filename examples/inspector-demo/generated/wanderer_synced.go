@@ -46,23 +46,25 @@ type SyncedWanderer struct {
 }
 
 func NewSyncedWanderer(posX float32, posY float32, posZ float32, name string, hp int32, gold uint32, tags []string, stats map[string]int32, bag []Item, entityID ...int64) *SyncedWanderer {
-	// _id cannot clash with a var parameter: SnakeToCamel never emits '_'.
-	var _id int64
-	if len(entityID) > 0 {
-		_id = entityID[0]
+	// The parameters are named after the vars, so the body uses only names
+	// with an underscore, which SnakeToCamel never emits, and no predeclared
+	// identifier (a var may be named len, nil or int64).
+	_s := &SyncedWanderer{
+		posX:  posX,
+		posY:  posY,
+		posZ:  posZ,
+		name:  name,
+		hp:    hp,
+		gold:  gold,
+		tags:  tags,
+		stats: stats,
+		bag:   bag,
 	}
-	return &SyncedWanderer{
-		entityID: _id,
-		posX:     posX,
-		posY:     posY,
-		posZ:     posZ,
-		name:     name,
-		hp:       hp,
-		gold:     gold,
-		tags:     tags,
-		stats:    stats,
-		bag:      bag,
+	for _, _id := range entityID {
+		_s.entityID = _id
+		break
 	}
+	return _s
 }
 
 func (s *SyncedWanderer) EntityID() int64 { return s.entityID }

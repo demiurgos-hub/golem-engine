@@ -673,41 +673,91 @@ func isGoFloat(protoType string) bool { return protoType == "float" || protoType
 // entities use at their public boundaries (see goOwnedCopy).
 func writeGoCloneHelpers(b *strings.Builder) {
 	b.WriteString(`
-// golemCloneList returns an owned copy of s, cloning each element with clone
-// when it is not nil. A nil list stays nil.
-func golemCloneList[T any](s []T, clone func(*T) T) []T {
+// The clone helpers start with an underscore: no var or protocol message name
+// can produce such a name, so a constructor parameter never shadows them.
+
+// _golemCopyList returns a copy of s. A nil list stays nil.
+func _golemCopyList[T any](s []T) []T {
 	if s == nil {
 		return nil
 	}
 	out := make([]T, len(s))
-	if clone == nil {
-		copy(out, s)
-		return out
+	copy(out, s)
+	return out
+}
+
+// _golemCloneList returns an owned copy of s, cloning each element with
+// clone. A nil list stays nil.
+func _golemCloneList[T any](s []T, clone func(*T) T) []T {
+	if s == nil {
+		return nil
 	}
+	out := make([]T, len(s))
 	for i := range s {
 		out[i] = clone(&s[i])
 	}
 	return out
 }
 
-// golemCloneMap returns an owned copy of m, cloning each value with clone
-// when it is not nil. A nil map stays nil.
-func golemCloneMap[K comparable, V any](m map[K]V, clone func(*V) V) map[K]V {
+// _golemCopyMap returns a copy of m. A nil map stays nil.
+func _golemCopyMap[K comparable, V any](m map[K]V) map[K]V {
 	if m == nil {
 		return nil
 	}
 	out := make(map[K]V, len(m))
 	for k, v := range m {
-		if clone != nil {
-			v = clone(&v)
-		}
 		out[k] = v
 	}
 	return out
 }
 
-// golemCloneBytes returns an owned copy of *b. Nil stays nil.
-func golemCloneBytes(b *[]byte) []byte {
+// _golemCloner is a pointer to a custom type, which has golemClone.
+type _golemCloner[T any] interface {
+	*T
+	golemClone() T
+}
+
+// _golemCloneCustomList returns an owned copy of s, a list of custom type
+// values. A nil list stays nil.
+func _golemCloneCustomList[T any, P _golemCloner[T]](s []T) []T {
+	if s == nil {
+		return nil
+	}
+	out := make([]T, len(s))
+	for i := range s {
+		out[i] = P(&s[i]).golemClone()
+	}
+	return out
+}
+
+// _golemCloneCustomMap returns an owned copy of m, a dict of custom type
+// values. A nil map stays nil.
+func _golemCloneCustomMap[K comparable, V any, P _golemCloner[V]](m map[K]V) map[K]V {
+	if m == nil {
+		return nil
+	}
+	out := make(map[K]V, len(m))
+	for k, v := range m {
+		out[k] = P(&v).golemClone()
+	}
+	return out
+}
+
+// _golemCloneMap returns an owned copy of m, cloning each value with clone.
+// A nil map stays nil.
+func _golemCloneMap[K comparable, V any](m map[K]V, clone func(*V) V) map[K]V {
+	if m == nil {
+		return nil
+	}
+	out := make(map[K]V, len(m))
+	for k, v := range m {
+		out[k] = clone(&v)
+	}
+	return out
+}
+
+// _golemCloneBytes returns an owned copy of *b. Nil stays nil.
+func _golemCloneBytes(b *[]byte) []byte {
 	if *b == nil {
 		return nil
 	}
@@ -729,11 +779,11 @@ func writeGoCustomTypeClone(b *strings.Builder, ct schema.CustomTypeData) {
 	for _, f := range ct.Fields {
 		switch {
 		case f.IsRepeated:
-			w("\tc.%s = golemCloneList(m.%s, %s)", f.GoName, f.GoName, goElemClone(f.ElemIsCustom, f.ElemProtoType, f.Collection.ElemGoType))
+			w("\tc.%s = %s", f.GoName, goCollectionCopy("List", "m."+f.GoName, f.ElemIsCustom, f.ElemProtoType))
 		case f.IsCustom:
 			w("\tc.%s = m.%s.golemClone()", f.GoName, f.GoName)
 		case f.ProtoType == "bytes":
-			w("\tc.%s = golemCloneBytes(&m.%s)", f.GoName, f.GoName)
+			w("\tc.%s = _golemCloneBytes(&m.%s)", f.GoName, f.GoName)
 		}
 	}
 	w("\treturn c")

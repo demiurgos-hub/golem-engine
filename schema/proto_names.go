@@ -53,13 +53,31 @@ func validateCustomTypeNames(pd ProtoTemplateData) error {
 	return nil
 }
 
+// protoIdentifier reports whether name is a protobuf identifier: an ASCII
+// letter followed by letters, digits and underscores.
+func protoIdentifier(name string) bool {
+	for i, r := range name {
+		letter := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+		if !letter && (i == 0 || r != '_' && (r < '0' || r > '9')) {
+			return false
+		}
+	}
+	return name != ""
+}
+
 // validateProtoMessageNames rejects two generated top-level protobuf messages
 // with one name: custom types, <Entity>State/<Entity>Delta, <Command>Command,
 // world <Type>Data, <Event>Event and the fixed envelope messages share a
-// package, and every client codec emits one type per message.
+// package, and every client codec emits one type per message. Each name must
+// be a protobuf identifier; since it starts with a letter, no generated
+// identifier derived from a schema name starts with an underscore, which
+// leaves that namespace to generated helpers (_golemCloneList and others).
 func validateProtoMessageNames(pd ProtoTemplateData) error {
 	claimed := make(map[string]string, len(fixedProtoMessages)+len(pd.CustomTypes)+2*len(pd.Entities)+len(pd.Commands)+len(pd.WorldTypes)+len(pd.Events))
 	claim := func(name, source string) error {
+		if !protoIdentifier(name) {
+			return fmt.Errorf("generated protocol message %q for %s is not a protobuf identifier: names must start with a letter and hold only letters, digits and underscores", name, source)
+		}
 		if prev, exists := claimed[name]; exists {
 			return fmt.Errorf("generated protocol message %q for %s clashes with %s", name, source, prev)
 		}
