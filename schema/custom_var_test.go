@@ -85,20 +85,47 @@ func TestCustomVarTypesFollowNestedTypes(t *testing.T) {
 	}
 }
 
-func TestSnapshotReuseAcceptsOnlyFlatCustomVars(t *testing.T) {
+// Opted-in types copy custom values at their public boundaries, so custom
+// vars holding lists and bytes are accepted like flat ones, and the codec
+// gets golemClone for every type they reach.
+func TestSnapshotReuseAcceptsCustomVars(t *testing.T) {
 	types := customVarTypes(t)
-	for typ, want := range map[string]string{
-		"MoveAck": "",
-		"Slot":    "", // nested, still flat
-		"Recipe":  `var "v" is a Recipe`,
-		"Blob":    `var "v" is a Blob`,
-		"Wrapped": `var "v" is a Wrapped`,
-	} {
+	for _, typ := range []string{"MoveAck", "Slot", "Recipe", "Blob", "Wrapped"} {
 		ed := BuildEntityData(SchemaFile{Entity: "Tile", Vars: map[string]SchemaVarDef{"v": {Type: typ, Tag: 1}}}, 2, types)
 		ed.SnapshotReuse = true
-		err := validateSnapshotReuse(ed)
-		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
-			t.Errorf("%s: %v, want %q", typ, err, want)
+		if err := validateSnapshotReuse(ed); err != nil {
+			t.Errorf("%s: %v", typ, err)
+		}
+	}
+	tile := BuildEntityData(SchemaFile{Entity: "Tile", SnapshotReuse: true, Vars: map[string]SchemaVarDef{
+		"plan": {Type: "Recipe", Tag: 1}, "blobs": {Type: "dict<string, Wrapped>", Tag: 2}, "hp": {Type: "int32", Tag: 3},
+	}}, 2, types)
+	var names []string
+	for _, ct := range SnapshotReuseCloneTypes([]EntityData{tile}) {
+		names = append(names, ct.Name)
+	}
+	if got := strings.Join(names, ","); got != "Recipe,Stack,Slot,Wrapped,Blob" || !NeedsCloneHelpers([]EntityData{tile}) || !tile.HasOwnedState() {
+		t.Fatalf("clone types %s", got)
+	}
+	plain := BuildEntityData(SchemaFile{Entity: "Tile", SnapshotReuse: true, Vars: map[string]SchemaVarDef{"hp": {Type: "int32", Tag: 1}}}, 2, types)
+	if NeedsCloneHelpers([]EntityData{plain}) || plain.HasOwnedState() || SnapshotReuseCloneTypes([]EntityData{plain}) != nil {
+		t.Fatal("a scalar-only opted-in type needs no copying")
+	}
+}
+
+// Opted-in list and dict vars get read-only accessors whose names vars
+// cannot take.
+func TestSnapshotReuseAccessorNamesReserved(t *testing.T) {
+	for vars, want := range map[string]map[string]SchemaVarDef{
+		"accessor ItemsLen": {"items": {Type: "list<int32>", Tag: 1}, "items_len": {Type: "int32", Tag: 2}},
+		"accessor ItemsAt":  {"items": {Type: "list<int32>", Tag: 1}, "items_at": {Type: "int32", Tag: 2}},
+		"accessor ByIdGet":  {"by_id": {Type: "dict<int32, int32>", Tag: 1}, "by_id_get": {Type: "int32", Tag: 2}},
+	} {
+		if err := checkReservedGeneratedNames("Tile", 2, want, true); err == nil || !strings.Contains(err.Error(), vars) {
+			t.Errorf("%s: %v", vars, err)
+		}
+		if err := checkReservedGeneratedNames("Tile", 2, want, false); err != nil {
+			t.Errorf("%s without snapshot_reuse: %v", vars, err)
 		}
 	}
 }

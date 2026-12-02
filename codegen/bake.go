@@ -323,6 +323,8 @@ func generateIntegration(outputRoot string, integCfg schema.IntegrationConfig, i
 func loadEmbeddedTemplate(path string) (*template.Template, error) {
 	funcs := template.FuncMap{
 		"FullStateProjection": goFullStateProjection,
+		"OwnedCopy":           goOwnedCopy,
+		"ElemCopy":            goElemCopy,
 		"LowerFirst":          schema.LcFirst,
 		"Quote":               func(s string) string { return fmt.Sprintf("%q", s) },
 		"Add": func(values ...int) int {

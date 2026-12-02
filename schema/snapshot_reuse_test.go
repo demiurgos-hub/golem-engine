@@ -15,8 +15,8 @@ func TestValidateSnapshotReuse(t *testing.T) {
 		want string
 	}{
 		{"scalars and bytes", SchemaFile{Entity: "Tile", SnapshotReuse: true, Vars: map[string]SchemaVarDef{"hp": {Type: "int32", Tag: 1}, "ground": {Type: "bytes", Tag: 2}}}, ""},
-		{"list", SchemaFile{Entity: "Tile", SnapshotReuse: true, Vars: map[string]SchemaVarDef{"layers": {Type: "list<int32>", Tag: 1}}}, `var "layers" is a list or dict`},
-		{"dict", SchemaFile{Entity: "Tile", SnapshotReuse: true, Vars: map[string]SchemaVarDef{"named": {Type: "dict<string, int32>", Tag: 1}}}, `var "named" is a list or dict`},
+		{"list", SchemaFile{Entity: "Tile", SnapshotReuse: true, Vars: map[string]SchemaVarDef{"layers": {Type: "list<int32>", Tag: 1}}}, ""},
+		{"dict", SchemaFile{Entity: "Tile", SnapshotReuse: true, Vars: map[string]SchemaVarDef{"named": {Type: "dict<string, int32>", Tag: 1}}}, ""},
 		{"transient", SchemaFile{Entity: "Tile", SnapshotReuse: true, Persistent: &no}, "needs a persistent entity type"},
 		{"off", SchemaFile{Entity: "Tile", Vars: map[string]SchemaVarDef{"layers": {Type: "list<int32>", Tag: 1}}}, ""},
 	} {

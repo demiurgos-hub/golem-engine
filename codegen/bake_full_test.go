@@ -90,7 +90,7 @@ integrations:
 	writeConsumerFile(t, dir, "schemas/types/stack.yaml", "type: Stack\nfields:\n  item_id: { type: int32, tag: 1 }\n  count: { type: uint32, tag: 2 }\n")
 	writeConsumerFile(t, dir, "schemas/types/patch.yaml", "type: Patch\nfields:\n  id: { type: int32, tag: 1 }\n  data: { type: bytes, tag: 2 }\n")
 	writeConsumerFile(t, dir, "schemas/types/recipe.yaml", "type: Recipe\nfields:\n  id: { type: int32, tag: 1 }\n  inputs: { type: list<Stack>, tag: 2 }\n  output: { type: Stack, tag: 3 }\n  tags: { type: list<string>, tag: 4 }\n")
-	writeConsumerFile(t, dir, "schemas/entities/tile.yaml", "entity: Tile\nsnapshot_reuse: true\nvars:\n  ground: { type: bytes, tag: 1, visibility: owner }\n  height: { type: float, tag: 2 }\n  anchor: { type: Stack, tag: 3 }\n")
+	writeConsumerFile(t, dir, "schemas/entities/tile.yaml", "entity: Tile\nsnapshot_reuse: true\nvars:\n  ground: { type: bytes, tag: 1, visibility: owner }\n  height: { type: float, tag: 2 }\n  anchor: { type: Stack, tag: 3 }\n  nodes: { type: list<Stack>, tag: 4 }\n  recipes: { type: \"dict<int32, Recipe>\", tag: 5 }\n")
 	writeConsumerFile(t, dir, "schemas/entities/crafter.yaml", "entity: Crafter\nvars:\n  known: { type: list<Recipe>, tag: 1 }\n  current: { type: Recipe, tag: 2, visibility: owner }\n  origin: { type: Stack, tag: 3, sync: once }\n")
 	writeConsumerFile(t, dir, "schemas/commands/craft.yaml", "command: Craft\ntarget: entity\nentity_type: Crafter\nfields:\n  patch: Patch\n  cost: Stack\n")
 	writeConsumerFile(t, dir, "schemas/events/crafted.yaml", "event: Crafted\ntarget: global\nfields:\n  recipe: Recipe\n")

@@ -174,7 +174,7 @@ func TestCheckReservedGeneratedNames(t *testing.T) {
 			if dims == 0 {
 				dims = 2
 			}
-			err := checkReservedGeneratedNames("Player", dims, vars)
+			err := checkReservedGeneratedNames("Player", dims, vars, false)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)

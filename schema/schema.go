@@ -163,6 +163,86 @@ func CustomVarTypes(entities []EntityData) []CustomTypeData {
 	return out
 }
 
+// NeedsOwnedCopy reports whether a var of an opted-in snapshot_reuse type is
+// copied at the type's public boundaries beyond what a value copy does: a
+// list, a dict or a custom type value. Bytes have their own copying.
+func (v VarInfo) NeedsOwnedCopy() bool { return v.IsRepeated || v.IsMap || v.IsCustom }
+
+// HasOwnedState reports whether the generated Go server entity keeps
+// internal shared forms of FullState and FlushDelta for serialization, with
+// the public ones returning copies: when it has bytes vars, or opts into
+// snapshot_reuse with list, dict or custom type vars.
+func (ed EntityData) HasOwnedState() bool {
+	if ed.HasBytesVars() {
+		return true
+	}
+	if !ed.SnapshotReuse {
+		return false
+	}
+	for _, v := range ed.AllVars {
+		if v.NeedsOwnedCopy() {
+			return true
+		}
+	}
+	return false
+}
+
+// SnapshotReuseCloneTypes returns the custom types that vars of opted-in
+// snapshot_reuse entities hold (single values, list elements, dict values),
+// with every custom type they nest, in first-use order; the generated Go
+// codec gives each a golemClone method. It returns nil, and the codec emits
+// no clone helpers, when no opted-in entity has a list, dict or custom var.
+func SnapshotReuseCloneTypes(entities []EntityData) []CustomTypeData {
+	var out []CustomTypeData
+	seen := map[string]bool{}
+	var visit func(ct CustomTypeData)
+	visit = func(ct CustomTypeData) {
+		if seen[ct.Name] {
+			return
+		}
+		seen[ct.Name] = true
+		out = append(out, ct)
+		for _, f := range ct.Fields {
+			switch {
+			case f.IsCustom && f.Custom != nil:
+				visit(*f.Custom)
+			case f.Collection != nil && f.Collection.CustomType != nil:
+				visit(*f.Collection.CustomType)
+			}
+		}
+	}
+	for _, ed := range entities {
+		if !ed.SnapshotReuse {
+			continue
+		}
+		for _, v := range ed.AllVars {
+			switch {
+			case v.IsCustom && v.CustomType != nil:
+				visit(*v.CustomType)
+			case v.Collection != nil && v.Collection.CustomType != nil:
+				visit(*v.Collection.CustomType)
+			}
+		}
+	}
+	return out
+}
+
+// NeedsCloneHelpers reports whether some opted-in snapshot_reuse entity has
+// a list, dict or custom var, so the Go codec emits golemCloneList,
+// golemCloneMap and golemCloneBytes.
+func NeedsCloneHelpers(entities []EntityData) bool {
+	for _, ed := range entities {
+		if ed.SnapshotReuse {
+			for _, v := range ed.AllVars {
+				if v.NeedsOwnedCopy() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // HasCustomVars reports whether any var holds a single custom type value.
 func (ed EntityData) HasCustomVars() bool {
 	for _, v := range ed.AllVars {
@@ -500,7 +580,7 @@ func BuildEntityData(sf SchemaFile, dimensions int, customTypes map[string]Custo
 			log.Fatalf("entity %q: var name %q is reserved for implicit entity metadata", sf.Entity, reserved)
 		}
 	}
-	if err := checkReservedGeneratedNames(sf.Entity, dimensions, sf.Vars); err != nil {
+	if err := checkReservedGeneratedNames(sf.Entity, dimensions, sf.Vars, sf.SnapshotReuse); err != nil {
 		log.Fatal(err)
 	}
 
@@ -653,46 +733,18 @@ func BuildEntityData(sf SchemaFile, dimensions int, customTypes map[string]Custo
 	return ed
 }
 
-// validateSnapshotReuse allows snapshot_reuse only on persistent types whose
-// vars are scalars or bytes. Every way generated code changes such a var
-// advances the state revision and no caller keeps a reference it can change
-// in place (bytes are copied on the way in), so an unchanged revision proves
-// unchanged state. List and dict vars break that: the constructor, setters
-// and getters share the slice or map with the caller. A custom type var
-// qualifies only when its type holds no list or bytes field at any depth, so
-// copying the value copies all of it.
+// validateSnapshotReuse allows snapshot_reuse on persistent types. Every way
+// generated code changes a var of such a type advances the state revision or
+// SnapshotRecordEpoch, and no caller keeps a reference it can change in
+// place: bytes, lists, dicts and custom type values are copied at every
+// public boundary of an opted-in type (constructor, setters, getters,
+// ApplyState, FullState, FlushDelta), while replication and capture read the
+// stored values. So an unchanged revision and epoch prove unchanged state.
 func validateSnapshotReuse(ed EntityData) error {
-	if !ed.SnapshotReuse {
-		return nil
-	}
-	if !ed.Persistent {
+	if ed.SnapshotReuse && !ed.Persistent {
 		return fmt.Errorf("entity %q: snapshot_reuse needs a persistent entity type", ed.Name)
 	}
-	for _, v := range ed.AllVars {
-		if v.IsRepeated || v.IsMap {
-			return fmt.Errorf("entity %q: snapshot_reuse allows only scalar and bytes vars; var %q is a list or dict", ed.Name, v.SnakeName)
-		}
-		if v.IsCustom && v.CustomType != nil && !customTypeIsFlat(*v.CustomType) {
-			return fmt.Errorf("entity %q: snapshot_reuse allows custom type vars only when the type holds no list or bytes field; var %q is a %s", ed.Name, v.SnakeName, v.CustomType.Name)
-		}
-	}
 	return nil
-}
-
-// customTypeIsFlat reports whether a custom type holds only non-bytes
-// scalars and nested types that do, so a Go value copy shares nothing.
-func customTypeIsFlat(ct CustomTypeData) bool {
-	for _, f := range ct.Fields {
-		switch {
-		case f.IsRepeated, f.ProtoType == "bytes":
-			return false
-		case f.IsCustom:
-			if f.Custom == nil || !customTypeIsFlat(*f.Custom) {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // LoadCommands reads all .yaml files from the command schemas directory and returns

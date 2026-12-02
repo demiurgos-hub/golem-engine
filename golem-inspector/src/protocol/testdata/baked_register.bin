@@ -1,6 +1,6 @@
-R 
-baked*”
-@be01c32444b09292ef4fd4d623b381257d68ab7f55abb08bce7b8be42571ab03"³
+R¸
+baked*¬
+@781a727d116b2bae5382628446018d9a91afceaf30377ded499f6e2e640cfa8f"³
 Actor* 
 	entity_id:int64Jidentity*
 pos_x:floatJposition*
@@ -48,7 +48,52 @@
 pos_y:floatJposition*!
 revisionè:uint64Jrevision*.
 full_state_shared"tick:bytesJvariable*/
-flush_delta_shared"tick:bytesJvariable*@
+flush_delta_shared"tick:bytesJvariable"ž
+Terrain* 
+	entity_id:int64Jidentity*
+pos_x:floatJposition*
+pos_y:floatJposition*!
+revisionè:uint64Jrevision*!
+blob"tick:bytesJvariable*%
+harvest"tick0:ItemJvariable*%
+counts"tick0:int32Jvariable*-
+named
+"tick0:RecipeBstringJvariable*$
+plan"tick0:RecipeJvariable*%
+chunks	"tick0:bytesJvariable*#
+seed
+"once0:StackJvariable"¶
+Chunk !* 
+	entity_id:int64Jidentity*
+pos_x:floatJposition*
+pos_y:floatJposition*!
+revisionè:uint64Jrevision*#
+layer1"tick:bytesJvariable*#
+layer2"tick:bytesJvariable*#
+layer3"tick:bytesJvariable*#
+layer4
+"tick:bytesJvariable*$
+nodes1"tick0:ItemJvariable*$
+nodes2	"tick0:ItemJvariable*$
+nodes3
+"tick0:ItemJvariable*$
+nodes4"tick0:ItemJvariable"»
+
+ChunkPlain"#* 
+	entity_id:int64Jidentity*
+pos_x:floatJposition*
+pos_y:floatJposition*!
+revisionè:uint64Jrevision*#
+layer1"tick:bytesJvariable*#
+layer2"tick:bytesJvariable*#
+layer3"tick:bytesJvariable*#
+layer4
+"tick:bytesJvariable*$
+nodes1"tick0:ItemJvariable*$
+nodes2	"tick0:ItemJvariable*$
+nodes3
+"tick0:ItemJvariable*$
+nodes4"tick0:ItemJvariable*@
 Item
 id:int32
 label:string

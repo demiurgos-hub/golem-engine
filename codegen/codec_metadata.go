@@ -61,6 +61,53 @@ func eventPayload(event schema.EventData) payloadSpec {
 	return p
 }
 
+// goOwnedCopy returns the Go expression for an owned copy of src, the value
+// of var v, as opted-in snapshot_reuse entities hand it across their public
+// boundaries: bytes cloned, lists and dicts copied element by element with
+// custom elements and bytes cloned, custom values through golemClone. The
+// clone helpers live in the generated codec (writeGoCloneHelpers).
+func goOwnedCopy(v schema.VarInfo, src string) string {
+	switch {
+	case v.IsBytes():
+		return "_bytes.Clone(" + src + ")"
+	case v.IsCustom:
+		return src + ".golemClone()"
+	case v.IsRepeated || v.IsMap:
+		fn := "golemCloneList"
+		if v.IsMap {
+			fn = "golemCloneMap"
+		}
+		return fn + "(" + src + ", " + goElemClone(v.ElemIsCustom, v.ElemProtoType, v.ElemGoType) + ")"
+	default:
+		return src
+	}
+}
+
+// goElemCopy returns an owned copy of src, one element of list or dict var v.
+func goElemCopy(v schema.VarInfo, src string) string {
+	switch {
+	case v.ElemIsCustom:
+		return src + ".golemClone()"
+	case v.ElemProtoType == "bytes":
+		return "golemCloneBytes(&" + src + ")"
+	default:
+		return src
+	}
+}
+
+// goElemClone is the clone function a list or dict element needs, or nil
+// for a value copy.
+func goElemClone(custom bool, protoType, goType string) string {
+	switch {
+	case custom:
+		return "(*" + goType + ").golemClone"
+	case protoType == "bytes":
+		return "golemCloneBytes"
+	default:
+		return "nil"
+	}
+}
+
 type goFullStateView struct {
 	Name   string
 	Is3D   bool

@@ -75,6 +75,12 @@ func generateGoProto(
 	for _, ct := range schema.CustomVarTypes(entities) {
 		writeGoCustomTypeEqual(&b, ct)
 	}
+	if schema.NeedsCloneHelpers(entities) {
+		writeGoCloneHelpers(&b)
+		for _, ct := range schema.SnapshotReuseCloneTypes(entities) {
+			writeGoCustomTypeClone(&b, ct)
+		}
+	}
 
 	for _, ent := range entities {
 		writeGoStateStruct(&b, ent)
@@ -662,6 +668,77 @@ func writeGoCustomTypeEqual(b *strings.Builder, ct schema.CustomTypeData) {
 }
 
 func isGoFloat(protoType string) bool { return protoType == "float" || protoType == "double" }
+
+// writeGoCloneHelpers emits the copy helpers opted-in snapshot_reuse
+// entities use at their public boundaries (see goOwnedCopy).
+func writeGoCloneHelpers(b *strings.Builder) {
+	b.WriteString(`
+// golemCloneList returns an owned copy of s, cloning each element with clone
+// when it is not nil. A nil list stays nil.
+func golemCloneList[T any](s []T, clone func(*T) T) []T {
+	if s == nil {
+		return nil
+	}
+	out := make([]T, len(s))
+	if clone == nil {
+		copy(out, s)
+		return out
+	}
+	for i := range s {
+		out[i] = clone(&s[i])
+	}
+	return out
+}
+
+// golemCloneMap returns an owned copy of m, cloning each value with clone
+// when it is not nil. A nil map stays nil.
+func golemCloneMap[K comparable, V any](m map[K]V, clone func(*V) V) map[K]V {
+	if m == nil {
+		return nil
+	}
+	out := make(map[K]V, len(m))
+	for k, v := range m {
+		if clone != nil {
+			v = clone(&v)
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// golemCloneBytes returns an owned copy of *b. Nil stays nil.
+func golemCloneBytes(b *[]byte) []byte {
+	if *b == nil {
+		return nil
+	}
+	out := make([]byte, len(*b))
+	copy(out, *b)
+	return out
+}
+`)
+}
+
+// writeGoCustomTypeClone emits golemClone, which returns a copy of a custom
+// type value that shares no list or bytes with it.
+func writeGoCustomTypeClone(b *strings.Builder, ct schema.CustomTypeData) {
+	w := func(f string, a ...any) { fmt.Fprintf(b, f+"\n", a...) }
+	w("")
+	w("// golemClone returns a copy of m that shares no list or bytes with it.")
+	w("func (m *%s) golemClone() %s {", ct.Name, ct.Name)
+	w("\tc := *m")
+	for _, f := range ct.Fields {
+		switch {
+		case f.IsRepeated:
+			w("\tc.%s = golemCloneList(m.%s, %s)", f.GoName, f.GoName, goElemClone(f.ElemIsCustom, f.ElemProtoType, f.Collection.ElemGoType))
+		case f.IsCustom:
+			w("\tc.%s = m.%s.golemClone()", f.GoName, f.GoName)
+		case f.ProtoType == "bytes":
+			w("\tc.%s = golemCloneBytes(&m.%s)", f.GoName, f.GoName)
+		}
+	}
+	w("\treturn c")
+	w("}")
+}
 
 // writeGoCollectionMarshal emits the marshal code for a list or map field.
 // optional=true skips encoding when the field is nil (used for delta fields).

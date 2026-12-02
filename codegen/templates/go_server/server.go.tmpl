@@ -86,6 +86,8 @@ func NewSynced{{.Name}}(posX float32, posY float32{{if .Is3D}}, posZ float32{{en
 {{- range .AllVars}}
 {{- if .IsBytes}}
 		{{.FieldName}}: _bytes.Clone({{.FieldName}}),
+{{- else if and $.SnapshotReuse .NeedsOwnedCopy}}
+		{{.FieldName}}: {{OwnedCopy . .FieldName}},
 {{- else}}
 		{{.FieldName}}: {{.FieldName}},
 {{- end}}
@@ -308,7 +310,56 @@ func (s *Synced{{.Name}}) SetPosition3D(x, y, z float32) {
 // CommandRouter to extract the synced type from either a bare or wrapped entity.
 func (s *Synced{{.Name}}) GetSynced{{.Name}}() *Synced{{.Name}} { return s }
 {{range .TickVars}}
-{{- if or .IsRepeated .IsMap}}
+{{- if and (or .IsRepeated .IsMap) $.SnapshotReuse}}
+// {{.GoName}} returns a copy of the current {{if .IsMap}}dict{{else}}list{{end}}, which the caller owns:
+// snapshot captures reuse this entity's encoded state, which a change through
+// a shared {{if .IsMap}}dict{{else}}list{{end}} would leave stale. Copying costs one allocation per call
+// plus one per element that holds a list or bytes; to read without copying
+// the whole {{if .IsMap}}dict{{else}}list{{end}}, use {{.GoName}}Len and {{.GoName}}{{if .IsMap}}Get{{else}}At{{end}}.
+func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return {{OwnedCopy . (printf "s.%s" .FieldName)}}
+}
+
+// Set{{.GoName}} stores a copy of v, so the caller may keep using v.
+func (s *Synced{{$.Name}}) Set{{.GoName}}(v {{.GoType}}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.{{.FieldName}} = {{OwnedCopy . "v"}}
+	s.dirty |= {{$.LowerName}}Field{{.GoName}}
+	s.revision++
+}
+
+// {{.GoName}}Len returns the number of {{if .IsMap}}entries{{else}}elements{{end}} without copying them.
+func (s *Synced{{$.Name}}) {{.GoName}}Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.{{.FieldName}})
+}
+{{- if .IsMap}}
+
+// {{.GoName}}Get returns a copy of the value stored under key, and whether
+// there is one, without copying the rest of the dict.
+func (s *Synced{{$.Name}}) {{.GoName}}Get(key {{.MapKeyGoType}}) ({{.ElemGoType}}, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.{{.FieldName}}[key]
+	return {{ElemCopy . "v"}}, ok
+}
+{{- else}}
+
+// {{.GoName}}At returns a copy of element i without copying the rest of the
+// list. Like indexing, it panics when i is out of range; read {{.GoName}}Len
+// first, and expect the list to change between calls unless only the tick
+// goroutine writes it.
+func (s *Synced{{$.Name}}) {{.GoName}}At(i int) {{.ElemGoType}} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return {{ElemCopy . (printf "s.%s[i]" .FieldName)}}
+}
+{{- end}}
+{{- else if or .IsRepeated .IsMap}}
 func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -351,6 +402,27 @@ func (s *Synced{{$.Name}}) Set{{.GoName}}(v []byte) {
 	defer s.mu.Unlock()
 	if !_bytes.Equal(s.{{.FieldName}}, v) {
 		s.{{.FieldName}} = _bytes.Clone(v)
+		s.dirty |= {{$.LowerName}}Field{{.GoName}}
+		s.revision++
+	}
+}
+{{- else if and .IsCustom $.SnapshotReuse}}
+// {{.GoName}} returns a copy of the current value that shares no list or
+// bytes with the entity.
+func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.{{.FieldName}}.golemClone()
+}
+
+// Set{{.GoName}} stores a copy of v, so the caller may keep using its lists
+// and bytes. A value equal to the current one, field by field, changes
+// nothing.
+func (s *Synced{{$.Name}}) Set{{.GoName}}(v {{.GoType}}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.{{.FieldName}}.golemEqual(&v) {
+		s.{{.FieldName}} = v.golemClone()
 		s.dirty |= {{$.LowerName}}Field{{.GoName}}
 		s.revision++
 	}
@@ -403,6 +475,14 @@ func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
 	defer s.mu.Unlock()
 	return _bytes.Clone(s.{{.FieldName}})
 }
+{{- else if and .NeedsOwnedCopy $.SnapshotReuse}}
+// {{.GoName}} returns a copy of the value set at construction, which the
+// caller owns.
+func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return {{OwnedCopy . (printf "s.%s" .FieldName)}}
+}
 {{- else}}
 {{- if .IsBytes}}
 // {{.GoName}} returns the bytes set at construction. They are shared with the
@@ -444,7 +524,14 @@ func (s *Synced{{.Name}}) deltaFromMaskLocked(mask uint64) *{{.Name}}Delta {
 {{- end}}
 {{- range .TickVars}}
 	if mask&{{$.LowerName}}Field{{.GoName}} != 0 {
-{{- if .IsRepeated}}
+{{- if and (or .IsRepeated .IsMap) $.SnapshotReuse}}
+		// Setters replace the {{if .IsMap}}dict{{else}}list{{end}} and never modify it, so the delta can
+		// share it; a nil one still sends the empty value.
+		d.{{.GoName}} = s.{{.FieldName}}
+		if d.{{.GoName}} == nil {
+			d.{{.GoName}} = {{.GoType}}{}
+		}
+{{- else if .IsRepeated}}
 		_cp := make({{.GoType}}, len(s.{{.FieldName}}))
 		copy(_cp, s.{{.FieldName}})
 		d.{{.GoName}} = _cp
@@ -472,10 +559,10 @@ func (s *Synced{{.Name}}) deltaFromMaskLocked(mask uint64) *{{.Name}}Delta {
 	return d
 }
 
-{{- if .HasBytesVars}}
+{{- if .HasOwnedState}}
 
-// golem_flushDeltaShared is FlushDelta with bytes shared with the entity, for
-// serialization that reads them before returning: setters replace bytes and
+// golem_flushDeltaShared is FlushDelta with {{if .SnapshotReuse}}bytes, lists, dicts and custom values{{else}}bytes{{end}} shared with the entity, for
+// serialization that reads them before returning: setters replace {{if .SnapshotReuse}}them{{else}}bytes{{end}} and
 // never write into them, so sharing is safe as long as nothing else does.
 func (s *Synced{{.Name}}) golem_flushDeltaShared() *{{.Name}}Delta {
 	s.mu.Lock()
@@ -488,7 +575,7 @@ func (s *Synced{{.Name}}) golem_flushDeltaShared() *{{.Name}}Delta {
 }
 
 // FlushDelta returns and clears the fields changed since the previous flush.
-// Its bytes are copies the caller owns.
+// Its {{if .SnapshotReuse}}bytes, lists, dicts and custom values{{else}}bytes{{end}} are copies the caller owns.
 func (s *Synced{{.Name}}) FlushDelta() *{{.Name}}Delta {
 	d := s.golem_flushDeltaShared()
 	if d == nil {
@@ -498,6 +585,15 @@ func (s *Synced{{.Name}}) FlushDelta() *{{.Name}}Delta {
 	if d.{{.GoName}} != nil {
 		_c := _bytes.Clone(*d.{{.GoName}})
 		d.{{.GoName}} = &_c
+	}
+{{- else if and .IsCustom $.SnapshotReuse}}
+	if d.{{.GoName}} != nil {
+		_c := d.{{.GoName}}.golemClone()
+		d.{{.GoName}} = &_c
+	}
+{{- else if and .NeedsOwnedCopy $.SnapshotReuse}}
+	if d.{{.GoName}} != nil {
+		d.{{.GoName}} = {{OwnedCopy . (printf "d.%s" .GoName)}}
 	}
 {{- end}}{{end}}
 	return d
@@ -511,12 +607,19 @@ func (s *Synced{{.Name}}) golem_fullStateShared() *{{.Name}}State {
 	return {{template "fullStateLiteral" (FullStateProjection . true)}}
 }
 
+{{if .SnapshotReuse -}}
+// FullState returns the entity's full state. Its bytes, lists, dicts and
+// custom values are copies the caller owns.
+{{else -}}
 // FullState returns the entity's full state. Its bytes are copies the caller
 // owns; list and dict vars are shared with the entity.
+{{end -}}
 func (s *Synced{{.Name}}) FullState() *{{.Name}}State {
 	st := s.golem_fullStateShared()
 {{- range .AllVars}}{{if .IsBytes}}
 	st.{{.GoName}} = _bytes.Clone(st.{{.GoName}})
+{{- else if and .NeedsOwnedCopy $.SnapshotReuse}}
+	st.{{.GoName}} = {{OwnedCopy . (printf "st.%s" .GoName)}}
 {{- end}}{{end}}
 	return st
 }
@@ -541,7 +644,7 @@ func (s *Synced{{.Name}}) FullState() *{{.Name}}State {
 {{- end}}
 
 func (s *Synced{{.Name}}) FlushUpdate() ([]byte, error) {
-	d := s.{{if .HasBytesVars}}golem_flushDeltaShared{{else}}FlushDelta{{end}}()
+	d := s.{{if .HasOwnedState}}golem_flushDeltaShared{{else}}FlushDelta{{end}}()
 	if d == nil {
 		return nil, nil
 	}
@@ -586,7 +689,7 @@ func (s *Synced{{.Name}}) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
 }
 
 func (s *Synced{{.Name}}) FullUpdate() ([]byte, error) {
-	st := s.{{if .HasBytesVars}}golem_fullStateShared{{else}}FullState{{end}}()
+	st := s.{{if .HasOwnedState}}golem_fullStateShared{{else}}FullState{{end}}()
 	msg := &EntityUpdate{
 		Payload: &EntityUpdate_{{.Name}}State{{"{"}}{{.Name}}State: st},
 	}
@@ -616,7 +719,9 @@ func (s *Synced{{.Name}}) PublicReplicationMask(mask uint64) uint64 {
 {{- end}}
 
 // ApplyState sets all entity fields from a full state snapshot, clearing dirty bits.
-// Used by RestoreEntity to hydrate entities loaded from a snapshot file.{{if .HasBytesVars}}
+// Used by RestoreEntity to hydrate entities loaded from a snapshot file.{{if and .SnapshotReuse .HasOwnedState}}
+// Bytes, lists, dicts and custom values are copied, so the caller keeps
+// ownership of st.{{else if .HasBytesVars}}
 // Bytes are copied, so the caller keeps ownership of st.{{end}}
 func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.mu.Lock()
@@ -631,6 +736,8 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 {{- range .AllVars}}
 {{- if .IsBytes}}
 	s.{{.FieldName}} = _bytes.Clone(st.{{.GoName}})
+{{- else if and .NeedsOwnedCopy $.SnapshotReuse}}
+	s.{{.FieldName}} = {{OwnedCopy . (printf "st.%s" .GoName)}}
 {{- else}}
 	s.{{.FieldName}} = st.{{.GoName}}
 {{- end}}

@@ -1,6 +1,9 @@
 package schema
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // generatedEntityMember is a member that codegen emits on an entity's
 // generated types and that shares a namespace with the names generated for
@@ -74,7 +77,10 @@ func reservedEntityCamelNames(dimensions int) []generatedEntityMember {
 // and reservedEntityCamelNames) or with another var's generated names. Each
 // var generates a getter/field named SnakeToPascal(name), a setter
 // Set<SnakeToPascal(name)> and a struct field named SnakeToCamel(name).
-func checkReservedGeneratedNames(entity string, dimensions int, vars map[string]SchemaVarDef) error {
+//
+// Opted-in snapshot_reuse types also get read-only accessors: <GoName>Len
+// and <GoName>At for a list var, <GoName>Len and <GoName>Get for a dict var.
+func checkReservedGeneratedNames(entity string, dimensions int, vars map[string]SchemaVarDef, snapshotReuse bool) error {
 	type claim struct{ owner, kind string }
 	pascal := make(map[string]claim)
 	for _, m := range reservedEntityPascalNames(entity, dimensions) {
@@ -92,14 +98,26 @@ func checkReservedGeneratedNames(entity string, dimensions int, vars map[string]
 	}
 	for _, k := range SortedKeys(vars) {
 		goName := SnakeToPascal(k)
-		generated := []struct {
+		type generatedName struct {
 			names map[string]claim
 			name  string
 			kind  string
-		}{
+		}
+		generated := []generatedName{
 			{pascal, goName, "getter"},
 			{pascal, "Set" + goName, "setter"},
 			{camel, SnakeToCamel(k), "field"},
+		}
+		if snapshotReuse {
+			if list, dict, _, _, ok := ParseCollectionType(strings.TrimSpace(vars[k].Type)); ok {
+				generated = append(generated, generatedName{pascal, goName + "Len", "accessor"})
+				if list {
+					generated = append(generated, generatedName{pascal, goName + "At", "accessor"})
+				}
+				if dict {
+					generated = append(generated, generatedName{pascal, goName + "Get", "accessor"})
+				}
+			}
 		}
 		for _, g := range generated {
 			if prev, ok := g.names[g.name]; ok {

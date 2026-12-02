@@ -56,7 +56,7 @@ func TestResolveProtoDataRejectsCustomTypesNamedLikeLoaders(t *testing.T) {
 // Vars cannot take the snapshot-reuse methods of generated entities.
 func TestReservedSnapshotReuseMethods(t *testing.T) {
 	for _, name := range []string{"reusable_snapshot_record", "snapshot_record_epoch"} {
-		err := checkReservedGeneratedNames("Tile", 2, map[string]SchemaVarDef{name: {Type: "int32", Tag: 1}})
+		err := checkReservedGeneratedNames("Tile", 2, map[string]SchemaVarDef{name: {Type: "int32", Tag: 1}}, true)
 		if err == nil || !strings.Contains(err.Error(), "clashes with generated method") {
 			t.Errorf("var %q: %v", name, err)
 		}

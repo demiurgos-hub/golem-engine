@@ -89,6 +89,7 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 		// them. An explicit tag keeps its envelope tags clear of Beacon's.
 		sharerTag := 20
 		entities = append(entities, schema.BuildEntityData(schema.SchemaFile{Entity: "Sharer", Tag: &sharerTag, Vars: map[string]schema.SchemaVarDef{"full_state_shared": {Type: "bytes", Tag: 1}, "flush_delta_shared": {Type: "bytes", Tag: 2}}}, 2, types))
+		entities = append(entities, snapshotReuseListEntities(pd.CustomTypes)...)
 		pd = schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: 2}}, entities, pd.Commands, worlds, pd.CustomTypes, pd.Events)
 		out := filepath.Join(dir, target)
 		imp := "github.com/demiurgos-hub/golem-engine/golem"
@@ -128,6 +129,7 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 			writeConsumerFile(t, out, "badge_test.go", goBadgeContract)
 			writeConsumerFile(t, out, "snapshot_reuse_test.go", goSnapshotReuseContract)
 			writeConsumerFile(t, out, "custom_var_test.go", goCustomVarServerContract)
+			writeConsumerFile(t, out, "snapshot_reuse_lists_test.go", goSnapshotReuseListsContract)
 			writeConsumerFile(t, out, "bytes_test.go", strings.ReplaceAll(goBytesContract, "ACTOR_NEW_ARGS", actorConstructorArgs(pd.Entities[0])))
 		}
 	}
@@ -137,6 +139,42 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 		args = append(args, "-race")
 	}
 	runConsumer(t, dir, "go", args...)
+	if os.Getenv("GOLEM_CONSUMER_BENCH") == "1" {
+		// Prints the snapshot capture benchmarks of the game's shape.
+		cmd := exec.Command("go", "test", "-run", "^$", "-bench", "Capture", "-benchmem", "-count", "3", "./server")
+		cmd.Dir, cmd.Env = dir, append(os.Environ(), "GOWORK=off")
+		out, err := cmd.CombinedOutput()
+		t.Logf("%s", out)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// snapshotReuseListEntities are the opted-in entities with list, dict and
+// custom vars the server contracts exercise: Terrain holds every shape the
+// copying covers, Chunk and ChunkPlain have the game's terrain shape (four
+// 256-byte bytes, four lists of a three-field type) with and without
+// snapshot_reuse. Explicit tags keep their envelope tags clear of the rest.
+func snapshotReuseListEntities(customTypes []schema.CustomTypeData) []schema.EntityData {
+	types := map[string]schema.CustomTypeData{}
+	for _, ct := range customTypes {
+		types[ct.Name] = ct
+	}
+	terrainTag, chunkTag, plainTag := 30, 32, 34
+	terrain := schema.BuildEntityData(schema.SchemaFile{Entity: "Terrain", Tag: &terrainTag, SnapshotReuse: true, Vars: map[string]schema.SchemaVarDef{
+		"blob": {Type: "bytes", Tag: 1}, "harvest": {Type: "list<Item>", Tag: 2}, "counts": {Type: "list<int32>", Tag: 3},
+		"named": {Type: "dict<string, Recipe>", Tag: 4}, "plan": {Type: "Recipe", Tag: 5}, "chunks": {Type: "list<bytes>", Tag: 6},
+		"seed": {Type: "list<Stack>", Tag: 7, Sync: "once"},
+	}}, 2, types)
+	chunkVars := map[string]schema.SchemaVarDef{}
+	for i := 1; i <= 4; i++ {
+		chunkVars[fmt.Sprintf("layer%d", i)] = schema.SchemaVarDef{Type: "bytes", Tag: i}
+		chunkVars[fmt.Sprintf("nodes%d", i)] = schema.SchemaVarDef{Type: "list<Item>", Tag: 4 + i}
+	}
+	chunk := schema.BuildEntityData(schema.SchemaFile{Entity: "Chunk", Tag: &chunkTag, SnapshotReuse: true, Vars: chunkVars}, 2, types)
+	plain := schema.BuildEntityData(schema.SchemaFile{Entity: "ChunkPlain", Tag: &plainTag, Vars: chunkVars}, 2, types)
+	return []schema.EntityData{terrain, chunk, plain}
 }
 
 // actorConstructorArgs passes seed for the Actor's seed var and a zero value
