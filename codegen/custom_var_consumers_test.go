@@ -20,6 +20,7 @@ const goCustomVarServerContract = `package generated
 
 import (
 	"bytes"
+	"math"
 	"testing"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
@@ -93,6 +94,28 @@ func TestCustomVarChangesByValue(t *testing.T) {
 	}
 	if got := (&ActorState{EntityId: 7, Plan: customVarPlan()}).Marshal(); !bytes.Equal(got, ` + customVarPlanState + `) {
 		t.Fatalf("plan state bytes: %v", got)
+	}
+}
+
+// Assigning NaN again, alone or in a list, is no change; leaving NaN is.
+func TestCustomVarNaNEqualsNaN(t *testing.T) {
+	a := &SyncedActor{entityID: 7}
+	a.SetAck(MoveAck{X: float32(math.NaN())})
+	a.FlushDelta()
+	a.SetAck(MoveAck{X: float32(math.NaN())})
+	if a.FlushDelta() != nil {
+		t.Fatal("assigning NaN again marked ack dirty")
+	}
+	a.SetPlan(Recipe{Weights: []float32{float32(math.NaN()), 1}})
+	a.FlushDelta()
+	a.SetPlan(Recipe{Weights: []float32{float32(math.NaN()), 1}})
+	if a.FlushDelta() != nil {
+		t.Fatal("assigning a NaN list element again marked plan dirty")
+	}
+	a.SetAck(MoveAck{X: 1})
+	a.SetPlan(Recipe{Weights: []float32{2, 1}})
+	if d := a.FlushDelta(); d == nil || d.Ack == nil || d.Plan == nil {
+		t.Fatalf("replacing NaN with a number: %+v", d)
 	}
 }
 

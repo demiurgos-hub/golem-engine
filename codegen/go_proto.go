@@ -611,7 +611,8 @@ func writeGoCustomTypeStruct(b *strings.Builder, ct schema.CustomTypeData) {
 // entities use to tell whether a custom type var changed. It compares field
 // by field without allocating: scalars with ==, bytes by content (nil and
 // empty alike, as the wire does), lists element by element and nested types
-// through their own golemEqual.
+// through their own golemEqual. Two NaN floats are equal, so assigning NaN
+// again does not mark the var dirty.
 func writeGoCustomTypeEqual(b *strings.Builder, ct schema.CustomTypeData) {
 	w := func(f string, a ...any) { fmt.Fprintf(b, f+"\n", a...) }
 	w("")
@@ -629,6 +630,8 @@ func writeGoCustomTypeEqual(b *strings.Builder, ct schema.CustomTypeData) {
 				w("\t\tif !m.%s[_i].golemEqual(&o.%s[_i]) {", f.GoName, f.GoName)
 			case f.ElemProtoType == "bytes":
 				w("\t\tif string(m.%s[_i]) != string(o.%s[_i]) {", f.GoName, f.GoName)
+			case isGoFloat(f.ElemProtoType):
+				w("\t\tif _a, _b := m.%s[_i], o.%s[_i]; _a != _b && (_a == _a || _b == _b) {", f.GoName, f.GoName)
 			default:
 				w("\t\tif m.%s[_i] != o.%s[_i] {", f.GoName, f.GoName)
 			}
@@ -643,6 +646,11 @@ func writeGoCustomTypeEqual(b *strings.Builder, ct schema.CustomTypeData) {
 			w("\tif string(m.%s) != string(o.%s) {", f.GoName, f.GoName)
 			w("\t\treturn false")
 			w("\t}")
+		case isGoFloat(f.ProtoType):
+			// Unequal unless both are NaN.
+			w("\tif m.%s != o.%s && (m.%s == m.%s || o.%s == o.%s) {", f.GoName, f.GoName, f.GoName, f.GoName, f.GoName, f.GoName)
+			w("\t\treturn false")
+			w("\t}")
 		default:
 			w("\tif m.%s != o.%s {", f.GoName, f.GoName)
 			w("\t\treturn false")
@@ -652,6 +660,8 @@ func writeGoCustomTypeEqual(b *strings.Builder, ct schema.CustomTypeData) {
 	w("\treturn true")
 	w("}")
 }
+
+func isGoFloat(protoType string) bool { return protoType == "float" || protoType == "double" }
 
 // writeGoCollectionMarshal emits the marshal code for a list or map field.
 // optional=true skips encoding when the field is nil (used for delta fields).
