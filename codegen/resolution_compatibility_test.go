@@ -96,28 +96,35 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 	item := schema.BuildCustomTypeData(schema.TypeSchemaFile{Type: "Item", Fields: map[string]schema.TypeFieldDef{
 		"id": {Type: "int32", Tag: 1}, "label": {Type: "string", Tag: 3}, "value": {Type: "float", Tag: 5},
 	}})
-	types := map[string]schema.CustomTypeData{"Item": item}
+	patch := schema.BuildCustomTypeData(schema.TypeSchemaFile{Type: "Patch", Fields: map[string]schema.TypeFieldDef{
+		"id": {Type: "int32", Tag: 1}, "data": {Type: "bytes", Tag: 2},
+	}})
+	types := map[string]schema.CustomTypeData{"Item": item, "Patch": patch}
 	explicit := 8
 	actor := schema.BuildEntityData(schema.SchemaFile{Entity: "Actor", Vars: map[string]schema.SchemaVarDef{
 		"health": {Type: "sint32", Tag: 1}, "secret": {Type: "string", Tag: 3, Visibility: "owner"},
 		"token": {Type: "string", Tag: 5, Sync: "once", Visibility: "owner"},
 		"items": {Type: "list<Item>", Tag: 7}, "scores": {Type: "dict<string, int32>", Tag: 8},
 		"labels": {Type: "list<string>", Tag: 9}, "flags": {Type: "list<bool>", Tag: 10},
+		"blob": {Type: "bytes", Tag: 11}, "secret_blob": {Type: "bytes", Tag: 12, Visibility: "owner"},
+		"seed": {Type: "bytes", Tag: 13, Sync: "once"}, "chunks": {Type: "list<bytes>", Tag: 14},
+		"named_blobs": {Type: "dict<string, bytes>", Tag: 15}, "patches": {Type: "list<Patch>", Tag: 16},
 	}}, dimensions, types)
 	actor.GoPackage = "generated"
 	actor.GolemImport = "github.com/demiurgos-hub/golem-engine/golem"
 	beacon := schema.BuildEntityData(schema.SchemaFile{Entity: "Beacon", Tag: &explicit}, dimensions, types)
 	move := schema.BuildCommandData(schema.CommandSchemaFile{Command: "Move", Target: "entity", EntityType: "Actor", Fields: map[string]schema.CommandFieldDef{
-		"speed": {Type: "float"}, "item": {Type: "Item"}, "blob": {Type: "bytes"},
+		"speed": {Type: "float"}, "item": {Type: "Item"}, "blob": {Type: "bytes"}, "upgrade": {Type: "Patch"},
 	}}, types)
 	ping := schema.BuildCommandData(schema.CommandSchemaFile{Command: "Ping"}, types)
 	hit := schema.BuildEventData(schema.EventSchemaFile{Event: "Hit", Target: "entity", EntityType: "Actor", Fields: map[string]schema.EventFieldDef{
-		"amount": {Type: "int32"}, "item": {Type: "Item"}, "blob": {Type: "bytes"},
+		"amount": {Type: "int32"}, "item": {Type: "Item"}, "blob": {Type: "bytes"}, "patch": {Type: "Patch"},
 	}}, types)
 	notice := schema.BuildEventData(schema.EventSchemaFile{Event: "Notice", Target: "global"}, types)
 	world := schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "Arena", Fields: map[string]schema.WorldFieldDef{
 		"names": {Type: "list<string>"}, "items": {Type: "dict<string, Item>"}, "counts": {Type: "list<int32>"},
+		"raw": {Type: "bytes"}, "layers": {Type: "list<bytes>"}, "patches": {Type: "dict<string, Patch>"},
 	}}, types)
 	catalog := schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "Catalog", Source: &schema.WorldSourceDef{Format: "catalog", File: "items.yaml", Type: "Item", Key: "id"}}, types)
-	return schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: dimensions}}, []schema.EntityData{actor, beacon}, []schema.CommandData{move, ping}, []schema.WorldTypeData{world, catalog}, []schema.CustomTypeData{item}, []schema.EventData{hit, notice})
+	return schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: dimensions}}, []schema.EntityData{actor, beacon}, []schema.CommandData{move, ping}, []schema.WorldTypeData{world, catalog}, []schema.CustomTypeData{item, patch}, []schema.EventData{hit, notice})
 }

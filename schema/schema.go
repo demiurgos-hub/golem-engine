@@ -69,6 +69,13 @@ type VarInfo struct {
 	MapKeyCSType    string // C# type of map key (e.g. "string")
 }
 
+// IsBytes reports whether the var is a single bytes value (not a list or
+// dict of bytes). Go templates compare and copy it with the bytes package,
+// since Go slices cannot be compared with ==.
+func (v VarInfo) IsBytes() bool {
+	return v.ProtoType == "bytes" && !v.IsRepeated && !v.IsMap
+}
+
 // TSConvert returns the expression to read this field from a proto message variable.
 func (v VarInfo) TSConvert(src string) string {
 	if v.ProtoType == "int64" || v.ProtoType == "sint64" || v.ProtoType == "uint64" {
@@ -109,6 +116,17 @@ type EntityData struct {
 func (ed EntityData) HasOwnerVars() bool {
 	for _, v := range ed.AllVars {
 		if v.OwnerOnly {
+			return true
+		}
+	}
+	return false
+}
+
+// HasBytesVars reports whether any var is a single bytes value, so the
+// generated Go server entity imports the bytes package.
+func (ed EntityData) HasBytesVars() bool {
+	for _, v := range ed.AllVars {
+		if v.IsBytes() {
 			return true
 		}
 	}
@@ -968,6 +986,11 @@ func validateWorldSource(filename string, src *WorldSourceDef) error {
 	}
 	if src.Format == "catalog" && strings.TrimSpace(src.Type) == "" {
 		return fmt.Errorf("%s: catalog source must set a non-empty type", filename)
+	}
+	for _, ex := range src.Extract {
+		if ex.Type == "bytes" {
+			return fmt.Errorf("%s: source.extract %q: map properties cannot be extracted as bytes", filename, ex.Name)
+		}
 	}
 	return nil
 }

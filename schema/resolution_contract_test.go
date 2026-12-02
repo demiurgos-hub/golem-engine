@@ -146,10 +146,14 @@ func TestResolutionCollectionPrecedenceAndCatalog(t *testing.T) {
 	if entity.AllVars[0].ProtoType != "" {
 		t.Fatal("collection fingerprint input changed")
 	}
-	for _, raw := range []string{"list<bytes>", "dict<string, int32>", "dict<float, int32>", "dict<bytes, int32>"} {
+	for _, raw := range []string{"list<bytes>", "dict<string, int32>", "dict<float, int32>", "dict<string, bytes>"} {
 		if _, err := resolveCollection(raw, nil, scalarFirst); err != nil {
 			t.Fatalf("legacy collection acceptance %q: %v", raw, err)
 		}
+	}
+	// Bytes keys produced Go that did not compile (map[[]byte]...).
+	if _, err := resolveCollection("dict<bytes, int32>", nil, scalarFirst); err == nil {
+		t.Fatal("bytes map key accepted")
 	}
 	item := BuildCustomTypeData(TypeSchemaFile{Type: "Item", Fields: map[string]TypeFieldDef{"id": {Type: "uint32", Tag: 2}}})
 	info, err := ResolveCatalog("Catalog", &WorldSourceDef{Type: "Item", Key: "id"}, map[string]CustomTypeData{"Item": item})

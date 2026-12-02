@@ -2,6 +2,9 @@
 package {{.GoPackage}}
 
 import (
+{{- if .HasBytesVars}}
+	"bytes"
+{{- end}}
 	"sync"
 
 	"{{.GolemImport}}"
@@ -76,7 +79,11 @@ func NewSynced{{.Name}}(posX float32, posY float32{{if .Is3D}}, posZ float32{{en
 		posZ:     posZ,
 {{- end}}
 {{- range .AllVars}}
+{{- if .IsBytes}}
+		{{.FieldName}}: bytes.Clone({{.FieldName}}),
+{{- else}}
 		{{.FieldName}}: {{.FieldName}},
+{{- end}}
 {{- end}}
 	}
 }
@@ -292,6 +299,28 @@ func (s *Synced{{$.Name}}) Set{{.GoName}}(v {{.GoType}}) {
 	s.dirty |= {{$.LowerName}}Field{{.GoName}}
 	s.revision++
 }
+{{- else if .IsBytes}}
+// {{.GoName}} returns the current bytes. They are shared with the entity and
+// read while it replicates and saves: do not modify them; call
+// Set{{.GoName}} with new bytes instead.
+func (s *Synced{{$.Name}}) {{.GoName}}() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.{{.FieldName}}
+}
+
+// Set{{.GoName}} stores a copy of v, so the caller may reuse or modify v
+// afterwards. Bytes equal to the current value (bytes.Equal, which treats
+// nil and empty alike) change nothing.
+func (s *Synced{{$.Name}}) Set{{.GoName}}(v []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !bytes.Equal(s.{{.FieldName}}, v) {
+		s.{{.FieldName}} = bytes.Clone(v)
+		s.dirty |= {{$.LowerName}}Field{{.GoName}}
+		s.revision++
+	}
+}
 {{- else}}
 func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
 	s.mu.Lock()
@@ -311,6 +340,10 @@ func (s *Synced{{$.Name}}) Set{{.GoName}}(v {{.GoType}}) {
 {{- end}}
 {{end}}
 {{- range .OnceVars}}
+{{- if .IsBytes}}
+// {{.GoName}} returns the bytes set at construction. They are shared with the
+// entity: do not modify them.
+{{- end}}
 func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -353,6 +386,11 @@ func (s *Synced{{.Name}}) deltaFromMaskLocked(mask uint64) *{{.Name}}Delta {
 			_cp[_k] = _v
 		}
 		d.{{.GoName}} = _cp
+{{- else if .IsBytes}}
+		// Setters replace the slice and never modify it, so the delta can
+		// share it.
+		_v := s.{{.FieldName}}
+		d.{{.GoName}} = &_v
 {{- else}}
 		d.{{.GoName}} = pb.{{.ProtoHelper}}(s.{{.FieldName}})
 {{- end}}

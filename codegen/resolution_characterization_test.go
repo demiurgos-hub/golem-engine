@@ -89,8 +89,10 @@ func TestResolutionDeferredGeneratedLimitations(t *testing.T) {
 	if err := tmpl.Execute(&goSource, entity); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(goSource.String(), "if s.data != v") || entity.TickVars[0].ProtoHelper != "" {
-		t.Fatal("tick bytes limitation changed; fix separately")
+	// Tick bytes vars compare and copy with the bytes package; == and the
+	// missing pointer helper generated code that did not compile.
+	if src := goSource.String(); strings.Contains(src, "s.data != v") || strings.Contains(src, "pb.(") || !strings.Contains(src, "bytes.Equal(s.data, v)") {
+		t.Fatal("tick bytes vars must not compare slices or use the pointer helper")
 	}
 	if tsType("Unknown") != "number" || csType("Unknown") != "Unknown" {
 		t.Fatal("unknown native-type fallback changed")

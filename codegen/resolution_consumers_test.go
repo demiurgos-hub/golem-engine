@@ -112,6 +112,7 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 		} else {
 			writeConsumerFile(t, out, "state_test.go", goFullStateContract)
 			writeConsumerFile(t, out, "badge_test.go", goBadgeContract)
+			writeConsumerFile(t, out, "bytes_test.go", strings.ReplaceAll(goBytesContract, "ACTOR_NEW_ARGS", actorConstructorArgs(pd.Entities[0])))
 		}
 	}
 	runConsumer(t, dir, "go", "mod", "tidy")
@@ -120,6 +121,20 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 		args = append(args, "-race")
 	}
 	runConsumer(t, dir, "go", args...)
+}
+
+// actorConstructorArgs passes seed for the Actor's seed var and a zero value
+// for every other var, in constructor order.
+func actorConstructorArgs(actor schema.EntityData) string {
+	var b strings.Builder
+	for _, v := range actor.AllVars {
+		if v.SnakeName == "seed" {
+			b.WriteString(", seed")
+		} else {
+			b.WriteString(", *new(" + v.GoType + ")")
+		}
+	}
+	return b.String()
 }
 
 const goBadgeContract = `package generated
@@ -250,6 +265,13 @@ func TestWireContract(t *testing.T) {
  if !bytes.Equal(command.Marshal(),[]byte{8,7,18,2,1,2,26,2,8,3,37,0,0,192,63}) { t.Fatalf("command bytes: %x",command.Marshal()) }
  var decoded MoveCommand
  if err:=decoded.Unmarshal(command.Marshal());err!=nil || decoded.Item.Id!=3 || decoded.Speed!=1.5 || !bytes.Equal(decoded.Blob,command.Blob) { t.Fatalf("nested command: %+v %v",decoded,err) }
+ upgraded:=&MoveCommand{EntityId:7,Blob:[]byte{1,2},Item:Item{Id:3},Speed:1.5,Upgrade:Patch{Id:1,Data:[]byte{5}}}
+ if !bytes.Equal(upgraded.Marshal(),[]byte{8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,42,5,8,1,18,1,5}) { t.Fatalf("command with bytes in a custom type: %v",upgraded.Marshal()) }
+ var decodedUpgrade MoveCommand
+ if err:=decodedUpgrade.Unmarshal(upgraded.Marshal());err!=nil||!bytes.Equal(decodedUpgrade.Upgrade.Data,[]byte{5}) { t.Fatalf("custom bytes field: %+v %v",decodedUpgrade,err) }
+ patchEvent:=&HitEvent{EntityId:7,Patch:Patch{Id:2,Data:[]byte{6,7}}}
+ var decodedPatch HitEvent
+ if err:=decodedPatch.Unmarshal(patchEvent.Marshal());err!=nil||!bytes.Equal(decodedPatch.Patch.Data,[]byte{6,7}) { t.Fatalf("event custom bytes field: %+v %v",decodedPatch,err) }
  event:=&HitEvent{EntityId:7,Amount:-9,Blob:[]byte{4},Item:Item{Id:2}}
  var decodedEvent HitEvent
  if err:=decodedEvent.Unmarshal(event.Marshal());err!=nil || decodedEvent.Amount!=-9 || decodedEvent.Item.Id!=2 { t.Fatalf("event: %+v %v",decodedEvent,err) }
@@ -270,6 +292,16 @@ func TestWireContract(t *testing.T) {
  if err:=(&ActorState{}).Unmarshal([]byte{98,1,'x'});err==nil { t.Fatal("legacy JS string framing unexpectedly accepted") }
  var emptyCustom ActorDelta
  if err:=emptyCustom.Unmarshal((&ActorDelta{Items:[]Item{{}}}).Marshal());err!=nil || emptyCustom.Items==nil || len(emptyCustom.Items)!=0 { t.Fatal("empty custom element characterization changed") }
+ // Bytes vars: a single value, a list and a dict value, as servers send them.
+ // List elements use the same inner framing as string lists.
+ blobs:=(&ActorState{Blob:[]byte{1,2},Chunks:[][]byte{{1},{}},NamedBlobs:map[string][]byte{"a":{4}}}).Marshal()
+ if !bytes.Equal(blobs,[]byte{114,2,1,2,138,1,2,1,1,138,1,1,0,146,1,6,10,1,97,18,1,4}) { t.Fatalf("bytes vars: %v",blobs) }
+ var blobState ActorState
+ if err:=blobState.Unmarshal(blobs);err!=nil||!bytes.Equal(blobState.Blob,[]byte{1,2})||len(blobState.Chunks)!=2||len(blobState.Chunks[1])!=0||!bytes.Equal(blobState.NamedBlobs["a"],[]byte{4}) { t.Fatalf("bytes vars decode: %+v %v",blobState,err) }
+ empty:=[]byte{}
+ if got:=(&ActorDelta{Blob:&empty}).Marshal();!bytes.Equal(got,[]byte{114,0}) { t.Fatalf("empty bytes delta: %v",got) }
+ var blobDelta ActorDelta
+ if err:=blobDelta.Unmarshal([]byte{114,0});err!=nil||blobDelta.Blob==nil||len(*blobDelta.Blob)!=0||blobDelta.SecretBlob!=nil { t.Fatalf("empty bytes delta decode: %+v %v",blobDelta,err) }
  entry:=[]byte{10,1,'a',24,16,16,7}
  var mapped ActorState
  if err:=mapped.Unmarshal((&pb.Writer{}).Tag(11,2).Bytes(entry).Finish());err!=nil || mapped.Scores["a"]!=16 { t.Fatalf("Go unknown map field characterization: %+v %v",mapped.Scores,err) }
@@ -292,6 +324,9 @@ func TestWorldSources(t *testing.T) {
  want:=[]byte{10,1,3,18,7,10,1,'a',18,2,8,2}
  if !bytes.Equal(arena.Marshal(),want){t.Fatalf("world map/list bytes: %x",arena.Marshal())}
  var decoded ArenaData;if err:=decoded.Unmarshal(want);err!=nil||decoded.Counts[0]!=3||decoded.Items["a"].Id!=2{t.Fatalf("world decode: %+v %v",decoded,err)}
+ blobArena:=&ArenaData{Raw:[]byte{1},Layers:[][]byte{{2},{}},Patches:map[string]Patch{"p":{Id:1,Data:[]byte{3}}}}
+ if got:=blobArena.Marshal();!bytes.Equal(got,[]byte{26,2,1,2,26,1,0,42,10,10,1,112,18,5,8,1,18,1,3,50,1,1}){t.Fatalf("world bytes fields: %v",got)}
+ var blobDecoded ArenaData;if err:=blobDecoded.Unmarshal(blobArena.Marshal());err!=nil||!bytes.Equal(blobDecoded.Raw,[]byte{1})||len(blobDecoded.Layers)!=2||!bytes.Equal(blobDecoded.Patches["p"].Data,[]byte{3}){t.Fatalf("world bytes decode: %+v %v",blobDecoded,err)}
  raw,err:=arena.MarshalUpdate();if err!=nil{t.Fatal(err)}
  var update WorldUpdate;if err:=update.Unmarshal(raw);err!=nil{t.Fatal(err)}
  if _,ok:=update.Payload.(*WorldUpdate_ArenaData);!ok{t.Fatalf("world envelope: %T",update.Payload)}
@@ -304,6 +339,61 @@ func TestClientPresence(t *testing.T) {
  s:=NewSyncedActor(7);s.ApplyState(&ActorState{EntityId:7,Health:8,Secret:"keep",Items:[]Item{{Id:1}}})
  zero:=int32(0);s.ApplyDelta(&ActorDelta{Revision:9,Health:&zero,Items:[]Item{}})
  if s.Health()!=0 || s.Secret()!="keep" || len(s.Items())!=0 || s.Revision()!=9 { t.Fatal("delta application changed") }
+ s.ApplyState(&ActorState{EntityId:7,Blob:[]byte{1,2},SecretBlob:[]byte{3}})
+ empty:=[]byte{};s.ApplyDelta(&ActorDelta{Revision:10,Blob:&empty})
+ if len(s.Blob())!=0 || string(s.SecretBlob())!="" { t.Fatalf("bytes delta application: %v %v",s.Blob(),s.SecretBlob()) }
+}
+`
+
+// goBytesContract round-trips bytes vars through the generated server entity:
+// setters copy, full and public full updates, deltas with owner redaction,
+// and ApplyState, which RestoreEntity uses to restore snapshots.
+const goBytesContract = `package generated
+import("bytes";"reflect";"testing")
+func decodeActor(t *testing.T,raw []byte)*EntityUpdate{
+ t.Helper();var u EntityUpdate;if err:=u.Unmarshal(raw);err!=nil{t.Fatal(err)};return &u
+}
+func TestBytesVars(t *testing.T) {
+ s:=&SyncedActor{entityID:7}
+ in:=[]byte{1,2,3}
+ s.SetBlob(in);in[0]=99
+ if !bytes.Equal(s.Blob(),[]byte{1,2,3}) { t.Fatalf("SetBlob kept the caller's slice: %v",s.Blob()) }
+ rev:=s.StateRevision()
+ s.SetBlob([]byte{1,2,3})
+ if s.StateRevision()!=rev { t.Fatal("equal bytes changed the revision") }
+ s.SetSecretBlob([]byte{5})
+ s.SetChunks([][]byte{{1},{},{2,3}})
+ s.SetNamedBlobs(map[string][]byte{"a":{4},"b":{}})
+ d:=decodeActor(t,mustFlush(t,s)).Payload.(*EntityUpdate_ActorDelta).ActorDelta
+ if d.Blob==nil||!bytes.Equal(*d.Blob,[]byte{1,2,3})||d.SecretBlob==nil||!bytes.Equal(*d.SecretBlob,[]byte{5}) { t.Fatalf("delta: %+v",d) }
+ if len(d.Chunks)!=3||!bytes.Equal(d.Chunks[2],[]byte{2,3})||!bytes.Equal(d.NamedBlobs["a"],[]byte{4}) { t.Fatalf("delta collections: %+v",d) }
+ mask:=actorFieldBlob|actorFieldSecretBlob
+ if s.PublicReplicationMask(mask)!=actorFieldBlob { t.Fatal("owner-only bytes not redacted from the public mask") }
+ raw,err:=s.MarshalDeltaMask(s.PublicReplicationMask(mask));if err!=nil { t.Fatal(err) }
+ pd:=decodeActor(t,raw).Payload.(*EntityUpdate_ActorDelta).ActorDelta
+ if pd.Blob==nil||pd.SecretBlob!=nil { t.Fatalf("public delta: %+v",pd) }
+ s.SetBlob(nil)
+ d=decodeActor(t,mustFlush(t,s)).Payload.(*EntityUpdate_ActorDelta).ActorDelta
+ if d.Blob==nil||len(*d.Blob)!=0 { t.Fatalf("clearing bytes must send an empty value: %+v",d.Blob) }
+ s.SetBlob([]byte{8,9})
+ full,err:=s.FullUpdate();if err!=nil { t.Fatal(err) }
+ st:=decodeActor(t,full).Payload.(*EntityUpdate_ActorState).ActorState
+ if !bytes.Equal(st.Blob,[]byte{8,9})||!bytes.Equal(st.SecretBlob,[]byte{5})||len(st.Chunks)!=3||!bytes.Equal(st.NamedBlobs["a"],[]byte{4}) { t.Fatalf("full state: %+v",st) }
+ public,err:=s.PublicFullUpdate();if err!=nil { t.Fatal(err) }
+ ps:=decodeActor(t,public).Payload.(*EntityUpdate_ActorState).ActorState
+ if !bytes.Equal(ps.Blob,[]byte{8,9})||ps.SecretBlob!=nil { t.Fatalf("public full state: %+v",ps) }
+ restored:=&SyncedActor{};restored.ApplyState(st)
+ again,err:=restored.FullUpdate();if err!=nil { t.Fatal(err) }
+ // Compare decoded states: maps encode in random order.
+ if rs:=decodeActor(t,again).Payload.(*EntityUpdate_ActorState).ActorState;!reflect.DeepEqual(rs,st) { t.Fatalf("ApplyState did not restore the bytes vars: %+v",rs) }
+ if !reflect.DeepEqual(restored.Chunks(),st.Chunks) { t.Fatal("restored chunks") }
+ seed:=[]byte{6}
+ once:=NewSyncedActor(0,0ACTOR_NEW_ARGS)
+ seed[0]=0
+ if !bytes.Equal(once.Seed(),[]byte{6}) { t.Fatalf("constructor kept the caller's slice: %v",once.Seed()) }
+}
+func mustFlush(t *testing.T,s *SyncedActor)[]byte{
+ t.Helper();raw,err:=s.FlushUpdate();if err!=nil||raw==nil{t.Fatalf("flush: %v %v",raw,err)};return raw
 }
 `
 
@@ -335,6 +425,7 @@ const jsCodecContract = `import assert from 'node:assert/strict';
 import {PbWriter} from 'golem-engine';
 import {ActorState,ActorDelta,EntityUpdate,MoveCommand,PingCommand,ClientMessage} from './out/entities_pb.js';
 import {HitEvent} from './out/events_pb.js';
+import {ArenaData} from './out/world_pb.js';
 import {SyncedActor} from './out/ActorSynced.js';
 const d=Object.assign(new ActorDelta(),{entityId:7,revision:11,posX:0,health:-3,items:[],scores:{}});
 const want=[8,7,21,0,0,0,0,192,62,11,32,5,82,0,90,0];
@@ -358,6 +449,15 @@ const strings=ActorState.encode(Object.assign(new ActorState(),{labels:['x']}));
 assert.deepEqual(ActorState.decode(Uint8Array.from([98,2,1,120])).labels,['x']);
 assert.deepEqual(ActorDelta.decode(ActorDelta.encode(Object.assign(new ActorDelta(),{items:[{id:0,label:'',value:0}]}))).items,[]);
 const map=new PbWriter().tag(11,2).bytes(Uint8Array.from([10,1,97,24,16,16,7])).finish();assert.equal(ActorState.decode(map).scores.a,7);
+// Bytes vars as the Go server encodes them (see TestWireContract).
+const blobs=ActorState.decode(Uint8Array.from([114,2,1,2,138,1,2,1,1,138,1,1,0,146,1,6,10,1,97,18,1,4]));
+assert.deepEqual([...blobs.blob],[1,2]);assert.equal(blobs.chunks.length,2);assert.deepEqual([...blobs.chunks[0]],[1]);assert.equal(blobs.chunks[1].length,0);assert.deepEqual([...blobs.namedBlobs.a],[4]);
+const blobDelta=ActorDelta.decode(Uint8Array.from([114,0]));assert.equal(blobDelta.blob.length,0);assert.equal(blobDelta.secretBlob,undefined);
+const upgraded=Object.assign(new MoveCommand(),{entityId:7,blob:Uint8Array.from([1,2]),item:{id:3,label:'',value:0},speed:1.5,upgrade:{id:1,data:Uint8Array.from([5])}});
+assert.deepEqual([...MoveCommand.encode(upgraded)],[8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,42,5,8,1,18,1,5]);
+const arena=ArenaData.decode(Uint8Array.from([26,2,1,2,26,1,0,42,10,10,1,112,18,5,8,1,18,1,3,50,1,1]));
+assert.deepEqual([...arena.raw],[1]);assert.equal(arena.layers.length,2);assert.deepEqual([...arena.layers[0]],[2]);assert.deepEqual([...arena.patches.p.data],[3]);
+const blobModel=new SyncedActor(7);blobModel.applyState(blobs);assert.deepEqual([...blobModel.blob],[1,2]);blobModel.applyDelta(blobDelta);assert.equal(blobModel.blob.length,0);assert.deepEqual([...blobModel.namedBlobs.a],[4]);
 console.log('generated JS codec contracts passed');
 `
 
@@ -384,6 +484,12 @@ class Program {
  Check(ActorState.Decode(new byte[]{98,2,1,120}).Labels[0]=="x","Go string framing");
  Check(ActorDelta.Decode(ActorDelta.Encode(new ActorDelta{Items=new List<Item>{new Item()}})).Items.Count==0,"empty custom characterization");
  var map=new PbWriter().Tag(11,2).Bytes(new byte[]{10,1,97,24,16,16,7}).Finish();Check(ActorState.Decode(map).Scores["a"]==7,"unknown map entry field");
+ var blobs=ActorState.Decode(new byte[]{114,2,1,2,138,1,2,1,1,138,1,1,0,146,1,6,10,1,97,18,1,4});
+ Check(blobs.Blob.SequenceEqual(new byte[]{1,2})&&blobs.Chunks.Count==2&&blobs.Chunks[0].SequenceEqual(new byte[]{1})&&blobs.Chunks[1].Length==0&&blobs.NamedBlobs["a"].SequenceEqual(new byte[]{4}),"bytes vars");
+ var blobDelta=ActorDelta.Decode(new byte[]{114,0});Check(blobDelta.Blob!=null&&blobDelta.Blob.Length==0&&blobDelta.SecretBlob==null,"empty bytes delta");
+ var upgraded=new MoveCommand{EntityId=7,Blob=new byte[]{1,2},Item=new Item{Id=3},Speed=1.5f,Upgrade=new Patch{Id=1,Data=new byte[]{5}}};Check(MoveCommand.Encode(upgraded).SequenceEqual(new byte[]{8,7,18,2,1,2,26,2,8,3,37,0,0,192,63,42,5,8,1,18,1,5}),"command custom bytes field");
+ var arena=ArenaData.Decode(new byte[]{26,2,1,2,26,1,0,42,10,10,1,112,18,5,8,1,18,1,3,50,1,1});Check(arena.Raw.SequenceEqual(new byte[]{1})&&arena.Layers.Count==2&&arena.Layers[0].SequenceEqual(new byte[]{2})&&arena.Patches["p"].Data.SequenceEqual(new byte[]{3}),"world bytes fields");
+ var blobModel=new SyncedActor(7);blobModel.ApplyState(blobs);Check(blobModel.Blob.SequenceEqual(new byte[]{1,2}),"bytes state");blobModel.ApplyDelta(blobDelta);Check(blobModel.Blob.Length==0&&blobModel.NamedBlobs["a"].SequenceEqual(new byte[]{4}),"bytes delta application");
  Console.WriteLine("generated C# codec contracts passed");
  }
 }
