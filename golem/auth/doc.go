@@ -25,6 +25,15 @@
 // the net listener both logs the error and writes err.Error() into the 401
 // response body.
 //
+// # Releasing what Validate acquired
+//
+// An accepted upgrade can still fail before it becomes a session (handshake
+// or stream accept failure, a client that drops the connection, a failed
+// initial snapshot, shutdown). When Validate acquires something, such as a
+// character marked as loaded at an account service, release it in
+// golem.Server.OnUpgradeAbandoned, which receives the value Validate returned:
+// every accepted upgrade ends in exactly one of OnConnect or that hook.
+//
 // # Client pairing
 //
 // Go clients typically append the same query parameters with golem-go-client's

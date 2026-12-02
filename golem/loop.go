@@ -39,7 +39,14 @@ const (
 	msgReliableOrdered   msgKind = 4
 	msgEventualFeedback  msgKind = 5
 	msgDisconnect        msgKind = 6
+	msgUpgradeAbandoned  msgKind = 7
 )
+
+// lifecycle reports whether the event starts or ends a session's life in the
+// game: such events are never dropped from the queue.
+func (k msgKind) lifecycle() bool {
+	return k == msgConnect || k == msgDisconnect || k == msgUpgradeAbandoned
+}
 
 // pendingMsg is a session event queued from a connection goroutine to be
 // dispatched on the tick goroutine.
@@ -48,6 +55,7 @@ type pendingMsg struct {
 	sess             *Session
 	data             []byte
 	eventualFeedback []golemnet.EventualStateDelivery
+	upgradeData      any // msgUpgradeAbandoned: what OnUpgrade returned
 }
 
 const msgQueueCap = 4096
@@ -221,11 +229,20 @@ type Server struct {
 	onReliableUnordered  func(*Session, []byte)
 	onReliableOrdered    func(*Session, []byte)
 	onDisconnect         func(*Session)
+	onUpgradeAbandoned   func(data any)
+	upgradeHooked        bool // OnUpgrade set: undelivered connects count as abandoned upgrades
 	msgQueue             chan pendingMsg
-	replicationScratch   replicationScratch
-	eventualScratch      eventualStateSendScratch
-	eventualTrackers     map[int64]*eventualStateTracker
-	nextEventualToken    uint64
+	// msgMu orders enqueue and take. Lifecycle events that find msgQueue full
+	// wait in msgOverflow instead of being dropped; while it holds any, every
+	// later event goes there too (or is dropped, if not lifecycle), so the
+	// channel always holds the older events.
+	msgMu              sync.Mutex
+	msgOverflow        []pendingMsg
+	msgScratch         []pendingMsg
+	replicationScratch replicationScratch
+	eventualScratch    eventualStateSendScratch
+	eventualTrackers   map[int64]*eventualStateTracker
+	nextEventualToken  uint64
 
 	// SpaceAcks waiting for the tick: the latest acknowledged transition per
 	// session, kept outside msgQueue so none is ever dropped. spaceAckQueued
@@ -464,6 +481,7 @@ func NewServer(cfg ServerConfig) *Server {
 	s.listener.OnSpaceAck(s.enqueueSpaceAck)
 	s.listener.OnEntityResync(s.enqueueEntityResync)
 	s.listener.OnDisconnect(s.enqueueDisconnect)
+	s.listener.OnUpgradeAbandoned(s.enqueueUpgradeAbandoned)
 	return s
 }
 
@@ -954,13 +972,41 @@ func (s *Server) MapFileHandler(dir string) http.Handler {
 // OnUpgrade registers a hook called before transport session acceptance. The
 // hook receives the HTTP request for auth inspection; returning a non-nil
 // error rejects the request with HTTP 401. The returned value is stored in
-// Session.Data before OnConnect fires.
+// Session.Data before OnConnect fires. It runs on the request's goroutine.
+//
+// An accepted upgrade can still fail before it becomes a session. Every
+// upgrade for which the hook returns a nil error ends in exactly one of
+// OnConnect (followed later by OnDisconnect while the server runs) or
+// OnUpgradeAbandoned, so state the hook acquired, such as a character loaded
+// for the player, can always be released. Call it before Run.
 func (s *Server) OnUpgrade(fn func(*http.Request) (any, error)) {
+	s.upgradeHooked = fn != nil
 	s.listener.OnUpgrade(fn)
 }
 
-// SetWebTransportCheckOrigin overrides the WebTransport origin policy. Passing
-// nil restores the policy built from ServerConfig.
+// OnUpgradeAbandoned registers a hook for upgrades OnUpgrade accepted that
+// the game never saw as a session: the WebSocket accept, WebTransport
+// upgrade or stream accept failed, the client dropped the connection, the
+// initial snapshot could not be sent, or the server shut down first. It
+// receives the data OnUpgrade returned, and runs once per such upgrade, never
+// for one that reached OnConnect.
+//
+// While the server runs it fires on the tick goroutine, ordered with the
+// other session events, so it may touch game state and call SubmitTask or
+// Server methods directly. Upgrades abandoned during shutdown, including
+// sessions whose OnConnect the stopped loop never delivered, are reported
+// after the tick loop and every connection handler have finished, on the
+// goroutine that ran the loop, before Run returns: game state is still safe
+// to touch, but SubmitTask and Post are already rejected, so release the
+// state synchronously there (Running reports false). Sessions that did reach
+// OnConnect get no OnDisconnect at shutdown, as before. Call it before Run.
+func (s *Server) OnUpgradeAbandoned(fn func(data any)) {
+	s.onUpgradeAbandoned = fn
+}
+
+// SetWebTransportCheckOrigin overrides the WebTransport origin policy.
+// Rejected requests receive HTTP 403 before OnUpgrade runs. Passing nil
+// restores the policy built from ServerConfig.
 func (s *Server) SetWebTransportCheckOrigin(fn func(*http.Request) bool) {
 	s.listener.SetWebTransportCheckOrigin(fn)
 }
@@ -1484,17 +1530,87 @@ func isNilWorldData(data WorldData) bool {
 	}
 }
 
-// enqueue pushes m onto the message queue. If the queue is full the event is
-// dropped and a warning is logged to avoid blocking the connection goroutine.
+// enqueue pushes m onto the message queue without blocking the connection
+// goroutine. When the queue is full a message, datagram or feedback event is
+// dropped with a warning; a connect, disconnect or abandoned upgrade waits in
+// the overflow instead, so the game always learns that a session began or
+// ended. Order is kept: once the overflow holds an event, later events follow
+// it there until the next take.
 func (s *Server) enqueue(m pendingMsg) {
-	select {
-	case s.msgQueue <- m:
-	default:
-		sessID := int64(0)
-		if m.sess != nil {
-			sessID = m.sess.ID
+	s.msgMu.Lock()
+	defer s.msgMu.Unlock()
+	if len(s.msgOverflow) == 0 {
+		select {
+		case s.msgQueue <- m:
+			return
+		default:
 		}
-		log.Printf("golem: msgQueue full, dropping %d event for session %d", m.kind, sessID)
+	}
+	if m.kind.lifecycle() {
+		s.msgOverflow = append(s.msgOverflow, m)
+		return
+	}
+	sessID := int64(0)
+	if m.sess != nil {
+		sessID = m.sess.ID
+	}
+	log.Printf("golem: msgQueue full, dropping %d event for session %d", m.kind, sessID)
+}
+
+// takeSessionEvents returns every queued session event in arrival order: the
+// channel's, then the overflow's. The slice is reused by the next call.
+func (s *Server) takeSessionEvents() []pendingMsg {
+	s.msgMu.Lock()
+	defer s.msgMu.Unlock()
+	batch := s.msgScratch[:0]
+	for {
+		select {
+		case m := <-s.msgQueue:
+			batch = append(batch, m)
+			continue
+		default:
+		}
+		break
+	}
+	batch = append(batch, s.msgOverflow...)
+	clear(s.msgOverflow)
+	s.msgOverflow = s.msgOverflow[:0]
+	s.msgScratch = batch
+	return batch
+}
+
+// enqueueUpgradeAbandoned is installed on the Listener as the
+// OnUpgradeAbandoned hook. It runs on the request goroutine.
+func (s *Server) enqueueUpgradeAbandoned(data any) {
+	s.enqueue(pendingMsg{kind: msgUpgradeAbandoned, upgradeData: data})
+}
+
+// finishSessionEvents reports the upgrades abandoned during shutdown. Run
+// calls it after the tick loop has stopped and CloseSessions has waited for
+// every connection handler, so no event can follow. Connects the loop never
+// delivered become abandoned upgrades, and the events queued behind them for
+// those sessions are skipped; the rest are dropped as before.
+func (s *Server) finishSessionEvents() {
+	undelivered := map[*Session]bool{}
+	for {
+		batch := s.takeSessionEvents()
+		if len(batch) == 0 {
+			return
+		}
+		for _, m := range batch {
+			switch {
+			case m.kind == msgUpgradeAbandoned:
+				if s.onUpgradeAbandoned != nil {
+					s.onUpgradeAbandoned(m.upgradeData)
+				}
+			case m.kind == msgConnect && !undelivered[m.sess]:
+				undelivered[m.sess] = true
+				if s.upgradeHooked && s.onUpgradeAbandoned != nil {
+					s.onUpgradeAbandoned(m.sess.Data)
+				}
+			}
+		}
+		clear(batch)
 	}
 }
 
@@ -1568,49 +1684,60 @@ func (s *Server) enqueueDisconnect(sess *Session) {
 // the replication pass instead (entity_resync.go).
 func (s *Server) drainMessages() {
 	for {
-		select {
-		case m := <-s.msgQueue:
-			switch m.kind {
-			case msgConnect:
-				if s.onConnect != nil {
-					s.onConnect(m.sess)
-				}
-			case msgMessage:
-				if s.onMessage != nil {
-					s.onMessage(m.sess, m.data)
-				}
-			case msgDatagram:
-				if s.onDatagram != nil {
-					s.onDatagram(m.sess, m.data)
-				}
-			case msgReliableUnordered:
-				if s.onReliableUnordered != nil {
-					s.onReliableUnordered(m.sess, m.data)
-				}
-			case msgReliableOrdered:
-				if s.onReliableOrdered != nil {
-					s.onReliableOrdered(m.sess, m.data)
-				}
-			case msgEventualFeedback:
-				s.applyEventualStateFeedback(m.sess.ID, m.eventualFeedback)
-			case msgDisconnect:
-				// Listener disconnect events always carry a non-nil *Session.
-				if s.eventualTrackers != nil {
-					delete(s.eventualTrackers, m.sess.ID)
-				}
-				if s.onDisconnect != nil {
-					s.onDisconnect(m.sess)
-				}
-				// Avatar remains readable during onDisconnect; clean up after.
-				// Reaps any avatar still bound to the session, including a
-				// replacement spawned inside the user callback.
-				s.cleanupAvatarOnDisconnect(m.sess.ID)
-				s.cleanupVisibilityOnDisconnect(m.sess.ID)
-			}
-		default:
-			s.applySpaceAcks()
-			s.drainPreparedSpaceChanges()
-			return
+		batch := s.takeSessionEvents()
+		if len(batch) == 0 {
+			break
+		}
+		for _, m := range batch {
+			s.dispatchSessionEvent(m)
+		}
+		clear(batch)
+	}
+	s.applySpaceAcks()
+	s.drainPreparedSpaceChanges()
+}
+
+// dispatchSessionEvent runs the game hook for one queued session event.
+func (s *Server) dispatchSessionEvent(m pendingMsg) {
+	switch m.kind {
+	case msgConnect:
+		if s.onConnect != nil {
+			s.onConnect(m.sess)
+		}
+	case msgMessage:
+		if s.onMessage != nil {
+			s.onMessage(m.sess, m.data)
+		}
+	case msgDatagram:
+		if s.onDatagram != nil {
+			s.onDatagram(m.sess, m.data)
+		}
+	case msgReliableUnordered:
+		if s.onReliableUnordered != nil {
+			s.onReliableUnordered(m.sess, m.data)
+		}
+	case msgReliableOrdered:
+		if s.onReliableOrdered != nil {
+			s.onReliableOrdered(m.sess, m.data)
+		}
+	case msgEventualFeedback:
+		s.applyEventualStateFeedback(m.sess.ID, m.eventualFeedback)
+	case msgDisconnect:
+		// Listener disconnect events always carry a non-nil *Session.
+		if s.eventualTrackers != nil {
+			delete(s.eventualTrackers, m.sess.ID)
+		}
+		if s.onDisconnect != nil {
+			s.onDisconnect(m.sess)
+		}
+		// Avatar remains readable during onDisconnect; clean up after.
+		// Reaps any avatar still bound to the session, including a
+		// replacement spawned inside the user callback.
+		s.cleanupAvatarOnDisconnect(m.sess.ID)
+		s.cleanupVisibilityOnDisconnect(m.sess.ID)
+	case msgUpgradeAbandoned:
+		if s.onUpgradeAbandoned != nil {
+			s.onUpgradeAbandoned(m.upgradeData)
 		}
 	}
 }
@@ -1660,6 +1787,9 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	s.runCancel = cancel
 	s.startTaskPool(runCtx)
+	// Deferred first so it runs last: after CloseSessions has waited for every
+	// connection handler, no session event can follow.
+	defer s.finishSessionEvents()
 	defer s.listener.CloseSessions()
 	// Already-done caller contexts must not briefly expose lifecycleRunning:
 	// context.AfterFunc schedules asynchronously when ctx is already cancelled.

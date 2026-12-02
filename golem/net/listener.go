@@ -37,6 +37,7 @@ type Listener struct {
 
 	interestEnabled         bool // when true, skip entity snapshot on connect (interest system handles it)
 	onUpgrade               func(*http.Request) (any, error)
+	onUpgradeAbandoned      func(data any)
 	onConnect               func(*Session)
 	onMessage               func(*Session, []byte)
 	onDatagram              func(*Session, []byte)
@@ -141,10 +142,23 @@ func (l *Listener) WebSocketHandler() http.HandlerFunc {
 // hook receives the HTTP request for auth inspection (headers, query params,
 // cookies). Returning a non-nil error rejects the request with HTTP 401;
 // otherwise the returned value is stored in Session.Data before OnConnect.
+// An accepted upgrade that never becomes a session is reported to
+// OnUpgradeAbandoned instead.
 func (l *Listener) OnUpgrade(fn func(*http.Request) (any, error)) { l.onUpgrade = fn }
 
-// SetWebTransportCheckOrigin overrides the WebTransport origin policy. Passing
-// nil restores the policy built from Config.
+// OnUpgradeAbandoned registers a hook for upgrades that OnUpgrade accepted
+// but that never became a session: the transport upgrade or stream accept
+// failed, the initial snapshot could not be sent, or the listener began
+// closing first. It receives the data OnUpgrade returned. Every request for
+// which OnUpgrade returned a nil error ends in exactly one of OnConnect
+// (followed later by OnDisconnect) or this hook. It runs on the request's
+// handler goroutine before that handler returns, so CloseSessions returns
+// only after every such call. Call it before serving.
+func (l *Listener) OnUpgradeAbandoned(fn func(data any)) { l.onUpgradeAbandoned = fn }
+
+// SetWebTransportCheckOrigin overrides the WebTransport origin policy.
+// Rejected requests receive HTTP 403 before OnUpgrade runs. Passing nil
+// restores the policy built from Config.
 func (l *Listener) SetWebTransportCheckOrigin(fn func(*http.Request) bool) {
 	l.wtCheckOrigin = fn
 	if l.wtCheckOrigin == nil {
@@ -825,6 +839,7 @@ func (l *Listener) handleWS(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		logSessionRequest("websocket accept failed", r, TransportWebSocket, "error=%v", err)
+		l.abandonUpgrade(sessionData)
 		return
 	}
 
@@ -843,6 +858,13 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer l.sessionHandlers.Done()
+	// Check the origin before OnUpgrade, as handleWS does: Upgrade checks it
+	// again, but only after the auth hook could have admitted the player.
+	if !l.wtCheckOrigin(r) {
+		logSessionRequest("refused webtransport origin", r, TransportWebTransport, "")
+		http.Error(w, "webtransport origin not allowed", http.StatusForbidden)
+		return
+	}
 	sessionData, ok := l.authorizeSessionRequest(w, r, TransportWebTransport)
 	if !ok {
 		return
@@ -853,6 +875,7 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		logSessionRequest("webtransport upgrade failed", r, TransportWebTransport, "error=%v", err)
 		http.Error(w, "webtransport_upgrade_failed", http.StatusInternalServerError)
+		l.abandonUpgrade(sessionData)
 		return
 	}
 	acceptCtx, cancel := context.WithTimeout(r.Context(), webTransportAcceptStreamTimeout)
@@ -861,6 +884,7 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		logSessionRequest("webtransport accept stream failed", r, TransportWebTransport, "error=%v", err)
 		_ = wtSession.CloseWithError(0, "stream_accept_timeout")
+		l.abandonUpgrade(sessionData)
 		return
 	}
 	id := l.nextID.Add(1)
@@ -1006,6 +1030,14 @@ func (l *Listener) authorizeSessionRequest(w http.ResponseWriter, r *http.Reques
 	return data, true
 }
 
+// abandonUpgrade reports an upgrade OnUpgrade accepted that will not become
+// a session. Without OnUpgrade nothing was accepted, so nothing is reported.
+func (l *Listener) abandonUpgrade(data any) {
+	if l.onUpgrade != nil && l.onUpgradeAbandoned != nil {
+		l.onUpgradeAbandoned(data)
+	}
+}
+
 func logSessionRequest(prefix string, r *http.Request, transport Transport, extra string, args ...any) {
 	origin := ""
 	host := ""
@@ -1027,12 +1059,15 @@ func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *h
 		sess.beginClose("")
 		sess.abortClose()
 		sess.closeNow()
+		l.abandonUpgrade(sess.Data)
 		return
 	}
 	defer l.removeSession(sess)
 
+	// The abandoned hook runs before the close, which may wait for the client.
 	if err := l.sendSnapshot(ctx, sess); err != nil {
 		log.Printf("golem/net: session %d setup failed: snapshot remote=%q transport=%q error=%v", sess.ID, sess.RemoteAddr, sess.TransportKind(), err)
+		l.abandonUpgrade(sess.Data)
 		sess.Close()
 		return
 	}
@@ -1043,6 +1078,7 @@ func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *h
 		host = r.Host
 	}
 	if !l.addSession(sess) {
+		l.abandonUpgrade(sess.Data)
 		sess.Close()
 		return
 	}
