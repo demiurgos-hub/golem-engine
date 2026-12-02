@@ -99,6 +99,13 @@ func (g *Grid) removeFromCell(id int64, ck cellKey) {
 	}
 }
 
+// Position returns the stored position of an entity and whether the grid
+// tracks it.
+func (g *Grid) Position(id int64) (x, y float64, ok bool) {
+	p, ok := g.positions[id]
+	return p.x, p.y, ok
+}
+
 // Has reports whether an entity is tracked by the grid.
 func (g *Grid) Has(id int64) bool {
 	_, ok := g.positions[id]

@@ -57,7 +57,8 @@ type Manager struct {
 	spacedBuf      []registry.SpacedEntity                 // reused AppendSpaced scratch, emptied after each use
 	removedGlobals map[int64]struct{}                      // globals deleted since last UpdateGrid (reused)
 	tracked        map[int64]struct{}                      // entity IDs currently in a grid
-	alive          map[int64]struct{}                      // reused tick-local set of entities seen during UpdateGrid
+	alive          map[int64]struct{}                      // reused tick-local set of entities seen during an UpdateGrid sweep
+	allBuf         []registry.Entity                       // reused AppendAll scratch, emptied after each use
 	diffs          map[int64]*Diff                         // reused per-session diff storage; valid until next ComputeDiffs call
 	diffScratch    map[int64]*diffScratch
 }
@@ -208,33 +209,61 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 		m.updateGridSpaced(reg)
 		return
 	}
-	all := reg.All()
+	m.allBuf = reg.AppendAll(m.allBuf[:0])
+	// Keep the capacity but not the entity pointers until the next call.
+	defer func() { clear(m.allBuf); m.allBuf = m.allBuf[:0] }()
 	if reg.SpacesInUse() {
 		// An entity left space 0 after the check; its space must not be lost.
 		m.updateGridSpaced(reg)
 		return
 	}
 
-	alive := m.alive
-	clear(alive)
+	// Without spaces every tracked entity is on the space-0 grid, so an
+	// entity that did not move costs one grid lookup. Entities that are new
+	// to both sets are counted: when the sets then hold more than the live
+	// entities, some were deleted and a sweep finds them.
 	clear(m.removedGlobals)
-	for _, e := range all {
+	before := len(m.tracked) + len(m.globals)
+	added := 0
+	for _, e := range m.allBuf {
 		id := e.EntityID()
-		alive[id] = struct{}{}
-
 		if e.IsGlobal() {
+			if _, ok := m.globals[id]; ok {
+				continue
+			}
+			if _, wasTracked := m.tracked[id]; wasTracked {
+				m.grid.Remove(id)
+				delete(m.tracked, id)
+			} else {
+				added++
+			}
 			m.globals[id] = struct{}{}
-			m.grid.Remove(id)
-			delete(m.tracked, id)
 			continue
 		}
-
-		delete(m.globals, id)
 		x, y := interestPosition(e)
+		if px, py, ok := m.grid.Position(id); ok {
+			if px != x || py != y {
+				m.grid.Move(id, x, y)
+			}
+			continue
+		}
+		if _, wasGlobal := m.globals[id]; wasGlobal {
+			delete(m.globals, id)
+		} else {
+			added++
+		}
 		m.grid.Insert(id, x, y)
 		m.tracked[id] = struct{}{}
 	}
+	if before+added == len(m.allBuf) {
+		return
+	}
 
+	alive := m.alive
+	clear(alive)
+	for _, e := range m.allBuf {
+		alive[e.EntityID()] = struct{}{}
+	}
 	for id := range m.tracked {
 		if _, ok := alive[id]; !ok {
 			m.grid.Remove(id)
@@ -247,6 +276,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 			delete(m.globals, id)
 		}
 	}
+	clear(alive)
 }
 
 // updateGridSpaced is UpdateGrid with per-entity spaces. It reads every entity
@@ -322,6 +352,7 @@ func (m *Manager) updateGridSpaced(reg *registry.Registry) {
 		}
 	}
 	m.spaced = len(m.entitySpace) > 0
+	clear(alive)
 	// Keep the capacity but not the entity pointers until the next call.
 	clear(m.spacedBuf)
 	m.spacedBuf = m.spacedBuf[:0]
@@ -394,6 +425,23 @@ func (m *Manager) setEntitySpace(id int64, space registry.SpaceID) {
 		return
 	}
 	m.entitySpace[id] = space
+}
+
+// live reports whether the last UpdateGrid saw entity id: after it, every
+// live entity is on a grid or global, and nothing else is.
+func (m *Manager) live(id int64) bool {
+	if _, ok := m.tracked[id]; ok {
+		return true
+	}
+	if _, ok := m.globals[id]; ok {
+		return true
+	}
+	space, ok := m.entitySpace[id]
+	if !ok {
+		return false
+	}
+	_, ok = m.globalsBySpace[space][id]
+	return ok
 }
 
 // anchorSpace resolves the space of an FOI anchor that is on a grid or global.
@@ -531,8 +579,7 @@ func (m *Manager) ComputeDiffsFiltered(allow func(sessionID, entityID int64) boo
 // live entities whose space is not space.
 func (m *Manager) exitStaleKnown(spaced bool, space registry.SpaceID, knownSet map[int64]struct{}, diff *Diff) {
 	for id := range knownSet {
-		_, alive := m.alive[id]
-		if !alive || (spaced && m.entitySpace[id] != space) {
+		if !m.live(id) || (spaced && m.entitySpace[id] != space) {
 			diff.Exited = append(diff.Exited, id)
 			delete(knownSet, id)
 		}
