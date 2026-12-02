@@ -235,7 +235,8 @@ func capture(n int, at func(int) (registry.Entity, registry.SpaceID, uint64), fi
 // (reporting true) and registry.StateRevisioner, are pointers and come with a
 // non-zero IncarnatedEntity.Incarnation (Registry.AppendIncarnated). An
 // entity's state is reused when it is the same entity in the same
-// incarnation as at the previous capture and its StateRevision is unchanged,
+// incarnation as at the previous capture and its StateRevision (and
+// SnapshotRecordEpoch, for a RecordEpocher) is unchanged,
 // so an entity deleted, given new state and registered again is encoded
 // again even as the same pointer at the same revision. The record's ID, type
 // name and space are read again at every capture, so moving an entity to
@@ -265,6 +266,22 @@ type ReusableRecord interface {
 	ReusableSnapshotRecord() bool
 }
 
+// RecordEpocher is implemented by reusable entities whose state can change
+// without a new StateRevision, such as by hydrating them in place: a
+// RecordCache reuses their state only while the epoch is unchanged too.
+// Generated entities of snapshot_reuse types advance it in ApplyState.
+type RecordEpocher interface {
+	SnapshotRecordEpoch() uint64
+}
+
+// recordEpoch returns e's record epoch, or 0 when it has none.
+func recordEpoch(e registry.Entity) uint64 {
+	if r, ok := e.(RecordEpocher); ok {
+		return r.SnapshotRecordEpoch()
+	}
+	return 0
+}
+
 // reusable returns e's revision source when its record may be reused.
 func reusable(e registry.Entity) (registry.StateRevisioner, bool) {
 	if o, ok := e.(ReusableRecord); !ok || !o.ReusableSnapshotRecord() {
@@ -279,6 +296,7 @@ type cachedRecord struct {
 	entity      registry.Entity
 	incarnation uint64
 	revision    uint64
+	epoch       uint64 // RecordEpocher epoch, 0 without one
 	state       []byte
 	gen         uint64 // last capture that saw the entity
 }
@@ -289,6 +307,7 @@ type cacheSlot struct {
 	entity      registry.Entity // entity to cache, when its state was encoded
 	incarnation uint64
 	revision    uint64 // revision read before that FullUpdate
+	epoch       uint64 // epoch read before that FullUpdate
 }
 
 // Capture is the package-level CaptureSpaced through the cache: it encodes
@@ -327,10 +346,10 @@ func (c *RecordCache) prepare(n int) ([]Record, []cacheSlot) {
 // lookup returns the cached entry for e in incarnation at revision, or nil.
 // It only reads the map and entries, so fill workers may call it
 // concurrently.
-func (c *RecordCache) lookup(e registry.Entity, incarnation, revision uint64) *cachedRecord {
+func (c *RecordCache) lookup(e registry.Entity, incarnation, revision, epoch uint64) *cachedRecord {
 	hit := c.entries[e.EntityID()]
 	// Only pointers are cached, so == compares identities and cannot panic.
-	if hit == nil || hit.entity != e || hit.incarnation != incarnation || hit.revision != revision {
+	if hit == nil || hit.entity != e || hit.incarnation != incarnation || hit.revision != revision || hit.epoch != epoch {
 		return nil
 	}
 	return hit
@@ -356,7 +375,7 @@ func (c *RecordCache) commit(slots []Record, meta []cacheSlot) {
 			// make keeps an empty state non-nil: a nil StateData drops the record.
 			state := make([]byte, len(slots[i].StateData))
 			copy(state, slots[i].StateData)
-			c.entries[slots[i].EntityID] = &cachedRecord{entity: m.entity, incarnation: m.incarnation, revision: m.revision, state: state, gen: c.gen}
+			c.entries[slots[i].EntityID] = &cachedRecord{entity: m.entity, incarnation: m.incarnation, revision: m.revision, epoch: m.epoch, state: state, gen: c.gen}
 		}
 	}
 	for id, entry := range c.entries {
@@ -391,13 +410,13 @@ func captureRecords(n int, at func(int) (registry.Entity, registry.SpaceID, uint
 					// Read the revision before FullUpdate: a change racing the
 					// capture then leaves a newer revision on the entity than
 					// the cached one, and the next capture encodes it again.
-					revision := r.StateRevision()
-					if hit := c.lookup(e, incarnation, revision); hit != nil {
+					revision, epoch := r.StateRevision(), recordEpoch(e)
+					if hit := c.lookup(e, incarnation, revision, epoch); hit != nil {
 						meta[i].hit = hit
 						slots[i] = Record{EntityID: e.EntityID(), TypeName: e.TypeName(), StateData: hit.state, Space: space}
 						continue
 					}
-					meta[i] = cacheSlot{entity: e, incarnation: incarnation, revision: revision}
+					meta[i] = cacheSlot{entity: e, incarnation: incarnation, revision: revision, epoch: epoch}
 				}
 			}
 			data, err := e.FullUpdate()

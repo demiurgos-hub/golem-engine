@@ -75,14 +75,23 @@ func legacyOutputHashes(t *testing.T, pd schema.ProtoTemplateData, dimensions in
 
 // TestOutputWithoutSingleCustomVarsUnchanged pins the full generated text,
 // comments included, of the resolution fixture without single custom-type
-// vars to what golem-bake wrote before such vars existed (5aa07e5): a project
-// that does not use them must see no change at all.
+// vars, captured from what golem-bake wrote before such vars existed
+// (5aa07e5): a project that does not use them must see no change from that
+// feature. Regenerate it (GOLEM_UPDATE_LEGACY_OUTPUT=1) only for a change
+// meant for such projects too, and say so in the changelog; so far the
+// snapshot_reuse fixes (copied bytes getters, SnapshotRecordEpoch).
 func TestOutputWithoutSingleCustomVarsUnchanged(t *testing.T) {
 	got := map[string]string{}
 	for _, dimensions := range []int{2, 3} {
 		legacyOutputHashes(t, buildResolutionFixture(dimensions, false), dimensions, got)
 	}
 	path := filepath.Join("testdata", "legacy-output.json")
+	if os.Getenv("GOLEM_UPDATE_LEGACY_OUTPUT") == "1" {
+		out, _ := json.MarshalIndent(got, "", "  ")
+		if err := os.WriteFile(path, append(out, 10), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

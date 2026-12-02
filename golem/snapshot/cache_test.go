@@ -417,3 +417,28 @@ func spaced(entities []registry.IncarnatedEntity) []registry.SpacedEntity {
 	}
 	return out
 }
+
+// epochEntity changes its state without a new revision, advancing its
+// record epoch instead.
+type epochEntity struct {
+	revisionedEntity
+	epoch uint64
+}
+
+func (e *epochEntity) SnapshotRecordEpoch() uint64 { return e.epoch }
+
+// A RecordEpocher whose epoch advanced is encoded again at the same revision.
+func TestRecordCacheHonorsRecordEpoch(t *testing.T) {
+	e := &epochEntity{revisionedEntity: revisionedEntity{id: 1, revision: 4, state: []byte("old")}}
+	c := &RecordCache{}
+	entities := []registry.IncarnatedEntity{inc(e, 0, 1)}
+	capturedState(t, c, entities, 1)
+	capturedState(t, c, entities, 1)
+	if e.calls.Load() != 1 {
+		t.Fatalf("unchanged entity encoded %d times, want 1", e.calls.Load())
+	}
+	e.state, e.epoch = []byte("new"), 1
+	if got := capturedState(t, c, entities, 1); !bytes.Equal(got[1:], []byte("new")) {
+		t.Fatalf("captured %q after the epoch advanced, want the new state", got[1:])
+	}
+}

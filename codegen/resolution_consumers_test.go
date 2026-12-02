@@ -509,6 +509,28 @@ func TestSnapshotReuseOptIn(t *testing.T) {
  var u EntityUpdate;if err:=u.Unmarshal(records[0].StateData);err!=nil { t.Fatal(err) }
  if got:=u.Payload.(*EntityUpdate_ActorState).ActorState.Scores["a"];got!=9 { t.Fatalf("cached capture kept the old map value %d", got) }
 }
+
+// A cached capture of an opted-in entity matches FullUpdate after a write
+// through a bytes getter and after ApplyState with new bytes at the same
+// revision.
+func TestSnapshotReuseStaysFresh(t *testing.T) {
+ srv:=golem.NewServer(golem.ServerConfig{ReuseSnapshotRecords:true})
+ b:=NewSyncedBlobby(0,0,[]byte{1},21)
+ if err:=srv.CreateEntity(b);err!=nil { t.Fatal(err) }
+ captured:=func(step string){
+  t.Helper()
+  data,err:=srv.CaptureSnapshot("fp");if err!=nil { t.Fatal(err) }
+  records,err:=snapshot.Decode(data,"fp");if err!=nil||len(records)!=1 { t.Fatal(records,err) }
+  full,_:=b.FullUpdate()
+  if string(records[0].StateData)!=string(full) { t.Fatalf("%s: cached capture differs from FullUpdate", step) }
+ }
+ captured("prime")
+ b.Bytes()[0]=8
+ captured("after a write through the getter")
+ st:=b.FullState();st.Bytes=[]byte{9};b.ApplyState(st)
+ if b.Bytes()[0]!=9 { t.Fatal("ApplyState did not apply") }
+ captured("after ApplyState at the same revision")
+}
 `
 
 // goBytesContract round-trips bytes vars through the generated server entity:
