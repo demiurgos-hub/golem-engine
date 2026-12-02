@@ -16,13 +16,27 @@ import (
 
 // idleBenchEntity behaves like a generated entity without tick logic: its
 // accessors take its mutex, FlushUpdate returns nil while nothing changed,
-// and setters mark it dirty.
+// and setters mark it dirty. With report it accepts the registry's dirty
+// handle, as a generated entity registered without a wrapper does; without,
+// the registry polls it, as it polls wrapped and hand-written entities.
 type idleBenchEntity struct {
 	mu       sync.Mutex
 	id       int64
 	x, y     float32
 	dirty    bool
 	revision uint64
+	report   bool
+	handle   *DirtyHandle
+}
+
+func (e *idleBenchEntity) BindDirtyHandle(h *DirtyHandle) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.report {
+		return false
+	}
+	e.handle = h
+	return true
 }
 
 func (e *idleBenchEntity) EntityID() int64      { return e.id }
@@ -45,6 +59,9 @@ func (e *idleBenchEntity) SetPosition(x, y float32) {
 	defer e.mu.Unlock()
 	if e.x != x || e.y != y {
 		e.x, e.y = x, y
+		if !e.dirty && e.handle != nil {
+			e.handle.Mark()
+		}
 		e.dirty = true
 		e.revision++
 	}
@@ -67,29 +84,49 @@ func (e *idleBenchEntity) FullUpdate() ([]byte, error) {
 // BenchmarkIdleWorldTick measures whole ticks of a world of 16,384 static
 // entities, one per 32 m chunk on a 4 km square, with a 32 m interest grid:
 // without clients, and with clients whose avatars stand still or walk. The
-// ticks run as the loop runs them, without the ticker.
+// ticks run as the loop runs them, without the ticker. The spaces=4 cases
+// deal the entities and avatars round-robin over spaces 0-3, and the stray
+// case puts a single entity outside space 0. In the reporting cases
+// the entities report their changes to the registry instead of being polled
+// by every flush.
 func BenchmarkIdleWorldTick(b *testing.B) {
 	for _, tc := range []struct {
 		name    string
 		clients int
 		moving  bool
+		spaces  int
+		stray   bool
+		report  bool
 	}{
-		{"clients=0", 0, false},
-		{"clients=4/standing", 4, false},
-		{"clients=4/moving", 4, true},
+		{"clients=0", 0, false, 1, false, false},
+		{"clients=4/standing", 4, false, 1, false, false},
+		{"clients=4/moving", 4, true, 1, false, false},
+		{"spaces=4/clients=0", 0, false, 4, false, false},
+		{"spaces=4/clients=4/standing", 4, false, 4, false, false},
+		{"spaces=4/clients=4/moving", 4, true, 4, false, false},
+		{"stray/clients=4/moving", 4, true, 1, true, false},
+		{"reporting/clients=0", 0, false, 1, false, true},
+		{"reporting/clients=4/moving", 4, true, 1, false, true},
+		{"reporting+spaces=4/clients=4/moving", 4, true, 4, false, true},
 	} {
-		b.Run(tc.name, func(b *testing.B) { benchmarkIdleWorldTick(b, tc.clients, tc.moving) })
+		b.Run(tc.name, func(b *testing.B) {
+			benchmarkIdleWorldTick(b, tc.clients, tc.moving, tc.spaces, tc.stray, tc.report)
+		})
 	}
 }
 
-func benchmarkIdleWorldTick(b *testing.B, clients int, moving bool) {
+func benchmarkIdleWorldTick(b *testing.B, clients int, moving bool, spaces int, stray, report bool) {
 	const side = 128 // 128 x 128 chunks of 32 m
 	log.SetOutput(io.Discard)
 	s := NewServer(ServerConfig{Transport: golemnet.TransportWebSocket, StateUpdateLane: StateUpdateLaneStream, CellSize: 32})
 	s.SetRemovalSerializer(func(id int64, _ uint64) ([]byte, error) { return []byte("removed"), nil })
 	for i := 0; i < side*side; i++ {
-		e := &idleBenchEntity{x: float32(i%side)*32 + 16, y: float32(i/side)*32 + 16}
-		if err := s.CreateEntity(e); err != nil {
+		e := &idleBenchEntity{x: float32(i%side)*32 + 16, y: float32(i/side)*32 + 16, report: report}
+		space := SpaceID(i % spaces)
+		if stray && i == 0 {
+			space = 9
+		}
+		if err := s.CreateEntityIn(space, e); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -121,8 +158,8 @@ func benchmarkIdleWorldTick(b *testing.B, clients int, moving bool) {
 	var avatars []*idleBenchEntity
 	if clients > 0 {
 		for i, sid := range waitForSessionIDs(b, s, clients) {
-			a := &idleBenchEntity{x: float32(1000 + 200*i), y: 1000}
-			if err := s.CreateEntity(a); err != nil {
+			a := &idleBenchEntity{x: float32(1000 + 200*i), y: 1000, report: report}
+			if err := s.CreateEntityIn(SpaceID(i%spaces), a); err != nil {
 				b.Fatal(err)
 			}
 			s.AssignFOI(sid, a.id, 64, 8)

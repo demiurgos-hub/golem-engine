@@ -1,0 +1,185 @@
+package registry
+
+import "sync"
+
+// DirtyReporter is optionally implemented by entities that tell the registry
+// when they have changes to flush. FlushAll calls FlushUpdate on every other
+// published entity each tick; an entity that reports is visited only at the
+// flush after its publication, at the flush after a DirtyHandle.Mark, and then
+// at every flush until FlushUpdate returns nil. Replication output is the same
+// either way.
+//
+// BindDirtyHandle is called with the registry locked whenever the entity is
+// published (inserted, committed from provisional setup or installed by
+// ReplaceWithoutHooks) and must not call back into the registry. Returning
+// false declines: the entity is polled as if it did not implement the
+// interface. An entity that returns true must call h.Mark whenever it gains a
+// change that FlushUpdate would return, at the latest before the mutation is
+// visible to another goroutine's FlushUpdate, and must stop using an earlier
+// handle. A missed Mark leaves the change unsent until the next one.
+//
+// Generated Synced* types implement it and accept the handle, also when a
+// wrapper type that embeds one is registered. A wrapper that overrides
+// FlushUpdate to return or prepare changes the generated setters do not report
+// must override BindDirtyHandle to return false, or mark them itself.
+type DirtyReporter interface {
+	BindDirtyHandle(h *DirtyHandle) bool
+}
+
+// DirtyHandle is how one published DirtyReporter tells its registry that it
+// has changes to flush. The registry creates one per publication and stops
+// listening to it when the entity is deleted or replaced.
+type DirtyHandle struct {
+	q      *dirtyQueue
+	entity Entity
+	id     int64
+	// stamp is q.gen+1 while the handle is in q.pending. Guarded by q.mu.
+	stamp uint64
+	// retired turns true when the registry drops the entity. Guarded by q.mu.
+	retired bool
+}
+
+// Entity returns the entity as it was registered, which is the wrapper when a
+// wrapper type embeds the reporting entity.
+func (h *DirtyHandle) Entity() Entity { return h.entity }
+
+// Mark queues the entity for the next FlushAll. It is safe to call from any
+// goroutine, including while holding the entity's own lock and from inside
+// FlushUpdate, and costs one short lock; repeated calls between two flushes
+// queue the entity once.
+func (h *DirtyHandle) Mark() {
+	q := h.q
+	q.mu.Lock()
+	if stamp := q.gen + 1; !h.retired && h.stamp != stamp {
+		h.stamp = stamp
+		q.pending = append(q.pending, h)
+	}
+	q.mu.Unlock()
+}
+
+// dirtyQueue holds the handles to visit at the next flush. A flush takes the
+// whole batch and starts a new generation in one critical section, so a Mark
+// that arrives while the batch is being flushed is queued for the next flush
+// instead of being lost.
+type dirtyQueue struct {
+	mu      sync.Mutex
+	gen     uint64
+	pending []*DirtyHandle
+	spare   []*DirtyHandle // the previous batch's storage, reused
+}
+
+// take returns the pending handles and starts a new generation. The caller
+// returns the batch with release.
+func (q *dirtyQueue) take() []*DirtyHandle {
+	q.mu.Lock()
+	batch := q.pending
+	q.pending, q.spare = q.spare[:0], nil
+	q.gen++
+	q.mu.Unlock()
+	return batch
+}
+
+// release hands a taken batch back so its storage is reused, without keeping
+// its entities alive.
+func (q *dirtyQueue) release(batch []*DirtyHandle) {
+	clear(batch)
+	q.mu.Lock()
+	q.spare = batch[:0]
+	q.mu.Unlock()
+}
+
+// retire makes h ignore further Marks.
+func (q *dirtyQueue) retire(h *DirtyHandle) {
+	q.mu.Lock()
+	h.retired = true
+	q.mu.Unlock()
+}
+
+// trackPublishedLocked indexes a newly published entity: as a Ticker, and as
+// either a reporting entity or one FlushAll polls. Every publication path
+// calls it after storing the entity in r.entities. Caller holds r.mu.
+func (r *Registry) trackPublishedLocked(id int64, e Entity) {
+	r.trackTickerLocked(id, e)
+	if reporter, ok := e.(DirtyReporter); ok {
+		h := &DirtyHandle{q: &r.dirty, entity: e, id: id}
+		if reporter.BindDirtyHandle(h) {
+			if r.polled == nil {
+				// The first reporting entity: until now FlushAll polled
+				// r.entities itself.
+				r.polled = make(map[int64]Entity, len(r.entities))
+				for pid, pe := range r.entities {
+					if _, reports := r.reporters[pid]; !reports {
+						r.polled[pid] = pe
+					}
+				}
+			}
+			delete(r.polled, id)
+			if r.reporters == nil {
+				r.reporters = make(map[int64]*DirtyHandle)
+			}
+			r.reporters[id] = h
+			// A spawn is sent as a full state without FlushUpdate, so the
+			// entity may hold changes from before or during its first tick:
+			// the flush after the spawn polls it.
+			h.Mark()
+			return
+		}
+	}
+	if r.polled != nil {
+		r.polled[id] = e
+	}
+}
+
+// untrackPublishedLocked drops the indexes of a published entity that is
+// being removed. Caller holds r.mu.
+func (r *Registry) untrackPublishedLocked(id int64) {
+	delete(r.tickers, id)
+	delete(r.polled, id)
+	if h := r.reporters[id]; h != nil {
+		r.dirty.retire(h)
+		delete(r.reporters, id)
+	}
+}
+
+// resetPublishedIndexesLocked drops every index of published entities, for
+// ReplaceWithoutHooks, which then tracks the new entities. Caller holds r.mu.
+func (r *Registry) resetPublishedIndexesLocked() {
+	r.tickers = nil
+	r.polled = nil
+	for _, h := range r.reporters {
+		r.dirty.retire(h)
+	}
+	r.reporters = nil
+}
+
+// flushReportersLocked calls FlushUpdate on the reporting entities queued
+// since the previous flush and appends their deltas to result. An entity that
+// returned a delta is queued again, so the next flush polls it once more
+// (resetting its flush mask) even if nothing marks it. Caller holds r.mu.
+func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int64]bool) error {
+	batch := r.dirty.take()
+	defer r.dirty.release(batch)
+	for i, h := range batch {
+		if r.reporters[h.id] != h {
+			continue // deleted or replaced after it was queued
+		}
+		if spawnedIDs[h.id] {
+			h.Mark()
+			continue
+		}
+		data, err := h.entity.FlushUpdate()
+		if err != nil {
+			// Keep this entity and the ones not visited yet for the next flush.
+			for _, rest := range batch[i:] {
+				rest.Mark()
+			}
+			return flushError(h.id, h.entity, err)
+		}
+		if data != nil {
+			result.DeltaIDs = append(result.DeltaIDs, h.id)
+			result.Deltas = append(result.Deltas, data)
+			h.Mark()
+		}
+	}
+	return nil
+}

@@ -130,6 +130,7 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 			writeConsumerFile(t, out, "snapshot_reuse_test.go", goSnapshotReuseContract)
 			writeConsumerFile(t, out, "custom_var_test.go", goCustomVarServerContract)
 			writeConsumerFile(t, out, "snapshot_reuse_lists_test.go", goSnapshotReuseListsContract)
+			writeConsumerFile(t, out, "dirty_handle_test.go", goDirtyHandleContract)
 			writeConsumerFile(t, out, "bytes_test.go", strings.ReplaceAll(goBytesContract, "ACTOR_NEW_ARGS", actorConstructorArgs(pd.Entities[0])))
 		}
 	}

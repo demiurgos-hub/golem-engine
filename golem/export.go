@@ -24,6 +24,14 @@ type (
 	Spawner = registry.Spawner
 	Remover = registry.Remover
 
+	// DirtyReporter is satisfied by entities that tell the registry when they
+	// have changes to flush, through the DirtyHandle it gives them, instead of
+	// being asked every tick. Generated Synced* types do, also inside a
+	// wrapper; a wrapper that overrides FlushUpdate declines by overriding
+	// BindDirtyHandle to return false.
+	DirtyReporter = registry.DirtyReporter
+	DirtyHandle   = registry.DirtyHandle
+
 	// OwnerScopedEntity is satisfied by generated entities with visibility: owner
 	// vars. PublicFullUpdate / PublicReplicationMask redact those fields for
 	// non-owner recipients; FullUpdate remains authoritative.

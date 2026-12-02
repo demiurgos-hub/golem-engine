@@ -27,7 +27,7 @@ func reservedEntityPascalNames(entity string, dimensions int) []generatedEntityM
 	members := []generatedEntityMember{
 		// Go server Synced<E> methods.
 		{"EntityID", "method"}, {"SetEntityID", "method"},
-		{"BindServer", "method"}, {"Server", "method"},
+		{"BindServer", "method"}, {"Server", "method"}, {"BindDirtyHandle", "method"},
 		{"Collider", "method"}, {"Collider3D", "method"},
 		{"SetPhysicsRotation", "method"}, {"SetPhysicsVelocity", "method"}, {"SetPhysicsActive", "method"},
 		{"TypeName", "method"}, {"StateRevision", "method"}, {"BumpStateRevision", "method"},

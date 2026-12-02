@@ -32,7 +32,14 @@ type Registry struct {
 	entities map[int64]Entity
 	// tickers holds the published entities that implement Ticker, kept with
 	// entities so TickAll visits only them.
-	tickers           map[int64]Ticker
+	tickers map[int64]Ticker
+	// reporters holds the handle of every published DirtyReporter that
+	// accepted one, and dirty the handles to flush next. polled holds the other
+	// published entities, which FlushAll polls; it stays nil, meaning all of
+	// r.entities, until the first entity reports.
+	reporters         map[int64]*DirtyHandle
+	polled            map[int64]Entity
+	dirty             dirtyQueue
 	provisional       map[int64]Entity
 	owners            map[int64]int64   // entityID → ownerSessionID
 	spaces            map[int64]SpaceID // entityID → space; non-zero entries only
@@ -125,7 +132,7 @@ func (r *Registry) insert(space SpaceID, e Entity, ownerSessionID int64, hasOwne
 		return fmt.Errorf("entity %d is being prepared", id)
 	}
 	r.entities[id] = e
-	r.trackTickerLocked(id, e)
+	r.trackPublishedLocked(id, e)
 	if hasOwner {
 		r.owners[id] = ownerSessionID
 	}
@@ -208,7 +215,7 @@ func (r *Registry) DeleteEntity(id int64) {
 	e, exists := r.entities[id]
 	if exists {
 		delete(r.entities, id)
-		delete(r.tickers, id)
+		r.untrackPublishedLocked(id)
 		delete(r.owners, id)
 		delete(r.incarnation, id)
 		delete(r.moveGen, id)
@@ -303,14 +310,19 @@ func (r *Registry) trackTickerLocked(id int64, e Entity) {
 // FlushAll collects all pending lifecycle events, space moves and dirty-field
 // deltas into a FlushResult, then resets the tracking state.
 // Spawned entities get FullUpdate (skipping FlushUpdate to avoid redundancy).
-// Pre-existing entities get FlushUpdate as before.
+// Pre-existing entities get FlushUpdate as before, except that an entity that
+// reports its changes (see DirtyReporter) is only asked when it may have some.
 func (r *Registry) FlushAll() (FlushResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	var result FlushResult
 
-	spawnedIDs := make(map[int64]bool, len(r.spawned))
+	// Left nil, which reads as empty, on a tick without spawns.
+	var spawnedIDs map[int64]bool
+	if len(r.spawned) > 0 {
+		spawnedIDs = make(map[int64]bool, len(r.spawned))
+	}
 	for _, e := range r.spawned {
 		id := e.EntityID()
 		spawnedIDs[id] = true
@@ -322,18 +334,27 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 		result.Spawns = append(result.Spawns, data)
 	}
 
-	for _, e := range r.entities {
+	polled := r.entities
+	if r.polled != nil {
+		polled = r.polled
+	}
+	for _, e := range polled {
 		id := e.EntityID()
 		if spawnedIDs[id] {
 			continue
 		}
 		data, err := e.FlushUpdate()
 		if err != nil {
-			return result, fmt.Errorf("flushing entity %d (%s): %w", id, e.TypeName(), err)
+			return result, flushError(id, e, err)
 		}
 		if data != nil {
 			result.DeltaIDs = append(result.DeltaIDs, id)
 			result.Deltas = append(result.Deltas, data)
+		}
+	}
+	if len(r.reporters) != 0 {
+		if err := r.flushReportersLocked(&result, spawnedIDs); err != nil {
+			return result, err
 		}
 	}
 
@@ -352,6 +373,10 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 	r.despawnedRevision = r.despawnedRevision[:0]
 
 	return result, nil
+}
+
+func flushError(id int64, e Entity, err error) error {
+	return fmt.Errorf("flushing entity %d (%s): %w", id, e.TypeName(), err)
 }
 
 func removalRevision(e Entity) uint64 {

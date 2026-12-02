@@ -55,7 +55,7 @@ func (r *Registry) CommitProvisional(ids ...int64) error {
 		e := r.provisional[id]
 		delete(r.provisional, id)
 		r.entities[id] = e
-		r.trackTickerLocked(id, e)
+		r.trackPublishedLocked(id, e)
 		r.spawned = append(r.spawned, e)
 	}
 	return nil
