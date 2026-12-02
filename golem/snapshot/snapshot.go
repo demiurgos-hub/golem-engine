@@ -85,7 +85,18 @@ func captureThenWrite(path string, capture func() ([]byte, error)) <-chan error 
 // CaptureSpaced) to path in a background goroutine, through a uniquely named
 // temporary file in path's directory (".<name>-<digits>.tmp") that is synced
 // and renamed over path. The file is created with mode 0644 less the process
-// umask, like os.WriteFile. data is owned by the write and must not be
+// umask, like os.WriteFile.
+//
+// A nil result means the write is durable: the data was synced before the
+// rename and the rename was made durable before the result was sent. On
+// Linux, macOS and other Unix systems the rename replaces path atomically
+// and the directory is then synced (File.Sync, which uses F_FULLFSYNC on
+// macOS); a file system that cannot sync a directory is accepted without
+// that last step. On Windows the rename is MoveFileEx with
+// MOVEFILE_REPLACE_EXISTING, which replaces path in one step on the same
+// volume, and MOVEFILE_WRITE_THROUGH, which returns only once the move is on
+// disk. Readers never see a partly written file; after a crash path holds
+// either the previous complete snapshot or the new one. data is owned by the write and must not be
 // modified until the result arrives. Writes to the same path (compared as
 // cleaned absolute paths) run one at a time in the order of their WriteAsync
 // calls, so the file ends with the bytes of the last call. The returned
@@ -173,11 +184,20 @@ func write(path string, encoded []byte) (err error) {
 	if err = file.Close(); err != nil {
 		return fmt.Errorf("snapshot: closing temp file: %w", err)
 	}
-	if err = os.Rename(tmp, path); err != nil {
+	if err = replaceFile(tmp, path); err != nil {
 		return fmt.Errorf("snapshot: renaming snapshot file: %w", err)
+	}
+	// The data was synced before the rename; make the rename itself durable
+	// before the write reports success.
+	if err = syncDir(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("snapshot: syncing snapshot directory: %w", err)
 	}
 	return nil
 }
+
+// syncDir syncs a directory after a rename into it; a variable so tests can
+// observe the order of completion.
+var syncDir = syncDirOS
 
 // Capture synchronously captures persistent entity state into owned snapshot
 // bytes. Call on the simulation owner for a coherent tick, then write off-thread.
