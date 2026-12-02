@@ -19,7 +19,8 @@ type SchemaFile struct {
 	Collider   *ColliderDef `yaml:"collider,omitempty"`   // optional; bake-time / runtime only (not on the wire)
 	// SnapshotReuse lets snapshot captures reuse the encoded state of an
 	// unchanged entity of this type (golem.ServerConfig.ReuseSnapshotRecords).
-	// Only types whose vars are scalars or bytes may set it.
+	// Only persistent types may set it; their generated code then copies
+	// bytes, lists, dicts and custom values at every public boundary.
 	SnapshotReuse bool                    `yaml:"snapshot_reuse,omitempty"`
 	Vars          map[string]SchemaVarDef `yaml:"vars"`
 }
