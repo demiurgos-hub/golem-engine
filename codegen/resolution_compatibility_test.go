@@ -93,7 +93,14 @@ func sourceCompatibilityHash(source string) string {
 }
 
 func resolutionFixture(dimensions int) schema.ProtoTemplateData {
-	customTypes, err := schema.ResolveCustomTypes([]schema.TypeSchemaFile{
+	return buildResolutionFixture(dimensions, true)
+}
+
+// buildResolutionFixture builds the fixture; without singleCustomVars it is
+// the fixture as it was before vars could hold one custom type value (no
+// MoveAck type, no ack, plan or origin var).
+func buildResolutionFixture(dimensions int, singleCustomVars bool) schema.ProtoTemplateData {
+	typeFiles := []schema.TypeSchemaFile{
 		{Type: "Item", Fields: map[string]schema.TypeFieldDef{
 			"id": {Type: "int32", Tag: 1}, "label": {Type: "string", Tag: 3}, "value": {Type: "float", Tag: 5},
 		}},
@@ -108,15 +115,18 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 		{Type: "Stack", Fields: map[string]schema.TypeFieldDef{
 			"item_id": {Type: "int32", Tag: 1}, "count": {Type: "uint32", Tag: 2},
 		}},
-		// MoveAck is held whole by an owner-only entity var.
-		{Type: "MoveAck", Fields: map[string]schema.TypeFieldDef{
-			"input_seq": {Type: "uint32", Tag: 1}, "x": {Type: "float", Tag: 2}, "y": {Type: "float", Tag: 3},
-		}},
 		// Serial holds 64-bit integers, whose catalog text must load exactly.
 		{Type: "Serial", Fields: map[string]schema.TypeFieldDef{
 			"id": {Type: "uint64", Tag: 1}, "offset": {Type: "int64", Tag: 2},
 		}},
-	})
+	}
+	if singleCustomVars {
+		// MoveAck is held whole by an owner-only entity var.
+		typeFiles = append(typeFiles, schema.TypeSchemaFile{Type: "MoveAck", Fields: map[string]schema.TypeFieldDef{
+			"input_seq": {Type: "uint32", Tag: 1}, "x": {Type: "float", Tag: 2}, "y": {Type: "float", Tag: 3},
+		}})
+	}
+	customTypes, err := schema.ResolveCustomTypes(typeFiles)
 	if err != nil {
 		panic(err)
 	}
@@ -125,7 +135,7 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 		types[ct.Name] = ct
 	}
 	explicit := 8
-	actor := schema.BuildEntityData(schema.SchemaFile{Entity: "Actor", Vars: map[string]schema.SchemaVarDef{
+	actorVars := map[string]schema.SchemaVarDef{
 		"health": {Type: "sint32", Tag: 1}, "secret": {Type: "string", Tag: 3, Visibility: "owner"},
 		"token": {Type: "string", Tag: 5, Sync: "once", Visibility: "owner"},
 		"items": {Type: "list<Item>", Tag: 7}, "scores": {Type: "dict<string, int32>", Tag: 8},
@@ -134,10 +144,14 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 		"seed": {Type: "bytes", Tag: 13, Sync: "once"}, "chunks": {Type: "list<bytes>", Tag: 14},
 		"named_blobs": {Type: "dict<string, bytes>", Tag: 15}, "patches": {Type: "list<Patch>", Tag: 16},
 		"recipes": {Type: "list<Recipe>", Tag: 17},
+	}
+	if singleCustomVars {
 		// Single custom-type vars: owner-only, with nested types and lists, and once.
-		"ack": {Type: "MoveAck", Tag: 18, Visibility: "owner"}, "plan": {Type: "Recipe", Tag: 19},
-		"origin": {Type: "Stack", Tag: 20, Sync: "once"},
-	}}, dimensions, types)
+		actorVars["ack"] = schema.SchemaVarDef{Type: "MoveAck", Tag: 18, Visibility: "owner"}
+		actorVars["plan"] = schema.SchemaVarDef{Type: "Recipe", Tag: 19}
+		actorVars["origin"] = schema.SchemaVarDef{Type: "Stack", Tag: 20, Sync: "once"}
+	}
+	actor := schema.BuildEntityData(schema.SchemaFile{Entity: "Actor", Vars: actorVars}, dimensions, types)
 	actor.GoPackage = "generated"
 	actor.GolemImport = "github.com/demiurgos-hub/golem-engine/golem"
 	beacon := schema.BuildEntityData(schema.SchemaFile{Entity: "Beacon", Tag: &explicit, SnapshotReuse: true}, dimensions, types)

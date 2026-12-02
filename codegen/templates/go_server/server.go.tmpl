@@ -421,7 +421,12 @@ func (s *Synced{{.Name}}) deltaFromMaskLocked(mask uint64) *{{.Name}}Delta {
 			_cp[_k] = _v
 		}
 		d.{{.GoName}} = _cp
-{{- else if or .IsBytes .IsCustom}}
+{{- else if .IsBytes}}
+		// Setters replace the slice and never modify it, so the delta can
+		// share it.
+		_v := s.{{.FieldName}}
+		d.{{.GoName}} = &_v
+{{- else if .IsCustom}}
 		// Setters replace the value and never modify it, so the delta can
 		// share it.
 		_v := s.{{.FieldName}}
