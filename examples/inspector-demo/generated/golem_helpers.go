@@ -14,7 +14,7 @@ import (
 
 // SchemaFingerprint is the SHA-256 of all entity schemas at bake time.
 // Pass it to snapshot.Save / snapshot.Load to detect schema mismatches.
-const SchemaFingerprint = "348714a1460f188c3815aebc4fe4ca5d43f881f8e11bd4a547f444f8fdae8915"
+const SchemaFingerprint = "429ac7798a222b97dd901b0c96eb3b3ae1d3c042938e24658126119376e6c512"
 
 // Runtime wires the generated go-server integration to a golem.Server.
 type Runtime struct {

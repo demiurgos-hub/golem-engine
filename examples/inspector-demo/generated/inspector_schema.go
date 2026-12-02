@@ -7,7 +7,7 @@ import "github.com/demiurgos-hub/golem-engine/golem/inspector/wire"
 // Inspector. Pass it to inspector.Attach; each call returns a fresh copy.
 func InspectorSchema() *wire.Schema {
 	return &wire.Schema{
-		Fingerprint: "348714a1460f188c3815aebc4fe4ca5d43f881f8e11bd4a547f444f8fdae8915",
+		Fingerprint: "429ac7798a222b97dd901b0c96eb3b3ae1d3c042938e24658126119376e6c512",
 		Dimensions:  3,
 		RemovedTag:  7,
 		Entities: []wire.Entity{
