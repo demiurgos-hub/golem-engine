@@ -56,16 +56,38 @@ func TestResolutionDeferredFingerprintCoverage(t *testing.T) {
 	if got := ComputeSchemaFingerprint(resolutionFixture(3).Entities); got != want {
 		t.Fatal("dimension exclusion changed")
 	}
-	// The legacy preimage only observes each variable's UserTag and flat
-	// ProtoType. New descriptors must not accidentally widen fingerprint scope.
-	pd.Entities[0].AllVars[3].ElemProtoType = "Other"
-	pd.Entities[0].AllVars[3].MapKeyProtoType = "bytes"
-	pd.Entities[0].AllVars[3].Collection = nil
+	// The legacy preimage observes each variable's UserTag and flat
+	// ProtoType; a var holding a custom type adds the type's layout. Other
+	// descriptors must not widen it: collections of scalars still record
+	// only their tag (a known limit, kept so their fingerprints never change).
+	byName := func(name string) *schema.VarInfo {
+		for i := range pd.Entities[0].AllVars {
+			if pd.Entities[0].AllVars[i].SnakeName == name {
+				return &pd.Entities[0].AllVars[i]
+			}
+		}
+		t.Fatalf("no var %s", name)
+		return nil
+	}
+	labels := byName("labels")
+	labels.ElemProtoType = "Other"
+	labels.MapKeyProtoType = "bytes"
+	labels.Collection = nil
 	pd.Entities[0].Wire = nil
-	pd.CustomTypes[0].Fields[0].ProtoType = "uint64"
 	if got := ComputeSchemaFingerprint(pd.Entities); got != want {
 		t.Fatal("fingerprint preimage widened")
 	}
+	items := byName("items")
+	held := *items.Collection.CustomType
+	held.Fields = append([]schema.CustomFieldInfo(nil), held.Fields...)
+	held.Fields[0].ProtoType = "uint64"
+	collection := *items.Collection
+	collection.CustomType = &held
+	items.Collection = &collection
+	if got := ComputeSchemaFingerprint(pd.Entities); got == want {
+		t.Fatal("a field type change inside a list var's custom type must change the fingerprint")
+	}
+	pd = resolutionFixture(2)
 	pd.Entities[0].AllVars = pd.Entities[0].AllVars[:len(pd.Entities[0].AllVars)-1]
 	if got := ComputeSchemaFingerprint(pd.Entities); got == want {
 		t.Fatal("removing a variable must still change the legacy fingerprint")

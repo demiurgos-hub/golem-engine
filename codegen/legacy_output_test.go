@@ -68,7 +68,9 @@ func legacyOutputHashes(t *testing.T, pd schema.ProtoTemplateData, dimensions in
 			got[fmt.Sprintf("%d/%s/%s", dimensions, entity.Name, name)] = render(name, entity)
 		}
 	}
-	got[fmt.Sprintf("%d/fingerprint", dimensions)] = ComputeSchemaFingerprint(pd.Entities)
+	// The fingerprint is left out: vars holding custom types (list<Item> here)
+	// now record their layout; TestFingerprintUnchangedWithoutCustomTypeVars
+	// pins it for schemas without them.
 }
 
 // TestOutputWithoutSingleCustomVarsUnchanged pins the full generated text,
