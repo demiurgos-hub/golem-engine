@@ -500,13 +500,11 @@ func (m *WandererState) Unmarshal(data []byte) (retErr error) {
 			}
 		case 10:
 			_b := rd.Bytes()
-			if len(_b) > 0 {
-				var _elem Item
-				if _err := _elem.Unmarshal(_b); _err != nil {
-					return _err
-				}
-				m.Bag = append(m.Bag, _elem)
+			var _elem Item
+			if _err := _elem.Unmarshal(_b); _err != nil {
+				return _err
 			}
+			m.Bag = append(m.Bag, _elem)
 		default:
 			rd.Skip(wire)
 		}
