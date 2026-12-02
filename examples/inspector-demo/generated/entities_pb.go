@@ -579,7 +579,11 @@ func (m *WandererDelta) Marshal() []byte {
 			w.Tag(10, 2).Bytes(nil)
 		} else {
 			for _, _elem := range m.Bag {
-				w.Tag(10, 2).Bytes(_elem.Marshal())
+				if _b := _elem.Marshal(); len(_b) > 0 {
+					w.Tag(10, 2).Bytes(_b)
+				} else {
+					w.Tag(10, 2).Bytes([]byte{0xc0, 0xa3, 0x09, 0x00})
+				}
 			}
 		}
 	}
