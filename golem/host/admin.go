@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -93,7 +94,22 @@ type AdminInfo struct {
 	CertificateHashesPublished bool
 	// Extra holds additional string facts; Run copies it at startup.
 	Extra map[string]string
+	// Live, when set, supplies facts that change while the game runs, such
+	// as whether its checkpoints succeed. GET /info calls it on every request
+	// and reports its result as "live" (or the failure as "live_error",
+	// keeping every other field). It runs on a goroutine of its own, never
+	// the tick goroutine: read state the game publishes for it (atomics or a
+	// mutex), or use Server.Post and wait no longer than ctx allows. ctx ends
+	// after LiveTimeout or when the request goes away; a call still running
+	// then is reported as timed out, and later requests report it as still
+	// running instead of calling Live again until it returns.
+	Live func(ctx context.Context) (map[string]string, error)
+	// LiveTimeout bounds each Live call; default DefaultAdminLiveTimeout.
+	LiveTimeout time.Duration
 }
+
+// DefaultAdminLiveTimeout bounds AdminInfo.Live when LiveTimeout is not set.
+const DefaultAdminLiveTimeout = 2 * time.Second
 
 // adminConfig is validated AdminOptions.
 type adminConfig struct {
@@ -124,6 +140,9 @@ func newAdminConfig(opts AdminOptions) (*adminConfig, error) {
 		cfg.opts.SnapshotTimeout = DefaultAdminSnapshotTimeout
 	}
 	cfg.opts.Info.Extra = maps.Clone(opts.Info.Extra)
+	if cfg.opts.Info.LiveTimeout <= 0 {
+		cfg.opts.Info.LiveTimeout = DefaultAdminLiveTimeout
+	}
 	return cfg, nil
 }
 
@@ -169,7 +188,9 @@ type adminServer struct {
 	snapshotSem chan struct{}
 	// profileSem holds a token while a cpu or trace capture runs.
 	profileSem chan struct{}
-	http       *http.Server
+	// liveRunning is set while an AdminInfo.Live call has not returned.
+	liveRunning atomic.Bool
+	http        *http.Server
 }
 
 func newAdminServer(ctx context.Context, cfg *adminConfig, server *golem.Server, sidecarCert *golemnet.ReloadableCertificate) *adminServer {
@@ -187,9 +208,10 @@ func newAdminServer(ctx context.Context, cfg *adminConfig, server *golem.Server,
 		Handler:           a,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      cfg.opts.SnapshotTimeout + 10*time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    8 << 10,
+		// Long enough for the slowest endpoint: a snapshot or a live info call.
+		WriteTimeout:   max(cfg.opts.SnapshotTimeout, cfg.opts.Info.LiveTimeout) + 10*time.Second,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: 8 << 10,
 	}
 	return a
 }
@@ -239,7 +261,7 @@ func (a *adminServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "/info":
 		if requireMethod(w, r, http.MethodGet) {
-			a.handleInfo(w)
+			a.handleInfo(w, r)
 		}
 	case "/stats":
 		if requireMethod(w, r, http.MethodGet) {
@@ -308,9 +330,54 @@ type adminInfoResponse struct {
 	HTTPCertificateHashes         []adminCertificateHash `json:"http_certificate_hashes"`
 	Profiling                     bool                   `json:"profiling"`
 	Extra                         map[string]string      `json:"extra"`
+	Live                          map[string]string      `json:"live,omitempty"`
+	LiveError                     string                 `json:"live_error,omitempty"`
 }
 
-func (a *adminServer) handleInfo(w http.ResponseWriter) {
+// liveInfo runs AdminInfo.Live on its own goroutine and waits at most
+// LiveTimeout. It returns the facts, or the reason there are none.
+func (a *adminServer) liveInfo(ctx context.Context) (map[string]string, string) {
+	live := a.cfg.opts.Info.Live
+	if live == nil {
+		return nil, ""
+	}
+	if !a.liveRunning.CompareAndSwap(false, true) {
+		return nil, "the previous live info call has not returned"
+	}
+	timeout := a.cfg.opts.Info.LiveTimeout
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	type result struct {
+		facts map[string]string
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer a.liveRunning.Store(false)
+		defer func() {
+			if p := recover(); p != nil {
+				log.Printf("golem/host: admin live info panicked: %v\n%s", p, debug.Stack())
+				done <- result{err: fmt.Errorf("panicked: %v", p)}
+			}
+		}()
+		facts, err := live(ctx)
+		done <- result{maps.Clone(facts), err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return nil, r.err.Error()
+		}
+		if r.facts == nil {
+			r.facts = map[string]string{}
+		}
+		return r.facts, ""
+	case <-ctx.Done():
+		return nil, fmt.Sprintf("timed out after %s", timeout)
+	}
+}
+
+func (a *adminServer) handleInfo(w http.ResponseWriter, r *http.Request) {
 	info := a.cfg.opts.Info
 	resp := adminInfoResponse{
 		Name:                          info.Name,
@@ -333,6 +400,7 @@ func (a *adminServer) handleInfo(w http.ResponseWriter) {
 	if resp.Extra == nil {
 		resp.Extra = map[string]string{}
 	}
+	resp.Live, resp.LiveError = a.liveInfo(r.Context())
 	writeAdminJSON(w, http.StatusOK, resp)
 }
 
