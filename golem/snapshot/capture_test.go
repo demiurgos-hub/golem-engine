@@ -67,12 +67,12 @@ func spacedAt(entities []registry.SpacedEntity) func(int) (registry.Entity, regi
 func TestCaptureParallelMatchesSerial(t *testing.T) {
 	entities := captureTestEntities(10_000)
 	forceCapture(t, false)
-	serial, err := captureRecords(len(entities), spacedAt(entities))
+	serial, err := captureRecords(len(entities), spacedAt(entities), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	forceCapture(t, true)
-	parallel, err := captureRecords(len(entities), spacedAt(entities))
+	parallel, err := captureRecords(len(entities), spacedAt(entities), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,12 +105,12 @@ func TestCaptureParallelMatchesSerial(t *testing.T) {
 // The default thresholds take the parallel path for a large capture too.
 func TestCaptureLargeDefault(t *testing.T) {
 	entities := captureTestEntities(3 * parallelCaptureMin)
-	large, err := captureRecords(len(entities), spacedAt(entities))
+	large, err := captureRecords(len(entities), spacedAt(entities), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	forceCapture(t, false)
-	serial, err := captureRecords(len(entities), spacedAt(entities))
+	serial, err := captureRecords(len(entities), spacedAt(entities), nil)
 	if err != nil || !reflect.DeepEqual(serial, large) {
 		t.Fatalf("large capture differs from a serial one (%v)", err)
 	}

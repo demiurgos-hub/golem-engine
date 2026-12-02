@@ -46,7 +46,7 @@ func (s *Server) SaveContentSnapshot(fingerprint, contentHash, manifestPath stri
 	if err := s.entitySetupAllowed(); err != nil {
 		return fail(err)
 	}
-	data, err := snapshot.CaptureSpaced(s.reg.AppendSpaced(nil), fingerprint)
+	data, err := s.captureSnapshot(fingerprint)
 	if err != nil {
 		return fail(err)
 	}

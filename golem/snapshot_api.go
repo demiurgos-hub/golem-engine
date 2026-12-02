@@ -73,8 +73,13 @@ func (s *Server) saveSnapshot(fingerprint, path string) <-chan error {
 }
 
 // captureSnapshot encodes every persistent entity with its space on the
-// caller, the capture shared by all entity snapshot saves.
+// caller, the capture shared by all entity snapshot saves. With
+// ServerConfig.ReuseSnapshotRecords it goes through the server's record
+// cache.
 func (s *Server) captureSnapshot(fingerprint string) ([]byte, error) {
+	if s.snapshotRecords != nil {
+		return s.snapshotRecords.CaptureSpaced(s.reg.AppendSpaced(nil), fingerprint)
+	}
 	return snapshot.CaptureSpaced(s.reg.AppendSpaced(nil), fingerprint)
 }
 

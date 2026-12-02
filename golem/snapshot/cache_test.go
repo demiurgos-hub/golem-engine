@@ -1,0 +1,295 @@
+package snapshot
+
+import (
+	"bytes"
+	"fmt"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/demiurgos-hub/golem-engine/golem/registry"
+)
+
+// revisionedEntity tracks its state with a revision like a generated entity,
+// counts FullUpdate calls and returns a buffer it reuses on its next call.
+type revisionedEntity struct {
+	id        int64
+	revision  uint64
+	state     []byte
+	transient bool
+	buf       []byte
+	calls     atomic.Int32
+}
+
+func (e *revisionedEntity) EntityID() int64              { return e.id }
+func (e *revisionedEntity) TypeName() string             { return "Revisioned" }
+func (e *revisionedEntity) Position() (float32, float32) { return 0, 0 }
+func (e *revisionedEntity) IsGlobal() bool               { return false }
+func (e *revisionedEntity) FlushUpdate() ([]byte, error) { return nil, nil }
+func (e *revisionedEntity) IsPersistent() bool           { return !e.transient }
+func (e *revisionedEntity) StateRevision() uint64        { return e.revision }
+func (e *revisionedEntity) FullUpdate() ([]byte, error) {
+	e.calls.Add(1)
+	e.buf = append(e.buf[:0], byte(e.revision))
+	e.buf = append(e.buf, e.state...)
+	return e.buf, nil
+}
+
+func (e *revisionedEntity) set(state string) {
+	e.state = []byte(state)
+	e.revision++
+}
+
+// valueEntity has a StateRevision but is not a pointer (and holds a slice, so
+// == would panic on it); it must be encoded every time.
+type valueEntity struct {
+	id    int64
+	state []byte
+	calls *atomic.Int32
+}
+
+func (e valueEntity) EntityID() int64              { return e.id }
+func (e valueEntity) TypeName() string             { return "Value" }
+func (e valueEntity) Position() (float32, float32) { return 0, 0 }
+func (e valueEntity) IsGlobal() bool               { return false }
+func (e valueEntity) FlushUpdate() ([]byte, error) { return nil, nil }
+func (e valueEntity) StateRevision() uint64        { return 1 }
+func (e valueEntity) FullUpdate() ([]byte, error) {
+	e.calls.Add(1)
+	return append([]byte(nil), e.state...), nil
+}
+
+// cacheWorld is a mixed world: revisioned entities in several spaces, an
+// entity without revisions, a transient one, one with empty state and a value
+// entity.
+type cacheWorld struct {
+	revisioned []*revisionedEntity
+	plain      *captureTestEntity
+	value      valueEntity
+	entities   []registry.SpacedEntity
+}
+
+func newCacheWorld(n int) *cacheWorld {
+	w := &cacheWorld{plain: &captureTestEntity{id: 100_000}, value: valueEntity{id: 100_001, state: []byte("v"), calls: new(atomic.Int32)}}
+	for i := 0; i < n; i++ {
+		e := &revisionedEntity{id: int64(i + 1), state: []byte(fmt.Sprintf("s%d", i))}
+		switch {
+		case i%13 == 4:
+			e.transient = true
+		case i%17 == 6:
+			e.state = []byte{}
+		}
+		w.revisioned = append(w.revisioned, e)
+	}
+	w.rebuild(func(i int) registry.SpaceID { return registry.SpaceID(i % 3) })
+	return w
+}
+
+func (w *cacheWorld) rebuild(space func(i int) registry.SpaceID) {
+	w.entities = w.entities[:0]
+	for i, e := range w.revisioned {
+		w.entities = append(w.entities, registry.SpacedEntity{Entity: e, Space: space(i)})
+	}
+	w.entities = append(w.entities, registry.SpacedEntity{Entity: w.plain}, registry.SpacedEntity{Entity: w.value, Space: 2})
+}
+
+// checkSame captures w through c and without a cache and requires the same
+// records.
+func checkSame(t *testing.T, step string, c *RecordCache, w *cacheWorld) {
+	t.Helper()
+	cached, err := c.CaptureSpaced(w.entities, "fp")
+	if err != nil {
+		t.Fatalf("%s: cached capture: %v", step, err)
+	}
+	full, err := CaptureSpaced(w.entities, "fp")
+	if err != nil {
+		t.Fatalf("%s: full capture: %v", step, err)
+	}
+	if cached[4] != full[4] {
+		t.Fatalf("%s: cached version %d, full version %d", step, cached[4], full[4])
+	}
+	got, err := Decode(cached, "fp")
+	if err != nil {
+		t.Fatalf("%s: decode cached: %v", step, err)
+	}
+	want, err := Decode(full, "fp")
+	if err != nil {
+		t.Fatalf("%s: decode full: %v", step, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s: cached records differ from a full capture", step)
+	}
+}
+
+// A capture through a cache equals a full capture after every kind of change:
+// state changes, space moves without a revision change, removals, additions,
+// an entity replaced by another with the same ID and revision, persistence
+// changes and buffers reused after the capture.
+func TestRecordCacheMatchesFullCapture(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parallel=%t", parallel), func(t *testing.T) {
+			forceCapture(t, parallel)
+			w := newCacheWorld(2000)
+			c := &RecordCache{}
+			checkSame(t, "first", c, w)
+			checkSame(t, "unchanged", c, w)
+
+			for i := 0; i < len(w.revisioned); i += 7 {
+				w.revisioned[i].set(fmt.Sprintf("changed-%d", i))
+			}
+			w.plain.id = 100_002
+			checkSame(t, "state changes", c, w)
+
+			w.rebuild(func(i int) registry.SpaceID { return registry.SpaceID((i + 1) % 4) })
+			checkSame(t, "space moves", c, w)
+
+			w.rebuild(func(int) registry.SpaceID { return 0 })
+			checkSame(t, "all in space 0", c, w)
+
+			w.revisioned = w.revisioned[100:]
+			w.revisioned = append(w.revisioned, &revisionedEntity{id: 50_000, state: []byte("new")})
+			old := w.revisioned[10]
+			w.revisioned[10] = &revisionedEntity{id: old.id, revision: old.revision, state: []byte("replacement")}
+			w.revisioned[11].transient = !w.revisioned[11].transient
+			w.rebuild(func(i int) registry.SpaceID { return registry.SpaceID(i % 2) })
+			checkSame(t, "removed, added, replaced", c, w)
+
+			for _, e := range w.revisioned {
+				for j := range e.buf {
+					e.buf[j] = 0xff
+				}
+			}
+			checkSame(t, "buffers reused", c, w)
+		})
+	}
+}
+
+// Unchanged revisioned entities are not encoded again; changed ones, entities
+// without a revision and non-pointer entities are.
+func TestRecordCacheReusesUnchangedState(t *testing.T) {
+	w := newCacheWorld(50)
+	c := &RecordCache{}
+	if _, err := c.CaptureSpaced(w.entities, "fp"); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range w.revisioned {
+		e.calls.Store(0)
+	}
+	w.value.calls.Store(0)
+	changed := w.revisioned[3]
+	changed.set("x")
+	if _, err := c.CaptureSpaced(w.entities, "fp"); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range w.revisioned {
+		want := int32(0)
+		if e == changed {
+			want = 1
+		}
+		if got := e.calls.Load(); got != want && !e.transient {
+			t.Fatalf("entity %d encoded %d times, want %d", e.id, got, want)
+		}
+	}
+	if got := w.value.calls.Load(); got != 1 {
+		t.Fatalf("value entity encoded %d times, want 1", got)
+	}
+	if len(c.entries) != countCachable(w) {
+		t.Fatalf("cache holds %d entries, want %d", len(c.entries), countCachable(w))
+	}
+}
+
+func countCachable(w *cacheWorld) int {
+	n := 0
+	for _, e := range w.revisioned {
+		if !e.transient {
+			n++
+		}
+	}
+	return n
+}
+
+// The cache drops entities a capture no longer sees, and keeps nothing after
+// a failed capture changes.
+func TestRecordCacheDropsRemovedEntities(t *testing.T) {
+	w := newCacheWorld(40)
+	c := &RecordCache{}
+	if _, err := c.CaptureSpaced(w.entities, "fp"); err != nil {
+		t.Fatal(err)
+	}
+	w.revisioned = w.revisioned[:10]
+	w.rebuild(func(int) registry.SpaceID { return 0 })
+	if _, err := c.CaptureSpaced(w.entities, "fp"); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.entries) != countCachable(w) {
+		t.Fatalf("cache holds %d entries, want %d", len(c.entries), countCachable(w))
+	}
+	failing := append(w.entities, registry.SpacedEntity{Entity: &captureTestEntity{id: 900, fail: true}})
+	if _, err := c.CaptureSpaced(failing, "fp"); err == nil {
+		t.Fatal("capture with a failing entity succeeded")
+	}
+	if _, err := c.CaptureSpaced(nil, "fp"); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.entries) != 0 {
+		t.Fatalf("cache holds %d entries after an empty capture", len(c.entries))
+	}
+	for i := range c.meta[:cap(c.meta)] {
+		if c.meta[:cap(c.meta)][i] != (cacheSlot{}) {
+			t.Fatal("scratch keeps entity references after a capture")
+		}
+	}
+}
+
+// Captures through one cache from several goroutines run one at a time.
+func TestRecordCacheConcurrentCaptures(t *testing.T) {
+	w := newCacheWorld(300)
+	c := &RecordCache{}
+	want, err := CaptureSpaced(w.entities, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRecords, _ := Decode(want, "fp")
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				data, err := c.CaptureSpaced(w.entities, "fp")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if got, _ := Decode(data, "fp"); !reflect.DeepEqual(got, wantRecords) {
+					t.Error("concurrent cached capture differs")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// The cached state is a copy: an entity reusing the buffer FullUpdate
+// returned does not change later captures.
+func TestRecordCacheCopiesState(t *testing.T) {
+	e := &revisionedEntity{id: 1, state: []byte("abc")}
+	entities := []registry.SpacedEntity{{Entity: e}}
+	c := &RecordCache{}
+	first, err := c.CaptureSpaced(entities, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(e.buf, "zzzz")
+	second, err := c.CaptureSpaced(entities, "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := Decode(first, "fp")
+	b, _ := Decode(second, "fp")
+	if len(a) != 1 || len(b) != 1 || !bytes.Equal(a[0].StateData, b[0].StateData) {
+		t.Fatalf("records changed with the entity's buffer: %v then %v", a, b)
+	}
+}

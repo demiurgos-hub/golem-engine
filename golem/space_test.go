@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -580,6 +581,86 @@ func TestCaptureSnapshotOnTickLifecycle(t *testing.T) {
 	if records := decodeSnapshotRecords(t, data); len(records) != 1 || !bytes.Equal(records[0].StateData, []byte{3}) {
 		t.Fatalf("capture after Run returned: %+v", records)
 	}
+}
+
+// revisionedSnapshotTestEntity is snapshotTestEntity with a state revision
+// and a FullUpdate counter, so record reuse can be observed.
+type revisionedSnapshotTestEntity struct {
+	snapshotTestEntity
+	revision uint64
+	encoded  int
+}
+
+func (e *revisionedSnapshotTestEntity) StateRevision() uint64 { return e.revision }
+func (e *revisionedSnapshotTestEntity) FullUpdate() ([]byte, error) {
+	e.encoded++
+	return append([]byte{byte(e.revision)}, e.state...), nil
+}
+
+// TestReuseSnapshotRecordsMatchesFullCapture captures a server with
+// ReuseSnapshotRecords after state changes, space moves and removals: every
+// capture holds the records of a server without it, and unchanged entities
+// are not encoded again.
+func TestReuseSnapshotRecordsMatchesFullCapture(t *testing.T) {
+	s := NewServer(ServerConfig{ReuseSnapshotRecords: true})
+	var entities []*revisionedSnapshotTestEntity
+	for i := 1; i <= 6; i++ {
+		e := &revisionedSnapshotTestEntity{snapshotTestEntity: snapshotTestEntity{id: int64(i), typeName: "Tile", state: []byte{byte(i)}}}
+		if err := s.CreateEntityIn(SpaceID(i%2), e); err != nil {
+			t.Fatal(err)
+		}
+		entities = append(entities, e)
+	}
+	check := func(step string) {
+		t.Helper()
+		data, err := s.CaptureSnapshotOnTick(context.Background(), "fp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := snapshot.CaptureSpaced(s.reg.AppendSpaced(nil), "fp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, wantRecords := decodeSnapshotRecords(t, data), decodeSnapshotRecords(t, want)
+		sortRecords := func(r []snapshot.Record) {
+			slices.SortFunc(r, func(a, b snapshot.Record) int { return int(a.EntityID - b.EntityID) })
+		}
+		sortRecords(got)
+		sortRecords(wantRecords)
+		if !reflect.DeepEqual(got, wantRecords) || data[4] != want[4] {
+			t.Fatalf("%s: captured %+v (version %d), want %+v (version %d)", step, got, data[4], wantRecords, want[4])
+		}
+	}
+	check("first")
+	for _, e := range entities {
+		e.encoded = 0
+	}
+	path := filepath.Join(t.TempDir(), "world.snap")
+	if err := <-s.SaveSnapshot("fp", path); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entities {
+		if e.encoded != 0 {
+			t.Fatalf("SaveSnapshot encoded unchanged entity %d again", e.id)
+		}
+	}
+	entities[0].state, entities[0].revision = []byte{40}, 1
+	check("state change")
+	for _, e := range entities {
+		if want := map[bool]int{true: 2, false: 1}[e == entities[0]]; e.encoded != want {
+			t.Fatalf("entity %d encoded %d times, want %d", e.id, e.encoded, want)
+		}
+	}
+	if err := s.MoveToSpace(SpaceTransfer{To: 9, Entities: []int64{2, 3}}); err != nil {
+		t.Fatal(err)
+	}
+	check("space move")
+	if err := s.MoveToSpace(SpaceTransfer{To: 0, Entities: []int64{1, 2, 3, 4, 5, 6}}); err != nil {
+		t.Fatal(err)
+	}
+	check("all in space 0")
+	s.DeleteEntity(4)
+	check("removal")
 }
 
 func TestLoadSnapshotStrictRestoresSpaces(t *testing.T) {

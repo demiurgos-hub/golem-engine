@@ -18,6 +18,7 @@ import (
 	"github.com/demiurgos-hub/golem-engine/golem/interest"
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
+	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 	"github.com/demiurgos-hub/golem-engine/golem/visibility"
 	"github.com/demiurgos-hub/golem-engine/golem/world"
 	"github.com/quic-go/quic-go/http3"
@@ -134,6 +135,14 @@ type ServerConfig struct {
 	// backpressure until capacity frees or the run context ends. Depth is
 	// visible as TaskStats.QueuedCompletions (approximate).
 	TaskCompletionQueueCapacity int
+	// ReuseSnapshotRecords makes entity snapshot captures (SaveSnapshot,
+	// SaveSnapshotOnTick, CaptureSnapshotOnTick and SaveContentSnapshot) keep
+	// each persistent entity's encoded state and reuse it while the entity's
+	// StateRevision is unchanged (see snapshot.RecordCache), so a capture of
+	// a large, mostly unchanged world calls FullUpdate only for the entities
+	// that changed. The snapshot content is the same as without it. It costs
+	// one copy of every reused state in memory. Off by default.
+	ReuseSnapshotRecords bool
 }
 
 // TickFunc is the signature for the user's per-tick game logic callback.
@@ -331,6 +340,9 @@ type Server struct {
 	// not take lifeMu.
 	snapshotRequests       []snapshotRequest
 	snapshotRequestsQueued atomic.Bool
+	// snapshotRecords is the record cache of entity snapshot captures; nil
+	// unless ServerConfig.ReuseSnapshotRecords.
+	snapshotRecords *snapshot.RecordCache
 	// asyncPreferCompletion is the cross-tick round-robin preference for
 	// drainAsyncCallbacks. true means try a completion first; starts true so
 	// the first drain is completion-first, then alternates across ticks.
@@ -408,6 +420,9 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 	if cfg.CellSize > 0 {
 		s.interest = interest.NewManager(cfg.CellSize)
+	}
+	if cfg.ReuseSnapshotRecords {
+		s.snapshotRecords = &snapshot.RecordCache{}
 	}
 	s.listener = golemnet.NewListener(s.reg, golemnet.Config{
 		Addr:                            cfg.Addr,
