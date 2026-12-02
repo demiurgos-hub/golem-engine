@@ -365,6 +365,10 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 - The WebSocket endpoint now checks the browser `Origin`, as WebTransport already did. Before, any website could open a WebSocket to a Golem server from a visitor's browser. Allowed without configuration: native clients that send no `Origin`, same-origin pages, and a loopback page talking to a loopback server (for example a Vite dev server on another port). Other origins get HTTP 403 before `OnUpgrade` runs. `WebTransportAllowedOrigins` and `WebTransportAllowSameHostOrigin` now also apply to WebSocket; for WebSocket, same-host mode accepts `http` pages as well. **Migration:** if your web client is served from a different origin than the game server, add that page origin (for example `https://play.example.com`) to `ServerConfig.WebTransportAllowedOrigins`, or install your own check with `Server.SetWebSocketCheckOrigin`. A check that always returns `true` restores the old accept-everything behaviour.
 
+### Known limitations
+
+- The schema fingerprint records lists and dicts of scalars by tag only, so changing their element or key type (for example `list<int32>` to `list<string>`) at the same tag keeps the fingerprint, and a snapshot saved before the change loads with wrongly decoded values. Recording their types would change the fingerprint of every project with such a var once, making its existing snapshots fail to load, so it is left to a release that accepts that break. Lists and dicts of custom types are covered.
+
 ## [0.3.0] - 2026-08-24
 
 ### Added
