@@ -67,6 +67,10 @@ func TestSnapshotReuseListsShareNothing(t *testing.T) {
 	if e.HarvestLen() != 2 || e.HarvestAt(1).Id != 2 || e.CountsAt(1) != 4 || e.NamedLen() != 1 || e.ChunksLen() != 1 {
 		t.Fatal("read-only accessors")
 	}
+	// sync: once collections have the accessors too.
+	if e.SeedLen() != 1 || e.SeedAt(0).ItemId != 8 {
+		t.Fatal("read-only accessors of a sync: once list")
+	}
 	if _, ok := e.NamedGet("missing"); ok {
 		t.Fatal("NamedGet found a missing key")
 	}

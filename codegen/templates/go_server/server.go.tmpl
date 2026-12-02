@@ -485,6 +485,35 @@ func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
 	defer s.mu.Unlock()
 	return {{OwnedCopy . (printf "s.%s" .FieldName)}}
 }
+{{- if or .IsRepeated .IsMap}}
+
+// {{.GoName}}Len returns the number of {{if .IsMap}}entries{{else}}elements{{end}} without copying them.
+func (s *Synced{{$.Name}}) {{.GoName}}Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.{{.FieldName}})
+}
+{{- if .IsMap}}
+
+// {{.GoName}}Get returns a copy of the value stored under key, and whether
+// there is one, without copying the rest of the dict.
+func (s *Synced{{$.Name}}) {{.GoName}}Get(key {{.MapKeyGoType}}) ({{.ElemGoType}}, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.{{.FieldName}}[key]
+	return {{ElemCopy . "v"}}, ok
+}
+{{- else}}
+
+// {{.GoName}}At returns a copy of element i without copying the rest of the
+// list. Like indexing, it panics when i is out of range.
+func (s *Synced{{$.Name}}) {{.GoName}}At(i int) {{.ElemGoType}} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return {{ElemCopy . (printf "s.%s[i]" .FieldName)}}
+}
+{{- end}}
+{{- end}}
 {{- else}}
 {{- if .IsBytes}}
 // {{.GoName}} returns the bytes set at construction. They are shared with the
