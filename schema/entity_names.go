@@ -28,6 +28,7 @@ func reservedEntityPascalNames(entity string, dimensions int) []generatedEntityM
 		{"SetPhysicsRotation", "method"}, {"SetPhysicsVelocity", "method"}, {"SetPhysicsActive", "method"},
 		{"TypeName", "method"}, {"StateRevision", "method"}, {"BumpStateRevision", "method"},
 		{"IsGlobal", "method"}, {"IsPersistent", "method"},
+		{"ReusableSnapshotRecord", "method"}, {"SnapshotRecordEpoch", "method"},
 		{"Position", "method"}, {"Position3D", "method"}, {"SetPosition", "method"}, {"SetPosition3D", "method"},
 		{"GetSynced" + entity, "method"},
 		{"LastFlushMask", "method"}, {"FlushDelta", "method"}, {"FullState", "method"}, {"FlushUpdate", "method"},

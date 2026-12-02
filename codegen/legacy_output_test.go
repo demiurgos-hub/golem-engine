@@ -79,7 +79,8 @@ func legacyOutputHashes(t *testing.T, pd schema.ProtoTemplateData, dimensions in
 // (5aa07e5): a project that does not use them must see no change from that
 // feature. Regenerate it (GOLEM_UPDATE_LEGACY_OUTPUT=1) only for a change
 // meant for such projects too, and say so in the changelog; so far the
-// snapshot_reuse fixes (copied bytes getters, SnapshotRecordEpoch).
+// snapshot_reuse fixes (copied bytes getters, SnapshotRecordEpoch) and the
+// renamed private bytes helpers of entities with bytes vars.
 func TestOutputWithoutSingleCustomVarsUnchanged(t *testing.T) {
 	got := map[string]string{}
 	for _, dimensions := range []int{2, 3} {

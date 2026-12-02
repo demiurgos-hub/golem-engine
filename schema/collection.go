@@ -125,6 +125,10 @@ func ResolveCatalog(world string, src *WorldSourceDef, types map[string]CustomTy
 		if info.Key.IsRepeated || info.Key.IsCustom {
 			return nil, fmt.Errorf("world %q: catalog key %q on type %q must be a scalar field", world, src.Key, src.Type)
 		}
+		if info.Key.ProtoType == "bool" {
+			// As for dict<bool, ...>: a TypeScript Record cannot be keyed by booleans.
+			return nil, fmt.Errorf("world %q: catalog key %q on type %q is a bool; use a string or integer key", world, src.Key, src.Type)
+		}
 		c.IsMap = true
 		c.MapKeyProtoType, c.MapKeyGoType, c.MapKeyTSType, c.MapKeyCSType = info.Key.ProtoType, info.Key.GoType, info.Key.TSType, info.Key.CSType
 	}

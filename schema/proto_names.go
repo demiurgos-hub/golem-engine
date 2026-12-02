@@ -25,7 +25,7 @@ var generatedTypeNames = []string{
 // validateCustomTypeNames rejects a custom type named like an identifier the
 // generated code declares for the protocol: the built-in helpers and, per
 // entity and command, the synced wrapper, its constructor and wrapper hook,
-// and the command builders and send helpers.
+// the command builders and send helpers, and per world type its loader.
 func validateCustomTypeNames(pd ProtoTemplateData) error {
 	taken := make(map[string]string)
 	for _, name := range generatedTypeNames {
@@ -40,6 +40,9 @@ func validateCustomTypeNames(pd ProtoTemplateData) error {
 		for _, name := range []string{"Build" + command.Name + "Command", "Send" + command.Name, "Send" + command.Name + "Ordered"} {
 			taken[name] = "command " + command.Name
 		}
+	}
+	for _, world := range pd.WorldTypes {
+		taken["Load"+world.DataName] = "world " + world.Name
 	}
 	for _, typ := range pd.CustomTypes {
 		if source, ok := taken[typ.Name]; ok {

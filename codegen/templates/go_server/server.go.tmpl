@@ -474,10 +474,10 @@ func (s *Synced{{.Name}}) deltaFromMaskLocked(mask uint64) *{{.Name}}Delta {
 
 {{- if .HasBytesVars}}
 
-// flushDeltaShared is FlushDelta with bytes shared with the entity, for
+// golem_flushDeltaShared is FlushDelta with bytes shared with the entity, for
 // serialization that reads them before returning: setters replace bytes and
 // never write into them, so sharing is safe as long as nothing else does.
-func (s *Synced{{.Name}}) flushDeltaShared() *{{.Name}}Delta {
+func (s *Synced{{.Name}}) golem_flushDeltaShared() *{{.Name}}Delta {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	mask := s.dirty
@@ -490,7 +490,7 @@ func (s *Synced{{.Name}}) flushDeltaShared() *{{.Name}}Delta {
 // FlushDelta returns and clears the fields changed since the previous flush.
 // Its bytes are copies the caller owns.
 func (s *Synced{{.Name}}) FlushDelta() *{{.Name}}Delta {
-	d := s.flushDeltaShared()
+	d := s.golem_flushDeltaShared()
 	if d == nil {
 		return nil
 	}
@@ -503,9 +503,9 @@ func (s *Synced{{.Name}}) FlushDelta() *{{.Name}}Delta {
 	return d
 }
 
-// fullStateShared is FullState with bytes shared with the entity, for
-// serialization only (see flushDeltaShared).
-func (s *Synced{{.Name}}) fullStateShared() *{{.Name}}State {
+// golem_fullStateShared is FullState with bytes shared with the entity, for
+// serialization only (see golem_flushDeltaShared).
+func (s *Synced{{.Name}}) golem_fullStateShared() *{{.Name}}State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return {{template "fullStateLiteral" (FullStateProjection . true)}}
@@ -514,7 +514,7 @@ func (s *Synced{{.Name}}) fullStateShared() *{{.Name}}State {
 // FullState returns the entity's full state. Its bytes are copies the caller
 // owns; list and dict vars are shared with the entity.
 func (s *Synced{{.Name}}) FullState() *{{.Name}}State {
-	st := s.fullStateShared()
+	st := s.golem_fullStateShared()
 {{- range .AllVars}}{{if .IsBytes}}
 	st.{{.GoName}} = _bytes.Clone(st.{{.GoName}})
 {{- end}}{{end}}
@@ -541,7 +541,7 @@ func (s *Synced{{.Name}}) FullState() *{{.Name}}State {
 {{- end}}
 
 func (s *Synced{{.Name}}) FlushUpdate() ([]byte, error) {
-	d := s.{{if .HasBytesVars}}flushDeltaShared{{else}}FlushDelta{{end}}()
+	d := s.{{if .HasBytesVars}}golem_flushDeltaShared{{else}}FlushDelta{{end}}()
 	if d == nil {
 		return nil, nil
 	}
@@ -586,7 +586,7 @@ func (s *Synced{{.Name}}) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
 }
 
 func (s *Synced{{.Name}}) FullUpdate() ([]byte, error) {
-	st := s.{{if .HasBytesVars}}fullStateShared{{else}}FullState{{end}}()
+	st := s.{{if .HasBytesVars}}golem_fullStateShared{{else}}FullState{{end}}()
 	msg := &EntityUpdate{
 		Payload: &EntityUpdate_{{.Name}}State{{"{"}}{{.Name}}State: st},
 	}

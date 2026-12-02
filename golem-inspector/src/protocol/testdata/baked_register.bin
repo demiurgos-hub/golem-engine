@@ -1,6 +1,6 @@
-R±
-baked*¥
-@a069c22be7f6ce29d098a90f7651aab231b76b41c6fcff92e86dce68f90006d3"³
+R 
+baked*”
+@be01c32444b09292ef4fd4d623b381257d68ab7f55abb08bce7b8be42571ab03"³
 Actor* 
 	entity_id:int64Jidentity*
 pos_x:floatJposition*
@@ -41,7 +41,14 @@
 pos_x:floatJposition*
 pos_y:floatJposition*!
 revisionè:uint64Jrevision*"
-bytes"tick:bytesJvariable*@
+bytes"tick:bytesJvariable"ì
+Sharer* 
+	entity_id:int64Jidentity*
+pos_x:floatJposition*
+pos_y:floatJposition*!
+revisionè:uint64Jrevision*.
+full_state_shared"tick:bytesJvariable*/
+flush_delta_shared"tick:bytesJvariable*@
 Item
 id:int32
 label:string

@@ -40,6 +40,37 @@ func TestResolveProtoDataRejectsCustomTypesNamedLikeGeneratedCode(t *testing.T) 
 	}
 }
 
+// Every world type's Load<World>Data loader is a generated name.
+func TestResolveProtoDataRejectsCustomTypesNamedLikeLoaders(t *testing.T) {
+	actor := BuildEntityData(SchemaFile{Entity: "Actor", Vars: map[string]SchemaVarDef{"hp": {Type: "int32", Tag: 1}}}, 2, nil)
+	item := CustomTypeData{Name: "Item", Fields: []CustomFieldInfo{{SnakeName: "id", GoName: "Id", FieldName: "id", GoType: "int32", ProtoType: "int32", ProtoTag: 1}}}
+	types := map[string]CustomTypeData{"Item": item}
+	items := BuildWorldTypeData(WorldSchemaFile{World: "Items", Source: &WorldSourceDef{Format: "catalog", File: "items.yaml", Type: "Item", Key: "id"}}, types)
+	clash := CustomTypeData{Name: "Load" + items.DataName, Fields: item.Fields}
+	_, err := ResolveProtoData(&Config{Simulation: SimulationConfig{Dimensions: 2}}, []EntityData{actor}, nil, []WorldTypeData{items}, []CustomTypeData{item, clash}, nil)
+	if err == nil || !strings.Contains(err.Error(), "clashes with a generated name of world Items") {
+		t.Fatalf("custom type %q: %v", clash.Name, err)
+	}
+}
+
+// Vars cannot take the snapshot-reuse methods of generated entities.
+func TestReservedSnapshotReuseMethods(t *testing.T) {
+	for _, name := range []string{"reusable_snapshot_record", "snapshot_record_epoch"} {
+		err := checkReservedGeneratedNames("Tile", 2, map[string]SchemaVarDef{name: {Type: "int32", Tag: 1}})
+		if err == nil || !strings.Contains(err.Error(), "clashes with generated method") {
+			t.Errorf("var %q: %v", name, err)
+		}
+	}
+}
+
+func TestBoolCatalogKeyRejected(t *testing.T) {
+	flag := CustomTypeData{Name: "Flag", Fields: []CustomFieldInfo{{SnakeName: "on", GoName: "On", FieldName: "on", GoType: "bool", TSType: "boolean", CSType: "bool", ProtoType: "bool", ProtoTag: 1}}}
+	_, err := ResolveCatalog("Flags", &WorldSourceDef{Format: "catalog", File: "flags.yaml", Type: "Flag", Key: "on"}, map[string]CustomTypeData{"Flag": flag})
+	if err == nil || !strings.Contains(err.Error(), "is a bool") {
+		t.Fatalf("bool catalog key: %v", err)
+	}
+}
+
 func TestBoolMapKeyRejected(t *testing.T) {
 	if _, err := resolveCollection("dict<bool, bytes>", nil, scalarFirst); err == nil || !strings.Contains(err.Error(), `map key type "bool"`) {
 		t.Fatalf("dict<bool, bytes>: %v", err)

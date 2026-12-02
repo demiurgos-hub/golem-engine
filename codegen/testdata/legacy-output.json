@@ -1,7 +1,7 @@
 {
   "2/Actor/csharp/client.cs.tmpl": "f3fde4040a678b21d8df2748bbf9f36e9d45cdf02a307d198707e7118cb1909f",
   "2/Actor/go_client/client.go.tmpl": "086a4db83e4c0826ec5f98fb52b1852fcc6286a10a6fcec5d61d5b3b221a82dc",
-  "2/Actor/go_server/server.go.tmpl": "b3c0eaa39f32a4246d4b9559e75b5ef56ec56fe5a8b8f42fde926df491645dec",
+  "2/Actor/go_server/server.go.tmpl": "108fe5290a3954e4626427be8e171eaace5436fb3ef84f9e01ae7038d36deade",
   "2/Actor/js/client.ts.tmpl": "49e5efea7fd146541e1b5ca45addba3460a9d4ff795e3ebeb62e9840f97c81a1",
   "2/Beacon/csharp/client.cs.tmpl": "c20064d6c44f64be16e170e193de95a93f5a3f4d459218eb75d863bdbd651430",
   "2/Beacon/go_client/client.go.tmpl": "3d3f66b17687bf3407cacf01f9a197815e603c741dac101d564ac86e5983d42e",
@@ -19,7 +19,7 @@
   "2/proto/entities.proto.tmpl": "77a654357311e3bc186ef1cfa04aa6038f14c53e4a1033db1168dd0cc203bf55",
   "3/Actor/csharp/client.cs.tmpl": "1ba0fb0cdaa4675497eb5474881b287a313a3fbabf9cb134dbff794d3dbc7aab",
   "3/Actor/go_client/client.go.tmpl": "5ff2bec5b32f629756b1d2010ede7fd2bfe7144340f00bc7202748524a2b4c9c",
-  "3/Actor/go_server/server.go.tmpl": "547d537047ae2e0711bbe52e4107565b47495f6417aef45e29d50cc3ce3c7c89",
+  "3/Actor/go_server/server.go.tmpl": "a430f9a1ada151072be96f8e69488690fe4415d8a53f7874d750b0c5f44265ed",
   "3/Actor/js/client.ts.tmpl": "da720ea13c5e32b412ca9e8dde326b6e9b65bd18befd3135bdaf891f2fe91714",
   "3/Beacon/csharp/client.cs.tmpl": "bc67afe8b4264850924ce36a3bc26204ddcb0538a2fae2b38f5a4f0e45910c73",
   "3/Beacon/go_client/client.go.tmpl": "660433bad8f0b6264ef99be2d41581256cbe79d8164715e536ee64a34f1a11ed",

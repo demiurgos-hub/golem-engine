@@ -85,6 +85,10 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 		entities := append(pd.Entities, schema.BuildEntityData(schema.SchemaFile{Entity: "Badge", Vars: map[string]schema.SchemaVarDef{"id": {Type: "int32", Tag: 1}}}, 2, types))
 		// A var named bytes must not shadow the bytes package the setters use.
 		entities = append(entities, schema.BuildEntityData(schema.SchemaFile{Entity: "Blobby", SnapshotReuse: true, Vars: map[string]schema.SchemaVarDef{"bytes": {Type: "bytes", Tag: 1}}}, 2, types))
+		// Bytes vars named like the private bytes helpers must not clash with
+		// them. An explicit tag keeps its envelope tags clear of Beacon's.
+		sharerTag := 20
+		entities = append(entities, schema.BuildEntityData(schema.SchemaFile{Entity: "Sharer", Tag: &sharerTag, Vars: map[string]schema.SchemaVarDef{"full_state_shared": {Type: "bytes", Tag: 1}, "flush_delta_shared": {Type: "bytes", Tag: 2}}}, 2, types))
 		pd = schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: 2}}, entities, pd.Commands, worlds, pd.CustomTypes, pd.Events)
 		out := filepath.Join(dir, target)
 		imp := "github.com/demiurgos-hub/golem-engine/golem"
