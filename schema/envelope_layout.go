@@ -107,5 +107,8 @@ func ResolveProtoData(cfg *Config, entities []EntityData, commands []CommandData
 	if err := validateProtoMessageNames(pd); err != nil {
 		return ProtoTemplateData{}, err
 	}
+	if err := validateCustomTypeNames(pd); err != nil {
+		return ProtoTemplateData{}, err
+	}
 	return pd, nil
 }

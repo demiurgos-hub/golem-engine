@@ -31,8 +31,9 @@ func resolveCollection(raw string, types map[string]CustomTypeData, precedence c
 		if !ok {
 			return nil, fmt.Errorf("unknown map key type %q", key)
 		}
-		if key == "bytes" {
-			// Neither protobuf nor Go maps accept bytes keys.
+		if key == "bytes" || key == "bool" {
+			// Neither protobuf nor Go maps accept bytes keys, and a
+			// TypeScript Record cannot be keyed by booleans.
 			return nil, fmt.Errorf("map key type %q is not supported; use string", key)
 		}
 		c.MapKeyGoType, c.MapKeyTSType, c.MapKeyCSType = s.GoType, s.TSType, s.CSType

@@ -11,6 +11,44 @@ var fixedProtoMessages = []string{
 	"ServerEvent", "SpaceChanged", "SpaceSettled", "WorldCleared", "ServerMessage",
 }
 
+// generatedTypeNames are package-level identifiers the generated Go, JS and C#
+// code declares next to the protocol types, so a custom type cannot take them.
+var generatedTypeNames = []string{
+	"Client", "ClientFactory", "CommandBuilders", "CommandErrorHandler", "CommandRouter",
+	"ContentSchemaHash", "CreateClient", "Definitions", "EntityManager", "EventBroadcaster",
+	"EventManager", "HostOptions", "ISyncedEntity", "InspectorSchema", "LoadDefinitions",
+	"MarshalEntityRemoved", "NewCommandRouter", "NewEntityManager", "NewEventBroadcaster",
+	"NewEventManager", "NewRuntime", "NewServer", "NewWorldManager", "RestoreEntity", "Runtime",
+	"SchemaFingerprint", "Synced", "SyncedEntity", "WorldManager",
+}
+
+// validateCustomTypeNames rejects a custom type named like an identifier the
+// generated code declares for the protocol: the built-in helpers and, per
+// entity and command, the synced wrapper, its constructor and wrapper hook,
+// and the command builders and send helpers.
+func validateCustomTypeNames(pd ProtoTemplateData) error {
+	taken := make(map[string]string)
+	for _, name := range generatedTypeNames {
+		taken[name] = "a generated helper"
+	}
+	for _, entity := range pd.Entities {
+		for _, name := range []string{"Synced" + entity.Name, "NewSynced" + entity.Name, "Register" + entity.Name + "Wrapper"} {
+			taken[name] = "entity " + entity.Name
+		}
+	}
+	for _, command := range pd.Commands {
+		for _, name := range []string{"Build" + command.Name + "Command", "Send" + command.Name, "Send" + command.Name + "Ordered"} {
+			taken[name] = "command " + command.Name
+		}
+	}
+	for _, typ := range pd.CustomTypes {
+		if source, ok := taken[typ.Name]; ok {
+			return fmt.Errorf("custom type %q clashes with a generated name of %s", typ.Name, source)
+		}
+	}
+	return nil
+}
+
 // validateProtoMessageNames rejects two generated top-level protobuf messages
 // with one name: custom types, <Entity>State/<Entity>Delta, <Command>Command,
 // world <Type>Data, <Event>Event and the fixed envelope messages share a

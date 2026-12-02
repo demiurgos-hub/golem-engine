@@ -2,10 +2,36 @@ package schema
 
 import (
 	"fmt"
+	"go/token"
 	"log"
 	"slices"
 	"strings"
 )
+
+// goPredeclaredTypes are Go's predeclared identifiers that name types or
+// would be shadowed by a generated type of the same name.
+var goPredeclaredTypes = []string{
+	"any", "bool", "byte", "comparable", "complex64", "complex128", "error",
+	"float32", "float64", "int", "int8", "int16", "int32", "int64", "rune",
+	"string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+	"true", "false", "iota", "nil",
+}
+
+// validCustomTypeName rejects names that are not Go identifiers, Go keywords
+// or predeclared names, or scalar type names: the generated Go type would not
+// compile or would shadow a type the generated code uses.
+func validCustomTypeName(name string) error {
+	switch {
+	case !token.IsIdentifier(name):
+		return fmt.Errorf("custom type %q: the name must be an identifier", name)
+	case slices.Contains(goPredeclaredTypes, name):
+		return fmt.Errorf("custom type %q: the name is a built-in Go type or value", name)
+	}
+	if _, scalar := LookupScalar(name); scalar {
+		return fmt.Errorf("custom type %q: the name is a scalar type", name)
+	}
+	return nil
+}
 
 // LoadCustomTypes reads all .yaml files from the types directory and returns
 // the resolved custom types sorted by name. Returns an empty slice (not an
@@ -53,6 +79,9 @@ func BuildCustomTypeData(tf TypeSchemaFile) CustomTypeData {
 func ResolveCustomTypes(files []TypeSchemaFile) ([]CustomTypeData, error) {
 	decls := make(map[string]TypeSchemaFile, len(files))
 	for _, tf := range files {
+		if err := validCustomTypeName(tf.Type); err != nil {
+			return nil, err
+		}
 		if _, ok := decls[tf.Type]; ok {
 			return nil, fmt.Errorf("duplicate custom type %q", tf.Type)
 		}
