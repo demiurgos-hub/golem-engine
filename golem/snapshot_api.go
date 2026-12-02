@@ -183,6 +183,14 @@ func (s *Server) failSnapshotRequestsLocked() {
 // With ServerConfig.ReuseSnapshotRecords it shares the record cache of every
 // other entity snapshot capture. Before Run, a concurrent Run waits for this
 // capture to finish before its first tick.
+//
+// The goroutine rule is not checked. Called from another goroutine while
+// ticks run, it can return a snapshot that mixes ticks, for example an
+// entity's state from one tick with its space from the one before. During
+// shutdown, Running reports false as soon as shutdown begins, while a tick
+// or a Post callback may still be executing (and may capture correctly
+// itself); a caller outside the tick goroutine must wait for Run to return
+// before capturing here, or use CaptureSnapshotOnTick while the server runs.
 func (s *Server) CaptureSnapshot(fingerprint string) ([]byte, error) {
 	if s.enterPreRunCapture() {
 		defer s.preRunCaptureMu.RUnlock()
