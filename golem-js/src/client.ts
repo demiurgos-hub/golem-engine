@@ -1019,12 +1019,14 @@ export class GameClient {
   }
 
   /**
-   * Server tick of the last applied stream batch: a server with
-   * `ServerConfig.SendServerTicks` leads every replication batch on the
-   * reliable stream with its tick, so while entity and world updates of a
-   * batch apply, this is the tick they come from. Idle sessions get the tick
-   * about once per second. Undefined until the first tick on a connection,
-   * and always for servers that do not send ticks.
+   * Server tick of the last ServerTick received. A server with
+   * `ServerConfig.SendServerTicks` starts the first reliable stream message
+   * of each tick with that tick, so while an entity update, world update or
+   * event from the stream applies, this is the tick the server queued it in.
+   * Datagrams carry no tick: compact state and datagram-lane events apply
+   * under the last tick seen on the stream. Idle sessions get the tick about
+   * once per second. Undefined until the first tick on a connection, and
+   * always for servers that do not send ticks.
    */
   get serverTick(): number | undefined {
     return this._serverClock.tick;

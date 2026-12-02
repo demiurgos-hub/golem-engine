@@ -69,8 +69,8 @@ func WrapSpaceSettled(transition uint64) []byte {
 
 // WrapServerTick returns a ServerMessage envelope carrying
 // ServerTick{uint64 tick = 1; uint32 tick_rate = 2} (proto field 7): the
-// tick a replication batch was produced in and the server's ticks per
-// second, from which clients estimate the current server tick
+// tick that stream messages after it were queued in and the server's ticks
+// per second, from which clients estimate the current server tick
 // (ServerConfig.SendServerTicks). Clients that do not know field 7 skip it.
 func WrapServerTick(tick uint64, tickRate int) []byte {
 	w := &pb.Writer{}

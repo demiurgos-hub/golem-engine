@@ -16,7 +16,7 @@
   "2/js/entities_pb.ts": "9aa07e908c56beadffbf6633aacd6cd3cf92dc7e0601ecb3e62e1b090c711a26",
   "2/js/events_pb.ts": "f70577105090a4fd4391ddb4c9a3a43047bff700b4b0cd15ee05ba20b12bfcd0",
   "2/js/world_pb.ts": "683620ffdccdcd5c55d36c5f2eff94ebaf27957410766b520102b06067bb73cb",
-  "2/proto/entities.proto.tmpl": "fa59739d5564cd8784e76f94d03d721f4879166d18da3095447318c19d45e936",
+  "2/proto/entities.proto.tmpl": "e53277eaca7c23d7df5f7cd15e01c431e2066b161f3f9b72b363e310ddef44ba",
   "3/Actor/csharp/client.cs.tmpl": "1ba0fb0cdaa4675497eb5474881b287a313a3fbabf9cb134dbff794d3dbc7aab",
   "3/Actor/go_client/client.go.tmpl": "5ff2bec5b32f629756b1d2010ede7fd2bfe7144340f00bc7202748524a2b4c9c",
   "3/Actor/go_server/server.go.tmpl": "98e7833bb05ce6bc1d580d83820e0edc7f2d6ec8df14904a2bc1790277e04c97",
@@ -34,5 +34,5 @@
   "3/js/entities_pb.ts": "aa24e33f1a9b09f650cdb45edd41aaa58a1b76d1fd4ff7bdeaa667853ba15aa7",
   "3/js/events_pb.ts": "f70577105090a4fd4391ddb4c9a3a43047bff700b4b0cd15ee05ba20b12bfcd0",
   "3/js/world_pb.ts": "683620ffdccdcd5c55d36c5f2eff94ebaf27957410766b520102b06067bb73cb",
-  "3/proto/entities.proto.tmpl": "28784f339bad0cf206c68f7b559376bb27324ab0bf797569081950ceb7d5ea10"
+  "3/proto/entities.proto.tmpl": "265ea39bc1cb8219c89557120790da620033d17a30a09040e972e09a0c758f4d"
 }

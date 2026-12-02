@@ -31,6 +31,9 @@ type Listener struct {
 	mu              sync.RWMutex
 	sessions        map[int64]*Session
 	pendingSessions map[*Session]struct{}
+	// tickStamp is the frame that leads each session's first stream message
+	// of a tick (SetTickStamp); nil when stamping is off.
+	tickStamp       listenerTickStamps
 	closing         bool
 	sessionHandlers sync.WaitGroup
 	nextID          atomic.Int64
@@ -874,6 +877,7 @@ func (l *Listener) handleWS(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := l.nextID.Add(1)
 	sess := newWebSocketSession(id, conn)
+	sess.tickStamps = &l.tickStamp
 	sess.Data = attempt.data
 	sess.RemoteAddr = r.RemoteAddr
 	sess.Transport = TransportWebSocket
@@ -919,6 +923,7 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	}
 	id := l.nextID.Add(1)
 	sess := newWebTransportSession(id, wtSession, stream)
+	sess.tickStamps = &l.tickStamp
 	sess.Data = attempt.data
 	sess.RemoteAddr = r.RemoteAddr
 	sess.Transport = TransportWebTransport

@@ -141,9 +141,10 @@ message WorldCleared {
   string name = 1;
 }
 
-// The server tick a replication batch was produced in and the server's ticks
-// per second (ServerConfig.SendServerTicks). Leads the batch; also sent alone
-// about once per second.
+// The server's tick and ticks per second (ServerConfig.SendServerTicks).
+// Starts the first reliable stream message of each tick, so every stream
+// message follows the tick it was queued in; also sent alone about once per
+// second. Datagrams carry no tick.
 message ServerTick {
   uint64 tick = 1;
   uint32 tick_rate = 2;

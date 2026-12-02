@@ -163,11 +163,13 @@ func (c *GameClient) applyServerTick(d *inboundDispatcher, payload []byte) {
 	c.mu.Unlock()
 }
 
-// ServerTick returns the server tick of the last applied stream batch, and
-// false before one arrived. A server with ServerConfig.SendServerTicks leads
-// every replication batch on the reliable stream with its tick, so while the
-// entity and world updates of a batch apply, this is the tick they come from;
-// idle sessions get the tick about once per second. It resets on connect and
+// ServerTick returns the tick of the last ServerTick received, and false
+// before one arrived. A server with ServerConfig.SendServerTicks starts the
+// first reliable stream message of each tick with that tick, so while an
+// entity update, world update or event from the stream applies, this is the
+// tick the server queued it in. Datagrams carry no tick: compact state and
+// datagram-lane events apply under the last tick seen on the stream. Idle
+// sessions get the tick about once per second. It resets on connect and
 // disconnect, and stays false for servers that do not send ticks.
 func (c *GameClient) ServerTick() (uint64, bool) {
 	c.mu.Lock()

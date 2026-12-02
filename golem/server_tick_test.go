@@ -222,3 +222,51 @@ func TestServerTicksReachTheGoClient(t *testing.T) {
 		t.Fatalf("after idling: ServerTick %d, estimate %v (%t), server at %v", tick, estimate, ok, server)
 	}
 }
+
+// TestServerTicksStampEveryStreamMessage sends world data and a stream event
+// from the same posted task that spawns an entity, the order a game uses:
+// the world update and the event are queued before replication runs. Each of
+// them, and the spawn, must follow the ServerTick of the tick they were
+// queued in, so a client never reads the previous tick for them.
+func TestServerTicksStampEveryStreamMessage(t *testing.T) {
+	srv, conn := runTickServer(t, true)
+	sid := waitForSessionIDs(t, srv, 1)[0]
+	// Post after a heartbeat, so the session holds an older tick. (One read
+	// window: the WebSocket closes when a read's context ends.)
+	posted := make(chan uint64, 1)
+	time.AfterFunc(1100*time.Millisecond, func() {
+		if err := srv.Post(func(s *Server) {
+			if err := s.SendWorldData(sid, &sessionWorldData{name: "Weather", payload: []byte{1}}); err != nil {
+				t.Error(err)
+			}
+			if err := s.SendServerEvent(sid, EventStream, []byte{2}); err != nil {
+				t.Error(err)
+			}
+			_ = s.CreateEntity(&worldOrderEntity{id: 1, full: []byte{3}})
+			posted <- s.Tick()
+		}); err != nil {
+			t.Error(err)
+		}
+	})
+	msgs := readMessagesFor(t, conn, 1600*time.Millisecond)
+	want := <-posted
+	var stamp uint64
+	seen := map[int]bool{}
+	for _, msg := range msgs {
+		fields, payloads := serverMessageFields(t, msg)
+		for i, field := range fields {
+			switch field {
+			case serverMessageServerTickField:
+				stamp, _ = decodeTestServerTick(t, payloads[i])
+			case serverMessageWorldField, serverMessageEventField, serverMessageEntityField:
+				if stamp != want {
+					t.Fatalf("field %d of the posted task follows ServerTick %d, want %d", field, stamp, want)
+				}
+				seen[field] = true
+			}
+		}
+	}
+	if !seen[serverMessageWorldField] || !seen[serverMessageEventField] || !seen[serverMessageEntityField] {
+		t.Fatalf("saw fields %v", seen)
+	}
+}

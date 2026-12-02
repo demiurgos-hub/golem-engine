@@ -37,11 +37,18 @@ type Session struct {
 	closeTransport  func() error
 	abortTransport  func()
 	streamSend      chan [][]byte
-	unreliableSend  chan []byte
-	rawStateSend    chan []byte
-	eventualSend    chan eventualStateDatagram
-	wake            chan struct{}
-	packetScratch   []byte
+	// tickStamps is the listener's tick stamp (nil for sessions made without
+	// a listener). streamMu orders the stamp check with the enqueue, so a
+	// message queued concurrently cannot overtake the stamp it follows;
+	// lastStamp is the stamp this session received last.
+	tickStamps     *listenerTickStamps
+	streamMu       sync.Mutex
+	lastStamp      *tickStamp
+	unreliableSend chan []byte
+	rawStateSend   chan []byte
+	eventualSend   chan eventualStateDatagram
+	wake           chan struct{}
+	packetScratch  []byte
 
 	closeState atomic.Pointer[sessionCloseState]
 	done       chan struct{}
@@ -752,7 +759,13 @@ func (s *Session) queueReliable(lane datagramLane, data []byte) error {
 }
 
 func (s *Session) queueStream(frames [][]byte) {
-	enqueueOutbound(s, s.streamSend, frames, "reliable batch")
+	if s.tickStamps == nil || s.tickStamps.Load() == nil {
+		enqueueOutbound(s, s.streamSend, frames, "reliable batch")
+		return
+	}
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	enqueueOutbound(s, s.streamSend, s.stampLocked(s.tickStamps.Load(), frames), "reliable batch")
 }
 
 func (s *Session) queueUnreliable(data []byte) {
