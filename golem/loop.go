@@ -1017,8 +1017,12 @@ func (s *Server) OnUpgrade(fn func(*http.Request) (any, error)) {
 // after the tick loop and every connection handler have finished, on the
 // goroutine that ran the loop, before Run returns: game state is still safe
 // to touch, but SubmitTask and Post are already rejected, so release the
-// state synchronously there (Running reports false). Sessions that did reach
-// OnConnect get no OnDisconnect at shutdown, as before. Call it before Run.
+// state synchronously there (Running reports false). Shutdown can also begin
+// right after a check of Running, so a callback that hands the release to
+// SubmitTask or Post must handle their refusal: keep the release pending
+// until it is done and run it synchronously when a submission is refused.
+// Sessions that did reach OnConnect get no OnDisconnect at shutdown, as
+// before. Call it before Run.
 func (s *Server) OnUpgradeAbandoned(fn func(data any)) {
 	s.onUpgradeAbandoned = fn
 }
