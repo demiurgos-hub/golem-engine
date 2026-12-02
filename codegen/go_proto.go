@@ -322,9 +322,10 @@ func generateGoWorldProto(outDir, golemImport, goPackage string, proto schema.Pr
 		w("\t\"path/filepath\"")
 	}
 	if needYAML {
-		w("\t\"maps\"")
-		w("\t\"slices\"")
+		w("\t\"math\"")
+		w("\t\"math/big\"")
 		w("\t\"strconv\"")
+		w("\t\"strings\"")
 	}
 	w("")
 	w("\t\"%s/pb\"", golemImport)

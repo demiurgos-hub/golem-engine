@@ -375,8 +375,28 @@ func TestWorldSources(t *testing.T) {
   "- id: 1\n- id: 3000000000\n":"entry 2.id: 3000000000 is out of range",
   "- id: 1\n  weights: [heavy]\n":"entry 1.weights[0]: want a number",
   "- 5\n":"entry 1: want a mapping of Recipe fields, got a number",
+  "- id: 1\n  weights: [1e100]\n":"entry 1.weights[0]: 1e100 is out of range",
+  "- id: 1\n  weights: ['1e100']\n":"entry 1.weights[0]: want a number",
+  "- id: 1\n  typo: null\n":"entry 1.typo: Recipe has no field \"typo\"",
+  "- id: 1\n  id: 2\n":"entry 1.id: field given twice",
+  "- id: 1.5\n":"entry 1.id: want a whole number, got 1.5",
+  "- id: '0x10'\n":"entry 1.id: want an integer",
  }{
   if _,err:=LoadRecipesData(write("bad.yaml",yaml));err==nil||!strings.Contains(err.Error(),want){t.Errorf("%q: %v, want %q",yaml,err,want)}
+ }
+ // 64-bit integers load from their exact text, whatever their spelling.
+ serials,err:=LoadSerialsData(write("serials.yaml","- id: 9007199254740993.0\n  offset: -9223372036854775808\n- id: '18446744073709551615'\n- id: 1e3\n  offset: ~\n"))
+ if err!=nil{t.Fatal(err)}
+ if s,ok:=serials.Items[9007199254740993];!ok||s.Offset!=-9223372036854775808||len(serials.Items)!=3{t.Fatalf("exact 64-bit catalog values: %+v",serials.Items)}
+ if _,ok:=serials.Items[18446744073709551615];!ok{t.Fatal("max uint64 key")}
+ if _,ok:=serials.Items[1000];!ok{t.Fatal("1e3 key")}
+ for yaml,want:=range map[string]string{
+  "- id: 18446744073709551616\n":"entry 1.id: 18446744073709551616 is out of range",
+  "- id: 1.8446744073709551616e19\n":"entry 1.id: 18446744073709551616 is out of range",
+  "- id: -1\n":"entry 1.id: -1 is negative",
+  "- id: 1\n  offset: 9223372036854775808\n":"entry 1.offset: 9223372036854775808 is out of range",
+ }{
+  if _,err:=LoadSerialsData(write("bad.yaml",yaml));err==nil||!strings.Contains(err.Error(),want){t.Errorf("%q: %v, want %q",yaml,err,want)}
  }
  raw,err:=arena.MarshalUpdate();if err!=nil{t.Fatal(err)}
  var update WorldUpdate;if err:=update.Unmarshal(raw);err!=nil{t.Fatal(err)}

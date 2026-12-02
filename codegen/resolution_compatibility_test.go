@@ -108,6 +108,10 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 		{Type: "Stack", Fields: map[string]schema.TypeFieldDef{
 			"item_id": {Type: "int32", Tag: 1}, "count": {Type: "uint32", Tag: 2},
 		}},
+		// Serial holds 64-bit integers, whose catalog text must load exactly.
+		{Type: "Serial", Fields: map[string]schema.TypeFieldDef{
+			"id": {Type: "uint64", Tag: 1}, "offset": {Type: "int64", Tag: 2},
+		}},
 	})
 	if err != nil {
 		panic(err)
@@ -144,5 +148,6 @@ func resolutionFixture(dimensions int) schema.ProtoTemplateData {
 	}}, types)
 	catalog := schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "Catalog", Source: &schema.WorldSourceDef{Format: "catalog", File: "items.yaml", Type: "Item", Key: "id"}}, types)
 	recipes := schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "Recipes", Source: &schema.WorldSourceDef{Format: "catalog", File: "recipes.yaml", Type: "Recipe", Key: "id"}}, types)
-	return schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: dimensions}}, []schema.EntityData{actor, beacon}, []schema.CommandData{move, ping}, []schema.WorldTypeData{world, catalog, recipes}, customTypes, []schema.EventData{hit, notice})
+	serials := schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "Serials", Source: &schema.WorldSourceDef{Format: "catalog", File: "serials.yaml", Type: "Serial", Key: "id"}}, types)
+	return schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: dimensions}}, []schema.EntityData{actor, beacon}, []schema.CommandData{move, ping}, []schema.WorldTypeData{world, catalog, recipes, serials}, customTypes, []schema.EventData{hit, notice})
 }
