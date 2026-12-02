@@ -539,12 +539,38 @@ func (r *saveRecorder) save(ctx context.Context, path string, final bool) error 
 		r.finalCtxErr = ctx.Err()
 	}
 	r.mu.Unlock()
-	data, err := r.srv.CaptureSnapshotOnTick(ctx, r.fp)
+	data, err := captureCheckpoint(ctx, r.srv, r.fp, final)
 	if err != nil {
 		return err
 	}
-	time.Sleep(r.delay)
+	time.Sleep(r.delay) // the other state is being stored
 	return <-snapshot.WriteAsync(path, data)
+}
+
+// captureCheckpoint captures the snapshot the way SnapshotOptions.Save is
+// meant to: inside one Post callback while the server runs (where the game
+// would also serialize its other state), directly once Run has returned.
+func captureCheckpoint(ctx context.Context, srv *golem.Server, fp string, final bool) ([]byte, error) {
+	if final {
+		return srv.CaptureSnapshot(fp)
+	}
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	if err := srv.Post(func(s *golem.Server) {
+		data, err := s.CaptureSnapshot(fp)
+		done <- result{data, err}
+	}); err != nil {
+		return nil, err
+	}
+	select {
+	case r := <-done:
+		return r.data, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (r *saveRecorder) count(final bool) int {

@@ -64,18 +64,19 @@ type SnapshotOptions struct {
 	//
 	// With final false the server is running (or beginning to stop) and Save
 	// runs on a goroutine of RunGame, never on the tick goroutine: touch the
-	// world only through the tick, for example by capturing with
-	// Server.CaptureSnapshotOnTick (which returns golem.ErrServerNotRunning
-	// once shutdown has begun) and writing with snapshot.WriteAsync. ctx ends
-	// when autosave stops, when the admin snapshot times out and when
-	// shutdown interrupts it. An autosave error is logged and the next
-	// interval saves again; golem.ErrServerNotRunning ends autosave.
+	// world only through the tick. Post a callback that calls
+	// Server.CaptureSnapshot and reads the other state in the same callback,
+	// wait for its result, store the other state, then write the bytes with
+	// snapshot.WriteAsync; Post fails with golem.ErrServerNotRunning once
+	// shutdown has begun. ctx ends when autosave stops, when the admin
+	// snapshot times out and when shutdown interrupts it. An autosave error
+	// is logged and the next interval saves again; golem.ErrServerNotRunning
+	// ends autosave.
 	//
 	// With final true the tick loop has stopped and Server.Run has returned
-	// (RunOptions.AfterServerStop): no tick runs again, so Save may read the
-	// world directly, and Server.CaptureSnapshotOnTick captures on the
-	// caller. ctx is never cancelled. The error is joined into RunGame's
-	// result.
+	// (RunOptions.AfterServerStop): no tick runs again, so Save calls
+	// Server.CaptureSnapshot and reads the other state directly. ctx is never
+	// cancelled. The error is joined into RunGame's result.
 	Save func(ctx context.Context, path string, final bool) error
 }
 

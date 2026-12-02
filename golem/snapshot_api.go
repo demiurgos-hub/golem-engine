@@ -169,22 +169,37 @@ func (s *Server) failSnapshotRequestsLocked() {
 	s.snapshotRequestsQueued.Store(false)
 }
 
-// CaptureSnapshotOnTick captures the same entity snapshot SaveSnapshotOnTick
+// CaptureSnapshot captures on the caller the entity snapshot SaveSnapshot
 // would write and returns its bytes instead of writing them: a file with
-// these bytes loads through LoadSnapshot and snapshot.Load like one written
-// by SaveSnapshot. Write them later with snapshot.WriteAsync, for example
-// once state kept outside the snapshot has been stored elsewhere. The bytes
-// are owned by the caller.
+// these bytes loads through LoadSnapshot and snapshot.Load like one written by
+// SaveSnapshot. The bytes are owned by the caller; write them later with
+// snapshot.WriteAsync, for example once state kept outside the snapshot has
+// been stored elsewhere.
 //
-// While the server is running, the request is queued and captured on the
-// tick goroutine at the same point, and in the same arrival order, as
-// SaveSnapshotOnTick requests; CaptureSnapshotOnTick blocks until then. Before
-// Run, and once Run has returned (the tick loop has stopped, as in
-// RunOptions.AfterServerStop), it captures on the caller instead; before Run a
-// concurrent Run waits for that capture before its first tick, and after Run
-// the caller must keep other goroutines from changing entities during the
-// capture. While Run is shutting down it returns ErrServerNotRunning, as do
-// requests still queued when the tick loop stops.
+// Call it on the tick goroutine (a tick callback or Post), before Run, or once
+// Run has returned (as in RunOptions.AfterServerStop), like SaveSnapshot. It
+// never waits for a tick, so a tick callback can capture the snapshot and
+// serialize other state in the same callback, and both come from one tick.
+// With ServerConfig.ReuseSnapshotRecords it shares the record cache of every
+// other entity snapshot capture. Before Run, a concurrent Run waits for this
+// capture to finish before its first tick.
+func (s *Server) CaptureSnapshot(fingerprint string) ([]byte, error) {
+	if s.enterPreRunCapture() {
+		defer s.preRunCaptureMu.RUnlock()
+	}
+	return s.captureSnapshot(fingerprint)
+}
+
+// CaptureSnapshotOnTick is CaptureSnapshot taken on the tick goroutine for a
+// caller on another goroutine: while the server is running, the request is
+// queued and captured at the same point, and in the same arrival order, as
+// SaveSnapshotOnTick requests, and CaptureSnapshotOnTick blocks until then.
+// Never call it on the tick goroutine, which it would wait for forever; use
+// CaptureSnapshot there. Before Run it captures on the caller, and a
+// concurrent Run waits for that capture before its first tick. Once shutdown
+// has begun it returns ErrServerNotRunning, as do requests still queued when
+// the tick loop stops; capture the final state with CaptureSnapshot after Run
+// has returned.
 //
 // When ctx ends before the capture it returns ctx.Err(); a queued capture
 // still runs on the tick and its bytes are dropped.
@@ -211,9 +226,6 @@ func (s *Server) CaptureSnapshotOnTick(ctx context.Context, fingerprint string) 
 		s.preRunCaptureMu.RLock()
 		s.lifeMu.Unlock()
 		defer s.preRunCaptureMu.RUnlock()
-		return s.captureSnapshot(fingerprint)
-	case lifecycleStopped:
-		s.lifeMu.Unlock()
 		return s.captureSnapshot(fingerprint)
 	default:
 		s.lifeMu.Unlock()

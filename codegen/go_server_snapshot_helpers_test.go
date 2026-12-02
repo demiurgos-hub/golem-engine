@@ -207,6 +207,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -518,30 +519,96 @@ func TestRuntimeSaveSnapshotOnTickWhileRunning(t *testing.T) {
 	<-runDone
 }
 
-func TestRuntimeCaptureSnapshotOnTickWhileRunning(t *testing.T) {
-	srv, rt := NewServer(golem.ServerConfig{TickRate: 200})
-	if err := srv.CreateEntity(&SyncedProbe{token: 0x5}); err != nil {
+// runProbeServer starts srv with a probe whose token the first tick sets to
+// 0x6, and returns once that tick has ended.
+func runProbeServer(t *testing.T, srv *golem.Server, probe *SyncedProbe) context.CancelFunc {
+	t.Helper()
+	if err := srv.CreateEntity(probe); err != nil {
 		t.Fatalf("CreateEntity: %v", err)
 	}
+	srv.OnTick(func(float64, *golem.Server) { probe.token = 0x6 })
+	ticked := make(chan struct{})
+	var once sync.Once
+	srv.OnTickEnd(func(uint64, time.Duration) { once.Do(func() { close(ticked) }) })
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- srv.Run(ctx) }()
-	data, err := rt.CaptureSnapshotOnTick(ctx)
-	cancel()
-	<-runDone
-	if err != nil {
-		t.Fatalf("CaptureSnapshotOnTick: %v", err)
-	}
+	<-ticked
+	return func() { cancel(); <-runDone }
+}
+
+// restoredProbeToken writes data and returns the token of the probe that a
+// new server restores from it.
+func restoredProbeToken(t *testing.T, data []byte, id int64) byte {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "captured.snap")
 	if err := <-snapshot.WriteAsync(path, data); err != nil {
 		t.Fatalf("WriteAsync: %v", err)
 	}
-	dst, rt2 := NewServer(golem.ServerConfig{})
-	if ok, err := rt2.LoadSnapshotIfExists(path); err != nil || !ok {
+	dst, rt := NewServer(golem.ServerConfig{})
+	if ok, err := rt.LoadSnapshotIfExists(path); err != nil || !ok {
 		t.Fatalf("LoadSnapshotIfExists: %v, %v", ok, err)
 	}
-	if dst.Len() != 1 {
-		t.Fatalf("restored %d entities, want 1", dst.Len())
+	e, ok := dst.Get(id)
+	if !ok {
+		t.Fatalf("entity %d not restored", id)
+	}
+	return e.(*SyncedProbe).token
+}
+
+func TestRuntimeCaptureSnapshotOnTickWhileRunning(t *testing.T) {
+	srv, rt := NewServer(golem.ServerConfig{TickRate: 200})
+	probe := &SyncedProbe{token: 0x5}
+	stop := runProbeServer(t, srv, probe)
+	data, err := rt.CaptureSnapshotOnTick(context.Background())
+	stop()
+	if err != nil {
+		t.Fatalf("CaptureSnapshotOnTick: %v", err)
+	}
+	if got := restoredProbeToken(t, data, probe.id); got != 0x6 {
+		t.Fatalf("restored token %#x, want the tick's 0x6", got)
+	}
+}
+
+func TestRuntimeCaptureSnapshotInsideTick(t *testing.T) {
+	srv, rt := NewServer(golem.ServerConfig{TickRate: 200})
+	probe := &SyncedProbe{token: 0x5}
+	stop := runProbeServer(t, srv, probe)
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	if err := srv.Post(func(*golem.Server) {
+		probe.token = 0x7
+		data, err := rt.CaptureSnapshot()
+		done <- result{data, err}
+	}); err != nil {
+		t.Fatalf("Post: %v", err)
+	}
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CaptureSnapshot inside Post did not return")
+	}
+	stop()
+	if r.err != nil {
+		t.Fatalf("CaptureSnapshot: %v", r.err)
+	}
+	if got := restoredProbeToken(t, r.data, probe.id); got != 0x7 {
+		t.Fatalf("restored token %#x, want 0x7", got)
+	}
+	if _, err := rt.CaptureSnapshotOnTick(context.Background()); !errors.Is(err, golem.ErrServerNotRunning) {
+		t.Fatalf("CaptureSnapshotOnTick after stop: %v, want ErrServerNotRunning", err)
+	}
+	probe.token = 0x8
+	data, err := rt.CaptureSnapshot()
+	if err != nil {
+		t.Fatalf("CaptureSnapshot after stop: %v", err)
+	}
+	if got := restoredProbeToken(t, data, probe.id); got != 0x8 {
+		t.Fatalf("restored token after stop %#x, want 0x8", got)
 	}
 }
 

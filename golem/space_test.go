@@ -2,6 +2,7 @@ package golem
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -439,13 +440,15 @@ func TestSaveSnapshotOnTickBeforeRunAndAfterStop(t *testing.T) {
 	}
 }
 
-// decodeSnapshotRecords decodes captured snapshot bytes with fingerprint "fp".
+// decodeSnapshotRecords decodes captured snapshot bytes with fingerprint "fp",
+// sorted by entity ID: captures list entities in registry map order.
 func decodeSnapshotRecords(t *testing.T, data []byte) []snapshot.Record {
 	t.Helper()
 	records, err := snapshot.Decode(data, "fp")
 	if err != nil {
 		t.Fatal(err)
 	}
+	slices.SortFunc(records, func(a, b snapshot.Record) int { return cmp.Compare(a.EntityID, b.EntityID) })
 	return records
 }
 
@@ -505,13 +508,14 @@ func TestCaptureSnapshotOnTickCapturesOneTick(t *testing.T) {
 		}
 		e.state = []byte{byte(to)}
 	})
+	ticked := make(chan struct{})
+	var tickOnce sync.Once
+	s.OnTickEnd(func(uint64, time.Duration) { tickOnce.Do(func() { close(ticked) }) })
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- s.Run(ctx) }()
 	defer func() { cancel(); <-runDone }()
-	if err := s.WaitReady(ctx); err != nil {
-		t.Fatal(err)
-	}
+	<-ticked // capture while running, not before Run
 	for i := 0; i < 20; i++ {
 		data, err := s.CaptureSnapshotOnTick(ctx, "fp")
 		if err != nil {
@@ -573,13 +577,84 @@ func TestCaptureSnapshotOnTickLifecycle(t *testing.T) {
 		t.Fatalf("pending capture: %v, want ErrServerNotRunning", err)
 	}
 
+	if _, err := s.CaptureSnapshotOnTick(context.Background(), "fp"); !errors.Is(err, ErrServerNotRunning) {
+		t.Fatalf("CaptureSnapshotOnTick after Run returned: %v, want ErrServerNotRunning", err)
+	}
 	e.state = []byte{3}
-	data, err := s.CaptureSnapshotOnTick(context.Background(), "fp")
+	data, err := s.CaptureSnapshot("fp")
 	if err != nil {
-		t.Fatalf("capture after Run returned: %v", err)
+		t.Fatalf("CaptureSnapshot after Run returned: %v", err)
 	}
 	if records := decodeSnapshotRecords(t, data); len(records) != 1 || !bytes.Equal(records[0].StateData, []byte{3}) {
-		t.Fatalf("capture after Run returned: %+v", records)
+		t.Fatalf("CaptureSnapshot after Run returned: %+v", records)
+	}
+}
+
+// TestCaptureSnapshotInsideTickKeepsFileUntilWritten captures the snapshot
+// and reads other state in one Post callback, as a two-step checkpoint does,
+// and checks that the snapshot file keeps its previous content until the
+// game writes the captured bytes.
+func TestCaptureSnapshotInsideTickKeepsFileUntilWritten(t *testing.T) {
+	s := NewServer(ServerConfig{TickRate: 200, ReuseSnapshotRecords: true})
+	e := &snapshotTestEntity{id: 4, typeName: "Monster", state: []byte{1}}
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "world.snap")
+	if err := <-s.SaveSnapshot("fp", path); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticked := make(chan struct{})
+	var tickOnce sync.Once
+	s.OnTickEnd(func(uint64, time.Duration) { tickOnce.Do(func() { close(ticked) }) })
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- s.Run(ctx) }()
+	defer func() { cancel(); <-runDone }()
+	<-ticked
+
+	type checkpoint struct {
+		data  []byte
+		other byte
+		err   error
+	}
+	done := make(chan checkpoint, 1)
+	if err := s.Post(func(*Server) {
+		e.state = []byte{2}
+		data, err := s.CaptureSnapshot("fp")
+		// State kept outside the snapshot, read in the same tick.
+		done <- checkpoint{data, e.state[0], err}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var cp checkpoint
+	select {
+	case cp = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CaptureSnapshot inside Post did not return")
+	}
+	if cp.err != nil {
+		t.Fatal(cp.err)
+	}
+	if records := decodeSnapshotRecords(t, cp.data); len(records) != 1 || records[0].StateData[0] != cp.other {
+		t.Fatalf("captured %+v with other state %d", records, cp.other)
+	}
+	if now, err := os.ReadFile(path); err != nil || !bytes.Equal(now, before) {
+		t.Fatalf("snapshot file changed before the game wrote it: %v", err)
+	}
+	if err := <-snapshot.WriteAsync(path, cp.data); err != nil {
+		t.Fatal(err)
+	}
+	r := NewServer(ServerConfig{})
+	if err := r.LoadSnapshot(path, "fp", restoreSnapshotTestEntity); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := r.Get(4); !bytes.Equal(got.(*snapshotTestEntity).state, []byte{2}) {
+		t.Fatalf("restored state %v, want [2]", got.(*snapshotTestEntity).state)
 	}
 }
 
