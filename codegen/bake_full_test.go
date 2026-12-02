@@ -110,3 +110,22 @@ integrations:
 	runConsumer(t, dir, "go", "mod", "tidy")
 	runConsumer(t, dir, "go", "vet", "./...")
 }
+
+// TestBakeChecksCatalogKeysLikeTheLoader fails the bake for keys the loader
+// would read as equal (1 and '1' for an int32 key) or could not read at all.
+func TestBakeChecksCatalogKeysLikeTheLoader(t *testing.T) {
+	for data, want := range map[string]string{
+		"- id: 1\n- id: '1'\n":     "duplicate key 1",
+		"- id: {invalid: value}\n": "got a mapping",
+	} {
+		dir := t.TempDir()
+		writeConsumerFile(t, dir, "golem.yaml", "entity_schema: schemas/entities\ntypes_schema: schemas/types\nworld_schema: schemas/world\nproto:\n  package: keys\n  out: generated/entities.proto\nintegrations:\n  go-server:\n    out: generated\n    package: generated\n")
+		writeConsumerFile(t, dir, "schemas/entities/marker.yaml", "entity: Marker\nvars:\n  hp: { type: int32, tag: 1 }\n")
+		writeConsumerFile(t, dir, "schemas/types/item.yaml", "type: Item\nfields:\n  id: { type: int32, tag: 1 }\n")
+		writeConsumerFile(t, dir, "schemas/world/items.yaml", "world: Items\nsource:\n  format: catalog\n  file: data/items.yaml\n  type: Item\n  key: id\n")
+		writeConsumerFile(t, dir, "data/items.yaml", data)
+		if err := Bake(dir); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: %v, want %q", data, err, want)
+		}
+	}
+}

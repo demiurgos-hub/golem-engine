@@ -138,7 +138,11 @@ func bake(projectRoot string, output func(*schema.Config) (string, error)) error
 			continue
 		}
 		catalogPath := filepath.Join(projectRoot, wt.Source.File)
-		if err := schema.ValidateCatalogFile(catalogPath, wt.Source.Key); err != nil {
+		keyType := ""
+		if wt.Catalog != nil && wt.Catalog.Key != nil {
+			keyType = wt.Catalog.Key.ProtoType
+		}
+		if err := schema.ValidateCatalogKeys(catalogPath, wt.Source.Key, keyType); err != nil {
 			return fmt.Errorf("catalog %s: %w", wt.Source.File, err)
 		}
 	}

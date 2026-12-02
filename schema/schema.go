@@ -1141,7 +1141,9 @@ func BuildWorldTypeData(wf WorldSchemaFile, customTypes map[string]CustomTypeDat
 
 // ValidateCatalogFile reads the catalog YAML at path, parses it as a sequence
 // of entry maps, and if keyField is non-empty, verifies that all key values are
-// present and unique. Returns an error on the first duplicate key.
+// present, scalar and unique as decoded (so 1 and '1' differ). Returns an
+// error on the first duplicate key. ValidateCatalogKeys compares keys the way
+// the generated loader reads them and is what golem-bake uses.
 func ValidateCatalogFile(path, keyField string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1159,6 +1161,11 @@ func ValidateCatalogFile(path, keyField string) error {
 		val, ok := entry[keyField]
 		if !ok {
 			return fmt.Errorf("entry %d is missing key field %q", i, keyField)
+		}
+		switch val.(type) {
+		case map[string]any, map[any]any, []any:
+			// Not comparable as a map key; ValidateCatalogKeys also checks kinds.
+			return fmt.Errorf("entry %d: key field %q must be a scalar", i, keyField)
 		}
 		if prev, exists := seen[val]; exists {
 			return fmt.Errorf("duplicate key %v at entries %d and %d (field %q)", val, prev, i, keyField)
