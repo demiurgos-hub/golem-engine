@@ -79,11 +79,11 @@ $navSnapshot = Join-Path $workspacePath 'navmesh-go'
 $env:GOWORK = Join-Path $workspacePath 'go.work'
 $modulePaths = @(
     @{Module='github.com/demiurgos-hub/golem-engine';Version='v0.4.0';Path=$engineSnapshot},
-    @{Module='github.com/demiurgos-hub/golem-engine/golem/collision';Version='v0.3.1-0.20261013153120-49b2e72c189a';Path=(Join-Path $engineSnapshot 'golem/collision')},
+    @{Module='github.com/demiurgos-hub/golem-engine/golem/collision';Version='v0.4.0';Path=(Join-Path $engineSnapshot 'golem/collision')},
     @{Module='github.com/demiurgos-hub/golem-engine/golem/nav';Version='v0.4.0';Path=(Join-Path $engineSnapshot 'golem/nav')},
     @{Module='github.com/demiurgos-hub/golem-engine/golem/nav/navmesh';Version='v0.1.0';Path=(Join-Path $engineSnapshot 'golem/nav/navmesh')},
-    @{Module='github.com/demiurgos-hub/golem-engine/golem/physics3d';Version='v0.0.0';Path=(Join-Path $engineSnapshot 'golem/physics3d')},
-    @{Module='github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d';Version='v0.0.0';Path=(Join-Path $engineSnapshot 'golem/physics3d/box3d')},
+    @{Module='github.com/demiurgos-hub/golem-engine/golem/physics3d';Version='v0.1.0';Path=(Join-Path $engineSnapshot 'golem/physics3d')},
+    @{Module='github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d';Version='v0.1.0';Path=(Join-Path $engineSnapshot 'golem/physics3d/box3d')},
     @{Module='github.com/gataengine/box3d-go';Version='v0.0.0-20261019212002-2a00e926a8d9';Path=$forkSnapshot},
     @{Module='github.com/demiurgos-hub/navmesh-go';Version='v0.1.0';Path=$navSnapshot}
 )

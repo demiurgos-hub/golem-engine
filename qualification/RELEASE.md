@@ -277,3 +277,14 @@ Unity 2021.3 and hosted execution remain pending until actually executed.
 
 Candidate archives and their checksums establish reproducibility of local source
 qualification. They never substitute for steps 2–5 or justify publication claims.
+
+These steps were executed for the 0.4.0 release on 2026-12-11, publishing, in
+dependency order: navmesh-go `v0.1.0`; `golem/geometry/v0.1.0`,
+`golem/collision/v0.4.0` and `golem/nav/v0.4.0`; `golem/physics3d/v0.1.0` and the
+`v0.4.0` collision and nav backends; `golem/physics3d/box3d/v0.1.0`;
+`golem/nav/navmesh/v0.1.0`; `golem/objecttemplate/v0.1.0`; then engine root
+`v0.4.0`. Each module was tidied, vetted and tested standalone against the
+already published versions before its tag. A later release repeats this order
+with its new versions. Do not resolve an intended version through the public
+proxy before its tag is pushed: the proxy then caches "unknown revision" and can
+keep returning it for about an hour after the tag exists.

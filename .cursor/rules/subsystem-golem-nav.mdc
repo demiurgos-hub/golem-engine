@@ -82,7 +82,7 @@ Known deferred corrections include kelindar page-rounding overflow at 32767 and 
 
 Release nav with mapinput before raising backend dependency pins. Verify each nested module explicitly and standalone against intended dependency versions; do not commit workspace files or local replace directives.
 
-Navigation release order is shared nav v0.4.0 and navmesh-go v0.1.0, adapter nav/navmesh v0.1.0, then root consumer release. These intended versions must exist before standalone release qualification. Temporary external modfiles can test unreleased source; never claim those checks validate published resolution, and never publish without the user's publication authorization.
+Navigation release order is shared nav and navmesh-go, then adapter nav/navmesh, then the root consumer release; 0.4.0 published nav v0.4.0, navmesh-go v0.1.0 and nav/navmesh v0.1.0 (see `qualification/RELEASE.md`). The intended versions must exist before standalone release qualification. Temporary external modfiles can test unreleased source; never claim those checks validate published resolution, and never publish without the user's publication authorization.
 
 After each dependency is actually published, run `GOWORK=off go mod tidy` in its consumer modules, record real proxy checksums, and repeat ordinary test/vet checks. Candidate file-proxy archive checksums belong only in temporary test copies and must not be committed as release sums. The navigation CI lane intentionally depends on this release preparation.
 
