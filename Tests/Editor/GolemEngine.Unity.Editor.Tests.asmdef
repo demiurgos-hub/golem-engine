@@ -1,0 +1,25 @@
+{
+  "name": "GolemEngine.Unity.Editor.Tests",
+  "rootNamespace": "GolemEngine.Unity.Editor.Tests",
+  "references": [
+    "GolemEngine.Unity",
+    "GolemEngine.Unity.Editor",
+    "GolemEngine.Unity.ScribeFixtures"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": [
+    "UNITY_INCLUDE_TESTS"
+  ],
+  "versionDefines": [],
+  "noEngineReferences": false,
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ]
+}

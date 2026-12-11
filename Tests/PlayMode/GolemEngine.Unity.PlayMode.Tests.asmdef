@@ -1,0 +1,11 @@
+{
+  "name": "GolemEngine.Unity.PlayMode.Tests",
+  "rootNamespace": "GolemEngine.Unity.Tests",
+  "references": ["GolemEngine.Unity"],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "autoReferenced": false,
+  "defineConstraints": ["UNITY_INCLUDE_TESTS"],
+  "optionalUnityReferences": ["TestAssemblies"]
+}
