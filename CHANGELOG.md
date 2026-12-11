@@ -372,6 +372,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 ### Known limitations
 
 - The schema fingerprint records lists and dicts of scalars by tag only, so changing their element or key type at the same tag keeps the fingerprint, and a snapshot saved before the change is decoded with the new type: some changes fail the load (`list<int32>` to `list<string>`), others load silently wrong values (`list<int32>` to `list<uint32>` restores `[-1]` as `[4294967295]`). Recording their types would change the fingerprint of every project with such a var once, making its existing snapshots fail to load, so it is left to a release that accepts that break. Lists and dicts of custom types are covered.
+- `golem/nav/navmesh` does not support native linux/arm64: navmesh-go v0.1.0 rounds geometry differently there (Go fuses floating-point multiply-adds on arm64), so off-mesh link endpoints can stay unattached and some path results differ. Build navigation servers for amd64.
+- An executable that uses `golem/physics3d/box3d` or `golem/objecttemplate` must select the Box3D fork itself, because Go ignores a dependency's `replace`: add `replace github.com/gataengine/box3d-go => github.com/demiurgos-hub/box3d-go v0.0.0-20261202101725-276bc9fd7eb4` to its `go.mod`.
 
 ## [0.3.0] - 2026-08-24
 
