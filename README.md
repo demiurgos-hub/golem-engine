@@ -1,6 +1,6 @@
 ![Golem Engine](.github/images/golem-logo-small.png)
 
-**Golem Engine is a Go engine for authoritative multiplayer game servers.** Describe your game's entities once and Golem runs the world on the server, in 2D or full 3D, with physics, navigation and many worlds in one process. It generates typed clients for Unity, the browser and Go from the same schema.
+**Golem Engine is a Go engine for authoritative multiplayer game servers, from four-player matches to persistent MMO worlds with tens of thousands of entities and hundreds of concurrent players.** Describe your game's entities once and Golem runs the world on the server, in 2D or full 3D, with physics, navigation and many worlds in one process. It generates typed clients for the browser, Unity and Go from the same schema.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Go Reference](https://pkg.go.dev/badge/github.com/demiurgos-hub/golem-engine.svg)](https://pkg.go.dev/github.com/demiurgos-hub/golem-engine)
@@ -12,13 +12,14 @@
 
 ## Why Golem
 
-- **One schema, every client.** Define entities, commands and events in YAML. `golem-bake` generates the server scaffolding and typed clients for Unity (C#), TypeScript (with Phaser and Svelte/Threlte bindings) and Go (with Ebiten), all speaking one compact binary protocol.
-- **2D or full 3D, on the server.** Server-authoritative 3D physics on Box3D: rigid bodies, joints, sensors, continuous collision and character controllers that handle stairs, slopes and moving platforms. 3D navigation meshes over bridges and stacked floors rebuild in the background while the world changes. 2D games get grid pathfinding and lightweight collision backends.
+- **One schema, every client.** Define entities, commands and events in YAML. `golem-bake` generates the server scaffolding and typed clients for TypeScript, Unity (C#) and Go, all speaking one compact binary protocol.
+- **The browser is a full platform.** Next to Unity and native Go clients, players can join straight from a browser tab with no download or plugin. Bindings for Phaser and Svelte/Threlte put server entities on screen in 2D or 3D, and the server can host your web build and its assets too.
+- **Built for MMOs.** One authoritative server keeps a shared, persistent world in sync for all its players. Interest management sends each player only the part of the world around them, and entities that aren't changing cost almost nothing.
+- **2D or full 3D, on the server.** Server-authoritative 3D physics in pure Go: rigid bodies, joints, sensors, continuous collision and character controllers that handle stairs, slopes and moving platforms. 3D navigation meshes rebuild in the background while the world changes. 2D games get grid pathfinding and lightweight collision backends.
 - **Author in Unity.** Golem Scribe exports entity schemas, colliders, terrain, navigation geometry and placeable Object Templates straight from your scenes and prefabs.
-- **Spaces: many worlds, one server.** Host caves, dungeons, interiors or match instances side by side. Each has its own physics, navigation and world data, and players move between them with what they carry.
-- **Built for dense worlds.** A fixed tick loop, per-entity deltas and interest management send each player only what they should see. Idle entities cost almost nothing: a tick over 16,384 static entities takes about 0.9 ms.
-- **Modern networking.** WebTransport (HTTP/3) with reliable and unreliable datagram lanes, and an automatic WebSocket fallback.
-- **Ready for production.** Durable world snapshots, a deploy contract configured from `GOLEM_*` environment variables, an admin endpoint with health, stats and profiling, and the [Golem Inspector](https://golemengine.dev/docs/server/inspector/) for watching live worlds.
+- **Spaces: many worlds, one server.** Host caves, dungeons, interiors or match instances side by side. Each has its own physics, navigation and world data, and entities move freely between them.
+- **Modern networking.** WebTransport (HTTP/3) for every client, with reliable and unreliable datagram lanes and an automatic WebSocket fallback.
+- **Ready for production.** Durable world snapshots, a deploy contract configured from `GOLEM_*` environment variables, an admin endpoint with health, stats and profiling, and the [Golem Inspector](https://golemengine.dev/docs/server/inspector/) for watching live worlds. [Golem Deploy](https://github.com/demiurgos-hub/golem-deploy) uses the same deploy contract to self-host your games.
 
 ## How it works
 
@@ -95,6 +96,9 @@ Clients connect with the generated code and receive state updates after every ti
 
 - **[Documentation](https://golemengine.dev/docs/)**: schemas, the game loop, interest management, [spaces](https://golemengine.dev/docs/server/spaces/), [3D physics](https://golemengine.dev/docs/physics/physics3d/), [surface navigation](https://golemengine.dev/docs/navigation/surface-navigation/), networking, every client stack and [deployment](https://golemengine.dev/docs/deploy/game-integration/).
 - **[Lantern Ring](https://github.com/demiurgos-hub/golem-reference-game)**: a complete reference game built on Golem.
+- **[Golem Deploy](https://github.com/demiurgos-hub/golem-deploy)**: self-host Golem games on your own Linux server. It builds your repository into an image and runs the game with TLS certificates, saved-world backups and the Inspector, all from a web panel. Early development.
+- **[navmesh-go](https://github.com/demiurgos-hub/navmesh-go)**: the pure-Go navigation mesh library behind 3D navigation.
+- **[box3d-go](https://github.com/demiurgos-hub/box3d-go)**: the pure-Go physics engine behind 3D physics, built for server simulation: continuous collision for fast bodies, sensors that work without stepping, precise casts and queries, mesh cooking and multi-core solving. It grew out of [gataengine/box3d-go](https://github.com/gataengine/box3d-go), a port of Erin Catto's [Box3D](https://github.com/erincatto/box3d).
 - **[`examples/`](examples/)**: a Svelte/Threlte game with its Go server, a navigation server that survives restarts, and physics and Unity integration workloads.
 
 ## Repository layout
