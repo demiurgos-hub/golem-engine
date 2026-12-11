@@ -4,9 +4,9 @@ Golem Engine lets you build server-authoritative multiplayer backends in Go, and
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Go Reference](https://pkg.go.dev/badge/github.com/demiurgos-hub/golem-engine.svg)](https://pkg.go.dev/github.com/demiurgos-hub/golem-engine)
-[![Go Version](https://img.shields.io/badge/go-1.25%2B-00ADD8.svg)](go.mod)
+[![Go Version](https://img.shields.io/badge/go-1.26%2B-00ADD8.svg)](go.mod)
 [![npm](https://img.shields.io/npm/v/golem-engine.svg)](https://www.npmjs.com/package/golem-engine)
-[![Release](https://img.shields.io/badge/release-v0.3.0-orange.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.4.0-orange.svg)](CHANGELOG.md)
 
 [Website](https://golemengine.dev/) · [Documentation](https://golemengine.dev/docs/) · [Changelog](CHANGELOG.md)
 
@@ -151,9 +151,9 @@ Read the negotiated transport from `client.connectedTransport` in TypeScript, `c
 | --- | --- | --- |
 | JavaScript / TypeScript | `golem-engine` | `npm install golem-engine` |
 | Phaser 4 | `golem-phaser` | `npm install golem-phaser` |
-| Svelte / Threlte | `golem-threlte` | `npm install golem-threlte` (requires the matching 0.3.1 runtime release) |
+| Svelte / Threlte | `golem-threlte` | `npm install golem-threlte` |
 | Go / Ebiten | `golem-ebiten` | `go get github.com/demiurgos-hub/golem-engine/golem-ebiten` |
-| Unity (C#) | `io.demiurgos.golemengine` | via Unity Package Manager |
+| Unity (C#) | `io.demiurgos.golemengine` | Unity Package Manager git URL `https://github.com/demiurgos-hub/golem-engine.git?path=/golem-unity#v0.4.0` |
 
 Generated client classes import these runtimes and share one binary protocol with the server.
 
@@ -187,7 +187,7 @@ The nested modules under `golem/collision/` and `golem/nav/` are developed with 
 
 ## Status
 
-Golem Engine is at **v0.3.0**. Public APIs and generated output may still change between releases; see [`CHANGELOG.md`](CHANGELOG.md) for details.
+Golem Engine is at **v0.4.0**. Public APIs and generated output may still change between releases; see [`CHANGELOG.md`](CHANGELOG.md) for details.
 
 ## Contributing
 

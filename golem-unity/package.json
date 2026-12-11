@@ -1,6 +1,6 @@
 {
   "name": "io.demiurgos.golemengine",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "displayName": "Golem Engine Unity",
   "description": "Unity runtime for Golem Engine clients.",
   "unity": "2021.3",

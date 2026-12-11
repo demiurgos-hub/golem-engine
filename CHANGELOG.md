@@ -4,7 +4,7 @@ All notable user-facing changes to Golem Engine are documented here.
 
 This project follows the changelog categories from Keep a Changelog: Added, Changed, Deprecated, Removed, Fixed, and Security.
 
-## Unreleased
+## [0.4.0] - 2026-12-11
 
 ### Added
 
