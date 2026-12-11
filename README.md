@@ -88,7 +88,9 @@ Clients connect with the generated code and receive state updates after every ti
 | Phaser 4 | `golem-phaser` | `npm install golem-phaser` |
 | Svelte / Threlte | `golem-threlte` | `npm install golem-threlte` |
 | Go / Ebiten | `golem-go-client`, `golem-ebiten` | `go get github.com/demiurgos-hub/golem-engine/golem-ebiten` |
-| Unity (C#) | `io.demiurgos.golemengine` | Package Manager git URL `https://github.com/demiurgos-hub/golem-engine.git?path=/golem-unity#v0.4.0` |
+| Unity (C#) | `io.demiurgos.golemengine` | Package Manager git URL `https://github.com/demiurgos-hub/golem-engine.git#upm/v0.4.0`, together with its WebTransport dependency `https://github.com/demiurgos-hub/webtransport-csharp.git#upm/v0.3.1` |
+
+WebTransport in Unity currently requires Windows x64. See the [Unity client guide](https://golemengine.dev/docs/clients/unity-client/) for setup.
 
 3D physics, 3D navigation, Object Templates and the 2D backends are separate Go modules you add when you need them. See [Installation](https://golemengine.dev/docs/getting-started/installation/) for their versions.
 
