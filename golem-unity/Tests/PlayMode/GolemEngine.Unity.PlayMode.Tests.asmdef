@@ -6,5 +6,6 @@
   "excludePlatforms": [],
   "allowUnsafeCode": false,
   "autoReferenced": false,
+  "defineConstraints": ["UNITY_INCLUDE_TESTS"],
   "optionalUnityReferences": ["TestAssemblies"]
 }
