@@ -16,6 +16,35 @@ import (
 	"github.com/demiurgos-hub/navmesh-go/geom"
 )
 
+func TestConcurrentCachePublication(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "world.nav")
+	data := make([]byte, 65537)
+	data[len(data)-1] = 1
+	if cacheMatches(path, data) {
+		t.Fatal("missing cache accepted")
+	}
+	if err := writeFileAtomically(path, data); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if err := writeFileAtomically(path, data); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if !cacheMatches(path, data) || cacheMatches(path, data[:len(data)-1]) || cacheMatches(path, make([]byte, len(data))) {
+		t.Fatal("expected only an exact cache match")
+	}
+}
+
 // floorAssets holds one 4 m by 8 m floor.
 type floorAssets struct{}
 

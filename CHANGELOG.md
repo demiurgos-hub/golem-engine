@@ -18,6 +18,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Concurrent cold starts can share an identical navigation cache file when Windows blocks replacement while another worker is reading it.
 - Physics recognizes both float32 encodings of Unity’s height grid and shares immutable cooked height samples. Preparation version 5 invalidates previous conversion fingerprints.
 
 ## [0.4.0] - 2026-12-11

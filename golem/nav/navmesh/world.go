@@ -1,9 +1,11 @@
 package navmesh
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -281,7 +283,34 @@ func writeFileAtomically(path string, data []byte) error {
 	if closeError != nil {
 		return closeError
 	}
-	return os.Rename(name, path)
+	err = os.Rename(name, path)
+	// Windows can deny a replacement while another worker reads a bake that
+	// won the same cold-start race. Only accept an identical publication.
+	if runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission) && cacheMatches(path, data) {
+		return nil
+	}
+	return err
+}
+
+func cacheMatches(path string, data []byte) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(data)) {
+		return false
+	}
+	var buf [32 << 10]byte
+	for len(data) > 0 {
+		n := min(len(data), len(buf))
+		if _, err := io.ReadFull(file, buf[:n]); err != nil || !bytes.Equal(buf[:n], data[:n]) {
+			return false
+		}
+		data = data[n:]
+	}
+	return true
 }
 
 // artifactStats counts the portable construction data, not source triangles or
