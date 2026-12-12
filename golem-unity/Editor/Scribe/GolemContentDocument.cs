@@ -83,10 +83,10 @@ namespace GolemEngine.Unity.Editor
     {
         public const string Generator = "Golem Scribe content v1";
         public const string OwnershipPrefix = "{\"generator\":\"Golem Scribe content v1\",";
-        public const int MaximumDefinitions = 4096;
+        public const int MaximumDefinitions = 100000;
         public const int MaximumDepth = 32;
         public const int MaximumCollectionLength = 10000;
-        public const int MaximumDocumentBytes = 16 * 1024 * 1024;
+        public const int MaximumDocumentBytes = 64 * 1024 * 1024;
         private static readonly Regex Name = new Regex("^[A-Za-z_][A-Za-z0-9_]*$");
         private static readonly Regex Identity = new Regex("^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z_][A-Za-z0-9_]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$");
         private static readonly HashSet<string> Scalars = new HashSet<string>(new[]
@@ -114,7 +114,7 @@ namespace GolemEngine.Unity.Editor
             if (types.Count == 0) Fail("schema", "at least one type is required");
             ValidateTypes(types);
             var rows = (definitions ?? throw new ArgumentNullException(nameof(definitions))).Take(MaximumDefinitions + 1).ToList();
-            if (rows.Count > MaximumDefinitions) Fail("definitions", "too many selected definitions");
+            if (rows.Count > MaximumDefinitions) Fail("definitions", $"selected {rows.Count} definitions, limit {MaximumDefinitions}");
             var targets = new Dictionary<string, string>(StringComparer.Ordinal);
             var sources = new Dictionary<string, string>(StringComparer.Ordinal);
             var importHashes = new HashSet<string>(StringComparer.Ordinal);
@@ -180,8 +180,15 @@ namespace GolemEngine.Unity.Editor
         {
             var json = GolemContentJson.Write(value);
             var output = OwnershipPrefix + json.Substring(1) + "\n";
-            if (Encoding.UTF8.GetByteCount(output) > MaximumDocumentBytes) Fail("document", "output exceeds byte limit");
+            CheckBytes(output);
             return output;
+        }
+
+        internal static void CheckBytes(string json)
+        {
+            if (json == null) Fail("document", "missing content JSON");
+            var bytes = Encoding.UTF8.GetByteCount(json);
+            if (bytes > MaximumDocumentBytes) Fail("document", $"{bytes} UTF-8 bytes, limit {MaximumDocumentBytes}");
         }
 
         private static void ValidateTypes(Dictionary<string, GolemContentType> types)
@@ -389,7 +396,7 @@ namespace GolemEngine.Unity.Editor
             if (id == null || id.Length > 512 || !Identity.IsMatch(id) || id.Split('/')[1] != type) Fail(path, "ID must be namespace/Type/key and match the declared type");
             if (targets.ContainsKey(id)) Fail(path, "duplicate definition identity " + id);
             targets.Add(id, type);
-            if (targets.Count > MaximumDefinitions) Fail(path, "combined selected/imported definitions exceed limit");
+            if (targets.Count > MaximumDefinitions) Fail(path, $"combined selected/imported definitions {targets.Count}, limit {MaximumDefinitions}");
         }
         private static void AddSource(Dictionary<string, string> sources, string key, string id)
         {
@@ -411,11 +418,14 @@ namespace GolemEngine.Unity.Editor
     /// <summary>Strict bounded JSON for content sources; dictionary keys are emitted in ordinal order.</summary>
     internal static class GolemContentJson
     {
+        private static int ArrayLimit(int depth, string key) =>
+            depth == 0 && key == "definitions" ? GolemContentDocument.MaximumDefinitions : GolemContentDocument.MaximumCollectionLength;
+
         internal static string Write(object value)
         {
             var output = new StringBuilder(); WriteValue(output, value, 0); return output.ToString();
         }
-        private static void WriteValue(StringBuilder output, object value, int depth)
+        private static void WriteValue(StringBuilder output, object value, int depth, int limit = GolemContentDocument.MaximumCollectionLength)
         {
             if (depth > GolemContentDocument.MaximumDepth) throw new InvalidOperationException("JSON nesting exceeds limit");
             if (value == null) { output.Append("null"); return; }
@@ -425,14 +435,14 @@ namespace GolemEngine.Unity.Editor
             {
                 output.Append('{'); var first = true;
                 foreach (var pair in obj.OrderBy(p => p.Key, StringComparer.Ordinal))
-                { if (!first) output.Append(','); first = false; Quote(output, pair.Key); output.Append(':'); WriteValue(output, pair.Value, depth + 1); }
+                { if (!first) output.Append(','); first = false; Quote(output, pair.Key); output.Append(':'); WriteValue(output, pair.Value, depth + 1, ArrayLimit(depth, pair.Key)); }
                 output.Append('}'); return;
             }
             if (value is IEnumerable array)
             {
                 output.Append('['); var count = 0;
                 foreach (var item in array)
-                { if (count >= GolemContentDocument.MaximumCollectionLength) throw new InvalidOperationException("JSON collection exceeds limit"); if (count++ != 0) output.Append(','); WriteValue(output, item, depth + 1); }
+                { if (count >= limit) throw new InvalidOperationException($"JSON array has at least {count + 1} items, limit {limit}"); if (count++ != 0) output.Append(','); WriteValue(output, item, depth + 1); }
                 output.Append(']'); return;
             }
             if (value is float single)
@@ -462,7 +472,7 @@ namespace GolemEngine.Unity.Editor
         }
         internal static object Parse(string json)
         {
-            if (json == null || Encoding.UTF8.GetByteCount(json) > GolemContentDocument.MaximumDocumentBytes) throw new InvalidOperationException("Content JSON exceeds byte limit");
+            GolemContentDocument.CheckBytes(json);
             var parser = new Parser(json); var value = parser.Value(0); parser.White();
             if (parser.Position != json.Length) throw new InvalidOperationException("Trailing content JSON");
             return value;
@@ -475,7 +485,7 @@ namespace GolemEngine.Unity.Editor
             internal void White() { while (Position < text.Length && (text[Position] == ' ' || text[Position] == '\t' || text[Position] == '\r' || text[Position] == '\n')) Position++; }
             private bool Take(char c) { White(); if (Position < text.Length && text[Position] == c) { Position++; return true; } return false; }
             private void Need(char c) { if (!Take(c)) throw new InvalidOperationException("Expected '" + c + "' at JSON offset " + Position); }
-            internal object Value(int depth)
+            internal object Value(int depth, int limit = GolemContentDocument.MaximumCollectionLength)
             {
                 if (depth > GolemContentDocument.MaximumDepth) throw new InvalidOperationException("JSON nesting exceeds limit");
                 White(); if (Position >= text.Length) throw new InvalidOperationException("Truncated JSON");
@@ -483,13 +493,13 @@ namespace GolemEngine.Unity.Editor
                 if (Take('{'))
                 {
                     var obj = new Dictionary<string, object>(StringComparer.Ordinal); if (Take('}')) return obj;
-                    do { White(); var key = String(); Need(':'); if (obj.ContainsKey(key)) throw new InvalidOperationException("Duplicate JSON key " + key); obj.Add(key, Value(depth + 1)); if (obj.Count > GolemContentDocument.MaximumCollectionLength) throw new InvalidOperationException("JSON object exceeds limit"); } while (Take(','));
+                    do { White(); var key = String(); Need(':'); if (obj.ContainsKey(key)) throw new InvalidOperationException("Duplicate JSON key " + key); obj.Add(key, Value(depth + 1, ArrayLimit(depth, key))); if (obj.Count > GolemContentDocument.MaximumCollectionLength) throw new InvalidOperationException("JSON object exceeds limit"); } while (Take(','));
                     Need('}'); return obj;
                 }
                 if (Take('['))
                 {
                     var list = new List<object>(); if (Take(']')) return list;
-                    do { if (list.Count >= GolemContentDocument.MaximumCollectionLength) throw new InvalidOperationException("JSON array exceeds limit"); list.Add(Value(depth + 1)); } while (Take(','));
+                    do { if (list.Count >= limit) throw new InvalidOperationException($"JSON array has at least {list.Count + 1} items, limit {limit}"); list.Add(Value(depth + 1)); } while (Take(','));
                     Need(']'); return list;
                 }
                 foreach (var literal in new[] { "true", "false", "null" })

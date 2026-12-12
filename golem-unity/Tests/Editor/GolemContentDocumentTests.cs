@@ -8,6 +8,44 @@ namespace GolemEngine.Unity.Editor.Tests
 {
     public sealed class GolemContentDocumentTests
     {
+        [TestCase(4627)]
+        [TestCase(10001)]
+        [TestCase(100000)]
+        public void LargeBundlesRoundTripWithIndependentListBudget(int count)
+        {
+            var before = GC.GetTotalMemory(true);
+            var rows = Enumerable.Range(0, count).Select(i => new GolemContentDefinition {
+                Id = "demo/MovementProfile/p" + i, Type = "MovementProfile",
+                Values = GolemContentDocument.Object("clearance", 1f)
+            });
+            var prepared = GolemContentDocument.Prepare(SampleTypes(), rows);
+            var imports = new[] { new GolemContentImport { Hash = new string('a', 64), BundleJson = prepared.BundleJson } };
+            GolemContentDocument.Prepare(SampleTypes(), Array.Empty<GolemContentDefinition>(), imports);
+            TestContext.WriteLine($"Definitions {count}, managed bytes before GC delta {GC.GetTotalMemory(false) - before}");
+            if (count != GolemContentDocument.MaximumDefinitions) return;
+            var folder = Environment.GetEnvironmentVariable("GOLEM_LARGE_CONTENT_TEST");
+            if (!string.IsNullOrEmpty(folder))
+            {
+                File.WriteAllText(Path.Combine(folder, "schema.json"), prepared.SchemaJson);
+                File.WriteAllText(Path.Combine(folder, "bundle.json"), prepared.BundleJson);
+            }
+            Assert.Throws<InvalidOperationException>(() => GolemContentDocument.Prepare(SampleTypes(), new[] { SampleDefinitions()[2] }, imports));
+            Assert.Throws<InvalidOperationException>(() => GolemContentDocument.Prepare(SampleTypes(), rows.Concat(rows.Take(1))));
+        }
+
+        [Test]
+        public void NestedDefinitionsAreOrdinaryLists()
+        {
+            var list = new int[10001];
+            Assert.Throws<InvalidOperationException>(() => GolemContentJson.Write(
+                GolemContentDocument.Object("nested", GolemContentDocument.Object("definitions", list))));
+            var json = GolemContentJson.Write(GolemContentDocument.Object("definitions", list));
+            Assert.Throws<InvalidOperationException>(() => GolemContentJson.Parse("{\"nested\":" + json + "}"));
+            Assert.DoesNotThrow(() => GolemContentJson.Parse(GolemContentJson.Write(new int[10000])));
+            GolemContentDocument.CheckBytes(new string('a', 64 * 1024 * 1024));
+            Assert.Throws<InvalidOperationException>(() => GolemContentDocument.CheckBytes(new string('a', 64 * 1024 * 1024 + 1)));
+        }
+
         internal static GolemContentType[] SampleTypes()
         {
             var stats = new GolemContentType { Name = "Stats" };
