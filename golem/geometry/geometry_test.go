@@ -114,3 +114,28 @@ func TestActualScribeBinaryFixtures(t *testing.T) {
 		}
 	}
 }
+
+func TestNavigationHeightfieldDiagonal(t *testing.T) {
+	a := sampleAssets()[1]
+	a.Kind = NavigationHeightfieldAD
+	var b bytes.Buffer
+	if err := Encode(&b, []Asset{a}, DefaultLimits()); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(b.Bytes())
+	assets, err := ReadNavigation(Reference{Path: "nav", SHA256: hex.EncodeToString(sum[:])}, func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b.Bytes())), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ExpandHeightfield(assets[0], false); got.Triangles[0].Indices != [3]uint32{0, 3, 4} {
+		t.Fatal(got)
+	}
+	small := DefaultLimits()
+	small.Triangles = 1
+	if _, err := Decode(bytes.NewReader(b.Bytes()), small); err == nil {
+		t.Fatal("expansion budget bypassed")
+	}
+	if _, err := decode(b.Bytes(), small, true); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -4,6 +4,12 @@ All notable user-facing changes to Golem Engine are documented here.
 
 This project follows the changelog categories from Keep a Changelog: Added, Changed, Deprecated, Removed, Fixed, and Security.
 
+## Unreleased
+
+### Added
+
+- Navigation geometry sidecars can mark terrain with the Unity a–d cell diagonal. Upgrade the Go reader before exporting this new geometry kind. Existing sidecars keep their original interpretation.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

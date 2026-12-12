@@ -25,6 +25,8 @@ const (
 	MeshFloat32        Kind = 1
 	HeightfieldFloat32 Kind = 2
 	MeshFloat64        Kind = 3
+	// NavigationHeightfieldAD uses the heightfield payload with an explicit a-d split.
+	NavigationHeightfieldAD Kind = 4
 )
 
 type Vec3 struct{ X, Y, Z float64 }
@@ -95,6 +97,17 @@ func validPath(path string) error {
 
 // Read resolves one sidecar, verifies exact bytes, and strictly decodes it.
 func Read(reference Reference, resolve Resolver, limits Limits) ([]Asset, error) {
+	return read(reference, resolve, limits, false)
+}
+
+// ReadNavigation verifies a sidecar with separate budgets for indexed meshes
+// and compact terrain (50M samples, 100M potential triangles). Only use this
+// when the consumer retains the compact representation.
+func ReadNavigation(reference Reference, resolve Resolver) ([]Asset, error) {
+	return read(reference, resolve, DefaultLimits(), true)
+}
+
+func read(reference Reference, resolve Resolver, limits Limits, compact bool) ([]Asset, error) {
 	if err := validPath(reference.Path); err != nil {
 		return nil, err
 	}
@@ -115,7 +128,7 @@ func Read(reference Reference, resolve Resolver, limits Limits) ([]Asset, error)
 	if !bytes.Equal(actual[:], expected) {
 		return nil, errors.New("geometry sidecar hash mismatch")
 	}
-	return decode(data, limits)
+	return decode(data, limits, compact)
 }
 
 // Decode reads one complete binary geometry sidecar with strict resource bounds.
@@ -124,7 +137,7 @@ func Decode(reader io.Reader, limits Limits) ([]Asset, error) {
 	if err != nil {
 		return nil, err
 	}
-	return decode(data, limits)
+	return decode(data, limits, false)
 }
 func readBounded(reader io.Reader, limits Limits) ([]byte, error) {
 	if reader == nil || limits.Bytes < 1 || limits.Bytes == math.MaxInt64 || limits.Assets < 0 || limits.Vertices < 0 || limits.Triangles < 0 {
@@ -192,7 +205,7 @@ func (r *cursor) str() string {
 	}
 	return string(p)
 }
-func decode(data []byte, limits Limits) ([]Asset, error) {
+func decode(data []byte, limits Limits, compact bool) ([]Asset, error) {
 	r := cursor{data: data}
 	if string(r.take(8)) != Magic {
 		return nil, errors.New("invalid geometry magic/version")
@@ -203,7 +216,7 @@ func decode(data []byte, limits Limits) ([]Asset, error) {
 	}
 	assets := make([]Asset, 0, int(count))
 	seen := map[string]bool{}
-	var vertices, triangles uint64
+	var vertices, triangles, samplesUsed, potential uint64
 	for i := uint32(0); i < count; i++ {
 		a := Asset{ID: r.str(), SourceID: r.str(), Kind: Kind(r.u8())}
 		if a.ID == "" || seen[a.ID] {
@@ -246,17 +259,25 @@ func decode(data []byte, limits Limits) ([]Asset, error) {
 				}
 				a.Triangles[j] = t
 			}
-		case HeightfieldFloat32:
+		case HeightfieldFloat32, NavigationHeightfieldAD:
 			h := &Heightfield{Resolution: r.u32(), Size: [3]float32{r.f32(), r.f32(), r.f32()}}
 			a.Heightfield = h
 			n := uint64(h.Resolution)
-			if n < 2 || n > uint64(limits.Vertices) {
+			if n < 2 || n > math.MaxUint16 || (!compact && n > uint64(limits.Vertices)) {
 				return nil, errors.New("invalid heightfield resolution")
 			}
 			cells := (n - 1) * (n - 1)
 			samples := r.u32()
-			vertices += n * n
-			triangles += cells * 2
+			if compact {
+				samplesUsed += n * n
+				potential += 2 * cells
+				if samplesUsed > 50_000_000 || potential > 100_000_000 {
+					return nil, errors.New("compact terrain limit")
+				}
+			} else {
+				vertices += n * n
+				triangles += cells * 2
+			}
 			if uint64(samples) != n*n || vertices > uint64(limits.Vertices) || triangles > uint64(limits.Triangles) {
 				return nil, errors.New("heightfield expansion limit")
 			}
@@ -308,11 +329,12 @@ func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
 // ExpandHeightfield derives indexed terrain from a validated Decode/Read asset
 // without changing samples or holes. Physical terrain uses the a-d diagonal;
-// navigation retains b-c. Non-heightfield assets pass through unchanged.
+// legacy navigation retains b-c and NavigationHeightfieldAD uses a-d. Non-heightfield assets pass through unchanged.
 func ExpandHeightfield(asset Asset, physical bool) Asset {
-	if asset.Kind != HeightfieldFloat32 {
+	if asset.Kind != HeightfieldFloat32 && asset.Kind != NavigationHeightfieldAD {
 		return asset
 	}
+	physical = physical || asset.Kind == NavigationHeightfieldAD
 	h := asset.Heightfield
 	n := int(h.Resolution)
 	asset.Kind = MeshFloat64
@@ -359,7 +381,7 @@ func Encode(writer io.Writer, assets []Asset, limits Limits) error {
 				width = 24
 			}
 			size += 8 + uint64(len(asset.Vertices))*width + uint64(len(asset.Triangles))*13
-		case HeightfieldFloat32:
+		case HeightfieldFloat32, NavigationHeightfieldAD:
 			if asset.Heightfield == nil {
 				return errors.New("missing heightfield")
 			}
@@ -399,7 +421,7 @@ func Encode(writer io.Writer, assets []Asset, limits Limits) error {
 				put(t.Indices)
 				put(t.Area)
 			}
-		case HeightfieldFloat32:
+		case HeightfieldFloat32, NavigationHeightfieldAD:
 			if a.Heightfield == nil {
 				return errors.New("missing heightfield")
 			}
