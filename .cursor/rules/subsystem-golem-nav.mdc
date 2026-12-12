@@ -89,3 +89,5 @@ After each dependency is actually published, run `GOWORK=off go mod tidy` in its
 The pure-Go and server CI matrices include native Linux ARM64 (`ubuntu-24.04-arm`) execution. An ARM64 cross-build alone is not execution qualification; keep the hosted runner gate explicit until that lane has actually passed.
 
 For the physics workstream, the user's 2026-11-12 scope decision selects Windows AMD64 and native Linux AMD64 only after the retained navigation manifests confirmed ARM64 compilation but no native ARM64 execution. Historical navigation evidence and CI configuration stay unchanged; an unexecuted CI entry does not establish a reusable native host.
+
+Keep navigation heightfields compact in `navbuild` and the dynamic backend. Default readers retain ordinary geometry budgets. Only `DecodeLargeTerrain` opts into 50 million samples and 100 million potential terrain triangles. Serialized size, ordinary mesh, tile, artifact and runtime limits remain in force.

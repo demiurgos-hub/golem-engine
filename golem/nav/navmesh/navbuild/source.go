@@ -47,6 +47,16 @@ func DecodeFile(path string) (Source, error) {
 // navigation validation without retaining expanded placements or discarded
 // geometry hashes. Existing inline sources do not need a resolver.
 func DecodeWithGeometry(reader io.Reader, resolve geometry.Resolver) (Source, error) {
+	return decodeSource(reader, resolve, false)
+}
+
+// DecodeLargeTerrain opts into a separate compact terrain budget of 50M
+// samples and 100M potential triangles. Mesh and artifact limits still apply.
+func DecodeLargeTerrain(reader io.Reader, resolve geometry.Resolver) (Source, error) {
+	return decodeSource(reader, resolve, true)
+}
+
+func decodeSource(reader io.Reader, resolve geometry.Resolver, largeTerrain bool) (Source, error) {
 	var source Source
 	if reader == nil {
 		return source, errors.New("navbuild: nil source reader")
@@ -66,16 +76,36 @@ func DecodeWithGeometry(reader io.Reader, resolve geometry.Resolver) (Source, er
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return Source{}, errors.New("navbuild: trailing source data")
 	}
+	// Keep terrain in the bounded binary codec. An inline field would bypass
+	// both the default geometry limits and the opt-in compact terrain limits.
+	for _, asset := range source.Scene.Assets {
+		if asset.Heightfield != nil {
+			return Source{}, errors.New("navbuild: heightfields require a geometry sidecar")
+		}
+	}
 	if source.Geometry != nil {
 		if source.Generator != "Golem Scribe navigation source v2" || len(source.Scene.Assets) != 0 {
 			return Source{}, errors.New("navbuild: external geometry requires v2 without inline assets")
 		}
-		assets, err := geometry.Read(*source.Geometry, resolve, geometry.DefaultLimits())
+		var assets []geometry.Asset
+		if largeTerrain {
+			assets, err = geometry.ReadNavigation(*source.Geometry, resolve)
+		} else {
+			assets, err = geometry.Read(*source.Geometry, resolve, geometry.DefaultLimits())
+		}
 		if err != nil {
 			return Source{}, err
 		}
 		for _, asset := range assets {
-			asset = geometry.ExpandHeightfield(asset, false)
+			if h := asset.Heightfield; h != nil {
+				diagonal := geom.DiagonalBC
+				if asset.Kind == geometry.NavigationHeightfieldAD {
+					diagonal = geom.DiagonalAD
+				}
+				source.Scene.Assets = append(source.Scene.Assets, geom.Asset{ID: asset.ID, Heightfield: &geom.Heightfield{
+					Resolution: h.Resolution, Size: h.Size, Samples: h.Samples, Surface: h.Surface, Area: h.Area, Diagonal: diagonal}})
+				continue
+			}
 			value := geom.Asset{ID: asset.ID, Vertices: make([]geom.Vec3, len(asset.Vertices)), Triangles: make([]geom.Triangle, len(asset.Triangles))}
 			for i, v := range asset.Vertices {
 				value.Vertices[i] = geom.Vec3{X: v.X, Y: v.Y, Z: v.Z}

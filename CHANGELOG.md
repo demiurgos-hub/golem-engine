@@ -9,6 +9,16 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 ### Added
 
 - Navigation geometry sidecars can mark terrain with the Unity a–d cell diagonal. Upgrade the Go reader before exporting this new geometry kind. Existing sidecars keep their original interpretation.
+- Navigation sources and Object Templates now pass compact heightfields to navmesh-go for baking, cache adoption and incremental updates. `navbuild.DecodeLargeTerrain` explicitly opts into higher compact terrain counts.
+
+### Changed
+
+- Scribe supports 100,000 definitions including imports and 64 MiB content documents. Gameplay lists still stop at 10,000 entries and schemas at 256 types.
+- New Unity navigation terrain exports default to the physical a–d diagonal. Select legacy b–c to retain the previous split. Consumers of `NavigationAssets` should handle both meshes and heightfields.
+
+### Fixed
+
+- Physics recognizes both float32 encodings of Unity’s height grid and shares immutable cooked height samples. Preparation version 5 invalidates previous conversion fingerprints.
 
 ## [0.4.0] - 2026-12-11
 

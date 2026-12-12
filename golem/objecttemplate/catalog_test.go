@@ -47,14 +47,14 @@ func TestDecodeRejectsTrailingDataAndUnknownFields(t *testing.T) {
 	}
 }
 
-func TestNavigationAssetsExpandOnlyReferencedGeometry(t *testing.T) {
+func TestNavigationAssetsRetainCompactTerrain(t *testing.T) {
 	catalog := testCatalog(t)
 	assets := catalog.NavigationAssets()
 	if len(assets) != 2 || assets[0].ID != "ground" || assets[1].ID != "nav-plane" {
 		t.Fatalf("navigation assets %+v", assets)
 	}
-	if len(assets[0].Vertices) != 9 || len(assets[0].Triangles) != 8 {
-		t.Fatal("heightfield not expanded for navigation")
+	if len(assets[0].Heightfield.Samples) != 9 || len(assets[0].Triangles) != 0 || assets[0].Heightfield.Diagonal != geom.DiagonalBC {
+		t.Fatal("expected compact legacy terrain")
 	}
 }
 

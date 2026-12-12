@@ -11,7 +11,7 @@ import (
 )
 
 // NavigationAssets returns every asset referenced by template navigation, in
-// ID order. Heightfields expand with the navigation diagonal. Each call builds
+// ID order. Heightfields retain their compact samples and diagonal. Each call builds
 // new slices, so hosts should call it once per navigation world.
 func (c *Catalog) NavigationAssets() []geom.Asset {
 	if c == nil {
@@ -19,7 +19,16 @@ func (c *Catalog) NavigationAssets() []geom.Asset {
 	}
 	out := make([]geom.Asset, 0, len(c.navigation))
 	for _, id := range c.navigation {
-		asset := geometry.ExpandHeightfield(c.geometry[id], false)
+		asset := c.geometry[id]
+		if h := asset.Heightfield; h != nil {
+			diagonal := geom.DiagonalBC
+			if asset.Kind == geometry.NavigationHeightfieldAD {
+				diagonal = geom.DiagonalAD
+			}
+			out = append(out, geom.Asset{ID: asset.ID, Heightfield: &geom.Heightfield{
+				Resolution: h.Resolution, Size: h.Size, Samples: append([]float32(nil), h.Samples...), Surface: append([]byte(nil), h.Surface...), Area: h.Area, Diagonal: diagonal}})
+			continue
+		}
 		value := geom.Asset{ID: asset.ID, Vertices: make([]geom.Vec3, len(asset.Vertices)), Triangles: make([]geom.Triangle, len(asset.Triangles))}
 		for i, v := range asset.Vertices {
 			value.Vertices[i] = geom.Vec3{X: v.X, Y: v.Y, Z: v.Z}

@@ -2,6 +2,9 @@ using UnityEngine;
 
 namespace GolemEngine.Unity
 {
+    /// <summary>Choose the shared edge in each exported terrain cell.</summary>
+    public enum GolemTerrainDiagonal { UnityAD, LegacyBC }
+
     /// <summary>Opts selected mesh, terrain or explicit collider geometry into server navigation export.</summary>
     [DisallowMultipleComponent, AddComponentMenu("Golem/Scribe/Navigation Source")]
     public sealed class GolemNavigationSource : MonoBehaviour
@@ -15,6 +18,8 @@ namespace GolemEngine.Unity
         [Min(1)] public int Revision = 1;
         [Tooltip("0 is nonwalkable solid. Areas 1..63 are walkable candidates subject to slope and clearance tests.")]
         [Range(0, 63)] public int Area = 1;
+        [Tooltip("Terrain only. UnityAD matches the physical split. LegacyBC reproduces older navigation exports.")]
+        public GolemTerrainDiagonal TerrainDiagonal = GolemTerrainDiagonal.UnityAD;
         public bool ExportEnabled = true;
     }
 }

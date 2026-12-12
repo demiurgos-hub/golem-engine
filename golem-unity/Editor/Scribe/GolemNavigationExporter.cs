@@ -164,9 +164,11 @@ namespace GolemEngine.Unity.Editor
                     if ((mesh == null) == (terrain == null)) throw new InvalidOperationException(marker.name + ": source requires exactly one MeshFilter or Terrain on the same object, or an explicit SourceCollider.");
                     if (terrain != null) ValidateTerrainTransform(marker.transform);
                     var assetObject = mesh != null ? (UnityEngine.Object)mesh.sharedMesh : terrain.terrainData;
-                    assetID = identity.Asset(assetObject, () => AssetIdentity(assetObject)) + "/area/" + marker.Area.ToString(CultureInfo.InvariantCulture);
+                    var unityDiagonal = terrain != null && marker.TerrainDiagonal == GolemTerrainDiagonal.UnityAD;
+                    assetID = identity.Asset(assetObject, () => AssetIdentity(assetObject)) + (unityDiagonal ? "/diagonal/ad" : "")
+                        + "/area/" + marker.Area.ToString(CultureInfo.InvariantCulture);
                     Reference(assetID, () => mesh != null
-                        ? CaptureMesh(mesh.sharedMesh, assetID, marker.Area) : new NavigationAsset { ID = assetID, Heightfield = CaptureHeightfield(terrain.terrainData, marker.Area) });
+                        ? CaptureMesh(mesh.sharedMesh, assetID, marker.Area) : new NavigationAsset { ID = assetID, UnityDiagonal = unityDiagonal, Heightfield = CaptureHeightfield(terrain.terrainData, marker.Area) });
                 }
                 instances.Add(new NavigationInstance
                 {

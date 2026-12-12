@@ -16,7 +16,7 @@ import (
 )
 
 func TestCompactTerrainSourceBakesWithoutExpandedJSON(t *testing.T) {
-	asset := geometry.Asset{ID: "terrain", Kind: geometry.HeightfieldFloat32, Heightfield: &geometry.Heightfield{Resolution: 3, Size: [3]float32{8, 2, 8}, Samples: make([]float32, 9), Surface: []byte{15}, Area: 1}}
+	asset := geometry.Asset{ID: "terrain", Kind: geometry.NavigationHeightfieldAD, Heightfield: &geometry.Heightfield{Resolution: 3, Size: [3]float32{8, 2, 8}, Samples: make([]float32, 9), Surface: []byte{15}, Area: 1}}
 	var payload bytes.Buffer
 	if err := geometry.Encode(&payload, []geometry.Asset{asset}, geometry.DefaultLimits()); err != nil {
 		t.Fatal(err)
@@ -38,8 +38,21 @@ func TestCompactTerrainSourceBakesWithoutExpandedJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(decoded.Scene.Assets) != 1 || decoded.Scene.Assets[0].Triangles[0].Indices != [3]uint32{0, 3, 1} {
+	if len(decoded.Scene.Assets) != 1 || decoded.Scene.Assets[0].Heightfield.Diagonal != geom.DiagonalAD || len(decoded.Scene.Assets[0].Triangles) != 0 {
 		t.Fatal("terrain topology changed")
+	}
+	large, err := DecodeLargeTerrain(bytes.NewReader(data), geometry.FileResolver(directory))
+	if err != nil || len(large.Scene.Assets) != 1 || large.Scene.Assets[0].Heightfield.Diagonal != geom.DiagonalAD {
+		t.Fatalf("opt-in compact decoder: %v", err)
+	}
+	inline := decoded
+	inline.Geometry = nil
+	raw, err := json.Marshal(inline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Decode(bytes.NewReader(raw)); err == nil {
+		t.Fatal("inline terrain bypassed sidecar budgets")
 	}
 	if _, err = decoded.Build(context.Background()); err != nil {
 		t.Fatal(err)
@@ -60,7 +73,7 @@ func TestActualScribeVersion2TerrainFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(source.Scene.Assets) != 1 || len(source.Scene.Assets[0].Vertices) != 9 || len(source.Scene.Assets[0].Triangles) != 6 || source.Scene.Assets[0].Triangles[0].Indices != [3]uint32{0, 3, 1} {
+	if len(source.Scene.Assets) != 1 || len(source.Scene.Assets[0].Heightfield.Samples) != 9 || source.Scene.Assets[0].Heightfield.Diagonal != geom.DiagonalBC || source.Scene.Assets[0].Heightfield.Surface[0] != 13 {
 		t.Fatal("C# terrain geometry differs")
 	}
 	result, err := source.Build(context.Background())
