@@ -2,6 +2,14 @@
 
 A release publishes the Go modules, the npm packages, the Unity package, the Inspector image and the release page. Work on `develop`; `main` follows the root tag.
 
+## Coordinate dependencies
+
+Develop and validate Golem Engine, navmesh-go and box3d-go on `develop`. During development pin pushed commits with Go pseudo-versions where necessary. Keep machine-specific paths in ignored workspaces.
+
+For the next release, promote any required Box3D changes to its `main` and publish its revision first. Then promote navmesh-go to `main` and publish it. Replace development pins throughout Golem Engine with the published versions, including nested modules. Resolve modules with `GOWORK=off` and qualify the standalone builds before promoting Golem Engine under the procedure below. Synchronize all three development branches with their released changes afterwards.
+
+Upgrade readers before switching exporters to navigation geometry kind 4. Existing b–c terrain sidecars remain readable. Consumers inspecting `NavigationAssets` must handle compact heightfields. Rebuild physics preparation caches for version 5 and invalidate downstream navigation caches keyed outside the engine.
+
 ## 1. Check
 
 Run every check listed in [`AGENTS.md`](AGENTS.md): the root and nested Go modules, the examples, golem-js, golem-phaser, golem-threlte, the Inspector UI and the threlte example. Navigation and physics qualification follow [`qualification/RELEASE.md`](qualification/RELEASE.md).
