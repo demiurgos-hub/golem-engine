@@ -18,7 +18,7 @@ import (
 )
 
 // PreparationVersion identifies portable source-to-contract conversion rules.
-const PreparationVersion = "golem-physics-content-v4"
+const PreparationVersion = "golem-physics-content-v5"
 
 // Settings makes solver-policy differences from Unity explicit and hashable.
 // Backend contact margins never enlarge source or query geometry. Sweep CCD is

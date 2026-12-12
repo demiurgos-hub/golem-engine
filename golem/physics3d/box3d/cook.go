@@ -148,6 +148,10 @@ func CookShape(source p.ShapeDesc, settings CookSettings) (*CookedShape, error) 
 			}
 		case p.HeightField:
 			leaf.height = cookHeightField(shape.Height)
+			// Box3D copies compressed heights verbatim. Keep only its immutable
+			// buffer inside the private source copy. Source and checkpoints still
+			// deep-copy it before returning anything to the caller.
+			shape.Height.Heights = b.GetHeightFieldCompressedHeights(leaf.height)
 		}
 		var byteCount int64
 		if leaf.hull != nil {

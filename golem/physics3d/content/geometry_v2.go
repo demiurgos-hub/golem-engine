@@ -24,7 +24,9 @@ const unityHeightSteps = 32766
 
 // nativeHeightTolerance bounds a sample's distance from the Unity 16-bit grid,
 // in grid steps, before native terrain falls back to an expanded mesh.
-const nativeHeightTolerance = 1e-3
+// Multiplying by a rounded float32 reciprocal, then rounding the product,
+// can deviate by 0.0010983944 steps across the 32767 representable levels.
+const nativeHeightTolerance = 1.1e-3
 
 // nativeHeightField quantizes Unity-authored samples. Grid spacing and step are
 // rounded to float32 once, so points can differ from the expanded mesh by a few

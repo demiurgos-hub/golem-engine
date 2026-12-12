@@ -15,6 +15,27 @@ import (
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
+func TestUnityHeightArithmetic(t *testing.T) {
+	h := geometry.Heightfield{Resolution: 2, Size: [3]float32{1, 1, 1}, Samples: make([]float32, 4), Surface: []byte{1}}
+	inv := float32(1.0 / unityHeightSteps)
+	for k := 0; k <= unityHeightSteps; k++ {
+		h.Samples[0], h.Samples[1] = float32(k)/unityHeightSteps, float32(k)*inv
+		field, ok := nativeHeightField(&h)
+		if !ok || field.Heights[0] != uint16(k) || field.Heights[1] != uint16(k) {
+			t.Fatalf("level %d rejected or changed", k)
+		}
+	}
+	boundary := float32((1 + nativeHeightTolerance) / unityHeightSteps)
+	h.Samples[0] = math.Nextafter32(boundary, 0)
+	if _, ok := nativeHeightField(&h); !ok {
+		t.Fatal("inside rejected")
+	}
+	h.Samples[0] = math.Nextafter32(boundary, 1)
+	if _, ok := nativeHeightField(&h); ok {
+		t.Fatal("outside accepted")
+	}
+}
+
 func TestCompactSourceSharedMeshPlacementAndPreparation(t *testing.T) {
 	asset := geometry.Asset{ID: "canonical", SourceID: "authored", Kind: geometry.MeshFloat32, Vertices: []geometry.Vec3{{}, {X: 1}, {Z: 1}}, Triangles: []geometry.Triangle{{Indices: [3]uint32{0, 2, 1}}}}
 	var binary bytes.Buffer

@@ -152,7 +152,7 @@ func DecodeWithGeometry(r io.Reader, limits Limits, resolve geometry.Resolver) (
 			return nil, "", err
 		}
 		for _, asset := range assets {
-			if asset.Kind == geometry.MeshFloat64 {
+			if asset.Kind != geometry.MeshFloat32 && asset.Kind != geometry.HeightfieldFloat32 {
 				return nil, "", invalid("physics geometry requires float32 authored samples")
 			}
 			if asset.Kind == geometry.HeightfieldFloat32 {

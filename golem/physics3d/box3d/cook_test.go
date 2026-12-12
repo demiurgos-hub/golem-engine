@@ -24,6 +24,23 @@ func cookWorld(t *testing.T) *World {
 	return w
 }
 
+func TestCookedHeightFieldSharesOnlyPrivateStorage(t *testing.T) {
+	src := p.ShapeDesc{Kind: p.HeightField, Height: &p.HeightFieldDesc{Resolution: 2, SpacingX: 1, SpacingZ: 1, HeightStep: .01, Heights: []uint16{0, 1, 2, 3}, Solid: []byte{1}}}
+	cooked, err := CookShape(src, DefaultCookSettings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := b.GetHeightFieldCompressedHeights(cooked.leaves[0].height)
+	if &native[0] != &cooked.source.Height.Heights[0] {
+		t.Fatal("duplicate height buffer")
+	}
+	src.Height.Heights[1] = 99
+	cooked.Source().Height.Heights[1] = 98
+	if native[1] != 1 || cooked.Source().Height.Heights[1] != 1 {
+		t.Fatal("public source aliases native heights")
+	}
+}
+
 func TestCookedShapeOwnsSourceAndNativeImages(t *testing.T) {
 	source := p.ShapeDesc{Kind: p.TriangleMesh, Vertices: []p.Vec3{{X: -1, Z: -1}, {X: -1, Z: 1}, {X: 1, Z: -1}}, Indices: []uint32{0, 1, 2}}
 	cooked, err := CookShape(source, DefaultCookSettings())
