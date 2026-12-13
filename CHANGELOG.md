@@ -8,16 +8,20 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Golem Inspector’s Workbench adds searchable type filters, one search box for types and IDs, session stars, keyboard shortcuts, camera follow and a density overlay. Customize each type’s color and symbol per project in your browser.
+- Copy an entity’s ID or JSON and download filtered summaries as CSV or JSON, or full decoded state as JSON.
 - Navigation geometry sidecars can mark terrain with the Unity a–d cell diagonal. Upgrade the Go reader before exporting this new geometry kind. Existing sidecars keep their original interpretation.
 - Navigation sources and Object Templates now pass compact heightfields to navmesh-go for baking, cache adoption and incremental updates. `navbuild.DecodeLargeTerrain` explicitly opts into higher compact terrain counts.
 
 ### Changed
 
+- Golem Inspector now shows one space at a time. Use the space selector above the entity list for the whole Workbench. Follow switches spaces automatically when the tracked entity moves.
 - Scribe supports 100,000 definitions including imports and 64 MiB content documents. Gameplay lists still stop at 10,000 entries and schemas at 256 types.
 - New Unity navigation terrain exports default to the physical a–d diagonal. Select legacy b–c to retain the previous split. Consumers of `NavigationAssets` should handle both meshes and heightfields.
 
 ### Fixed
 
+- Golem Inspector preserves exact 64-bit entity IDs and lets you scroll through every result beyond the first 1,000 matches.
 - Concurrent cold starts can share an identical navigation cache file when Windows blocks replacement while another worker is reading it.
 - Physics recognizes both float32 encodings of Unity’s height grid and shares immutable cooked height samples. Preparation version 5 invalidates previous conversion fingerprints.
 

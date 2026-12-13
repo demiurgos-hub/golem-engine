@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Writer } from '../protocol/codec';
-import { ObserveState, type Message, type Schema } from '../protocol/messages';
+import { decodeMessage, ObserveState, type Message, type Schema } from '../protocol/messages';
 import { createEntityStore } from './entityStore';
 
 const schema: Schema = {
@@ -47,7 +47,7 @@ function snapshot(epoch: number, beginSeq: number, ids: number[]): Message[] {
   return [
     { type: 'targetSchema', targetId: T, schema },
     { type: 'snapshotBegin', targetId: T, epoch, seq: beginSeq, tick: 10, entityCount: ids.length },
-    { type: 'snapshotChunk', targetId: T, epoch, seq: beginSeq + 1, entities: ids.map((id) => ({ id, typeTag: 1, state: state(id, id, 5) })) },
+    { type: 'snapshotChunk', targetId: T, epoch, seq: beginSeq + 1, entities: ids.map((id) => ({ id: BigInt(id), typeTag: 1, state: state(id, id, 5) })) },
     { type: 'snapshotEnd', targetId: T, epoch, seq: beginSeq + 2 },
   ];
 }
@@ -59,6 +59,47 @@ function storeFor(target = T) {
 }
 
 describe('entityStore', () => {
+  it('distinguishes adjacent signed 64-bit IDs throughout the wire and store lifecycle', () => {
+    const store = storeFor();
+    snapshot(1, 1, []).forEach(store.apply);
+    const a = 9007199254740992n;
+    const b = a + 1n;
+    const batch = (seq: number) => new Writer().tag(1, 2).string(T).tag(2, 0).varint(1).tag(3, 0).varint(seq);
+    const apply = (body: Writer) => {
+      const frame = new Writer().tag(1, 0).varint(1).tag(15, 2).bytes(body.finish()).finish();
+      store.apply(decodeMessage(frame)!);
+    };
+    const spawn = batch(4);
+    for (const id of [a, b, -b]) {
+      spawn.tag(5, 2).bytes(new Writer().tag(1, 0).varint(id).tag(2, 0).varint(1).finish());
+    }
+    apply(spawn);
+    expect([...store.getState().entities.keys()]).toEqual([a, b, -b]);
+    apply(batch(5)
+      .tag(8, 2).bytes(new Writer().tag(1, 0).varint(b).tag(2, 0).varint(7).finish())
+      .tag(7, 2).bytes(new Writer().tag(1, 0).varint(a).finish()));
+    expect(store.getState().entities.get(b)?.space).toBe(7);
+    expect(store.getState().entities.has(a)).toBe(false);
+    expect(store.getState().entities.get(-b)?.space).toBe(0);
+  });
+
+  it('retains the session for a resync but resets it on replacement, disconnect and target change', () => {
+    const store = storeFor();
+    snapshot(1, 1, [1]).forEach(store.apply);
+    const first = store.getState().session;
+    store.clear('manual_resync');
+    snapshot(2, 1, [1]).forEach(store.apply);
+    expect(store.getState().session).toBe(first);
+    store.apply({ type: 'resyncRequired', targetId: T, epoch: 2, reason: 'agent_replaced' });
+    const second = store.getState().session;
+    expect(second).not.toBe(first);
+    store.clear('disconnected');
+    const third = store.getState().session;
+    expect(third).not.toBe(second);
+    store.setTarget('cave-2');
+    expect(store.getState().session).not.toBe(third);
+  });
+
   it('commits snapshots atomically', () => {
     const store = storeFor();
     const [schemaMsg, begin, chunk, end] = snapshot(1, 1, [1, 2]);
@@ -70,8 +111,8 @@ describe('entityStore', () => {
     store.apply(end!);
     const s = store.getState();
     expect(s.ready).toBe(true);
-    expect(s.entities.get(2)?.position).toEqual({ x: 2, y: 0, z: 0 });
-    expect(s.entities.get(1)?.typeName).toBe('Actor');
+    expect(s.entities.get(2n)?.position).toEqual({ x: 2, y: 0, z: 0 });
+    expect(s.entities.get(1n)?.typeName).toBe('Actor');
   });
 
   it('ignores frames for other targets', () => {
@@ -84,22 +125,22 @@ describe('entityStore', () => {
   it('applies batches and replaces records immutably', () => {
     const store = storeFor();
     snapshot(1, 1, [1, 2]).forEach(store.apply);
-    const before = store.getState().entities.get(1);
+    const before = store.getState().entities.get(1n);
     store.apply({
       type: 'batch',
       targetId: T,
       epoch: 1,
       seq: 4,
       tick: 11,
-      spawns: [{ id: 3, typeTag: 1, state: state(3, 9, 1) }],
-      deltas: [{ id: 1, typeTag: 1, revision: 1, mask: 1n, delta: xDelta(1, 7.5) }],
-      removals: [{ id: 2, revision: 2 }],
+      spawns: [{ id: 3n, typeTag: 1, state: state(3, 9, 1) }],
+      deltas: [{ id: 1n, typeTag: 1, revision: 1, mask: 1n, delta: xDelta(1, 7.5) }],
+      removals: [{ id: 2n, revision: 2 }],
       moves: [],
     });
     const s = store.getState();
-    expect([...s.entities.keys()].sort()).toEqual([1, 3]);
-    expect(s.entities.get(1)?.position.x).toBe(7.5);
-    expect(s.entities.get(1)).not.toBe(before);
+    expect([...s.entities.keys()].sort()).toEqual([1n, 3n]);
+    expect(s.entities.get(1n)?.position.x).toBe(7.5);
+    expect(s.entities.get(1n)).not.toBe(before);
     expect(before?.position.x).toBe(1);
     expect(s.tick).toBe(11);
   });
@@ -115,35 +156,35 @@ describe('entityStore', () => {
       epoch: 1,
       seq: 2,
       entities: [
-        { id: 1, typeTag: 1, state: state(1, 1, 5), space: 0 },
-        { id: 2, typeTag: 1, state: state(2, 2, 5), space: 3 },
+        { id: 1n, typeTag: 1, state: state(1, 1, 5), space: 0 },
+        { id: 2n, typeTag: 1, state: state(2, 2, 5), space: 3 },
       ],
     });
     store.apply(end!);
-    expect(store.getState().entities.get(1)?.space).toBe(0);
-    expect(store.getState().entities.get(2)?.space).toBe(3);
+    expect(store.getState().entities.get(1n)?.space).toBe(0);
+    expect(store.getState().entities.get(2n)?.space).toBe(3);
 
-    const before = store.getState().entities.get(1);
+    const before = store.getState().entities.get(1n);
     store.apply({
       type: 'batch',
       targetId: T,
       epoch: 1,
       seq: 4,
       tick: 11,
-      spawns: [{ id: 3, typeTag: 1, state: state(3, 9, 1), space: 4 }],
-      deltas: [{ id: 1, typeTag: 1, revision: 1, mask: 1n, delta: xDelta(1, 7.5) }],
+      spawns: [{ id: 3n, typeTag: 1, state: state(3, 9, 1), space: 4 }],
+      deltas: [{ id: 1n, typeTag: 1, revision: 1, mask: 1n, delta: xDelta(1, 7.5) }],
       removals: [],
       moves: [
-        { id: 1, space: 5 },
-        { id: 2, space: 0 },
-        { id: 99, space: 7 },
+        { id: 1n, space: 5 },
+        { id: 2n, space: 0 },
+        { id: 99n, space: 7 },
       ],
     });
     const s = store.getState();
-    expect(s.entities.get(1)).toMatchObject({ space: 5, position: { x: 7.5 } });
-    expect(s.entities.get(2)?.space).toBe(0);
-    expect(s.entities.get(3)?.space).toBe(4);
-    expect(s.entities.has(99)).toBe(false);
+    expect(s.entities.get(1n)).toMatchObject({ space: 5, position: { x: 7.5 } });
+    expect(s.entities.get(2n)?.space).toBe(0);
+    expect(s.entities.get(3n)?.space).toBe(4);
+    expect(s.entities.has(99n)).toBe(false);
     expect(s.needsResync).toBe(false);
     expect(before?.space).toBe(0);
   });
@@ -165,7 +206,7 @@ describe('entityStore', () => {
 
     store = storeFor();
     snapshot(1, 1, [1]).forEach(store.apply);
-    store.apply({ type: 'batch', targetId: T, epoch: 1, seq: 4, tick: 0, spawns: [], deltas: [{ id: 77, typeTag: 1, revision: 0, mask: 1n, delta: xDelta(77, 1) }], removals: [], moves: [] });
+    store.apply({ type: 'batch', targetId: T, epoch: 1, seq: 4, tick: 0, spawns: [], deltas: [{ id: 77n, typeTag: 1, revision: 0, mask: 1n, delta: xDelta(77, 1) }], removals: [], moves: [] });
     expect(store.getState().resyncReason).toMatch(/unknown_entity 77/);
   });
 
@@ -175,7 +216,7 @@ describe('entityStore', () => {
     snapshot(2, 3, [5]).forEach(store.apply);
     const s = store.getState();
     expect(s.needsResync).toBe(false);
-    expect([...s.entities.keys()]).toEqual([5]);
+    expect([...s.entities.keys()]).toEqual([5n]);
     expect(s.epoch).toBe(2);
   });
 

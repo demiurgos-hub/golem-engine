@@ -1,132 +1,73 @@
 import { describe, expect, it } from 'vitest';
 import { EntityFields } from '../protocol/fields';
-import type { EntityRecord } from '../store/entityStore';
-import {
-  effectiveMapSpace,
-  EMPTY_FILTERS,
-  filterEntities,
-  mapEntities,
-  mapSpaces,
-  pruneFilterSpaces,
-  spaceFilterOptions,
-  spacesOf,
-  toggleFilterSpace,
-} from './filters';
+import { createEntityStore, type EntityRecord } from '../store/entityStore';
+import { EMPTY_FILTERS, filterEntities, reconcile, spacesOf, startObservation } from './filters';
+import { DEFAULT_CAMERA, densityGrid, pickEntity } from '../features/map/projection';
 
-function record(id: number, typeName: string, space: number): EntityRecord {
+function record(id: bigint, typeName: string, space: number): EntityRecord {
   return { id, typeTag: 1, typeName, space, position: { x: 0, y: 0, z: 0 }, fields: EntityFields.parse(1, new Uint8Array()) };
 }
 
-const entities = [record(3, 'Crate', 2), record(1, 'Actor', 0), record(2, 'Actor', 2), record(4, 'Actor', 5)];
+const rows = [record(3n, 'Crate', 2), record(1n, 'Actor', 0), record(2n, 'Actor', 2), record(4n, 'Actor', 5)];
+const snap = { ...createEntityStore().getState(), ready: true, entities: new Map(rows.map((e) => [e.id, e])) };
+const spaces = spacesOf(rows);
+const watching = { ...startObservation(0), space: 0, selectedId: 2n, following: true, stars: new Set([2n]) };
 
-describe('filters', () => {
-  it('shows every space when no space is selected', () => {
-    expect(filterEntities(entities, EMPTY_FILTERS).map((e) => e.id)).toEqual([1, 2, 4, 3]);
+describe('one space', () => {
+  it('uses the lowest available space and keeps it until it disappears', () => {
+    expect(spaces).toEqual([0, 2, 5]);
+    const initial = reconcile(startObservation(0), snap, spaces, EMPTY_FILTERS);
+    expect(initial.space).toBe(0);
+    expect(reconcile({ ...initial, space: 2 }, snap, spaces, EMPTY_FILTERS).space).toBe(2);
+    expect(reconcile(initial, snap, [2, 5], EMPTY_FILTERS).space).toBe(2);
+    expect(reconcile(initial, { ...snap, entities: new Map() }, [], EMPTY_FILTERS).space).toBeNull();
+    expect(filterEntities(rows, null, EMPTY_FILTERS, new Set()).filteredEntities).toEqual([]);
   });
 
-  it('filters by space alongside type and id', () => {
-    expect(filterEntities(entities, { ...EMPTY_FILTERS, spaces: [2] }).map((e) => e.id)).toEqual([2, 3]);
-    expect(filterEntities(entities, { ...EMPTY_FILTERS, spaces: [0, 5] }).map((e) => e.id)).toEqual([1, 4]);
-    expect(filterEntities(entities, { ...EMPTY_FILTERS, spaces: [2], typeNames: ['Actor'] }).map((e) => e.id)).toEqual([2]);
-    expect(filterEntities(entities, { ...EMPTY_FILTERS, spaces: [9] })).toEqual([]);
+  it('combines type, query and stars without mixing spaces or hiding other type counts', () => {
+    const stars = new Set([1n, 2n, 3n]);
+    const view = filterEntities(rows, 2, { query: 'A', typeNames: ['Actor'], starredOnly: true }, stars);
+    expect(view.filteredEntities.map((e) => e.id)).toEqual([2n]);
+    expect(view.spaceCount).toBe(2);
+    expect([...view.counts]).toEqual([['Crate', 1], ['Actor', 1]]);
+    expect(filterEntities(rows, 5, { ...EMPTY_FILTERS, starredOnly: true }, stars).filteredEntities).toEqual([]);
+    expect(reconcile(watching, snap, spaces, { ...EMPTY_FILTERS, query: 'missing' })).toMatchObject({
+      space: 0, selectedId: null, following: false, stars: watching.stars,
+    });
   });
 
-  it('lists distinct spaces in ascending order', () => {
-    expect(spacesOf(entities)).toEqual([0, 2, 5]);
-    expect(spacesOf([])).toEqual([]);
+  it('matches exact and partial IDs and sorts them numerically beyond Number precision', () => {
+    const ids = [9007199254740993n, 12n, 2n, 9007199254740992n];
+    const records = ids.map((id) => record(id, 'Actor', 0));
+    const find = (query: string) => filterEntities(records, 0, { ...EMPTY_FILTERS, query }, new Set()).filteredEntities.map((e) => e.id);
+    expect(find('act')).toEqual([2n, 12n, 9007199254740992n, 9007199254740993n]);
+    expect(find('12')).toEqual([12n]);
+    expect(find('#2')).toEqual([2n]);
+    expect(find(' #9007199254740993 ')).toEqual([9007199254740993n]);
   });
 
-  it('defaults the map to the lowest space and keeps valid selections', () => {
-    expect(effectiveMapSpace(null, [2, 5])).toBe(2);
-    expect(effectiveMapSpace(5, [2, 5])).toBe(5);
-    expect(effectiveMapSpace(7, [2, 5])).toBe(2);
-    expect(effectiveMapSpace('all', [2, 5])).toBe('all');
-    expect(effectiveMapSpace(null, [0])).toBe('all');
-    expect(effectiveMapSpace(3, [])).toBe('all');
+  it('follows across spaces before fallback and never broadens the filters', () => {
+    expect(reconcile(watching, snap, [2, 5], EMPTY_FILTERS)).toMatchObject({ space: 2, following: true, selectedId: 2n });
+    expect(reconcile({ ...watching, following: false }, snap, spaces, EMPTY_FILTERS)).toMatchObject({ space: 0, selectedId: null });
+    expect(reconcile(watching, snap, spaces, { ...EMPTY_FILTERS, typeNames: ['Crate'] })).toMatchObject({ space: 0, following: false });
+    expect(reconcile({ ...watching, stars: new Set() }, snap, spaces, { ...EMPTY_FILTERS, starredOnly: true }).following).toBe(false);
   });
 
-  it('keeps the map inside a single-space filter', () => {
-    const f = { ...EMPTY_FILTERS, spaces: [2] };
-    const listed = filterEntities(entities, f);
-    const options = mapSpaces(spacesOf(entities), f.spaces);
-    expect(options).toEqual([2]);
-    // No user choice, or a choice the filter excludes, still shows the filtered space.
-    for (const chosen of [null, 0, 5, 'all'] as const) {
-      const space = effectiveMapSpace(chosen, options);
-      expect(mapEntities(listed, space)).toEqual(listed);
-    }
-    expect(mapEntities(listed, effectiveMapSpace(null, options)).map((e) => e.id)).toEqual([2, 3]);
+  it('preserves stars through an incomplete resync and drops removed entities and previous sessions', () => {
+    const empty = { ...snap, entities: new Map() };
+    expect(reconcile(watching, { ...empty, needsResync: true }, [], EMPTY_FILTERS)).toBe(watching);
+    expect(reconcile(watching, { ...empty, snapshotProgress: { expectedCount: 4, receivedCount: 2 } }, [], EMPTY_FILTERS)).toBe(watching);
+    expect(reconcile(watching, snap, spaces, EMPTY_FILTERS).stars.has(2n)).toBe(true);
+    expect(reconcile(watching, empty, [], EMPTY_FILTERS).stars.size).toBe(0);
+    expect(reconcile(watching, { ...snap, session: 1 }, spaces, EMPTY_FILTERS)).toMatchObject({ stars: new Set(), selectedId: null, following: false });
   });
 
-  it('restricts map space options to a multi-space filter', () => {
-    const f = { ...EMPTY_FILTERS, spaces: [0, 5, 9] };
-    const listed = filterEntities(entities, f);
-    const options = mapSpaces(spacesOf(entities), f.spaces);
-    expect(options).toEqual([0, 5]);
-    expect(effectiveMapSpace(null, options)).toBe(0);
-    expect(effectiveMapSpace(2, options)).toBe(0);
-    expect(mapEntities(listed, effectiveMapSpace(5, options)).map((e) => e.id)).toEqual([4]);
-    expect(mapEntities(listed, effectiveMapSpace('all', options)).map((e) => e.id)).toEqual([1, 4]);
-  });
-
-  it('offers every space when the space filter is empty', () => {
-    const options = mapSpaces(spacesOf(entities), EMPTY_FILTERS.spaces);
-    expect(options).toEqual([0, 2, 5]);
-    expect(effectiveMapSpace(null, options)).toBe(0);
-    expect(mapEntities(entities, 2).map((e) => e.id)).toEqual([3, 2]);
-    expect(mapEntities(entities, 'all')).toEqual(entities);
-  });
-
-  it('drops absent spaces from the applied filter without touching the stored one', () => {
-    const stored = { ...EMPTY_FILTERS, spaces: [2, 9] };
-    expect(pruneFilterSpaces(stored, [0, 2, 5])).toEqual({ ...EMPTY_FILTERS, spaces: [2] });
-    expect(stored.spaces).toEqual([2, 9]);
-    const unchanged = { ...EMPTY_FILTERS, spaces: [0, 5] };
-    expect(pruneFilterSpaces(unchanged, [0, 2, 5])).toBe(unchanged);
-    expect(pruneFilterSpaces(EMPTY_FILTERS, [])).toBe(EMPTY_FILTERS);
-  });
-
-  it('keeps the list, map and filter bar valid when the selected space empties', () => {
-    const stored = { ...EMPTY_FILTERS, spaces: [5] };
-    // Entity 4, the only one in space 5, is removed.
-    const remaining = entities.filter((e) => e.id !== 4);
-    const spaces = spacesOf(remaining);
-    const effective = pruneFilterSpaces(stored, spaces);
-    expect(effective.spaces).toEqual([]);
-    const listed = filterEntities(remaining, effective);
-    expect(listed.map((e) => e.id)).toEqual([1, 2, 3]);
-    expect(spaceFilterOptions(spaces)).toEqual([0, 2]);
-    const options = mapSpaces(spaces, effective.spaces);
-    expect(mapEntities(listed, effectiveMapSpace(null, options)).map((e) => e.id)).toEqual([1]);
-    expect(mapEntities(listed, effectiveMapSpace('all', options))).toEqual(listed);
-    // A single remaining space hides the space toggles altogether.
-    const lone = entities.filter((e) => e.space === 2);
-    expect(spaceFilterOptions(spacesOf(lone))).toEqual([]);
-    expect(filterEntities(lone, pruneFilterSpaces(stored, spacesOf(lone))).map((e) => e.id)).toEqual([2, 3]);
-  });
-
-  it('reapplies a stored space filter after a brief empty entity set', () => {
-    const stored = { ...EMPTY_FILTERS, spaces: [2] };
-    // During a resync the store briefly holds no entities.
-    expect(filterEntities([], pruneFilterSpaces(stored, spacesOf([])))).toEqual([]);
-    expect(filterEntities(entities, pruneFilterSpaces(stored, spacesOf(entities))).map((e) => e.id)).toEqual([2, 3]);
-  });
-
-  it('shows a new target unfiltered after the reset to empty filters', () => {
-    // Another target's types and spaces: type names would hide every entity
-    // even after pruning, which is why switching targets resets all filters.
-    const previous = { ...EMPTY_FILTERS, typeNames: ['Ship'], spaces: [7] };
-    const next = [record(10, 'Actor', 0), record(11, 'Crate', 1)];
-    expect(filterEntities(next, pruneFilterSpaces(previous, spacesOf(next)))).toEqual([]);
-    const listed = filterEntities(next, pruneFilterSpaces(EMPTY_FILTERS, spacesOf(next)));
-    expect(listed.map((e) => e.id)).toEqual([10, 11]);
-    expect(mapEntities(listed, effectiveMapSpace(null, mapSpaces(spacesOf(next), EMPTY_FILTERS.spaces))).map((e) => e.id)).toEqual([10]);
-  });
-
-  it('toggles spaces relative to the applied filter', () => {
-    const stored = { ...EMPTY_FILTERS, query: 'a', spaces: [2, 9] };
-    const effective = pruneFilterSpaces(stored, [0, 2, 5]);
-    expect(toggleFilterSpace(stored, effective, 5)).toEqual({ ...stored, spaces: [2, 5] });
-    expect(toggleFilterSpace(stored, effective, 2)).toEqual({ ...stored, spaces: [] });
+  it('bins only matching positions, switches projection and ignores out-of-view points', () => {
+    const entities = filterEntities(rows, 2, EMPTY_FILTERS, new Set()).filteredEntities;
+    const points = entities.map((e, i) => ({ ...e, position: { x: 0, y: 0, z: i * 5 } }));
+    expect(densityGrid(points, 'xy', DEFAULT_CAMERA, 144, 144).peak).toBe(2);
+    expect(densityGrid(points, 'xz', DEFAULT_CAMERA, 144, 144).peak).toBe(1);
+    expect(densityGrid(points, 'xz', { ...DEFAULT_CAMERA, ca: 200 }, 144, 144).peak).toBe(0);
+    expect(pickEntity(points, 'xz', 0, 5, DEFAULT_CAMERA)?.id).toBe(3n);
   });
 });

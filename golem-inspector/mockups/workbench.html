@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workbench · Golem Inspector</title>
+  <link rel="icon" href="../public/favicon-32x32.png" type="image/png" sizes="32x32">
+  <link rel="stylesheet" href="inspector.css">
+  <script defer src="sample.js"></script>
+  <script defer src="appearance.js"></script>
+  <script defer src="map.js"></script>
+  <script defer src="inspector.js"></script>
+</head>
+<body class="workbench">
+  <header id="top"></header>
+  <main>
+    <aside id="browser" aria-label="Entity browser">
+      <div id="browse-head"></div>
+      <div id="rows"></div>
+    </aside>
+    <section id="world" aria-label="World map">
+      <div id="map-head"></div>
+      <div id="viewport">
+        <canvas id="surface" aria-label="Map of sample entity positions"></canvas>
+        <div id="map-tools"></div>
+        <output id="hover" hidden></output>
+      </div>
+    </section>
+    <aside id="detail" aria-label="Selected entity"></aside>
+  </main>
+  <footer id="status"></footer>
+  <dialog id="modal"></dialog>
+  <dialog id="appearance" aria-labelledby="appearance-title"></dialog>
+  <div id="toast" role="status"></div>
+</body>
+</html>

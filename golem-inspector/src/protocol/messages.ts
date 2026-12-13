@@ -3,7 +3,7 @@
  * Shapes mirror the Go wire package's JSON field names so golden fixtures can
  * be compared directly.
  */
-import { Reader, Writer, WireError, WIRE_BYTES, WIRE_VARINT, toSafeNumber } from './codec';
+import { Reader, Writer, WireError, WIRE_BYTES, WIRE_VARINT } from './codec';
 
 export const PROTOCOL_VERSION = 1;
 
@@ -55,7 +55,7 @@ export interface Schema {
 }
 
 export interface EntityState {
-  id: number;
+  id: bigint;
   typeTag: number;
   state: Uint8Array;
   /** The entity's space; absent or 0 is the default space. */
@@ -63,7 +63,7 @@ export interface EntityState {
 }
 
 export interface EntityDelta {
-  id: number;
+  id: bigint;
   typeTag: number;
   revision: number;
   mask: bigint;
@@ -71,13 +71,13 @@ export interface EntityDelta {
 }
 
 export interface Removal {
-  id: number;
+  id: bigint;
   revision: number;
 }
 
 /** An entity's new space; spawns carry theirs in EntityState instead. */
 export interface SpaceMove {
-  id: number;
+  id: bigint;
   space: number;
 }
 
@@ -137,10 +137,9 @@ function u64(r: Reader, f: number, w: number): bigint {
   r.expect(f, w, WIRE_VARINT);
   return r.varint64();
 }
-function i64(r: Reader, f: number, w: number): number {
+function i64(r: Reader, f: number, w: number): bigint {
   r.expect(f, w, WIRE_VARINT);
-  const v = toSafeNumber(BigInt.asIntN(64, r.varint64()));
-  return typeof v === 'bigint' ? Number(v) : v;
+  return BigInt.asIntN(64, r.varint64());
 }
 function bool(r: Reader, f: number, w: number): boolean {
   r.expect(f, w, WIRE_VARINT);
@@ -225,7 +224,7 @@ export function decodeSchema(r: Reader): Schema {
 }
 
 function decodeEntityState(r: Reader): EntityState {
-  const e: EntityState = { id: 0, typeTag: 0, state: new Uint8Array(), space: 0 };
+  const e: EntityState = { id: 0n, typeTag: 0, state: new Uint8Array(), space: 0 };
   while (!r.done) {
     const { field: f, wire: w } = r.tag();
     if (f === 1) e.id = i64(r, f, w);
@@ -238,7 +237,7 @@ function decodeEntityState(r: Reader): EntityState {
 }
 
 function decodeEntityDelta(r: Reader): EntityDelta {
-  const e: EntityDelta = { id: 0, typeTag: 0, revision: 0, mask: 0n, delta: new Uint8Array() };
+  const e: EntityDelta = { id: 0n, typeTag: 0, revision: 0, mask: 0n, delta: new Uint8Array() };
   while (!r.done) {
     const { field: f, wire: w } = r.tag();
     switch (f) {
@@ -347,7 +346,7 @@ function decodeBody(type: MessageType, r: Reader): Message {
           case 6: m.deltas.push(decodeEntityDelta(sub(r, f, w))); break;
           case 7: {
             const rr = sub(r, f, w);
-            const rm: Removal = { id: 0, revision: 0 };
+            const rm: Removal = { id: 0n, revision: 0 };
             while (!rr.done) {
               const t = rr.tag();
               if (t.field === 1) rm.id = i64(rr, t.field, t.wire);
@@ -359,7 +358,7 @@ function decodeBody(type: MessageType, r: Reader): Message {
           }
           case 8: {
             const mr = sub(r, f, w);
-            const mv: SpaceMove = { id: 0, space: 0 };
+            const mv: SpaceMove = { id: 0n, space: 0 };
             while (!mr.done) {
               const t = mr.tag();
               if (t.field === 1) mv.id = i64(mr, t.field, t.wire);
@@ -379,7 +378,7 @@ function decodeBody(type: MessageType, r: Reader): Message {
       let clientTime = 0;
       while (!r.done) {
         const { field: f, wire: w } = r.tag();
-        if (f === 1) clientTime = i64(r, f, w);
+        if (f === 1) clientTime = Number(i64(r, f, w));
         else r.skip(w);
       }
       return { type, clientTime };

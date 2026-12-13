@@ -4,7 +4,7 @@ import { entityByTag, ObserveState, type EntityState, type Message, type Schema,
 
 /** One entity as the UI sees it; replaced (never mutated) on every change. */
 export interface EntityRecord {
-  id: number;
+  id: bigint;
   typeTag: number;
   typeName: string;
   /** Spaces overlap in coordinates; 0 is the default space. */
@@ -21,7 +21,7 @@ export interface SnapshotProgress {
 export interface EntityStoreSnapshot {
   targetId: string | null;
   schema: Schema | null;
-  entities: ReadonlyMap<number, EntityRecord>;
+  entities: ReadonlyMap<bigint, EntityRecord>;
   epoch: number;
   seq: number;
   hasSeq: boolean;
@@ -34,6 +34,8 @@ export interface EntityStoreSnapshot {
   resyncReason: string | null;
   snapshotProgress: SnapshotProgress | null;
   lastError: { code: string; message: string } | null;
+  /** Changes on a lost connection, never on a resync of the same stream. */
+  session: number;
   updateCount: number;
 }
 
@@ -52,7 +54,7 @@ interface PendingSnapshot {
   lastSeq: number;
   tick: number;
   expectedCount: number;
-  entities: Map<number, EntityRecord>;
+  entities: Map<bigint, EntityRecord>;
 }
 
 export function makeRecord(schema: Schema | null, e: EntityState): EntityRecord {
@@ -64,7 +66,7 @@ export function makeRecord(schema: Schema | null, e: EntityState): EntityRecord 
 export function createEntityStore(): EntityStore {
   let targetId: string | null = null;
   let schema: Schema | null = null;
-  let entities = new Map<number, EntityRecord>();
+  let entities = new Map<bigint, EntityRecord>();
   let epoch = 0;
   let seq = 0;
   let hasSeq = false;
@@ -76,6 +78,7 @@ export function createEntityStore(): EntityStore {
   let needsResync = false;
   let resyncReason: string | null = null;
   let lastError: { code: string; message: string } | null = null;
+  let session = 0;
   let updateCount = 0;
   let pending: PendingSnapshot | null = null;
 
@@ -99,6 +102,7 @@ export function createEntityStore(): EntityStore {
       resyncReason,
       snapshotProgress: pending ? { expectedCount: pending.expectedCount, receivedCount: pending.entities.size } : null,
       lastError,
+      session,
       updateCount,
     };
   };
@@ -122,6 +126,8 @@ export function createEntityStore(): EntityStore {
       needsResync = true;
       resyncReason = reason;
     } else {
+      session += 1;
+      agentConnected = false;
       needsResync = false;
       resyncReason = null;
     }
@@ -156,12 +162,15 @@ export function createEntityStore(): EntityStore {
         bump();
         return;
       case 'resyncRequired':
+        // The hub can replace the agent without closing the browser socket.
+        if (['agent_replaced', 'agent_reconnected', 'stale_agent'].includes(msg.reason)) session += 1;
         epoch = msg.epoch;
         resync(msg.reason || 'resync_required');
         return;
       case 'worldStatus':
         epoch = msg.epoch;
         tick = msg.tick;
+        if (agentConnected && !msg.agentConnected) session += 1;
         agentConnected = msg.agentConnected;
         observeState = msg.observeState;
         statusEntityCount = msg.entityCount;

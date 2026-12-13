@@ -1,72 +1,71 @@
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useInspector } from '../../hooks/useInspector';
-import { typeColor } from '../../lib/entityTypes';
+import { EMPTY_FILTERS } from '../../lib/filters';
+import { FilterBar } from '../filters/FilterBar';
+import { Icon, Marker } from '../Controls';
 
-// Rendering thousands of rows on every batch is the list's main cost; cap it
-// and let filters narrow the rest.
-const MAX_ROWS = 1000;
+const ROW = 44;
+const OVERSCAN = 5;
 
 export function EntityList() {
-  const { filteredEntities, selectedId, selectEntity, plane, spaces } = useInspector();
-  const showSpace = spaces.length > 1;
-  const selectedRef = useRef<HTMLButtonElement>(null);
+  const { selectedId, selectEntity, stars, toggleStar, marker, filteredEntities: rows, setFilters, filters, space, ready } = useInspector();
+  const ref = useRef<HTMLDivElement>(null);
+  const [top, setTop] = useState(0);
+  const [height, setHeight] = useState(500);
+  const selected = selectedId === null ? -1 : rows.findIndex((e) => e.id === selectedId);
+  const start = Math.max(0, Math.floor(Math.min(top, rows.length * ROW - height) / ROW) - OVERSCAN);
+  const end = start + Math.ceil(height / ROW) + OVERSCAN * 2 + 1;
 
-  useEffect(() => {
-    selectedRef.current?.scrollIntoView({ block: 'nearest' });
-  }, [selectedId]);
+  useLayoutEffect(() => {
+    const node = ref.current!;
+    const observer = new ResizeObserver(() => setHeight(node.clientHeight));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  useLayoutEffect(() => { ref.current!.scrollTop = 0; }, [filters, space]);
+  useLayoutEffect(() => {
+    const node = ref.current!;
+    if (selected < 0) return;
+    if (selected * ROW < node.scrollTop || (selected + 1) * ROW > node.scrollTop + height) {
+      node.scrollTop = selected * ROW - height / 2;
+    }
+  }, [selectedId, selected, height, filters, space]);
 
-  const rows = filteredEntities.length > MAX_ROWS ? filteredEntities.slice(0, MAX_ROWS) : filteredEntities;
+  const navigate = (event: KeyboardEvent) => {
+    const keys: Record<string, number> = {
+      ArrowDown: selected + 1, ArrowUp: selected - 1, Home: 0, End: rows.length - 1,
+      PageDown: selected + Math.floor(height / ROW), PageUp: selected - Math.floor(height / ROW),
+    };
+    const next = keys[event.key];
+    if (next === undefined || !rows.length) return;
+    event.preventDefault();
+    ref.current?.focus({ preventScroll: true });
+    selectEntity(rows[Math.max(0, Math.min(rows.length - 1, next))]!.id);
+  };
 
-  return (
-    <aside className="panel list-panel">
-      <header className="panel-header">
-        <h2>Entities</h2>
-        <span className="badge">{filteredEntities.length}</span>
-      </header>
-      <div className="panel-body list-scroll">
-        {filteredEntities.length === 0 ? (
-          <p className="muted empty-state">No entities match the filters.</p>
-        ) : (
-          <ul className="entity-list">
-            {rows.map((e) => {
-              const selected = e.id === selectedId;
-              const b = plane === 'xz' ? e.position.z : e.position.y;
-              return (
-                <li key={e.id}>
-                  <button
-                    type="button"
-                    ref={selected ? selectedRef : undefined}
-                    className={`entity-row${selected ? ' entity-row--selected' : ''}`}
-                    onClick={() => selectEntity(e.id)}
-                  >
-                    <span className="entity-dot" style={{ background: typeColor(e.typeName) }} aria-hidden />
-                    <span className="entity-row-text">
-                      <span className="entity-label">
-                        {e.typeName} <span className="mono muted">#{e.id}</span>
-                      </span>
-                      <span className="entity-meta">
-                        <span className="mono">
-                          {e.position.x.toFixed(1)}, {b.toFixed(1)}
-                        </span>
-                        {showSpace ? (
-                          <span className="space-badge mono" title={`Space ${e.space}`}>
-                            S{e.space}
-                          </span>
-                        ) : null}
-                      </span>
-                    </span>
-                  </button>
-                </li>
-              );
-            })}
-            {rows.length < filteredEntities.length ? (
-              <li className="muted empty-state">
-                Showing {rows.length} of {filteredEntities.length}; narrow the filters to see the rest.
-              </li>
-            ) : null}
-          </ul>
-        )}
+  return <aside id="browser">
+    <FilterBar />
+    <div id="rows" ref={ref} onScroll={(e) => setTop(e.currentTarget.scrollTop)}
+      onKeyDown={navigate} tabIndex={0} role="group" aria-label="Entities, use arrow keys to select">
+      <div style={{ height: rows.length * ROW, position: 'relative' }}>
+        {rows.slice(start, end).map((e, offset) => {
+          const on = selectedId === e.id;
+          const starred = stars.has(e.id);
+          const title = e.typeName + ' #' + e.id;
+          return <div key={e.id} className={'row' + (on ? ' selected' : '')} style={{ top: (start + offset) * ROW, height: ROW }}>
+            <button className="select-row" tabIndex={on ? 0 : -1} aria-pressed={on} title={title} onClick={() => selectEntity(e.id)}>
+              <Marker style={marker(e.typeName)} tile />
+              <span className="row-name">{e.typeName} <small>#{e.id}</small></span>
+            </button>
+            <button className={'square ' + (starred ? 'favorite' : 'row-star')} tabIndex={on ? 0 : -1} aria-pressed={starred} disabled={!ready}
+              aria-label={(starred ? 'Unstar ' : 'Star ') + title} onClick={() => toggleStar(e.id)}><Icon name="star" size={15} /></button>
+          </div>;
+        })}
       </div>
-    </aside>
-  );
+      {!rows.length && <div className="empty">{ready ? 'No matching entities' : 'Waiting for entities…'}
+        {(filters.query || filters.typeNames.length > 0 || filters.starredOnly) &&
+          <button className="outline" onClick={() => setFilters(EMPTY_FILTERS)}>Clear filters</button>}
+      </div>}
+    </div>
+  </aside>;
 }

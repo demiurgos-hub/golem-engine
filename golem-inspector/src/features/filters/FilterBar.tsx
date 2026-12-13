@@ -1,78 +1,75 @@
-import type { CSSProperties } from 'react';
-import { useEntityStore, useInspector } from '../../hooks/useInspector';
-import { legend } from '../../lib/entityTypes';
-import { EMPTY_FILTERS, spaceFilterOptions, toggleFilterSpace, type ClientFilters } from '../../lib/filters';
+import { useState } from 'react';
+import { useInspector } from '../../hooks/useInspector';
+import { EMPTY_FILTERS } from '../../lib/filters';
+import { Dialog, Icon, Marker, Search } from '../Controls';
+import { ExportButton } from '../export/ExportButton';
+
+function TypeMenu({ close }: { close: () => void }) {
+  const { filters, setFilters, counts, marker, defaults, typesRef } = useInspector();
+  const [query, setQuery] = useState('');
+  const [selectedOnly, setSelectedOnly] = useState(false);
+  const selected = new Set(filters.typeNames);
+  const names = [...new Set([...defaults.keys(), ...counts.keys(), ...selected])].sort();
+  const visible = names.filter((name) => (!selectedOnly || selected.has(name)) && name.toLowerCase().includes(query.trim().toLowerCase()));
+  const apply = (typeNames: string[]) => {
+    if (!typeNames.length) setSelectedOnly(false);
+    setFilters({ ...filters, typeNames });
+  };
+  return <Dialog anchor={typesRef.current} className="popup types-popup" title="Filter types" close={close}>
+    <header className="bar">
+      <h3>Entity types</h3><div className="grow" />
+      <button id="type-count" disabled={!selected.size} aria-pressed={selectedOnly} className={selectedOnly ? 'active' : ''}
+        onClick={() => setSelectedOnly(!selectedOnly)}>{selected.size ? selected.size + ' selected' : 'All types'}</button>
+    </header>
+    <Search label="Find types…" value={query} onChange={setQuery} />
+    <div id="type-list">
+      {!!query.trim() && visible.some((name) => !selected.has(name)) &&
+        <button className="link" onClick={() => apply([...new Set([...selected, ...visible])])}>Select {visible.length} matching</button>}
+      {visible.map((name) => {
+        const on = selected.has(name);
+        return <button key={name} className={'choice' + (on ? ' checked' : '')} role="checkbox" aria-checked={on}
+          onClick={() => apply(on ? filters.typeNames.filter((n) => n !== name) : [...selected, name])}>
+          <span className="check"><Icon name="check" size={12} /></span><Marker style={marker(name)} />
+          <span className="truncate" title={name}>{name}</span><div className="grow" /><small>{counts.get(name) ?? 0}</small>
+        </button>;
+      })}
+      {!visible.length && <p className="empty">No matching types</p>}
+    </div>
+    <div className="type-end">
+      <button disabled={!selected.size} onClick={() => apply([])}>Clear</button><div className="grow" />
+      <button className="primary" onClick={close}>Done</button>
+    </div>
+  </Dialog>;
+}
 
 export function FilterBar() {
-  const { filters, effectiveFilters, setFilters, client, spaces } = useInspector();
-  const { schema } = useEntityStore();
-  const types = legend(schema);
-  // Space toggles show the present spaces, only when there are several, so
-  // single-space games see no extra controls and an emptied space disappears.
-  const spaceOptions = spaceFilterOptions(spaces);
-
-  const patch = (partial: Partial<ClientFilters>) => setFilters({ ...filters, ...partial });
-  const toggleType = (name: string) =>
-    patch({ typeNames: filters.typeNames.includes(name) ? filters.typeNames.filter((t) => t !== name) : [...filters.typeNames, name] });
-  const toggleSpace = (space: number) => setFilters(toggleFilterSpace(filters, effectiveFilters, space));
-
-  return (
-    <div className="filter-bar">
-      <label className="filter-field">
-        <span>ID</span>
-        <input type="search" inputMode="numeric" placeholder="Entity ID…" value={filters.entityId} onChange={(e) => patch({ entityId: e.target.value })} />
-      </label>
-      <label className="filter-field filter-field--grow">
-        <span>Search</span>
-        <input type="search" placeholder="Type / id…" value={filters.query} onChange={(e) => patch({ query: e.target.value })} />
-      </label>
-      <div className="filter-types" role="group" aria-label="Entity types">
-        {types.map((t) => {
-          const selected = filters.typeNames.includes(t.name);
-          const active = filters.typeNames.length === 0 || selected;
-          return (
-            <button
-              key={t.name}
-              type="button"
-              className={`type-toggle${selected ? ' type-toggle--on' : ''}`}
-              style={{ '--type-color': t.color, opacity: active ? 1 : 0.35 } as CSSProperties}
-              aria-pressed={selected}
-              onClick={() => toggleType(t.name)}
-            >
-              <span className="type-swatch" />
-              {t.name}
-            </button>
-          );
-        })}
-      </div>
-      {spaceOptions.length > 0 ? (
-        <div className="filter-types" role="group" aria-label="Spaces">
-          {spaceOptions.map((space) => {
-            const selected = effectiveFilters.spaces.includes(space);
-            const active = effectiveFilters.spaces.length === 0 || selected;
-            return (
-              <button
-                key={space}
-                type="button"
-                className={`type-toggle${selected ? ' type-toggle--on' : ''}`}
-                style={{ opacity: active ? 1 : 0.35 }}
-                aria-pressed={selected}
-                onClick={() => toggleSpace(space)}
-              >
-                Space {space}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-      <div className="filter-actions">
-        <button type="button" className="btn" onClick={() => setFilters(EMPTY_FILTERS)}>
-          Clear
-        </button>
-        <button type="button" className="btn btn--accent" onClick={() => client.resync()}>
-          Resync
-        </button>
-      </div>
+  const { spaces, space, changeSpace, defaults, filters, setFilters, filteredEntities, searchRef, typesRef } = useInspector();
+  const [open, setOpen] = useState(false);
+  const num = filters.typeNames.length;
+  return <header id="browse-head">
+    <div className="bar">
+      <h2>Entities <span className="badge">{filteredEntities.length}</span></h2>
+      <div className="grow" />
+      {filteredEntities.length > 0 && (filters.query || num > 0 || filters.starredOnly) && <button className="square subtle" aria-label="Clear filters" title="Clear filters"
+        onClick={() => setFilters(EMPTY_FILTERS)}><Icon name="close" /></button>}
+      <button title="Starred only" aria-label="Starred only" aria-pressed={filters.starredOnly}
+        className={'square ' + (filters.starredOnly ? 'favorite' : 'subtle')}
+        onClick={() => setFilters({ ...filters, starredOnly: !filters.starredOnly })}><Icon name="star" /></button>
+      <ExportButton />
     </div>
-  );
+    <Search inputRef={searchRef} label="Search type or #ID" value={filters.query} shortcut="/"
+      onChange={(query) => setFilters({ ...filters, query })} />
+    <div className="filters">
+      <button ref={typesRef} className={'outline' + (num ? ' active' : '')} aria-expanded={open} aria-label="Filter types"
+        onClick={() => setOpen(true)}>
+        <Icon name="filter" />Types <span className="badge">{num || defaults.size}</span><Icon name="down" size={13} />
+      </button>
+      {spaces.length > 1 && <label className="space-picker">
+        <Icon name="layers" /><select aria-label="Active space" value={space ?? ''} onChange={(event) => changeSpace(Number(event.target.value))}>
+          {spaces.map((sp) => <option value={sp} key={sp}>Space {sp}</option>)}
+        </select>
+      </label>}
+    </div>
+    {open && <TypeMenu close={() => setOpen(false)} />}
+  </header>;
 }

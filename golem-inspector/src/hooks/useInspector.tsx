@@ -1,37 +1,13 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useLayoutEffect, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { chooseTargetId, fetchTargets, targetsUrlFromWs, updateTargetSearch, type InspectorTarget } from '../api/targets';
-import { createWsClient, DEFAULT_WS_URL, type WsClient } from '../api/wsClient';
-import { defaultPlane, type Plane } from '../lib/entityTypes';
-import { EMPTY_FILTERS, filterEntities, pruneFilterSpaces, spacesOf, type ClientFilters } from '../lib/filters';
-import { createConnectionStore, type ConnectionState, type ConnectionStore } from '../store/connectionStore';
-import { createDebugLog, type DebugLog } from '../store/debugLog';
-import { createEntityStore, type EntityRecord, type EntityStore, type EntityStoreSnapshot } from '../store/entityStore';
+import { createWsClient, DEFAULT_WS_URL } from '../api/wsClient';
+import { defaultPlane, defaultMarker, loadProfile, profileKey, type Profile, type Plane } from '../lib/entityTypes';
+import { EMPTY_FILTERS, filterEntities, reconcile, spacesOf, startObservation, type ClientFilters } from '../lib/filters';
+import { createConnectionStore, type ConnectionState } from '../store/connectionStore';
+import { createDebugLog } from '../store/debugLog';
+import { createEntityStore, type EntityRecord, type EntityStoreSnapshot } from '../store/entityStore';
 
-interface InspectorContextValue {
-  entityStore: EntityStore;
-  connectionStore: ConnectionStore;
-  debugLog: DebugLog;
-  client: WsClient;
-  /** The filters as the user set them; reset when the target changes. */
-  filters: ClientFilters;
-  /** `filters` with absent spaces dropped: what the list, map and filter bar apply. */
-  effectiveFilters: ClientFilters;
-  setFilters: (next: ClientFilters) => void;
-  selectedId: number | null;
-  selectEntity: (id: number | null) => void;
-  targets: InspectorTarget[];
-  targetsLoading: boolean;
-  targetsError: string | null;
-  selectedTargetId: string | null;
-  selectedTarget: InspectorTarget | null;
-  selectTarget: (targetId: string) => void;
-  filteredEntities: EntityRecord[];
-  /** Distinct spaces of all entities, ascending; space UI shows only when there are several. */
-  spaces: number[];
-  plane: Plane;
-  setPlane: (plane: Plane) => void;
-}
-
+type InspectorContextValue = ReturnType<typeof useInspectorModel>;
 const InspectorContext = createContext<InspectorContextValue | null>(null);
 
 function replaceSearch(targetId: string | null) {
@@ -39,7 +15,7 @@ function replaceSearch(targetId: string | null) {
   window.history.replaceState(null, '', `${window.location.pathname}${search}${window.location.hash}`);
 }
 
-export function InspectorProvider({ children }: { children: ReactNode }) {
+function useInspectorModel() {
   const requestedRef = useRef(new URLSearchParams(window.location.search).get('targetId'));
   const entityStore = useMemo(() => {
     const store = createEntityStore();
@@ -50,7 +26,6 @@ export function InspectorProvider({ children }: { children: ReactNode }) {
   const debugLog = useMemo(() => createDebugLog(), []);
 
   const [filters, setFilters] = useState<ClientFilters>(EMPTY_FILTERS);
-  const [selectedId, setSelectedId] = useState<number | null>(null);
   const [selectedTargetId, setSelectedTargetId] = useState<string | null>(requestedRef.current);
   const selectedTargetRef = useRef(selectedTargetId);
   selectedTargetRef.current = selectedTargetId;
@@ -74,7 +49,7 @@ export function InspectorProvider({ children }: { children: ReactNode }) {
       if (selectedTargetRef.current === targetId) return;
       selectedTargetRef.current = targetId;
       setSelectedTargetId(targetId);
-      setSelectedId(null);
+
       setPlaneOverride(null);
       // Type names come from the target's schema and spaces from its
       // entities, so no filter carries over to another target.
@@ -102,7 +77,8 @@ export function InspectorProvider({ children }: { children: ReactNode }) {
           // The target went away; keep showing nothing rather than stale data.
           selectedTargetRef.current = null;
           setSelectedTargetId(null);
-          setSelectedId(null);
+
+          setPlaneOverride(null);
           setFilters(EMPTY_FILTERS);
           entityStore.setTarget(null);
           replaceSearch(null);
@@ -122,45 +98,74 @@ export function InspectorProvider({ children }: { children: ReactNode }) {
   }, [entityStore, selectTarget]);
 
   const snap = useSyncExternalStore(entityStore.subscribe, entityStore.getState, entityStore.getState);
-  const spacesKey = useMemo(() => spacesOf(snap.entities.values()).join(','), [snap.entities]);
-  // Keyed by content so the array keeps its identity across batches.
-  const spaces = useMemo(() => (spacesKey === '' ? [] : spacesKey.split(',').map(Number)), [spacesKey]);
-  // Derived, never written back: a space that empties (or a brief empty
-  // entity set during resync) stops filtering without erasing the choice.
-  const effectiveFilters = useMemo(() => pruneFilterSpaces(filters, spaces), [filters, spaces]);
-  const filteredEntities = useMemo(() => filterEntities(snap.entities.values(), effectiveFilters), [snap.entities, effectiveFilters]);
-
+  const conn = useSyncExternalStore(connectionStore.subscribe, connectionStore.getState, connectionStore.getState);
+  const selectedTarget = targets.find((t) => t.targetId === selectedTargetId) ?? null;
+  const ready = conn.status === 'connected' && snap.ready && snap.agentConnected && !snap.snapshotProgress &&
+    !snap.needsResync && snap.targetId === selectedTargetId && selectedTarget?.connected !== false;
+  const [notice, notify] = useState('');
   useEffect(() => {
-    if (selectedId !== null && !snap.entities.has(selectedId)) setSelectedId(null);
-  }, [selectedId, snap.entities]);
+    if (!notice) return;
+    const timeout = setTimeout(() => notify(''), 3500);
+    return () => clearTimeout(timeout);
+  }, [notice]);
 
-  const plane = planeOverride ?? defaultPlane(snap.schema);
+  const spaces = useMemo(() => spacesOf(snap.entities.values()), [snap.entities]);
+  const [previous, setObservation] = useState(() => startObservation(snap.session));
+  const observation = reconcile(previous, snap, spaces, filters);
+  const { space, stars, following, selectedId } = observation;
+  // Render the destination and new selection together, even if the old space just vanished.
+  useLayoutEffect(() => {
+    if (previous === observation) return;
+    if (previous.following && !following && previous.session === snap.session) {
+      notify(previous.selectedId !== null && snap.entities.has(previous.selectedId)
+        ? 'Follow stopped because the entity is filtered out.' : 'Follow stopped because the entity was removed.');
+    }
+    setObservation(observation);
+  }, [previous, observation, following, snap]);
 
-  const value = useMemo<InspectorContextValue>(
-    () => ({
-      entityStore,
-      connectionStore,
-      debugLog,
-      client,
-      filters,
-      effectiveFilters,
-      setFilters,
-      selectedId,
-      selectEntity: setSelectedId,
-      targets,
-      targetsLoading,
-      targetsError,
-      selectedTargetId,
-      selectedTarget: targets.find((t) => t.targetId === selectedTargetId) ?? null,
-      selectTarget,
-      filteredEntities,
-      spaces,
-      plane,
-      setPlane: setPlaneOverride,
-    }),
-    [entityStore, connectionStore, debugLog, client, filters, effectiveFilters, selectedId, targets, targetsLoading, targetsError, selectedTargetId, selectTarget, filteredEntities, spaces, plane],
-  );
+  const view = useMemo(() => filterEntities(snap.entities.values(), space, filters, stars),
+    [snap.entities, space, filters, stars]);
+  const [centerRequest, setCenterRequest] = useState(0);
+  const center = () => setCenterRequest((n) => n + 1);
+  const changeSpace = (space: number) => setObservation({ ...observation, space, selectedId: null, following: false });
+  const selectEntity = (id: bigint | null) => setObservation({ ...observation, selectedId: id, following: following && id === selectedId });
+  const setFollowing = (on: boolean) => setObservation({ ...observation, following: on && selectedId !== null });
+  const toggleStar = (id: bigint) => {
+    const next = new Set(stars);
+    if (!next.delete(id)) next.add(id);
+    setObservation({ ...observation, stars: next });
+  };
 
+  const key = selectedTarget ? profileKey(selectedTarget) : null;
+  const [profiles, setProfiles] = useState(() => new Map<string, Profile>());
+  const profile = useMemo<Profile>(() => key ? profiles.get(key) ?? loadProfile(key) : new Map(), [profiles, key]);
+  const defaults = useMemo(() => new Map(snap.schema?.entities.map((e, i) => [e.name, defaultMarker(e.name, i)])), [snap.schema]);
+  const marker = useCallback((name: string) => profile.get(name) ?? defaults.get(name) ?? defaultMarker(name, -1), [profile, defaults]);
+  const saveProfile = (draft: Profile) => {
+    if (!key) return;
+    setProfiles(new Map(profiles).set(key, draft));
+    try {
+      localStorage.setItem(key, JSON.stringify(Object.fromEntries(draft)));
+      notify('Type appearance saved');
+    } catch {
+      notify('Browser storage unavailable. Changes last until reload.');
+    }
+  };
+
+  const searchRef = useRef<HTMLInputElement>(null);
+  const typesRef = useRef<HTMLButtonElement>(null);
+  return {
+    entityStore, connectionStore, debugLog, client, ready, notice, notify,
+    filters, setFilters, spaces, changeSpace, ...view, ...observation, selectEntity, toggleStar,
+    center, centerRequest, setFollowing, searchRef, typesRef,
+    targets, targetsLoading, targetsError, selectedTargetId, selectedTarget, selectTarget,
+    plane: planeOverride ?? defaultPlane(snap.schema), setPlane: setPlaneOverride,
+    defaults, marker, profile, saveProfile,
+  };
+}
+
+export function InspectorProvider({ children }: { children: ReactNode }) {
+  const value = useInspectorModel();
   return <InspectorContext.Provider value={value}>{children}</InspectorContext.Provider>;
 }
 

@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
-import { filterTargets, groupTargets, labelKeys, targetName, type InspectorTarget } from '../../api/targets';
+import { useMemo, useRef, useState } from 'react';
+import { filterTargets, groupTargets, labelKeys, targetName } from '../../api/targets';
 import { useInspector } from '../../hooks/useInspector';
+import { Dialog, Icon, Search } from '../Controls';
 
 const GROUP_KEY_STORAGE = 'golem-inspector.groupBy';
 
@@ -12,107 +13,43 @@ function loadGroupKey(): string {
   }
 }
 
-function saveGroupKey(key: string) {
-  try {
-    localStorage.setItem(GROUP_KEY_STORAGE, key);
-  } catch {
-    /* storage unavailable */
-  }
-}
-
-function optionLabel(t: InspectorTarget): string {
-  const name = targetName(t);
-  const status = !t.connected ? 'offline' : t.observeState === 'ready' ? `${t.entityCount} entities` : t.observeState;
-  const viewers = t.viewerCount > 0 ? ` · ${t.viewerCount} viewing` : '';
-  return `${name}${name !== t.targetId ? ` (${t.targetId})` : ''} · ${status}${viewers}`;
-}
-
 export function TargetPicker() {
-  const { targets, targetsLoading, targetsError, selectedTargetId, selectTarget } = useInspector();
+  const { targets, targetsLoading, targetsError, selectedTargetId, selectedTarget, selectTarget } = useInspector();
   const [query, setQuery] = useState('');
   const [groupKey, setGroupKey] = useState(loadGroupKey);
-
+  const anchor = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
   const keys = useMemo(() => labelKeys(targets), [targets]);
   const activeKey = keys.includes(groupKey) ? groupKey : '';
-  const visible = useMemo(() => {
-    const filtered = filterTargets(targets, query);
-    // Keep the selected target selectable even when the search hides it.
-    const selected = targets.find((t) => t.targetId === selectedTargetId);
-    if (selected && !filtered.includes(selected)) filtered.push(selected);
-    return groupTargets(filtered, activeKey || null);
-  }, [targets, query, activeKey, selectedTargetId]);
-  const shown = visible.reduce((n, g) => n + g.targets.length, 0);
+  const groups = useMemo(() => groupTargets(filterTargets(targets, query), activeKey || null), [targets, query, activeKey]);
+  const name = selectedTarget ? targetName(selectedTarget) : targetsLoading ? 'Loading…' : 'Select target';
 
-  return (
-    <div className="target-picker">
-      <span>
-        Target{' '}
-        <span className="target-picker__count">
-          {targets.length === 0 ? '' : shown === targets.length ? `${targets.length}` : `${shown} of ${targets.length}`}
-        </span>
-      </span>
-      <div className="target-picker__controls">
-        <input
-          type="search"
-          className="target-picker__search"
-          placeholder="Search targets or labels…"
-          aria-label="Search targets"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        {keys.length > 0 ? (
-          <select
-            className="target-picker__group"
-            aria-label="Group targets by label"
-            value={activeKey}
-            onChange={(e) => {
-              setGroupKey(e.target.value);
-              saveGroupKey(e.target.value);
-            }}
-          >
-            <option value="">No grouping</option>
-            {keys.map((k) => (
-              <option key={k} value={k}>
-                By {k}
-              </option>
-            ))}
-          </select>
-        ) : null}
-      </div>
-      <select
-        aria-label="Inspector target"
-        value={selectedTargetId ?? ''}
-        disabled={targetsLoading && targets.length === 0}
-        onChange={(e) => {
-          if (e.target.value) selectTarget(e.target.value);
-        }}
-      >
-        <option value="" disabled>
-          {targetsLoading ? 'Loading targets…' : targets.length === 0 ? 'No servers connected' : 'Select a server…'}
-        </option>
-        {visible.map((group) =>
-          activeKey ? (
-            <optgroup key={group.key} label={`${activeKey}: ${group.key}`}>
-              {group.targets.map((t) => (
-                <option key={t.targetId} value={t.targetId}>
-                  {optionLabel(t)}
-                </option>
-              ))}
-            </optgroup>
-          ) : (
-            group.targets.map((t) => (
-              <option key={t.targetId} value={t.targetId}>
-                {optionLabel(t)}
-              </option>
-            ))
-          ),
-        )}
-      </select>
-      {targetsError ? (
-        <span className="target-picker__error" title={targetsError}>
-          target list unavailable
-        </span>
-      ) : null}
-    </div>
-  );
+  return <>
+    <button className="target" aria-label={'Switch target, ' + name} title={targetsError ?? selectedTargetId ?? name}
+      ref={anchor} aria-expanded={open} onClick={() => { setOpen(true); setQuery(''); }}>
+      <Icon name="server" /><span className="truncate">{targetsError ? 'Target list unavailable' : name}</span><Icon name="down" size={13} />
+    </button>
+    {open && <Dialog anchor={anchor.current} className="popup targets" title="Switch target" close={() => setOpen(false)}>
+      <Search label="Search targets or labels…" value={query} onChange={setQuery} />
+      {keys.length > 0 && <label className="pair">Group by
+        <select value={activeKey} onChange={(e) => {
+          setGroupKey(e.target.value);
+          try { localStorage.setItem(GROUP_KEY_STORAGE, e.target.value); } catch { /* Optional preference */ }
+        }}>
+          <option value="">None</option>
+          {keys.map((key) => <option key={key} value={key}>{key}</option>)}
+        </select>
+      </label>}
+      {targetsError && <p className="danger">{targetsError}</p>}
+      {!groups.some((g) => g.targets.length) && <p className="empty">No matching targets</p>}
+      {groups.map((group) => <div key={group.key}>
+        {group.key && <h4>{group.key}</h4>}
+        {group.targets.map((t) => <button key={t.targetId} className={'choice' + (t.targetId === selectedTargetId ? ' checked' : '')}
+          onClick={() => { selectTarget(t.targetId); setOpen(false); }}>
+          <span className="truncate" title={t.targetId}>{targetName(t)}{t.targetId !== targetName(t) && ' · ' + t.targetId}</span>
+          <div className="grow" /><small>{!t.connected ? 'Offline' : t.ready ? t.entityCount + ' entities' : t.observeState} · {t.viewerCount} viewing</small>
+        </button>)}
+      </div>)}
+    </Dialog>}
+  </>;
 }

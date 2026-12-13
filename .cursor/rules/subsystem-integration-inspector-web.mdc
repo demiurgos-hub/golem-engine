@@ -1,5 +1,5 @@
 ---
-description: golem-inspector — React/Vite inspector UI served by the hub; schema-driven, game-agnostic.
+description: golem-inspector — React/Vite Workbench, single-space filtering, map, project appearance and exports served by the hub.
 globs:
   - golem-inspector/**/*
 alwaysApply: false
@@ -7,8 +7,14 @@ alwaysApply: false
 
 # `golem-inspector` (web UI)
 
-Private npm package (React 19, Vite, Vitest) built into `cmd/golem-inspector/web/dist`. It knows no game: entity types, fields, colors and map plane come from the `Schema` the hub forwards. `src/protocol/` mirrors `golem/inspector/wire` (bigint 64-bit varints, same merge semantics) and is verified against the Go golden fixtures; keep both in lockstep.
+Private npm package (React 19, Vite, Vitest) built into `cmd/golem-inspector/web/dist`. It knows no game: entity types, fields and default map plane come from the `Schema` the hub forwards. `src/protocol/` mirrors `golem/inspector/wire` (bigint 64-bit varints, same merge semantics) and is verified against the Go golden fixtures; keep both in lockstep.
 
-Filters are client-side and never re-subscribe. `InspectorProvider` stores the user's `filters` and derives `effectiveFilters` = `pruneFilterSpaces(filters, spaces)` (space entries without entities dropped, `spaces` from the current entity set) without writing it back, so a space that empties, or a brief empty entity set during resync, stops filtering without erasing the choice; the list (`filterEntities`), `FilterBar` and `WorldMap` read `effectiveFilters`, and space toggles edit relative to it (`toggleFilterSpace`). Selecting another target, or the target going away, resets all filters to `EMPTY_FILTERS`, since type names come from the target's schema and spaces from its entities. Spaces (`EntityRecord.space`) share coordinates: the space filter (`spaceFilterOptions`: present spaces only), list badge, detail row and map space selector (lowest space by default, plus "All") appear only when the world has more than one space, so space-0-only worlds look unchanged. The map chooses among the spaces the effective space filter lets through (`mapSpaces`/`effectiveMapSpace`/`mapEntities` in `lib/filters.ts`): its selector appears only when more than one filtered space is present, a single-space filter shows exactly the filtered list, and the camera refits when the filter changes. Only the selected entity is fully decoded; list and map read positions. The UI is read-only. It loads no third-party resources (the hub sends a same-origin CSP). Do not commit `dist/` output.
+The Workbench is read-only and entity-only. Keep authentication, target selection and diagnostics. All resources are local to the hub origin under its CSP. Do not commit `dist/` output.
+
+`InspectorProvider` derives one active space and a shared set of matches for list, map, details, density and export. The client receives the whole target. Never re-subscribe for a filter change. Resolve Follow against the complete snapshot before restricting to a space. Keep zoom on automatic moves and stop on manual space changes or excluded entities. Default to the lowest present space, hide the selector in single-space worlds and keep the active space on zero matches. Reset filters on target changes.
+
+Keep entity IDs as bigint through the wire decoder, store and UI. Session stars survive ordinary resyncs and moves. Clear stars and tracking on disconnect, agent replacement or target change. Only reconcile missing IDs against complete snapshots. Type Appearance uses one marker definition for SVG and canvas, with browser-local overrides by project label (target ID fallback) and exact schema type name.
+
+Render only visible list rows. Decode full state only for selected details and explicit copy/export requests. Export every filtered record from a single complete snapshot, regardless of the viewport. Serialize 64-bit values as decimal strings and bytes as base64.
 
 Run `npm test`, `npm run typecheck` and `npm run build` in `golem-inspector/`.

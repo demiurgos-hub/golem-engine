@@ -61,15 +61,15 @@ describe('golden fixtures', () => {
     const chunk = decodeMessage(load('snapshot_chunk_spaces.bin'));
     if (chunk?.type !== 'snapshotChunk') throw new Error('chunk fixture');
     expect(chunk.entities.map((e) => [e.id, e.space])).toEqual([
-      [42, 0],
-      [43, 3],
+      [42n, 0],
+      [43n, 3],
     ]);
     const batch = decodeMessage(load('batch_spaces.bin'));
     if (batch?.type !== 'batch') throw new Error('batch fixture');
-    expect(batch.spawns.map((e) => [e.id, e.space])).toEqual([[44, 2]]);
+    expect(batch.spawns.map((e) => [e.id, e.space])).toEqual([[44n, 2]]);
     expect(batch.moves).toEqual([
-      { id: 42, space: 3 },
-      { id: 43, space: 0 },
+      { id: 42n, space: 3 },
+      { id: 43n, space: 0 },
     ]);
     const plain = decodeMessage(load('batch.bin'));
     if (plain?.type !== 'batch') throw new Error('batch fixture');
