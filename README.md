@@ -8,7 +8,7 @@
 [![npm](https://img.shields.io/npm/v/golem-engine.svg)](https://www.npmjs.com/package/golem-engine)
 [![Release](https://img.shields.io/github/v/release/demiurgos-hub/golem-engine?color=orange)](https://github.com/demiurgos-hub/golem-engine/releases/latest)
 
-[Website](https://golemengine.dev/) · [Documentation](https://golemengine.dev/docs/) · [Latest release](https://github.com/demiurgos-hub/golem-engine/releases/latest) · [Changelog](CHANGELOG.md)
+[Website](https://golemengine.dev/) · [Documentation](https://golemengine.dev/docs/) · [Discord](https://discord.gg/pYJ8TDaXSY) · [Discussions](https://github.com/demiurgos-hub/golem-engine/discussions) · [Latest release](https://github.com/demiurgos-hub/golem-engine/releases/latest) · [Changelog](CHANGELOG.md)
 
 ## Why Golem
 
@@ -120,9 +120,15 @@ WebTransport in Unity currently requires Windows x64. See the [Unity client guid
 
 Run `go test ./...` from the repository root for the main module, and `npm test` in `golem-js/`, `golem-phaser/` and `golem-threlte/` (build `golem-js` first). The nested Go modules and examples are tested on their own; [`AGENTS.md`](AGENTS.md) lists every check. Don't commit `go.work` files or the npm `dist/` directories.
 
-## Feedback and contributions
+## Community and contributions
 
-We aren't accepting pull requests from outside the team for now. Bug reports, questions and ideas are very welcome: [open an issue](https://github.com/demiurgos-hub/golem-engine/issues) or join the discussion on an existing one. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Join the [Discord server](https://discord.gg/pYJ8TDaXSY) to chat with other developers, get help and share what you're building.
+
+Use [GitHub Discussions](https://github.com/demiurgos-hub/golem-engine/discussions) for technical questions, feature ideas and longer conversations.
+
+Found a bug? [Open an issue](https://github.com/demiurgos-hub/golem-engine/issues).
+
+We aren't accepting external pull requests yet. See [Contributing](CONTRIBUTING.md) for other ways to help.
 
 ## Status
 
