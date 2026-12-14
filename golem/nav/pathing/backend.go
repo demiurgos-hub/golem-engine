@@ -118,14 +118,13 @@ func newBackend(cols, rows int, cellW, cellH, originX, originY float64, walkable
 }
 
 // FindPath returns world-space waypoints from (x0,y0) to (x1,y1), including
-// both the start position and the goal cell centre. Returns nil, false if no
-// path exists or either coordinate is outside the grid bounds.
+// both the start position and the goal cell centre. Returns nil, false if
+// either endpoint is out of bounds or a complete path cannot be constructed.
 //
 // Paths longer than 56 cells are handled transparently by chaining multiple
-// BuildPath calls; the caller receives the complete path in one slice.
+// BuildPath calls. The caller receives the complete path in one slice.
 //
-// FindPath is safe for concurrent use as long as SetWalkable is not called
-// concurrently: the grid is read-only during pathfinding.
+// Serialize calls on each backend because A* reuses its search state.
 func (b *Backend) FindPath(x0, y0, x1, y1 float64) ([]nav.Point, bool) {
 	start := b.worldToCell(x0, y0)
 	goal := b.worldToCell(x1, y1)
@@ -141,39 +140,79 @@ func (b *Backend) FindPath(x0, y0, x1, y1 float64) ([]nav.Point, bool) {
 	current := start
 
 	for {
-		result := b.astar.BuildPath(b.grid, current, goal, b.layer)
-
+		result := b.buildSegment(current, goal)
 		if result.Steps.Len() == 0 {
-			// Zero steps with Partial=true means goal is unreachable.
 			return nil, false
 		}
 
-		// Walk direction deltas, tracking the current cell and collecting
-		// the world-space centre of each cell visited.
+		// The pinned GridPath stores directions in reverse order. A 57th
+		// push loses the first move, leaving the other 56 intact.
+		repair := result.Steps.Len() == oversizedSegment && result.Steps.Peek() == pathing.DirNone
+		if repair {
+			if result.Partial || result.Finish != goal {
+				return nil, false
+			}
+			result.Steps.Skip(1)
+			first := result.Finish
+			for tail := result.Steps; tail.HasNext(); {
+				first = first.Move(tail.Next().Reversed())
+			}
+			if first.Dist(current) != 1 || b.grid.GetCellCost(first, b.layer) == 0 {
+				return nil, false
+			}
+			current = first
+			wx, wy := b.cellToWorld(current)
+			points = append(points, nav.Point{X: wx, Y: wy})
+		}
+
 		for result.Steps.HasNext() {
-			switch result.Steps.Next() {
-			case pathing.DirRight:
-				current.X++
-			case pathing.DirLeft:
-				current.X--
-			case pathing.DirDown:
-				current.Y++
-			case pathing.DirUp:
-				current.Y--
+			d := result.Steps.Next()
+			if d == pathing.DirNone {
+				return nil, false
+			}
+			current = current.Move(d)
+			if repair && b.grid.GetCellCost(current, b.layer) == 0 {
+				return nil, false
 			}
 			wx, wy := b.cellToWorld(current)
 			points = append(points, nav.Point{X: wx, Y: wy})
 		}
 
-		if !result.Partial {
-			// Path is complete; goal was reached within the 56-step window.
-			break
+		if current != result.Finish || (!result.Partial && current != goal) {
+			return nil, false
 		}
-		// result.Partial == true: the path hit the 56-step cap before reaching
-		// the goal. Continue from the current cell.
+		if !result.Partial {
+			return points, true
+		}
 	}
+}
 
-	return points, true
+// Remove the two 57-step workarounds once the pinned library includes
+// https://github.com/quasilyte/pathing/pull/9. Keep the endpoint checks.
+const oversizedSegment = 56 + 1
+
+// At 57 steps due west or north the goal falls outside the pinned A*'s
+// local parent map. Reconstruction can loop before BuildPath returns.
+// Split off one step only when the entire straight route is walkable.
+func (b *Backend) buildSegment(from, goal pathing.GridCoord) pathing.BuildPathResult {
+	var dir pathing.Direction
+	switch from.Sub(goal) {
+	case pathing.GridCoord{X: oversizedSegment}:
+		dir = pathing.DirLeft
+	case pathing.GridCoord{Y: oversizedSegment}:
+		dir = pathing.DirUp
+	default:
+		return b.astar.BuildPath(b.grid, from, goal, b.layer)
+	}
+	back := dir.Reversed()
+	for c := goal; c != from; c = c.Move(back) {
+		if b.grid.GetCellCost(c, b.layer) == 0 {
+			return b.astar.BuildPath(b.grid, from, goal, b.layer)
+		}
+	}
+	return pathing.BuildPathResult{
+		Steps: pathing.MakeGridPath(dir), Finish: from.Move(dir), Partial: true,
+	}
 }
 
 // SetWalkable marks the cell containing world-space coordinate (x, y) as
