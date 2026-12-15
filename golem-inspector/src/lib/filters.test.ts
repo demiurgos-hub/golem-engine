@@ -27,7 +27,7 @@ describe('one space', () => {
 
   it('combines type, query and stars without mixing spaces or hiding other type counts', () => {
     const stars = new Set([1n, 2n, 3n]);
-    const view = filterEntities(rows, 2, { query: 'A', typeNames: ['Actor'], starredOnly: true }, stars);
+    const view = filterEntities(rows, 2, { ...EMPTY_FILTERS, query: 'A', typeNames: ['Actor'], starredOnly: true }, stars);
     expect(view.filteredEntities.map((e) => e.id)).toEqual([2n]);
     expect(view.spaceCount).toBe(2);
     expect([...view.counts]).toEqual([['Crate', 1], ['Actor', 1]]);
@@ -45,6 +45,19 @@ describe('one space', () => {
     expect(find('12')).toEqual([12n]);
     expect(find('#2')).toEqual([2n]);
     expect(find(' #9007199254740993 ')).toEqual([9007199254740993n]);
+  });
+
+  it('previews signed ID prefixes without rounding or committing a colliding exact ID', () => {
+    const ids = [-9007199254740993n, -9007199254740992n, -9n, 1n, 1042n];
+    const records = ids.map((id) => record(id, 'Actor', 0));
+    const find = (query: string, idPrefix: boolean) =>
+      filterEntities(records, 0, { ...EMPTY_FILTERS, query, idPrefix }, new Set()).filteredEntities.map((e) => e.id);
+    expect(find('#', false)).toEqual(ids);
+    expect(find('#1', true)).toEqual([1n, 1042n]);
+    expect(find('#1', false)).toEqual([1n]);
+    expect(find('#-', true)).toEqual(ids.slice(0, 3));
+    expect(find('#-9', true)).toEqual(ids.slice(0, 3));
+    expect(find('#-9007199254740993', false)).toEqual([ids[0]]);
   });
 
   it('follows across spaces before fallback and never broadens the filters', () => {

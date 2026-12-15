@@ -1,6 +1,7 @@
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { page, userEvent } from 'vitest/browser';
 import { App } from './App';
 import { InspectorHub } from './test/inspectorHub';
 import './index.css';
@@ -24,6 +25,7 @@ const appearance = () => click(button('Type appearance'));
 const star = () => click(button('Star Actor #1042'));
 const select = () => click(element('.select-row[title="Actor #1042"]'));
 const follow = () => click(element('[title^="Toggle Follow"]'));
+const search = () => element<HTMLInputElement>('#browse-head input[type=search]');
 const poll = async () => {
   await vi.advanceTimersByTimeAsync(2000);
   await new Promise(requestAnimationFrame);
@@ -223,4 +225,138 @@ it('downloads every filtered entity from the original snapshot while live batche
   const data = JSON.parse(await (url.mock.calls[0]![0] as Blob).text());
   expect(data.map((row: { id: string }) => row.id)).toEqual(ids.map(String));
   expect(data[1499]).toMatchObject({ space: 0, variables: { hp: 5 }, revision: '9007199254740993' });
+});
+
+it('keeps Follow while typing the tracked ID, including a shorter, valid ID', async () => {
+  flushSync(() => hub.snapshot([1n, 1042n, 10421n, 9n]));
+  select();
+  follow();
+  await userEvent.type(search(), '#');
+  expect(host.querySelectorAll('.row')).toHaveLength(4);
+  await userEvent.keyboard('1');
+  expect(host.querySelectorAll('.row')).toHaveLength(3);
+  expect(element('#browse-head kbd').offsetWidth).toBeGreaterThan(0);
+  expect(element('.follow-badge').textContent).toContain('1042');
+  await userEvent.keyboard('042');
+  expect(host.querySelectorAll('.row')).toHaveLength(2);
+  await userEvent.keyboard('{Enter}');
+  expect(host.querySelectorAll('.row')).toHaveLength(1);
+  expect(element('.follow-badge').textContent).toContain('1042');
+  await userEvent.keyboard('{Backspace}{Backspace}{Backspace}');
+  expect(host.querySelectorAll('.row')).toHaveLength(3);
+  expect(element('.follow-badge').textContent).toContain('1042');
+  await userEvent.keyboard('{Tab}');
+  expect(element('.select-row').title).toBe('Actor #1');
+  expect(host.querySelectorAll('.row')).toHaveLength(1);
+  expect(host.querySelector('.follow-badge')).toBeNull();
+  expect(element('#toast').textContent).toContain('filtered out');
+  expect(hub.subscriptions).toEqual(['one']);
+});
+
+it.each(['#1{Enter}', '#9'])('stops Follow when %s excludes the tracked ID', async (query) => {
+  flushSync(() => hub.snapshot([1n, 1042n, 9n]));
+  select();
+  follow();
+  await userEvent.type(search(), query);
+  expect(host.querySelector('.follow-badge, .row.selected')).toBeNull();
+  expect(element('#toast').textContent).toContain('filtered out');
+});
+
+it('keeps text and type filters across reconnect and resets them on target change', async () => {
+  await userEvent.type(search(), 'act');
+  click(button('Filter types'));
+  click(element('#type-list .choice'));
+  click(element('.type-end .primary'));
+  star();
+  click(button('Starred only'));
+  flushSync(() => { hub.status(false); hub.schema(2); hub.snapshot(); });
+  expect(search().value).toBe('act');
+  expect(button('Filter types').classList.contains('active')).toBe(true);
+  expect(button('Starred only').getAttribute('aria-pressed')).toBe('false');
+  hub.targets = ['two'];
+  await poll();
+  flushSync(() => { hub.schema(3); hub.snapshot(); });
+  expect(search().value).toBe('');
+  expect(button('Filter types').classList.contains('active')).toBe(false);
+  expect(hub.subscriptions).toEqual(['one', 'two']);
+});
+
+it('leaves the list where the user scrolled during live changes and reveals keyboard selections', async () => {
+  flushSync(() => hub.snapshot(Array.from({ length: 1500 }, (_, i) => BigInt(i + 1))));
+  const rows = element('#rows');
+  rows.focus();
+  await userEvent.keyboard('{End}');
+  expect(element('.selected .select-row').title).toBe('Actor #1500');
+  expect(rows.scrollTop).toBeGreaterThan(60000);
+  rows.scrollTop = 4400;
+  await vi.waitFor(() => expect(host.querySelector('.selected')).toBeNull());
+  flushSync(() => hub.batch([0n], []));
+  expect(rows.scrollTop).toBe(4400);
+  flushSync(() => hub.batch([], [1n]));
+  expect(rows.scrollTop).toBe(4400);
+  const height = rows.clientHeight;
+  click(button('Protocol log'));
+  await vi.waitFor(() => expect(rows.clientHeight).toBeLessThan(height));
+  expect(rows.scrollTop).toBe(4400);
+  rows.focus();
+  await userEvent.keyboard('{ArrowUp}');
+  expect(element('.selected .select-row').title).toBe('Actor #1499');
+  expect(rows.scrollTop).toBeGreaterThan(60000);
+  await userEvent.fill(search(), '#123');
+  expect(rows.scrollTop).toBe(0);
+  expect(element('.select-row').title).toBe('Actor #123');
+});
+
+it('preserves the world center and scale on resize and log toggles, and still fits explicitly', async () => {
+  const canvas = element<HTMLCanvasElement>('#surface');
+  const painted = () => vi.waitFor(() => {
+    expect(canvas.width).toBe(Math.round(canvas.clientWidth * devicePixelRatio));
+    expect(canvas.height).toBe(Math.round(canvas.clientHeight * devicePixelRatio));
+  });
+  const center = async () => {
+    await userEvent.pointer({ target: canvas, coords: { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 } });
+    return element('#cursor').textContent;
+  };
+  await painted();
+  click(button('Zoom in'));
+  await userEvent.pointer([
+    { target: canvas, coords: { x: 100, y: 120 }, keys: '[MouseLeft>]' },
+    { target: canvas, coords: { x: 180, y: 120 } },
+    { target: canvas, coords: { x: 180, y: 120 }, keys: '[/MouseLeft]' },
+  ]);
+  const panned = await center();
+  expect(panned).toMatch(/X -[1-9]/);
+  const originalHeight = canvas.height;
+  click(button('Protocol log'));
+  await painted();
+  expect(canvas.height).toBeLessThan(originalHeight);
+  expect(element('#percent').textContent).toBe('125%');
+  expect(await center()).toBe(panned);
+  click(button('Protocol log'));
+  try {
+    await page.viewport(1280, 800);
+    await painted();
+    expect(element('#percent').textContent).toBe('125%');
+    expect(await center()).toBe(panned);
+    click(button('Fit map'));
+    expect(element('#percent').textContent).toBe('100%');
+    expect(await center()).toContain('X 0.00');
+  } finally {
+    await page.viewport(1440, 900);
+  }
+});
+
+it('keeps zoom on a followed move and refits when the user chooses another space', async () => {
+  flushSync(() => hub.snapshot([1n, 1042n]));
+  await vi.waitFor(() => expect(element<HTMLCanvasElement>('#surface').width).toBeGreaterThan(300));
+  click(button('Zoom in'));
+  select();
+  follow();
+  flushSync(() => hub.batch([], [], [[1042n, 7]]));
+  const spaces = element<HTMLSelectElement>('[aria-label="Active space"]');
+  expect(spaces.value).toBe('7');
+  expect(element('#percent').textContent).toBe('125%');
+  await userEvent.selectOptions(spaces, '0');
+  expect(host.querySelector('.follow-badge')).toBeNull();
+  expect(element('#percent').textContent).toBe('100%');
 });

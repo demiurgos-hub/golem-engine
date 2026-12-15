@@ -37,13 +37,16 @@ export function Marker({ style, tile = false }: { style: MarkerStyle; tile?: boo
   </span>;
 }
 
-export function Search({ label, value, onChange, inputRef, shortcut }: {
+export function Search({ label, value, onChange, onCommit, inputRef, shortcut }: {
   label: string; value: string; onChange: (q: string) => void; inputRef?: Ref<HTMLInputElement>; shortcut?: string;
+  onCommit?: () => void;
 }) {
+  const hint = onCommit && value.trimStart().startsWith('#') ? 'Press Enter or leave search for an exact ID match' : undefined;
   return <label className="search"><Icon name="search" />
-    <input type="search" aria-label={label} placeholder={label} value={value}
+    <input type="search" aria-label={label} aria-description={hint} placeholder={label} value={value}
+      onBlur={onCommit} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) onCommit?.(); }}
       onChange={(e) => onChange(e.target.value)} ref={inputRef} />
-    {shortcut && <kbd>{shortcut}</kbd>}
+    {hint ? <kbd title={hint}>↵ Exact</kbd> : shortcut && <kbd>{shortcut}</kbd>}
   </label>;
 }
 

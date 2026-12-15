@@ -34,12 +34,13 @@ export function WorldMap() {
 
   useLayoutEffect(() => {
     if (!w || !h) return;
-    const key = [plane, space, w, h].join('/');
+    // Resizing changes the viewport, not the world position or zoom.
+    const key = [plane, space].join('/');
     let next = camera;
     if (entity && hasPosition(entity, plane) && (following || lastCenter.current !== centerRequest)) {
       fitted.current = key;
       next = { ca: entity.position.x, cb: axisB(entity, plane), scale: camera.scale };
-    } else if (fitted.current !== key && filteredEntities.length) {
+    } else if (fitted.current !== key && filteredEntities.some((e) => hasPosition(e, plane))) {
       fitted.current = key;
       next = fitCamera(filteredEntities, plane, w, h);
       baseScale.current = next.scale;

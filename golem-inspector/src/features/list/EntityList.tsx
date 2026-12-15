@@ -1,6 +1,6 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useInspector } from '../../hooks/useInspector';
-import { EMPTY_FILTERS } from '../../lib/filters';
+import { EMPTY_FILTERS, hasActiveFilters } from '../../lib/filters';
 import { FilterBar } from '../filters/FilterBar';
 import { Icon, Marker } from '../Controls';
 
@@ -22,14 +22,24 @@ export function EntityList() {
     observer.observe(node);
     return () => observer.disconnect();
   }, []);
-  useLayoutEffect(() => { ref.current!.scrollTop = 0; }, [filters, space]);
+  const reveal = (index: number) => {
+    const node = ref.current!;
+    if (index < 0) return;
+    if (index * ROW < node.scrollTop || (index + 1) * ROW > node.scrollTop + node.clientHeight) {
+      node.scrollTop = index * ROW - node.clientHeight / 2;
+      setTop(node.scrollTop);
+    }
+  };
+  // Read the latest row index without scrolling on every insertion or removal.
+  const revealSelection = useEffectEvent(() => reveal(selected));
   useLayoutEffect(() => {
     const node = ref.current!;
-    if (selected < 0) return;
-    if (selected * ROW < node.scrollTop || (selected + 1) * ROW > node.scrollTop + height) {
-      node.scrollTop = selected * ROW - height / 2;
-    }
-  }, [selectedId, selected, height, filters, space]);
+    node.scrollTop = 0;
+    setTop(node.scrollTop);
+  }, [filters, space]);
+  useLayoutEffect(() => {
+    if (selectedId !== null) revealSelection();
+  }, [selectedId, filters, space]);
 
   const navigate = (event: KeyboardEvent) => {
     const keys: Record<string, number> = {
@@ -40,7 +50,9 @@ export function EntityList() {
     if (next === undefined || !rows.length) return;
     event.preventDefault();
     ref.current?.focus({ preventScroll: true });
-    selectEntity(rows[Math.max(0, Math.min(rows.length - 1, next))]!.id);
+    const index = Math.max(0, Math.min(rows.length - 1, next));
+    if (index === selected) reveal(index);
+    selectEntity(rows[index]!.id);
   };
 
   return <aside id="browser">
@@ -63,7 +75,7 @@ export function EntityList() {
         })}
       </div>
       {!rows.length && <div className="empty">{ready ? 'No matching entities' : 'Waiting for entities…'}
-        {(filters.query || filters.typeNames.length > 0 || filters.starredOnly) &&
+        {hasActiveFilters(filters) &&
           <button className="outline" onClick={() => setFilters(EMPTY_FILTERS)}>Clear filters</button>}
       </div>}
     </div>

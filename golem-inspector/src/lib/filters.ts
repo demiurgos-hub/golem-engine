@@ -2,11 +2,16 @@ import { isSnapshotReady, type EntityRecord, type EntityStoreSnapshot } from '..
 
 export interface ClientFilters {
   query: string;
+  idPrefix: boolean;
   typeNames: string[];
   starredOnly: boolean;
 }
 
-export const EMPTY_FILTERS: ClientFilters = { query: '', typeNames: [], starredOnly: false };
+export const EMPTY_FILTERS: ClientFilters = { query: '', idPrefix: false, typeNames: [], starredOnly: false };
+
+export function hasActiveFilters(filters: ClientFilters): boolean {
+  return !!filters.query || filters.typeNames.length > 0 || filters.starredOnly;
+}
 
 export interface Observation {
   session: number;
@@ -26,12 +31,17 @@ export function spacesOf(entities: Iterable<EntityRecord>): number[] {
   return [...spaces].sort((a, b) => a - b);
 }
 
-function predicate(filters: ClientFilters, stars: ReadonlySet<bigint>) {
+/** Count matches from unselected types in the type picker without including them in the view. */
+function classifyEntity(filters: ClientFilters, stars: ReadonlySet<bigint>) {
   const q = filters.query.trim().toLowerCase();
-  return (e: EntityRecord) => {
-    if (filters.starredOnly && !stars.has(e.id)) return false;
-    if (q.startsWith('#')) return String(e.id) === q.slice(1);
-    return !q || e.typeName.toLowerCase().includes(q) || String(e.id).includes(q);
+  const id = q.startsWith('#') ? q.slice(1) : null;
+  const types = new Set(filters.typeNames);
+  return (e: EntityRecord): 'excluded' | 'other-type' | 'match' => {
+    if (filters.starredOnly && !stars.has(e.id)) return 'excluded';
+    if (id !== null) {
+      if (id && !(filters.idPrefix ? String(e.id).startsWith(id) : String(e.id) === id)) return 'excluded';
+    } else if (q && !e.typeName.toLowerCase().includes(q) && !String(e.id).includes(q)) return 'excluded';
+    return types.size && !types.has(e.typeName) ? 'other-type' : 'match';
   };
 }
 
@@ -47,8 +57,7 @@ export function reconcile(
     stars = new Set([...stars].filter((id) => snap.entities.has(id)));
   }
   const entity = selectedId === null ? null : snap.entities.get(selectedId);
-  if (!entity || !predicate(filters, stars)(entity) ||
-      (filters.typeNames.length && !filters.typeNames.includes(entity.typeName)) ||
+  if (!entity || classifyEntity(filters, stars)(entity) !== 'match' ||
       (!following && entity.space !== space)) {
     selectedId = null;
     following = false;
@@ -65,15 +74,15 @@ export function filterEntities(
 ) {
   const filteredEntities: EntityRecord[] = [];
   const counts = new Map<string, number>();
-  const matches = predicate(filters, stars);
-  const types = new Set(filters.typeNames);
+  const classify = classifyEntity(filters, stars);
   let spaceCount = 0;
   for (const e of entities) {
     if (e.space !== space) continue;
     spaceCount++;
-    if (!matches(e)) continue;
+    const result = classify(e);
+    if (result === 'excluded') continue;
     counts.set(e.typeName, (counts.get(e.typeName) ?? 0) + 1);
-    if (!types.size || types.has(e.typeName)) filteredEntities.push(e);
+    if (result === 'match') filteredEntities.push(e);
   }
   filteredEntities.sort((a, b) => a.typeName.localeCompare(b.typeName) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return { filteredEntities, counts, spaceCount };

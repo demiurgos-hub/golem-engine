@@ -15,12 +15,14 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- Search Inspector entity IDs with `#` to see prefix matches as you type. Press Enter or leave the field to match the exact ID. Follow stays active while the tracked entity matches.
 - Golem Inspector now shows one space at a time. Use the space selector above the entity list for the whole Workbench. Follow switches spaces automatically when the tracked entity moves.
 - Scribe supports 100,000 definitions including imports and 64 MiB content documents. Gameplay lists still stop at 10,000 entries and schemas at 256 types.
 - New Unity navigation terrain exports default to the physical a–d diagonal. Select legacy b–c to retain the previous split. Consumers of `NavigationAssets` should handle both meshes and heightfields.
 
 ### Fixed
 
+- Resizing the Inspector map or opening the protocol log preserves pan and zoom. Live entity updates no longer scroll the list back to an old selection.
 - Switching targets leaves one Inspector Workbench open. Disconnecting or changing servers clears Starred only and discards unsaved appearance edits with a notice. Ordinary resyncs preserve your stars, Follow and appearance draft.
 - Golem Inspector keeps exported and copied data paired with the correct schema when a server is replaced. Slow connections now detect replacements even when both servers reuse the same entity IDs.
 - The 2D `golem/nav/pathing` backend now reaches the correct cell on 57- and 113-step routes, including turns and westbound or northbound searches that could hang.

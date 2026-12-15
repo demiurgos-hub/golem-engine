@@ -44,7 +44,8 @@ input::placeholder {color:var(--muted)}
 }
 .search:focus-within {border-color:var(--accent);box-shadow:0 0 0 2px var(--tint)}
 .search input {color:var(--ink)}
-.search:has(input:not(:placeholder-shown)) kbd {display:none}
+.search:has(input:not(:placeholder-shown)) kbd:not([title]) {display:none}
+.search kbd {white-space:nowrap}
 kbd {border-radius:4px;border:1px solid var(--line2);color:var(--muted);padding:0 5px;font:11px/18px var(--mono)}
 .grow {flex:1}
 h1,h2,h3,h4 {display:flex;align-items:center;gap:9px;margin:0;letter-spacing:-.02em;font-weight:625}

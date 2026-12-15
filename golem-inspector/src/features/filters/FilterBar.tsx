@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useInspector } from '../../hooks/useInspector';
-import { EMPTY_FILTERS } from '../../lib/filters';
+import { EMPTY_FILTERS, hasActiveFilters } from '../../lib/filters';
 import { Dialog, Icon, Marker, Search } from '../Controls';
 import { ExportButton } from '../export/ExportButton';
 
@@ -50,7 +50,7 @@ export function FilterBar() {
     <div className="bar">
       <h2>Entities <span className="badge">{filteredEntities.length}</span></h2>
       <div className="grow" />
-      {filteredEntities.length > 0 && (filters.query || num > 0 || filters.starredOnly) && <button className="square subtle" aria-label="Clear filters" title="Clear filters"
+      {filteredEntities.length > 0 && hasActiveFilters(filters) && <button className="square subtle" aria-label="Clear filters" title="Clear filters"
         onClick={() => setFilters(EMPTY_FILTERS)}><Icon name="close" /></button>}
       <button title="Starred only" aria-label="Starred only" aria-pressed={filters.starredOnly}
         className={'square ' + (filters.starredOnly ? 'favorite' : 'subtle')}
@@ -58,7 +58,8 @@ export function FilterBar() {
       <ExportButton />
     </div>
     <Search inputRef={searchRef} label="Search type or #ID" value={filters.query} shortcut="/"
-      onChange={(query) => setFilters({ ...filters, query })} />
+      onChange={(query) => setFilters({ ...filters, query, idPrefix: query.trimStart().startsWith('#') })}
+      onCommit={filters.idPrefix ? () => setFilters((current) => ({ ...current, idPrefix: false })) : undefined} />
     <div className="filters">
       <button ref={typesRef} className={'outline' + (num ? ' active' : '')} aria-expanded={open} aria-label="Filter types"
         onClick={() => setOpen(true)}>
