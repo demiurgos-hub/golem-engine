@@ -284,7 +284,7 @@ type Server struct {
 	sessionEntries []golemnet.SessionEntry
 	deltaGen       []uint32
 	spawnGen       []uint32
-	deltaMeta      []registry.FlushedDeltaMeta
+	slotDelta      []registry.SlotDelta
 	deltaTickGen   uint32
 
 	// SpaceAcks waiting for the tick: the latest acknowledged transition per
@@ -2696,12 +2696,43 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		wrapField = serverMessageEntityField
 	}
 	populateDeltas := s.onUpdates != nil || useDatagrams || s.hasReplicationObservers()
-	var err error
-	slab.buf, s.flushedMeta, err = s.reg.FlushAllWrappedInto(&s.flushResult, slab.buf, wrapField, populateDeltas, s.flushedMeta[:0])
+
+	var (
+		slotCap   int
+		tickGen   uint32
+		deltaGen  []uint32
+		slotDelta []registry.SlotDelta
+	)
+	directSlots := defaultWrap && !useDatagrams
+	if directSlots {
+		slotCap = s.interest.SlotCapacity()
+		if len(s.deltaGen) < slotCap {
+			s.deltaGen = make([]uint32, slotCap)
+			s.spawnGen = make([]uint32, slotCap)
+			s.slotDelta = make([]registry.SlotDelta, slotCap)
+		}
+		s.deltaTickGen++
+		if s.deltaTickGen == 0 {
+			clear(s.deltaGen)
+			clear(s.spawnGen)
+			s.deltaTickGen = 1
+		}
+		tickGen = s.deltaTickGen
+		deltaGen = s.deltaGen
+		slotDelta = s.slotDelta
+	}
+
+	var (
+		deltasFlushed int
+		err           error
+	)
+	slab.buf, s.flushedMeta, deltasFlushed, err = s.reg.FlushAllWrappedInto(
+		&s.flushResult, slab.buf, wrapField, populateDeltas,
+		deltaGen, slotDelta, tickGen, s.flushedMeta[:0],
+	)
 	if err != nil {
 		return err
 	}
-	deltasFlushed := len(s.flushedMeta)
 	// Registered after slab.Release() so observers run before the slab is released.
 	defer func() {
 		if populateDeltas {
@@ -2824,23 +2855,25 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		return nil
 	}
 
-	// Stream-lane fast path: index dirty entities into dense slot tables so
-	// delivery avoids hash maps, registry locks, and redundant marshaling.
-	slotCap := s.interest.SlotCapacity()
-	if len(s.deltaGen) < slotCap {
-		s.deltaGen = make([]uint32, slotCap)
-		s.spawnGen = make([]uint32, slotCap)
-		s.deltaMeta = make([]registry.FlushedDeltaMeta, slotCap)
+	// Stream-lane fast path: index any remaining flushed deltas into dense slot
+	// tables so delivery avoids hash maps, registry locks, and redundant marshaling.
+	if !directSlots {
+		slotCap = s.interest.SlotCapacity()
+		if len(s.deltaGen) < slotCap {
+			s.deltaGen = make([]uint32, slotCap)
+			s.spawnGen = make([]uint32, slotCap)
+			s.slotDelta = make([]registry.SlotDelta, slotCap)
+		}
+		s.deltaTickGen++
+		if s.deltaTickGen == 0 {
+			clear(s.deltaGen)
+			clear(s.spawnGen)
+			s.deltaTickGen = 1
+		}
+		tickGen = s.deltaTickGen
+		deltaGen = s.deltaGen
+		slotDelta = s.slotDelta
 	}
-	s.deltaTickGen++
-	if s.deltaTickGen == 0 {
-		clear(s.deltaGen)
-		clear(s.spawnGen)
-		s.deltaTickGen = 1
-	}
-	tickGen := s.deltaTickGen
-	deltaGen := s.deltaGen
-	deltaMeta := s.deltaMeta
 	slabBuf := slab.buf
 	if !defaultWrap {
 		// Custom wrapper installed (tests): wrap each flushed delta once.
@@ -2866,13 +2899,23 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			}
 		}
 		deltaGen[slot] = tickGen
-		deltaMeta[slot] = *dm
+		slotDelta[slot] = registry.SlotDelta{
+			AuthOff:      dm.AuthOff,
+			AuthLenFlags: registry.PackSlotDeltaFlags(dm.AuthLen, dm.HasOwnerDiff, dm.HasPub),
+			PubOff:       dm.PubOff,
+			PubLen:       dm.PubLen,
+			ID:           dm.ID,
+		}
 	}
+	hasStayedSpawns := false
 	if hasSpawns {
 		spawnGen := s.spawnGen
 		for _, id := range result.SpawnIDs {
 			if slot, ok := s.interest.LookupSlot(id); ok {
-				spawnGen[slot] = tickGen
+				if !s.interest.IsFreshThisTick(slot) {
+					spawnGen[slot] = tickGen
+					hasStayedSpawns = true
+				}
 			}
 		}
 	}
@@ -2888,7 +2931,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	spawnGen := s.spawnGen
 	var total eventualStateSendStats
 	streamFrames := scratch.streamFrames[:0]
-	slabFrames := scratch.slabFrames[:0]
+	slabFrames := slab.frames[:0]
 	si := 0
 
 	// Pre-retain one slab reference per session entry up front so we avoid
@@ -2922,12 +2965,13 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			stayedSlots = arena.StayedSlots[span.StayStart:span.StayEnd]
 		}
 
-		// Pointer-free SlabFrame fast path for steady-state sessions with only stayed deltas.
+		// Zero-copy pointer-free SlabFrame fast path for steady-state sessions
+		// with only stayed deltas.
 		if defaultWrap && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd && !hasOwnership {
 			if len(stayedSlots) == 0 {
 				continue
 			}
-			slabFrames = slabFrames[:0]
+			fStart := len(slabFrames)
 			maxChunk := 32000
 			hdr := 4
 			if entry.Transport == golemnet.TransportWebSocket {
@@ -2937,38 +2981,70 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			chunks := 0
 			pending := 0
 			fallback := false
-			for _, slot := range stayedSlots {
-				if hasSpawns && spawnGen[slot] == tickGen {
-					fallback = true
-					break
-				}
-				if deltaGen[slot] == tickGen {
-					dm := &deltaMeta[slot]
-					var fOff, fLen uint32
-					if !dm.HasOwnerDiff {
-						fOff, fLen = dm.AuthOff, dm.AuthLen
-					} else if s.sessionOwnsEntity(sid, dm.ID) {
-						fOff, fLen = dm.AuthOff, dm.AuthLen
-					} else if dm.HasPub {
-						fOff, fLen = dm.PubOff, dm.PubLen
-					} else {
-						continue
+			if !hasStayedSpawns {
+				for _, slot := range stayedSlots {
+					if deltaGen[slot] == tickGen {
+						dm := &slotDelta[slot]
+						flags := dm.AuthLenFlags
+						var fOff, fLen uint32
+						if flags&registry.SlotDeltaHasOwnerDiff == 0 {
+							fOff, fLen = dm.AuthOff, flags&registry.SlotDeltaLenMask
+						} else if s.sessionOwnsEntity(sid, dm.ID) {
+							fOff, fLen = dm.AuthOff, flags&registry.SlotDeltaLenMask
+						} else if flags&registry.SlotDeltaHasPub != 0 {
+							fOff, fLen = dm.PubOff, dm.PubLen
+						} else {
+							continue
+						}
+						if fLen > 256*1024 {
+							fallback = true
+							break
+						}
+						slabFrames = append(slabFrames, golemnet.SlabFrame{Off: fOff, Len: fLen})
+						enc := hdr + int(fLen)
+						if pending > 0 && pending+enc > maxChunk {
+							chunks++
+							pending = 0
+						}
+						pending += enc
 					}
-					if fLen > 256*1024 {
+				}
+			} else {
+				for _, slot := range stayedSlots {
+					if spawnGen[slot] == tickGen {
 						fallback = true
 						break
 					}
-					slabFrames = append(slabFrames, golemnet.SlabFrame{Off: fOff, Len: fLen})
-					enc := hdr + int(fLen)
-					if pending > 0 && pending+enc > maxChunk {
-						chunks++
-						pending = 0
+					if deltaGen[slot] == tickGen {
+						dm := &slotDelta[slot]
+						flags := dm.AuthLenFlags
+						var fOff, fLen uint32
+						if flags&registry.SlotDeltaHasOwnerDiff == 0 {
+							fOff, fLen = dm.AuthOff, flags&registry.SlotDeltaLenMask
+						} else if s.sessionOwnsEntity(sid, dm.ID) {
+							fOff, fLen = dm.AuthOff, flags&registry.SlotDeltaLenMask
+						} else if flags&registry.SlotDeltaHasPub != 0 {
+							fOff, fLen = dm.PubOff, dm.PubLen
+						} else {
+							continue
+						}
+						if fLen > 256*1024 {
+							fallback = true
+							break
+						}
+						slabFrames = append(slabFrames, golemnet.SlabFrame{Off: fOff, Len: fLen})
+						enc := hdr + int(fLen)
+						if pending > 0 && pending+enc > maxChunk {
+							chunks++
+							pending = 0
+						}
+						pending += enc
 					}
-					pending += enc
 				}
 			}
 			if !fallback {
-				if len(slabFrames) == 0 {
+				nFrames := len(slabFrames) - fStart
+				if nFrames == 0 {
 					continue
 				}
 				if pending > 0 {
@@ -2979,17 +3055,19 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 					retainedUsed++
 					owner = slab
 				}
-				if err := entry.Session.SendSlabBatchPrevalidated(slabBuf, slabFrames, owner, checkStamp); err != nil {
+				batch := slabFrames[fStart:len(slabFrames)]
+				if err := entry.Session.SendSlabBatchPrevalidated(slabBuf, batch, owner, checkStamp); err != nil {
 					if isDisconnectedSessionSend(err) {
 						continue
 					}
-					scratch.slabFrames = slabFrames[:0]
+					slab.frames = slabFrames
 					return err
 				}
-				total.streamBatchedFrames += len(slabFrames)
+				total.streamBatchedFrames += nFrames
 				total.streamWireMsgs += chunks
 				continue
 			}
+			slabFrames = slabFrames[:fStart]
 		}
 
 		streamFrames = streamFrames[:0]
@@ -3000,7 +3078,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				if err != nil {
 					clear(streamFrames)
 					scratch.streamFrames = streamFrames[:0]
-					scratch.slabFrames = slabFrames[:0]
+					slab.frames = slabFrames
 					return fmt.Errorf("full update for entity %d entering %s: %w", id, replicationFOI, err)
 				}
 				if ok {
@@ -3012,31 +3090,34 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		if len(stayedSlots) > 0 {
 			for _, slot := range stayedSlots {
 				if deltaGen[slot] == tickGen {
-					dm := &deltaMeta[slot]
+					dm := &slotDelta[slot]
+					flags := dm.AuthLenFlags
 					if defaultWrap {
-						if !dm.HasOwnerDiff {
-							streamFrames = append(streamFrames, slabBuf[dm.AuthOff:dm.AuthOff+dm.AuthLen])
+						if flags&registry.SlotDeltaHasOwnerDiff == 0 {
+							fLen := flags & registry.SlotDeltaLenMask
+							streamFrames = append(streamFrames, slabBuf[dm.AuthOff:dm.AuthOff+fLen])
 						} else if s.sessionOwnsEntity(sid, dm.ID) {
-							streamFrames = append(streamFrames, slabBuf[dm.AuthOff:dm.AuthOff+dm.AuthLen])
-						} else if dm.HasPub {
+							fLen := flags & registry.SlotDeltaLenMask
+							streamFrames = append(streamFrames, slabBuf[dm.AuthOff:dm.AuthOff+fLen])
+						} else if flags&registry.SlotDeltaHasPub != 0 {
 							streamFrames = append(streamFrames, slabBuf[dm.PubOff:dm.PubOff+dm.PubLen])
 						}
 					} else {
-						if !dm.HasOwnerDiff || s.sessionOwnsEntity(sid, dm.ID) {
+						if flags&registry.SlotDeltaHasOwnerDiff == 0 || s.sessionOwnsEntity(sid, dm.ID) {
 							streamFrames = append(streamFrames, scratch.wrappedDeltas[dm.ID])
-						} else if dm.HasPub {
+						} else if flags&registry.SlotDeltaHasPub != 0 {
 							streamFrames = append(streamFrames, scratch.wrappedPublicDelta[dm.ID])
 						}
 					}
 				}
-				if hasSpawns && spawnGen[slot] == tickGen {
+				if hasStayedSpawns && spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
 						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
 							data, ok, err := s.wrappedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull)
 							if err != nil {
 								clear(streamFrames)
 								scratch.streamFrames = streamFrames[:0]
-								scratch.slabFrames = slabFrames[:0]
+								slab.frames = slabFrames
 								return err
 							}
 							if ok {
@@ -3055,7 +3136,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				if err != nil {
 					clear(streamFrames)
 					scratch.streamFrames = streamFrames[:0]
-					scratch.slabFrames = slabFrames[:0]
+					slab.frames = slabFrames
 					return err
 				}
 				streamFrames = append(streamFrames, data)
@@ -3068,7 +3149,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			if err != nil {
 				clear(streamFrames)
 				scratch.streamFrames = streamFrames[:0]
-				scratch.slabFrames = slabFrames[:0]
+				slab.frames = slabFrames
 				return err
 			}
 		}
@@ -3078,7 +3159,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			if err != nil {
 				clear(streamFrames)
 				scratch.streamFrames = streamFrames[:0]
-				scratch.slabFrames = slabFrames[:0]
+				slab.frames = slabFrames
 				return err
 			}
 			var owner golemnet.Releaser
@@ -3092,7 +3173,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				}
 				clear(streamFrames)
 				scratch.streamFrames = streamFrames[:0]
-				scratch.slabFrames = slabFrames[:0]
+				slab.frames = slabFrames
 				return err
 			}
 			total.streamBatchedFrames += len(streamFrames)
@@ -3104,7 +3185,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		clear(streamFrames)
 	}
 	scratch.streamFrames = streamFrames[:0]
-	scratch.slabFrames = slabFrames[:0]
+	slab.frames = slabFrames
 	clear(s.sessionEntries)
 	s.sessionEntries = s.sessionEntries[:0]
 

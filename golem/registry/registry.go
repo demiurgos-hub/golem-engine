@@ -499,17 +499,21 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 }
 
 // FlushAllWrappedInto is FlushAll writing into caller-reused FlushResult,
-// byte slab, and FlushedDeltaMeta slices. When wrapField > 0, delta payloads
-// are framed directly in the slab with a protobuf ServerMessage field header.
-// When populateDeltas is false, result.DeltaIDs and result.Deltas are omitted
-// so callers that consume metaOut directly avoid slice-header write barriers.
+// byte slab, and optional direct slot-indexed SlotDelta arrays. When
+// wrapField > 0, delta payloads are framed directly in the slab with a
+// protobuf ServerMessage field header. When slotGen != nil, bound entities
+// write directly to slotGen[slot]/slotDelta[slot], leaving metaOut empty in
+// steady state; unbound or non-slot targets are appended to metaOut.
 func (r *Registry) FlushAllWrappedInto(
 	result *FlushResult,
 	slab []byte,
 	wrapField int,
 	populateDeltas bool,
+	slotGen []uint32,
+	slotDelta []SlotDelta,
+	tickGen uint32,
 	metaOut []FlushedDeltaMeta,
-) ([]byte, []FlushedDeltaMeta, error) {
+) ([]byte, []FlushedDeltaMeta, int, error) {
 	result.Reset()
 	metaOut = metaOut[:0]
 
@@ -525,12 +529,13 @@ func (r *Registry) FlushAllWrappedInto(
 		spawnedIDs[id] = true
 		data, err := e.FullUpdate()
 		if err != nil {
-			return slab, metaOut, fmt.Errorf("spawning entity %d (%s): %w", id, e.TypeName(), err)
+			return slab, metaOut, 0, fmt.Errorf("spawning entity %d (%s): %w", id, e.TypeName(), err)
 		}
 		result.SpawnIDs = append(result.SpawnIDs, id)
 		result.Spawns = append(result.Spawns, data)
 	}
 
+	flushedCount := 0
 	polled := r.entities
 	if r.polled != nil {
 		polled = r.polled
@@ -542,20 +547,21 @@ func (r *Registry) FlushAllWrappedInto(
 		}
 		data, err := e.FlushUpdate()
 		if err != nil {
-			return slab, metaOut, flushError(id, e, err)
+			return slab, metaOut, flushedCount, flushError(id, e, err)
 		}
 		if data != nil {
 			var authOff, authLen, pubOff, pubLen uint32
 			var hasOwnerDiff, hasPub bool
 			slab, authOff, authLen, pubOff, pubLen, hasOwnerDiff, hasPub, err = r.preparePolledDeltaLocked(id, e, data, slab, wrapField)
 			if err != nil {
-				return slab, metaOut, flushError(id, e, err)
+				return slab, metaOut, flushedCount, flushError(id, e, err)
 			}
 			_, ownerScoped := e.(OwnerScopedEntity)
 			if populateDeltas {
 				result.DeltaIDs = append(result.DeltaIDs, id)
 				result.Deltas = append(result.Deltas, data)
 			}
+			flushedCount++
 			metaOut = append(metaOut, FlushedDeltaMeta{
 				ID:           id,
 				InterestSlot: unboundInterestSlot,
@@ -570,10 +576,12 @@ func (r *Registry) FlushAllWrappedInto(
 		}
 	}
 	if len(r.reporters) != 0 {
+		var repCount int
 		var err error
-		slab, metaOut, err = r.flushReportersWrappedLocked(result, spawnedIDs, slab, wrapField, populateDeltas, metaOut)
+		slab, metaOut, repCount, err = r.flushReportersWrappedLocked(result, spawnedIDs, slab, wrapField, populateDeltas, slotGen, slotDelta, tickGen, metaOut)
+		flushedCount += repCount
 		if err != nil {
-			return slab, metaOut, err
+			return slab, metaOut, flushedCount, err
 		}
 	}
 
@@ -593,7 +601,7 @@ func (r *Registry) FlushAllWrappedInto(
 	r.despawned = r.despawned[:0]
 	r.despawnedRevision = r.despawnedRevision[:0]
 
-	return slab, metaOut, nil
+	return slab, metaOut, flushedCount, nil
 }
 
 func flushError(id int64, e Entity, err error) error {

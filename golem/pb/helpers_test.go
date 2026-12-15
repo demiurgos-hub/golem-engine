@@ -40,3 +40,45 @@ func TestFloatBitsEqualFollowsTheWire(t *testing.T) {
 		t.Fatal("Float64BitsEqual")
 	}
 }
+
+func TestPutScalarsMatchAppend(t *testing.T) {
+	var buf [64]byte
+	check := func(name string, got, want []byte) {
+		t.Helper()
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s: got %x, want %x", name, got, want)
+		}
+	}
+	for _, v := range []int32{0, 1, -1, 127, 128, -128, math.MinInt32, math.MaxInt32} {
+		n := PutInt32(buf[:], 0, v)
+		check("Int32", buf[:n], AppendInt32(nil, v))
+		n = PutSint32(buf[:], 0, v)
+		check("Sint32", buf[:n], AppendSint32(nil, v))
+	}
+	for _, v := range []int64{0, 1, -1, 127, 128, -128, math.MinInt64, math.MaxInt64} {
+		n := PutInt64(buf[:], 0, v)
+		check("Int64", buf[:n], AppendInt64(nil, v))
+		n = PutSint64(buf[:], 0, v)
+		check("Sint64", buf[:n], AppendSint64(nil, v))
+	}
+	for _, v := range []uint32{0, 1, 127, 128, 16384, math.MaxUint32} {
+		n := PutUint32(buf[:], 0, v)
+		check("Uint32", buf[:n], AppendUint32(nil, v))
+	}
+	for _, v := range []uint64{0, 1, 127, 128, 16384, math.MaxUint64} {
+		n := PutUint64(buf[:], 0, v)
+		check("Uint64", buf[:n], AppendUint64(nil, v))
+	}
+	for _, v := range []bool{false, true} {
+		n := PutBool(buf[:], 0, v)
+		check("Bool", buf[:n], AppendBool(nil, v))
+	}
+	for _, v := range []float32{0, -1.5, 42.25, float32(math.Copysign(0, -1))} {
+		n := PutFloat32(buf[:], 0, v)
+		check("Float32", buf[:n], AppendFloat32(nil, v))
+	}
+	for _, v := range []float64{0, -1.5, 42.25, math.Copysign(0, -1)} {
+		n := PutFloat64(buf[:], 0, v)
+		check("Float64", buf[:n], AppendFloat64(nil, v))
+	}
+}

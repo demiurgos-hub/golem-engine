@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -35,23 +36,36 @@ type DirtyReporter interface {
 // has changes to flush. The registry creates one per publication and stops
 // listening to it when the entity is deleted or replaced.
 //
-// Fields are ordered so the hot flush and Mark fields stay within one 64-byte
-// cache line.
+// Fields are ordered so all hot UpdateGrid and FlushAll fields stay within
+// cache line 0 (bytes 0..63).
 type DirtyHandle struct {
-	inQueue       atomic.Bool
-	retired       atomic.Bool
-	posMoved      atomic.Bool
-	isDirect      bool
-	isOwnerScoped bool
-	interestSlot  uint32 // bound by interest.Manager; ^uint32(0) when unbound
-	id            int64
-	q             *dirtyQueue
-	direct        DirectFlushEntity
-	entity        Entity
-	ownerScoped   OwnerScopedEntity
+	inQueue       atomic.Bool       // 0
+	retired       atomic.Bool       // 1
+	posForce      atomic.Bool       // 2: fallback when 0-arg MarkPos is used
+	isDirect      bool              // 3
+	isOwnerScoped bool              // 4
+	isGlobal      bool              // 5
+	_             [2]byte           // 6..7
+	interestSlot  uint32            // 8..11: bound by interest.Manager; unboundInterestSlot when unbound
+	gridSlot      uint32            // 12..15: bound space-0 Grid slot; unboundInterestSlot when unbound/global
+	posXY         atomic.Uint64     // 16..23: packed float32 (x, y) written by MarkPosXY
+	lastGridPosXY uint64            // 24..31: last posXY synced into interest.Grid (tick goroutine only)
+	id            int64             // 32..39
+	q             *dirtyQueue       // 40..47
+	direct        DirectFlushEntity // 48..63
+	// Cache line 1 (cold on steady-state fast path):
+	entity      Entity
+	ownerScoped OwnerScopedEntity
 }
 
 const unboundInterestSlot = ^uint32(0)
+
+// UnboundSlot is the sentinel value indicating an unbound interest or grid slot.
+const UnboundSlot = unboundInterestSlot
+
+func packPosXY(x, y float32) uint64 {
+	return uint64(math.Float32bits(x)) | (uint64(math.Float32bits(y)) << 32)
+}
 
 // PendingDirtyEntity is one pending dirty entity snapshotted from the dirty
 // queue for incremental interest grid updates.
@@ -61,15 +75,62 @@ type PendingDirtyEntity struct {
 	InterestSlot uint32
 }
 
+// MovedPos is one entity whose 2D horizontal coordinates changed since the
+// previous UpdateGrid call, carrying bound interest and grid slots so
+// UpdateGrid avoids Entity interface dispatch and secondary slot lookups.
+type MovedPos struct {
+	InterestSlot uint32
+	GridSlot     uint32
+	X, Y         float32
+}
+
+// SlotDelta is a compact 24-byte descriptor of one entity's flushed delta
+// inside a tick slab, indexed directly by interest manager dense slot.
+type SlotDelta struct {
+	AuthOff      uint32
+	AuthLenFlags uint32 // low 28 bits: AuthLen; bit 30: hasOwnerDiff; bit 31: hasPub
+	PubOff       uint32
+	PubLen       uint32
+	ID           int64
+}
+
+const (
+	// SlotDeltaLenMask masks the frame byte length stored in SlotDelta.AuthLenFlags.
+	SlotDeltaLenMask uint32 = (1 << 28) - 1
+	// SlotDeltaHasOwnerDiff marks deltas whose non-owner view differs from authoritative.
+	SlotDeltaHasOwnerDiff uint32 = 1 << 30
+	// SlotDeltaHasPub marks deltas that have a non-empty non-owner public frame.
+	SlotDeltaHasPub uint32 = 1 << 31
+)
+
+// PackSlotDeltaFlags packs authLen and visibility flags into SlotDelta.AuthLenFlags.
+func PackSlotDeltaFlags(authLen uint32, hasOwnerDiff, hasPub bool) uint32 {
+	v := authLen & SlotDeltaLenMask
+	if hasOwnerDiff {
+		v |= SlotDeltaHasOwnerDiff
+	}
+	if hasPub {
+		v |= SlotDeltaHasPub
+	}
+	return v
+}
+
 // Entity returns the entity as it was registered, which is the wrapper when a
 // wrapper type embeds the reporting entity.
 func (h *DirtyHandle) Entity() Entity { return h.entity }
 
+// MarkPosXY records the entity's latest 2D interest-plane coordinates and
+// queues it for the next flush and incremental interest grid update.
+func (h *DirtyHandle) MarkPosXY(x, y float32) {
+	h.posXY.Store(packPosXY(x, y))
+	h.Mark()
+}
+
 // MarkPos records that the entity's position changed and queues it for the
 // next flush and incremental interest grid update.
 func (h *DirtyHandle) MarkPos() {
-	if !h.posMoved.Load() {
-		h.posMoved.Store(true)
+	if !h.posForce.Load() {
+		h.posForce.Store(true)
 	}
 	h.Mark()
 }
@@ -90,13 +151,74 @@ func (r *Registry) SetInterestSlot(entityID int64, slot uint32) {
 	r.mu.RLock()
 	if h := r.reporters[entityID]; h != nil {
 		h.interestSlot = slot
+		if slot == unboundInterestSlot {
+			h.gridSlot = unboundInterestSlot
+		}
 	}
 	r.mu.RUnlock()
 }
 
-// ClearInterestSlot clears the bound interest slot for entityID.
+// SetInterestSlots binds both the interest manager's dense entity slot and
+// space-0 grid slot onto entityID's handle and synchronizes its baseline grid
+// coordinates. Pass UnboundSlot for gridSlot when the entity is global or
+// outside space 0.
+func (r *Registry) SetInterestSlots(entityID int64, interestSlot, gridSlot uint32, x, y float32) {
+	r.mu.RLock()
+	if h := r.reporters[entityID]; h != nil {
+		h.interestSlot = interestSlot
+		h.gridSlot = gridSlot
+		h.lastGridPosXY = packPosXY(x, y)
+	}
+	r.mu.RUnlock()
+}
+
+// ClearInterestSlot clears the bound interest and grid slots for entityID.
 func (r *Registry) ClearInterestSlot(entityID int64) {
 	r.SetInterestSlot(entityID, unboundInterestSlot)
+}
+
+// AppendMovedPos snapshots non-retired, non-global dirty handles whose
+// position changed since the previous UpdateGrid call without per-handle
+// atomic stores. Entities with bound grid slots are appended to dst (16 bytes
+// each, pointer-free); unbound or 0-arg MarkPos handles go to fallback.
+func (r *Registry) AppendMovedPos(dst []MovedPos, fallback []PendingDirtyEntity) ([]MovedPos, []PendingDirtyEntity) {
+	q := &r.dirty
+	q.mu.Lock()
+	for _, h := range q.pending {
+		if h.retired.Load() || h.isGlobal {
+			continue
+		}
+		if h.posForce.Load() {
+			h.posForce.Store(false)
+			fallback = append(fallback, PendingDirtyEntity{
+				Entity:       h.entity,
+				ID:           h.id,
+				InterestSlot: h.interestSlot,
+			})
+			continue
+		}
+		raw := h.posXY.Load()
+		if raw == h.lastGridPosXY {
+			continue
+		}
+		h.lastGridPosXY = raw
+		if h.gridSlot == unboundInterestSlot || h.interestSlot == unboundInterestSlot {
+			fallback = append(fallback, PendingDirtyEntity{
+				Entity:       h.entity,
+				ID:           h.id,
+				InterestSlot: h.interestSlot,
+			})
+			continue
+		}
+		dst = append(dst, MovedPos{
+			InterestSlot: h.interestSlot,
+			GridSlot:     h.gridSlot,
+			X:            math.Float32frombits(uint32(raw)),
+			Y:            math.Float32frombits(uint32(raw >> 32)),
+		})
+	}
+	q.mu.Unlock()
+	return dst, fallback
 }
 
 // AppendPendingDirty appends all non-retired handles currently queued in the
@@ -106,8 +228,16 @@ func (r *Registry) AppendPendingDirty(dst []PendingDirtyEntity) []PendingDirtyEn
 	q := &r.dirty
 	q.mu.Lock()
 	for _, h := range q.pending {
-		if !h.retired.Load() && h.posMoved.Load() {
-			h.posMoved.Store(false)
+		if h.retired.Load() {
+			continue
+		}
+		forced := h.posForce.Load()
+		if forced {
+			h.posForce.Store(false)
+		}
+		raw := h.posXY.Load()
+		if forced || raw != h.lastGridPosXY {
+			h.lastGridPosXY = raw
 			dst = append(dst, PendingDirtyEntity{
 				Entity:       h.entity,
 				ID:           h.id,
@@ -218,7 +348,23 @@ func (r *Registry) trackPublishedLocked(id int64, e Entity) {
 
 	r.trackTickerLocked(id, e)
 	if reporter, ok := e.(DirtyReporter); ok {
-		h := &DirtyHandle{q: &r.dirty, entity: e, id: id, interestSlot: unboundInterestSlot}
+		var px, py float32
+		if sp, ok3D := e.(Spatial3DEntity); ok3D {
+			px, _, py = sp.Position3D()
+		} else {
+			px, py = e.Position()
+		}
+		packedPos := packPosXY(px, py)
+		h := &DirtyHandle{
+			q:             &r.dirty,
+			entity:        e,
+			id:            id,
+			interestSlot:  unboundInterestSlot,
+			gridSlot:      unboundInterestSlot,
+			isGlobal:      e.IsGlobal(),
+			lastGridPosXY: packedPos,
+		}
+		h.posXY.Store(packedPos)
 		if df, ok := e.(DirectFlushEntity); ok && any(e) == df.Golem_DirectFlushSelf() {
 			h.direct = df
 			h.isDirect = true
@@ -350,18 +496,22 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 }
 
 // flushReportersWrappedLocked is flushReportersLocked encoding deltas directly
-// into slab with an optional protobuf ServerMessage wrapper (wrapField > 0) and
-// recording pointer-free slab offsets and owner metadata in metaOut.
-// When populateDeltas is false, result.DeltaIDs and result.Deltas are omitted
-// (caller reads metaOut directly). Caller holds r.mu.
+// into slab with an optional protobuf ServerMessage wrapper (wrapField > 0).
+// When slotGen != nil and an entity's interestSlot is in bounds, its delta
+// descriptor is written directly into slotGen[slot]/slotDelta[slot], avoiding
+// metaOut append and secondary indexing; unbound or non-slot targets fall back
+// to metaOut. Caller holds r.mu.
 func (r *Registry) flushReportersWrappedLocked(
 	result *FlushResult,
 	spawnedIDs map[int64]bool,
 	slab []byte,
 	wrapField int,
 	populateDeltas bool,
+	slotGen []uint32,
+	slotDelta []SlotDelta,
+	tickGen uint32,
 	metaOut []FlushedDeltaMeta,
-) ([]byte, []FlushedDeltaMeta, error) {
+) ([]byte, []FlushedDeltaMeta, int, error) {
 	batch := r.dirty.take()
 	defer r.dirty.release(batch)
 	requeue := r.dirty.requeue[:0]
@@ -370,6 +520,8 @@ func (r *Registry) flushReportersWrappedLocked(
 		clear(requeue)
 		r.dirty.requeue = requeue[:0]
 	}()
+	flushedCount := 0
+	slotLen := len(slotGen)
 	for i, h := range batch {
 		if h.retired.Load() {
 			continue
@@ -409,7 +561,11 @@ func (r *Registry) flushReportersWrappedLocked(
 					slab = slab[:start]
 					continue
 				}
-				slab = pb.PatchFramedHeader(slab, start, wrapField)
+				if payloadLen < 0x80 && wrapField < 16 {
+					slab[start+1] = byte(payloadLen)
+				} else {
+					slab = pb.PatchFramedHeader(slab, start, wrapField)
+				}
 				authOff = uint32(start)
 				authLen = uint32(len(slab) - start)
 				rawStart = len(slab) - payloadLen
@@ -429,8 +585,12 @@ func (r *Registry) flushReportersWrappedLocked(
 								slab = slab[:pStart]
 								goto flushErr
 							}
-							if len(slab) > pEntStart {
-								slab = pb.PatchFramedHeader(slab, pStart, wrapField)
+							if pLen := len(slab) - pEntStart; pLen > 0 {
+								if pLen < 0x80 && wrapField < 16 {
+									slab[pStart+1] = byte(pLen)
+								} else {
+									slab = pb.PatchFramedHeader(slab, pStart, wrapField)
+								}
 								pubOff = uint32(pStart)
 								pubLen = uint32(len(slab) - pStart)
 								hasPub = true
@@ -502,6 +662,48 @@ func (r *Registry) flushReportersWrappedLocked(
 				result.DeltaIDs = append(result.DeltaIDs, h.id)
 				result.Deltas = append(result.Deltas, rawDelta)
 			}
+			flushedCount++
+			if slot := h.interestSlot; int(slot) < slotLen {
+				slotGen[slot] = tickGen
+				slotDelta[slot] = SlotDelta{
+					AuthOff:      authOff,
+					AuthLenFlags: PackSlotDeltaFlags(authLen, hasOwnerDiff, hasPub),
+					PubOff:       pubOff,
+					PubLen:       pubLen,
+					ID:           h.id,
+				}
+			} else {
+				metaOut = append(metaOut, FlushedDeltaMeta{
+					ID:           h.id,
+					InterestSlot: h.interestSlot,
+					AuthOff:      authOff,
+					AuthLen:      authLen,
+					PubOff:       pubOff,
+					PubLen:       pubLen,
+					HasOwnerDiff: hasOwnerDiff,
+					OwnerScoped:  ownerScoped,
+					HasPub:       hasPub,
+				})
+			}
+			clearedRequeue = append(clearedRequeue, h)
+			continue
+		}
+
+		if populateDeltas {
+			result.DeltaIDs = append(result.DeltaIDs, h.id)
+			result.Deltas = append(result.Deltas, slab[rawStart:rawStart+rawLen])
+		}
+		flushedCount++
+		if slot := h.interestSlot; int(slot) < slotLen {
+			slotGen[slot] = tickGen
+			slotDelta[slot] = SlotDelta{
+				AuthOff:      authOff,
+				AuthLenFlags: PackSlotDeltaFlags(authLen, hasOwnerDiff, hasPub),
+				PubOff:       pubOff,
+				PubLen:       pubLen,
+				ID:           h.id,
+			}
+		} else {
 			metaOut = append(metaOut, FlushedDeltaMeta{
 				ID:           h.id,
 				InterestSlot: h.interestSlot,
@@ -513,25 +715,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				OwnerScoped:  ownerScoped,
 				HasPub:       hasPub,
 			})
-			clearedRequeue = append(clearedRequeue, h)
-			continue
 		}
-
-		if populateDeltas {
-			result.DeltaIDs = append(result.DeltaIDs, h.id)
-			result.Deltas = append(result.Deltas, slab[rawStart:rawStart+rawLen])
-		}
-		metaOut = append(metaOut, FlushedDeltaMeta{
-			ID:           h.id,
-			InterestSlot: h.interestSlot,
-			AuthOff:      authOff,
-			AuthLen:      authLen,
-			PubOff:       pubOff,
-			PubLen:       pubLen,
-			HasOwnerDiff: hasOwnerDiff,
-			OwnerScoped:  ownerScoped,
-			HasPub:       hasPub,
-		})
 		requeue = append(requeue, h)
 		continue
 
@@ -546,11 +730,11 @@ func (r *Registry) flushReportersWrappedLocked(
 		}
 		r.dirty.enqueueStillQueued(requeue)
 		r.dirty.enqueueMany(clearedRequeue)
-		return slab, metaOut, flushError(h.id, h.entity, err)
+		return slab, metaOut, flushedCount, flushError(h.id, h.entity, err)
 	}
 	r.dirty.enqueueStillQueued(requeue)
 	r.dirty.enqueueMany(clearedRequeue)
-	return slab, metaOut, nil
+	return slab, metaOut, flushedCount, nil
 }
 
 // preparePolledDeltaLocked wraps rawDelta into slab and computes public view

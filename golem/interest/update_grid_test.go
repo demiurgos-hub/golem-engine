@@ -86,7 +86,7 @@ func checkGridMatches(t *testing.T, step int, m *Manager, reg *registry.Registry
 		slot := m.grid.idToSlot[id]
 		gs := m.grid.slots[slot]
 		ck := m.grid.toCell(wx, wy)
-		if gs.ck != ck {
+		if (cellKey{int(gs.cx), int(gs.cy)}) != ck {
 			t.Fatalf("step %d: entity %d is not in the cell of its position", step, id)
 		}
 		var cell []gridCellEntry

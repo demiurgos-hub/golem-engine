@@ -300,7 +300,7 @@ func (s *Session) writeOne(ctx context.Context, now time.Time, budget *datagramD
 }
 
 func (s *Session) nextOutboundWake(now time.Time) (time.Time, bool) {
-	if s.streamQ.len() > 0 {
+	if s.streamQ.hasPending() {
 		return now, true
 	}
 	if len(s.unreliableSend) > 0 {
@@ -705,8 +705,10 @@ func (s *Session) SendBatchOwnedPrevalidated(frames [][]byte, owner Releaser) er
 	return nil
 }
 
-// SendSlabBatchPrevalidated queues pointer-free slab frame descriptors on the
-// reliable stream lane, releasing owner once written or discarded. When
+// SendSlabBatchPrevalidated queues caller-owned pointer-free slab frame
+// descriptors on the reliable stream lane without copying frames, releasing
+// owner once written or discarded. Both slab and frames must remain immutable
+// until owner.Release runs (or indefinitely when owner is nil). When
 // checkStamp is false the caller guarantees tick stamping is disabled.
 func (s *Session) SendSlabBatchPrevalidated(slab []byte, frames []SlabFrame, owner Releaser, checkStamp bool) error {
 	if len(frames) == 0 {
@@ -715,21 +717,16 @@ func (s *Session) SendSlabBatchPrevalidated(slab []byte, frames []SlabFrame, own
 		}
 		return nil
 	}
-	if s.isClosing() {
-		if owner != nil {
-			owner.Release()
-		}
-		return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
-	}
 	if !checkStamp || s.tickStamps == nil || s.tickStamps.Load() == nil {
 		ok, closed, wasEmpty := s.streamQ.pushSlab(slab, frames, nil, owner)
 		if !ok {
 			if owner != nil {
 				owner.Release()
 			}
-			if !closed {
-				s.closeOnQueueFailure("reliable batch", sendBufSize)
+			if closed {
+				return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
 			}
+			s.closeOnQueueFailure("reliable batch", sendBufSize)
 			return nil
 		}
 		if wasEmpty {
@@ -750,9 +747,10 @@ func (s *Session) SendSlabBatchPrevalidated(slab []byte, frames []SlabFrame, own
 		if owner != nil {
 			owner.Release()
 		}
-		if !closed {
-			s.closeOnQueueFailure("reliable batch", sendBufSize)
+		if closed {
+			return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
 		}
+		s.closeOnQueueFailure("reliable batch", sendBufSize)
 		return nil
 	}
 	if wasEmpty {
@@ -1002,6 +1000,7 @@ func (s *Session) beginClose(reason string) bool {
 	if !s.closeState.CompareAndSwap(nil, &sessionCloseState{reason: reason}) {
 		return false
 	}
+	s.streamQ.markClosed()
 	if s.done != nil {
 		close(s.done)
 	}

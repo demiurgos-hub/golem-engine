@@ -32,7 +32,9 @@ func TestGridMembershipLifecycle(t *testing.T) {
 				count++
 				want, ok := expected[member.id]
 				s := g.slots[member.slot]
-				if !ok || !s.alive || s.id != member.id || s.x != want.x || s.y != want.y || member.x != want.x || member.y != want.y || s.ck != key || s.cellIdx != int32(i) || key != g.toCell(want.x, want.y) {
+				m := g.meta[member.slot]
+				ck := cellKey{int(s.cx), int(s.cy)}
+				if !ok || !m.alive || m.id != member.id || s.x != want.x || s.y != want.y || member.x != want.x || member.y != want.y || ck != key || s.cellIdx != int32(i) || key != g.toCell(want.x, want.y) {
 					t.Fatalf("stale member %d", member.id)
 				}
 			}
@@ -70,7 +72,7 @@ func TestGridMembershipLifecycle(t *testing.T) {
 func TestGridSameCellPositionAndNegativeBoundary(t *testing.T) {
 	g := NewGrid(2)
 	g.Insert(1, -.1, -.1)
-	if slot := g.idToSlot[1]; g.slots[slot].ck != (cellKey{-1, -1}) {
+	if slot := g.idToSlot[1]; (cellKey{int(g.slots[slot].cx), int(g.slots[slot].cy)}) != (cellKey{-1, -1}) {
 		t.Fatal("negative coordinates must floor")
 	}
 	g.Move(1, -1.5, -1.5)

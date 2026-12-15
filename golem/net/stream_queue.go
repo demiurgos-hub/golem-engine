@@ -1,6 +1,9 @@
 package net
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // Releaser is implemented by refcounted buffers handed to Session stream
 // sends. Release is invoked once after the transport writes the batch or when
@@ -30,6 +33,7 @@ type streamBatch struct {
 // single-frame byte slices so steady-state replication and stream events
 // allocate zero heap memory.
 type streamQueue struct {
+	nonEmpty    atomic.Bool
 	mu          sync.Mutex
 	ring        []streamBatch
 	head        int
@@ -40,11 +44,21 @@ type streamQueue struct {
 	pumpFrames  [][]byte // reused exclusively by writePump for SlabFrame reconstruction
 }
 
+func (q *streamQueue) hasPending() bool {
+	return q.nonEmpty.Load()
+}
+
 func (q *streamQueue) len() int {
 	q.mu.Lock()
 	n := q.count
 	q.mu.Unlock()
 	return n
+}
+
+func (q *streamQueue) markClosed() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
 }
 
 func (q *streamQueue) ensureSpaceLocked() bool {
@@ -82,7 +96,7 @@ func (q *streamQueue) push(frames [][]byte, prepend []byte, owner Releaser) (ok,
 	}
 	slot := &q.ring[q.tail]
 	slot.slab = nil
-	slot.slabFrames = slot.slabFrames[:0]
+	slot.slabFrames = nil
 	slot.frames = slot.frames[:0]
 	if prepend != nil {
 		slot.frames = append(slot.frames, prepend)
@@ -92,10 +106,16 @@ func (q *streamQueue) push(frames [][]byte, prepend []byte, owner Releaser) (ok,
 	q.tail = (q.tail + 1) & (len(q.ring) - 1)
 	wasEmpty = q.count == 0
 	q.count++
+	if wasEmpty {
+		q.nonEmpty.Store(true)
+	}
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
 
+// pushSlab enqueues a caller-owned slice of SlabFrames referencing slab without
+// copying frames. Both slab and frames must remain immutable until owner.Release
+// completes (or forever when owner is nil).
 func (q *streamQueue) pushSlab(slab []byte, frames []SlabFrame, prepend []byte, owner Releaser) (ok, closed, wasEmpty bool) {
 	q.mu.Lock()
 	if q.closed {
@@ -108,7 +128,7 @@ func (q *streamQueue) pushSlab(slab []byte, frames []SlabFrame, prepend []byte, 
 	}
 	slot := &q.ring[q.tail]
 	slot.slab = slab
-	slot.slabFrames = append(slot.slabFrames[:0], frames...)
+	slot.slabFrames = frames
 	slot.frames = slot.frames[:0]
 	if prepend != nil {
 		slot.frames = append(slot.frames, prepend)
@@ -117,6 +137,9 @@ func (q *streamQueue) pushSlab(slab []byte, frames []SlabFrame, prepend []byte, 
 	q.tail = (q.tail + 1) & (len(q.ring) - 1)
 	wasEmpty = q.count == 0
 	q.count++
+	if wasEmpty {
+		q.nonEmpty.Store(true)
+	}
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
@@ -133,7 +156,7 @@ func (q *streamQueue) pushCopy(data []byte, prepend []byte) (ok, closed, wasEmpt
 	}
 	slot := &q.ring[q.tail]
 	slot.slab = nil
-	slot.slabFrames = slot.slabFrames[:0]
+	slot.slabFrames = nil
 	slot.inline = append(slot.inline[:0], data...)
 	slot.frames = slot.frames[:0]
 	if prepend != nil {
@@ -144,11 +167,17 @@ func (q *streamQueue) pushCopy(data []byte, prepend []byte) (ok, closed, wasEmpt
 	q.tail = (q.tail + 1) & (len(q.ring) - 1)
 	wasEmpty = q.count == 0
 	q.count++
+	if wasEmpty {
+		q.nonEmpty.Store(true)
+	}
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
 
 func (q *streamQueue) popForPump() (frames [][]byte, owner Releaser, ok bool) {
+	if !q.nonEmpty.Load() {
+		return nil, nil, false
+	}
 	q.mu.Lock()
 	if q.count == 0 {
 		q.mu.Unlock()
@@ -158,6 +187,9 @@ func (q *streamQueue) popForPump() (frames [][]byte, owner Releaser, ok bool) {
 	q.ring[q.head].owner = nil
 	q.head = (q.head + 1) & (len(q.ring) - 1)
 	q.count--
+	if q.count == 0 {
+		q.nonEmpty.Store(false)
+	}
 	owner = q.pumpScratch.owner
 	q.pumpScratch.owner = nil
 	q.mu.Unlock()
@@ -187,7 +219,7 @@ func (q *streamQueue) finishPump(owner Releaser) {
 		q.pumpScratch.frames = q.pumpScratch.frames[:0]
 	}
 	q.pumpScratch.slab = nil
-	q.pumpScratch.slabFrames = q.pumpScratch.slabFrames[:0]
+	q.pumpScratch.slabFrames = nil
 	if owner != nil {
 		owner.Release()
 	}
@@ -208,11 +240,12 @@ func (q *streamQueue) closeAndDrain() {
 			clear(q.ring[idx].frames)
 			q.ring[idx].frames = q.ring[idx].frames[:0]
 			q.ring[idx].slab = nil
-			q.ring[idx].slabFrames = q.ring[idx].slabFrames[:0]
+			q.ring[idx].slabFrames = nil
 		}
 		q.head = 0
 		q.tail = 0
 		q.count = 0
+		q.nonEmpty.Store(false)
 	}
 	q.mu.Unlock()
 	for _, owner := range owners {
@@ -242,9 +275,12 @@ func (q *streamQueue) popCopy() ([][]byte, bool) {
 	clear(slot.frames)
 	slot.frames = slot.frames[:0]
 	slot.slab = nil
-	slot.slabFrames = slot.slabFrames[:0]
+	slot.slabFrames = nil
 	q.head = (q.head + 1) & (len(q.ring) - 1)
 	q.count--
+	if q.count == 0 {
+		q.nonEmpty.Store(false)
+	}
 	q.mu.Unlock()
 	if owner != nil {
 		owner.Release()

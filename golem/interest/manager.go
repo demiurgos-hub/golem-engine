@@ -83,15 +83,16 @@ func (a *DiffArena) AppendSessionExited(sessionID int64, extra []int64) {
 }
 
 type managerEntitySlot struct {
-	entity    registry.Entity
-	id        int64
-	space     registry.SpaceID
-	gridSlot  uint32
-	liveIdx   int32 // index into m.liveSlots, -1 when dead
-	global    bool
-	spatial3D bool
-	alive     bool
-	knowers   []int64 // session IDs currently knowing this entity
+	entity        registry.Entity
+	id            int64
+	space         registry.SpaceID
+	gridSlot      uint32
+	liveIdx       int32 // index into m.liveSlots, -1 when dead
+	global        bool
+	spatial3D     bool
+	alive         bool
+	freshAtUpdate uint64  // m.updateSeq when newly added with zero knowers
+	knowers       []int64 // session IDs currently knowing this entity
 }
 
 type knownEntry struct {
@@ -197,7 +198,9 @@ type Manager struct {
 	// Fast-path UpdateGrid & kinetic bounding certificate state.
 	lastReg         *registry.Registry
 	lastStructVer   uint64
+	updateSeq       uint64
 	structBuf       []registry.StructEvent
+	movedPosBuf     []registry.MovedPos
 	pendingDirtyBuf []registry.PendingDirtyEntity
 	cumMaxDisp      float64
 	teleportThresh2 float64
@@ -601,6 +604,7 @@ func (m *Manager) deleteEntitySlot(slot uint32) {
 	delete(m.slotByID, es.id)
 	m.removeLiveSlot(slot)
 	es.alive = false
+	es.freshAtUpdate = 0
 	es.entity = nil
 	if len(es.knowers) == 0 {
 		es.id = 0
@@ -613,6 +617,13 @@ func (m *Manager) deleteEntitySlot(slot uint32) {
 	}
 }
 
+// IsFreshThisTick reports whether slot was newly added with zero knowers during
+// the most recent UpdateGrid call, guaranteeing it cannot appear in any
+// session's Stayed set for this tick.
+func (m *Manager) IsFreshThisTick(slot uint32) bool {
+	return m.updateSeq != 0 && int(slot) < len(m.entSlots) && m.entSlots[slot].freshAtUpdate == m.updateSeq
+}
+
 // UpdateGrid synchronises the spatial grids with the current registry state.
 // Inserts new entities, removes stale ones, and moves existing ones, including
 // between the grids of different spaces. Globals that leave the registry are
@@ -620,6 +631,7 @@ func (m *Manager) deleteEntitySlot(slot uint32) {
 // emit Exited even when the FOI anchor is not on a spatial grid. While every
 // entity is in space 0 it runs the single-space loop without space lookups.
 func (m *Manager) UpdateGrid(reg *registry.Registry) {
+	m.updateSeq++
 	if m.spaced || reg.SpacesInUse() {
 		m.lastReg = nil
 		m.invalidateAllCertificates()
@@ -647,14 +659,15 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 					if slot, exists := m.slotByID[id]; exists {
 						es := &m.entSlots[slot]
 						es.entity = e
+						es.freshAtUpdate = 0
 						_, es.spatial3D = e.(registry.Spatial3DEntity)
-						reg.SetInterestSlot(id, slot)
 						if isGlobal {
 							if !es.global {
 								m.grid.removeSlot(es.gridSlot)
 								es.global = true
 								m.addSpace0Global(id, slot)
 							}
+							reg.SetInterestSlots(id, slot, registry.UnboundSlot, 0, 0)
 							m.invalidateAllCertificates()
 						} else {
 							var x, y float64
@@ -675,6 +688,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 								m.grid.moveSlot(es.gridSlot, x, y)
 								m.pushEvent(x, y)
 							}
+							reg.SetInterestSlots(id, slot, es.gridSlot, float32(x), float32(y))
 						}
 						continue
 					}
@@ -693,11 +707,16 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 					es.global = isGlobal
 					es.spatial3D = is3D
 					es.alive = true
+					if len(es.knowers) == 0 {
+						es.freshAtUpdate = m.updateSeq
+					} else {
+						es.freshAtUpdate = 0
+					}
 					m.slotByID[id] = slot
 					m.addLiveSlot(slot)
-					reg.SetInterestSlot(id, slot)
 					if isGlobal {
 						m.addSpace0Global(id, slot)
+						reg.SetInterestSlots(id, slot, registry.UnboundSlot, 0, 0)
 						m.invalidateAllCertificates()
 					} else {
 						var x, y float64
@@ -709,6 +728,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 							x, y = float64(px), float64(py)
 						}
 						es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
+						reg.SetInterestSlots(id, slot, es.gridSlot, float32(x), float32(y))
 						m.pushEvent(x, y)
 					}
 				} else if ev.Kind == registry.StructRemoved {
@@ -749,11 +769,45 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 
 			if reg.AllDirectReporters() {
 				// Every published entity is a concrete generated Synced* entity:
-				// positions change only via SetPosition/ApplyState, which mark
-				// the dirty handle, so only pending dirty handles can have moved.
-				pending := reg.AppendPendingDirty(m.pendingDirtyBuf[:0])
-				for i := range pending {
-					p := &pending[i]
+				// positions change only via SetPosition/ApplyState, which update
+				// DirtyHandle.posXY, so only handles whose posXY differs from
+				// lastGridPosXY can have moved.
+				moved, fallback := reg.AppendMovedPos(m.movedPosBuf[:0], m.pendingDirtyBuf[:0])
+				invCell := grid.invCellSize
+				denseCells := grid.denseCells
+				for i := range moved {
+					p := &moved[i]
+					x := float64(p.X)
+					y := float64(p.Y)
+					gSlot := p.GridSlot
+					gs := &gSlots[gSlot]
+					if gs.x != x || gs.y != y {
+						dx := x - gs.x
+						dy := y - gs.y
+						d2 := dx*dx + dy*dy
+						if d2 > thresh2 {
+							m.invalidateKnowers(p.InterestSlot)
+							m.pushEvent(x, y)
+						} else if d2 > tickMaxStep2 {
+							tickMaxStep2 = d2
+						}
+						gs.x = x
+						gs.y = y
+						newCX := int32(fastFloor(x * invCell))
+						newCY := int32(fastFloor(y * invCell))
+						if gs.cx == newCX && gs.cy == newCY && gs.denseOff >= 0 {
+							e := &denseCells[gs.denseOff][gs.cellIdx]
+							e.x = x
+							e.y = y
+						} else {
+							grid.moveSlotCrossCell(gSlot, x, y, int(newCX), int(newCY))
+							denseCells = grid.denseCells
+						}
+					}
+				}
+				m.movedPosBuf = moved[:0]
+				for i := range fallback {
+					p := &fallback[i]
 					slot := p.InterestSlot
 					if int(slot) >= len(slots) || !slots[slot].alive || slots[slot].id != p.ID {
 						var ok bool
@@ -761,10 +815,10 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 						if !ok {
 							continue
 						}
-						reg.SetInterestSlot(p.ID, slot)
 					}
 					es := &slots[slot]
 					if es.global {
+						reg.SetInterestSlots(p.ID, slot, registry.UnboundSlot, 0, 0)
 						continue
 					}
 					var x, y float64
@@ -775,6 +829,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 						px, py := p.Entity.Position()
 						x, y = float64(px), float64(py)
 					}
+					reg.SetInterestSlots(p.ID, slot, es.gridSlot, float32(x), float32(y))
 					gs := &gSlots[es.gridSlot]
 					if gs.x != x || gs.y != y {
 						dx := x - gs.x
@@ -789,8 +844,8 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 						grid.moveSlot(es.gridSlot, x, y)
 					}
 				}
-				clear(pending)
-				m.pendingDirtyBuf = pending[:0]
+				clear(fallback)
+				m.pendingDirtyBuf = fallback[:0]
 				if tickMaxStep2 > 0 {
 					m.cumMaxDisp += math.Sqrt(tickMaxStep2)
 				}
@@ -876,10 +931,10 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 		isGlobal := e.IsGlobal()
 		if slot, ok := m.slotByID[id]; ok {
 			es := &m.entSlots[slot]
+			es.freshAtUpdate = 0
 			if es.entity != e {
 				es.entity = e
 				_, es.spatial3D = e.(registry.Spatial3DEntity)
-				reg.SetInterestSlot(id, slot)
 			}
 			if isGlobal {
 				if !es.global {
@@ -887,6 +942,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 					es.global = true
 					m.addSpace0Global(id, slot)
 				}
+				reg.SetInterestSlots(id, slot, registry.UnboundSlot, 0, 0)
 				continue
 			}
 			var x, y float64
@@ -907,6 +963,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 					m.grid.moveSlot(es.gridSlot, x, y)
 				}
 			}
+			reg.SetInterestSlots(id, slot, es.gridSlot, float32(x), float32(y))
 			continue
 		}
 
@@ -921,11 +978,16 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 		es.global = isGlobal
 		es.spatial3D = is3D
 		es.alive = true
+		if len(es.knowers) == 0 {
+			es.freshAtUpdate = m.updateSeq
+		} else {
+			es.freshAtUpdate = 0
+		}
 		m.slotByID[id] = slot
 		m.addLiveSlot(slot)
-		reg.SetInterestSlot(id, slot)
 		if isGlobal {
 			m.addSpace0Global(id, slot)
+			reg.SetInterestSlots(id, slot, registry.UnboundSlot, 0, 0)
 		} else {
 			var x, y float64
 			if is3D {
@@ -936,6 +998,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 				x, y = float64(px), float64(py)
 			}
 			es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
+			reg.SetInterestSlots(id, slot, es.gridSlot, float32(x), float32(y))
 		}
 	}
 

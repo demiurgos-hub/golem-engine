@@ -123,6 +123,82 @@ func SizeUvarint(v uint64) int {
 	return 1 + (bits.Len64(v|1)-1)/7
 }
 
+// Grow ensures dst has at least extra spare bytes of capacity.
+func Grow(dst []byte, extra int) []byte {
+	if cap(dst)-len(dst) < extra {
+		return slices.Grow(dst, extra)
+	}
+	return dst
+}
+
+// PutUvarint writes v encoded as an unsigned protobuf varint at b[p:] and
+// returns the next write offset. Caller must ensure len(b)-p >= 10.
+func PutUvarint(b []byte, p int, v uint64) int {
+	if v < 0x80 {
+		b[p] = byte(v)
+		return p + 1
+	}
+	for v > 0x7f {
+		b[p] = byte(v&0x7f) | 0x80
+		p++
+		v >>= 7
+	}
+	b[p] = byte(v)
+	return p + 1
+}
+
+// PutInt32 writes a signed 32-bit varint at b[p:] and returns the next offset.
+func PutInt32(b []byte, p int, v int32) int {
+	return PutUvarint(b, p, uint64(v))
+}
+
+// PutInt64 writes a signed 64-bit varint at b[p:] and returns the next offset.
+func PutInt64(b []byte, p int, v int64) int {
+	return PutUvarint(b, p, uint64(v))
+}
+
+// PutUint32 writes an unsigned 32-bit varint at b[p:] and returns the next offset.
+func PutUint32(b []byte, p int, v uint32) int {
+	return PutUvarint(b, p, uint64(v))
+}
+
+// PutUint64 writes an unsigned 64-bit varint at b[p:] and returns the next offset.
+func PutUint64(b []byte, p int, v uint64) int {
+	return PutUvarint(b, p, v)
+}
+
+// PutSint32 writes a zigzag-encoded signed 32-bit varint at b[p:].
+func PutSint32(b []byte, p int, v int32) int {
+	return PutUvarint(b, p, uint64((uint32(v)<<1)^uint32(v>>31)))
+}
+
+// PutSint64 writes a zigzag-encoded signed 64-bit varint at b[p:].
+func PutSint64(b []byte, p int, v int64) int {
+	return PutUvarint(b, p, uint64(v<<1)^uint64(v>>63))
+}
+
+// PutBool writes a boolean varint byte at b[p:] and returns p+1.
+func PutBool(b []byte, p int, v bool) int {
+	if v {
+		b[p] = 1
+	} else {
+		b[p] = 0
+	}
+	return p + 1
+}
+
+// PutFloat32 writes a 32-bit little-endian float at b[p:] and returns p+4.
+func PutFloat32(b []byte, p int, v float32) int {
+	binary.LittleEndian.PutUint32(b[p:], math.Float32bits(v))
+	return p + 4
+}
+
+// PutFloat64 writes a 64-bit little-endian float at b[p:] and returns p+8.
+func PutFloat64(b []byte, p int, v float64) int {
+	binary.LittleEndian.PutUint64(b[p:], math.Float64bits(v))
+	return p + 8
+}
+
 // AppendUvarint appends v encoded as an unsigned protobuf varint to dst.
 func AppendUvarint(dst []byte, v uint64) []byte {
 	if v < 0x80 {

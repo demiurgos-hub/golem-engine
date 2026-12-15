@@ -24,13 +24,16 @@ type gridCellEntry struct {
 }
 
 type gridSlot struct {
-	id       int64
-	x, y     float64
-	ck       cellKey
-	denseOff int32 // cached offset into denseCells, or -1 if in overflow
-	cellIdx  int32
-	mSlot    uint32
-	alive    bool
+	x, y     float64 // 16 bytes
+	cx, cy   int32   //  8 bytes
+	denseOff int32   //  4 bytes: cached offset into denseCells, or -1 if in overflow
+	cellIdx  int32   //  4 bytes
+}
+
+type gridSlotMeta struct {
+	id    int64
+	mSlot uint32
+	alive bool
 }
 
 func fastFloor(v float64) int {
@@ -49,6 +52,7 @@ type Grid struct {
 
 	idToSlot  map[int64]uint32
 	slots     []gridSlot
+	meta      []gridSlotMeta
 	freeSlots []uint32
 	count     int
 
@@ -162,12 +166,13 @@ func (g *Grid) ensureDense(ck cellKey) bool {
 	}
 	// Refresh cached denseOff on all live slots after denseCells layout change.
 	for i := range g.slots {
-		s := &g.slots[i]
-		if !s.alive {
+		if !g.meta[i].alive {
 			continue
 		}
-		if g.inDense(s.ck.cx, s.ck.cy) {
-			s.denseOff = int32(g.denseOffset(s.ck.cx, s.ck.cy))
+		s := &g.slots[i]
+		cx, cy := int(s.cx), int(s.cy)
+		if g.inDense(cx, cy) {
+			s.denseOff = int32(g.denseOffset(cx, cy))
 		} else {
 			s.denseOff = -1
 		}
@@ -229,7 +234,7 @@ func (g *Grid) Insert(id int64, x, y float64) {
 
 func (g *Grid) insertWithMSlot(id int64, x, y float64, mSlot uint32) uint32 {
 	if slot, exists := g.idToSlot[id]; exists {
-		g.slots[slot].mSlot = mSlot
+		g.meta[slot].mSlot = mSlot
 		g.moveSlot(slot, x, y)
 		return slot
 	}
@@ -240,18 +245,22 @@ func (g *Grid) insertWithMSlot(id int64, x, y float64, mSlot uint32) uint32 {
 	} else {
 		slot = uint32(len(g.slots))
 		g.slots = append(g.slots, gridSlot{})
+		g.meta = append(g.meta, gridSlotMeta{})
 	}
 	ck := g.toCell(x, y)
 	cellIdx, denseOff := g.addEntryToCell(gridCellEntry{id: id, x: x, y: y, slot: slot, mSlot: mSlot}, ck)
 	g.slots[slot] = gridSlot{
-		id:       id,
 		x:        x,
 		y:        y,
-		ck:       ck,
+		cx:       int32(ck.cx),
+		cy:       int32(ck.cy),
 		denseOff: denseOff,
 		cellIdx:  cellIdx,
-		mSlot:    mSlot,
-		alive:    true,
+	}
+	g.meta[slot] = gridSlotMeta{
+		id:    id,
+		mSlot: mSlot,
+		alive: true,
 	}
 	g.idToSlot[id] = slot
 	g.count++
@@ -268,13 +277,14 @@ func (g *Grid) Remove(id int64) {
 }
 
 func (g *Grid) removeSlot(slot uint32) {
-	s := &g.slots[slot]
-	if !s.alive {
+	m := &g.meta[slot]
+	if !m.alive {
 		return
 	}
-	g.removeEntryFromCell(slot, s.ck, s.denseOff, s.cellIdx)
-	delete(g.idToSlot, s.id)
-	s.alive = false
+	s := &g.slots[slot]
+	g.removeEntryFromCell(slot, cellKey{cx: int(s.cx), cy: int(s.cy)}, s.denseOff, s.cellIdx)
+	delete(g.idToSlot, m.id)
+	m.alive = false
 	s.denseOff = -1
 	s.cellIdx = -1
 	g.freeSlots = append(g.freeSlots, slot)
@@ -296,22 +306,30 @@ func (g *Grid) moveSlot(slot uint32, x, y float64) {
 	s := &g.slots[slot]
 	s.x = x
 	s.y = y
-	newCK := g.toCell(x, y)
-	if s.ck == newCK {
-		if s.denseOff >= 0 {
-			e := &g.denseCells[s.denseOff][s.cellIdx]
-			e.x = x
-			e.y = y
-			return
-		}
-		e := &g.overflow[packCellKey(s.ck.cx, s.ck.cy)][s.cellIdx]
+	newCX := int32(fastFloor(x * g.invCellSize))
+	newCY := int32(fastFloor(y * g.invCellSize))
+	if s.cx == newCX && s.cy == newCY && s.denseOff >= 0 {
+		e := &g.denseCells[s.denseOff][s.cellIdx]
 		e.x = x
 		e.y = y
 		return
 	}
-	g.removeEntryFromCell(slot, s.ck, s.denseOff, s.cellIdx)
-	s.cellIdx, s.denseOff = g.addEntryToCell(gridCellEntry{id: s.id, x: x, y: y, slot: slot, mSlot: s.mSlot}, newCK)
-	s.ck = newCK
+	g.moveSlotCrossCell(slot, x, y, int(newCX), int(newCY))
+}
+
+func (g *Grid) moveSlotCrossCell(slot uint32, x, y float64, newCX, newCY int) {
+	s := &g.slots[slot]
+	if int(s.cx) == newCX && int(s.cy) == newCY {
+		e := &g.overflow[packCellKey(newCX, newCY)][s.cellIdx]
+		e.x = x
+		e.y = y
+		return
+	}
+	g.removeEntryFromCell(slot, cellKey{cx: int(s.cx), cy: int(s.cy)}, s.denseOff, s.cellIdx)
+	m := &g.meta[slot]
+	s.cellIdx, s.denseOff = g.addEntryToCell(gridCellEntry{id: m.id, x: x, y: y, slot: slot, mSlot: m.mSlot}, cellKey{cx: newCX, cy: newCY})
+	s.cx = int32(newCX)
+	s.cy = int32(newCY)
 }
 
 // Position returns the stored position of an entity and whether the grid
