@@ -52,6 +52,8 @@ export function FilterBar() {
       <h2>Entities <span className="badge">{filteredEntities.length}</span></h2>
       <div className="grow" />
       {filteredEntities.length > 0 && hasActiveFilters(filters) && <button className="square subtle" aria-label="Clear filters" title="Clear filters"
+        // Blurring first could commit an unmatched ID and remove this button before the click.
+        onMouseDown={(event) => { if (filters.idPrefix) event.preventDefault(); }}
         onClick={() => setFilters(EMPTY_FILTERS)}><Icon name="close" /></button>}
       <button title="Starred only" aria-label="Starred only" aria-pressed={filters.starredOnly}
         className={'square ' + (filters.starredOnly ? 'favorite' : 'subtle')}

@@ -321,6 +321,18 @@ it('keeps Follow while typing the tracked ID, including a shorter, valid ID', as
   expect(hub.subscriptions).toEqual(['one']);
 });
 
+it('clears a pending ID prefix on the first click without briefly excluding the followed entity', async () => {
+  flushSync(() => hub.snapshot([1042n, 9n]));
+  select();
+  follow();
+  await userEvent.type(search(), '#10');
+  expect(host.querySelectorAll('.row')).toHaveLength(1);
+  await userEvent.click(button('Clear filters'));
+  expect(search().value).toBe('');
+  expect(host.querySelectorAll('.row')).toHaveLength(2);
+  expect(element('.follow-badge').textContent).toContain('1042');
+});
+
 it.each(['#1{Enter}', '#9'])('stops Follow when %s excludes the tracked ID', async (query) => {
   flushSync(() => hub.snapshot([1n, 1042n, 9n]));
   select();
