@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { WireError } from './codec';
-import { decodeEntity, readPosition, readVarintField, type Value } from './decode';
+import { decodeEntity, readPosition, readRevision, type Value } from './decode';
 import { EntityFields } from './fields';
 import { decodeMessage, encodePing, encodeResync, encodeSubscribe, endsSession, entityByTag, VersionError, type Message, type Schema } from './messages';
 
@@ -137,7 +137,8 @@ describe('decode', () => {
       ]);
     }
     expect(readPosition(actor, fields)).toEqual({ x: 1.5, y: -2, z: 10.25 });
-    expect(readVarintField(fields, 1000)).toBe(3n);
+    expect(readRevision(fields)).toBe(3n);
+    expect(readRevision(EntityFields.parse(1, new Uint8Array()))).toBe(0n);
     expect(decoded.unknown).toEqual([]);
   });
 

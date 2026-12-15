@@ -13,6 +13,11 @@ export function hasActiveFilters(filters: ClientFilters): boolean {
   return !!filters.query || filters.typeNames.length > 0 || filters.starredOnly;
 }
 
+export function typeNameMatcher(query: string) {
+  const search = query.trim().toLowerCase();
+  return (name: string) => name.toLowerCase().includes(search);
+}
+
 export interface Observation {
   session: number;
   space: number | null;
@@ -34,13 +39,14 @@ export function spacesOf(entities: Iterable<EntityRecord>): number[] {
 /** Count matches from unselected types in the type picker without including them in the view. */
 function classifyEntity(filters: ClientFilters, stars: ReadonlySet<bigint>) {
   const q = filters.query.trim().toLowerCase();
+  const matchesName = typeNameMatcher(q);
   const id = q.startsWith('#') ? q.slice(1) : null;
   const types = new Set(filters.typeNames);
   return (e: EntityRecord): 'excluded' | 'other-type' | 'match' => {
     if (filters.starredOnly && !stars.has(e.id)) return 'excluded';
     if (id !== null) {
       if (id && !(filters.idPrefix ? String(e.id).startsWith(id) : String(e.id) === id)) return 'excluded';
-    } else if (q && !e.typeName.toLowerCase().includes(q) && !String(e.id).includes(q)) return 'excluded';
+    } else if (q && !matchesName(e.typeName) && !String(e.id).includes(q)) return 'excluded';
     return types.size && !types.has(e.typeName) ? 'other-type' : 'match';
   };
 }

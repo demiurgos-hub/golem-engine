@@ -15,7 +15,7 @@ The Workbench is read-only and entity-only. Keep authentication, target selectio
 
 Keep entity and registration IDs as bigint. Session stars, tracking and appearance drafts survive ordinary resyncs and moves. Clear stars, Starred only and tracking on disconnect, agent replacement or target change. Check the hub registration ID even on slow-consumer recovery. Legacy hubs use resync reasons and registry project labels. Only reconcile missing IDs against complete snapshots. Publish the schema with its validated snapshot.
 
-Type Appearance uses one marker definition for SVG and canvas, with browser-local overrides by project label (target ID fallback) and exact schema type name. Bind edits to the target, session and profile key at open. Discard drafts with a notice when that identity changes or the connection ends.
+Type Appearance uses one marker definition for SVG and canvas, with browser-local overrides by project label (target ID fallback) and exact schema type name. Keep `src/lib/markerDefinitions.js` dependency-free so the static mockup can load the same paths, swatches and contrast rules directly from disk. Bind edits to the target, session and profile key at open. Discard drafts with a notice when that identity changes or the connection ends.
 
 Preview `#` ID prefixes until Enter or blur commits an exact match. A bare `#` imposes no ID restriction. Keep map center and scale on resize. Render only visible list rows and reveal a selection on navigation, never solely because its index changed. Decode full state only for selected details and explicit copy/export requests. Export every filtered record from a single complete snapshot, regardless of the viewport. Serialize 64-bit values as decimal strings and bytes as base64.
 

@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useEntityStore, useInspector, useSelectedEntity } from '../../hooks/useInspector';
 import { fullState } from '../../lib/export';
-import { decodeEntity, readVarintField } from '../../protocol/decode';
+import { decodeEntity, readRevision } from '../../protocol/decode';
 import { entityByTag } from '../../protocol/messages';
 import { Dialog, DialogHeader, Icon, Marker } from '../Controls';
 import { FieldTree } from './ValueTree';
@@ -71,7 +71,7 @@ export function EntityDetail({ edit }: { edit: (name: string) => void }) {
             <summary>Identity</summary>
             <div className="pair">Type tag <b>{schemaEntity?.global && <span className="field-badge">global</span>} {entity.typeTag}</b></div>
             <div className="pair">Space <b>{entity.space}</b></div>
-            <div className="pair">Revision <b>{readVarintField(entity.fields, 1000)}</b></div>
+            <div className="pair">Revision <b>{readRevision(entity.fields)}</b></div>
           </details>
           <details className="section" open>
             <summary>Position</summary>

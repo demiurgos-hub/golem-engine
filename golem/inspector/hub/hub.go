@@ -373,10 +373,10 @@ func (h *Hub) snapshotChunkLocked(t *target, m *wire.SnapshotChunk, now time.Tim
 	p := t.world.pending
 	switch {
 	case p == nil:
-		h.snapshotFailedLocked(t, "snapshot_chunk_without_begin", now)
+		h.snapshotFailedLocked(t, wire.ReasonSnapshotChunkWithoutBegin, now)
 		return
 	case m.Epoch != p.epoch:
-		h.snapshotFailedLocked(t, "snapshot_epoch_mismatch", now)
+		h.snapshotFailedLocked(t, wire.ReasonSnapshotEpochMismatch, now)
 		return
 	case m.Seq != p.seq+1:
 		h.snapshotFailedLocked(t, wire.ReasonSeqGap, now)
@@ -386,7 +386,7 @@ func (h *Hub) snapshotChunkLocked(t *target, m *wire.SnapshotChunk, now time.Tim
 	for _, e := range m.Entities {
 		f, err := wire.ParseState(e.TypeTag, e.State)
 		if err != nil || t.schema.EntityByTag(e.TypeTag) == nil {
-			h.snapshotFailedLocked(t, "invalid_entity_state", now)
+			h.snapshotFailedLocked(t, wire.ReasonInvalidEntityState, now)
 			return
 		}
 		p.entities[e.ID] = &entity{EntityFields: f, space: e.Space}
@@ -397,16 +397,16 @@ func (h *Hub) snapshotEndLocked(t *target, m *wire.SnapshotEnd, now time.Time) {
 	p := t.world.pending
 	switch {
 	case p == nil:
-		h.snapshotFailedLocked(t, "snapshot_end_without_begin", now)
+		h.snapshotFailedLocked(t, wire.ReasonSnapshotEndWithoutBegin, now)
 		return
 	case m.Epoch != p.epoch:
-		h.snapshotFailedLocked(t, "snapshot_epoch_mismatch", now)
+		h.snapshotFailedLocked(t, wire.ReasonSnapshotEpochMismatch, now)
 		return
 	case m.Seq != p.seq+1:
 		h.snapshotFailedLocked(t, wire.ReasonSeqGap, now)
 		return
 	case uint64(len(p.entities)) != p.count:
-		h.snapshotFailedLocked(t, "snapshot_entity_count_mismatch", now)
+		h.snapshotFailedLocked(t, wire.ReasonSnapshotEntityCountMismatch, now)
 		return
 	}
 	w := &t.world
@@ -439,7 +439,7 @@ func (h *Hub) batchLocked(t *target, b *wire.Batch, now time.Time) {
 	w := &t.world
 	if !w.ready || b.Epoch != w.epoch {
 		if w.ready && b.Epoch > w.epoch {
-			h.resetWorldLocked(t, "epoch_mismatch")
+			h.resetWorldLocked(t, wire.ReasonEpochMismatch)
 			h.requestSnapshotLocked(t, now)
 		}
 		return // stale frames from an earlier epoch, or before the snapshot

@@ -407,7 +407,7 @@ summary .badge {margin-left:5px;display:inline-block}
 
 /* Type appearance */
 .i-palette {color:var(--accent)}
-.dark-marker svg {stroke:#b4beca;stroke-width:1.6px;paint-order:stroke}
+.symbol svg[stroke] {stroke-width:1.6px;paint-order:stroke}
 .identity button.edit-marker {width:42px;height:42px;margin-right:11px;padding:0;border:0;border-radius:10px}
 .edit-marker:hover {outline:1px solid var(--line2)}
 .identity .edit-marker .tile {margin:0}

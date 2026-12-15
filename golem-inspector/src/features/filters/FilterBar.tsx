@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useInspector } from '../../hooks/useInspector';
-import { EMPTY_FILTERS, hasActiveFilters } from '../../lib/filters';
+import { EMPTY_FILTERS, hasActiveFilters, typeNameMatcher } from '../../lib/filters';
 import { Dialog, Icon, Marker, Search } from '../Controls';
 import { ExportButton } from '../export/ExportButton';
 
@@ -10,7 +10,8 @@ function TypeMenu({ close }: { close: () => void }) {
   const [selectedOnly, setSelectedOnly] = useState(false);
   const selected = new Set(filters.typeNames);
   const names = [...new Set([...defaults.keys(), ...counts.keys(), ...selected])].sort();
-  const visible = names.filter((name) => (!selectedOnly || selected.has(name)) && name.toLowerCase().includes(query.trim().toLowerCase()));
+  const matches = typeNameMatcher(query);
+  const visible = names.filter((name) => (!selectedOnly || selected.has(name)) && matches(name));
   const apply = (typeNames: string[]) => {
     if (!typeNames.length) setSelectedOnly(false);
     setFilters({ ...filters, typeNames });

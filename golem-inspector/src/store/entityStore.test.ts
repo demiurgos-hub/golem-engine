@@ -125,6 +125,14 @@ describe('entityStore', () => {
     expect(isSnapshotReady(store.getState())).toBe(true);
   });
 
+  it('never falls back to the old descriptor after an empty schema announcement', () => {
+    const store = storeFor();
+    snapshot(1, 1, [1]).forEach(store.apply);
+    store.apply({ type: 'targetSchema', targetId: T, schema: null });
+    store.apply(snapshot(2, 4, [1])[1]!);
+    expect(store.getState()).toMatchObject({ schema: null, ready: false, resyncReason: 'missing_schema' });
+  });
+
   it('ends tracking when the agent goes offline on an open browser socket', () => {
     const store = storeFor();
     snapshot(1, 1, [1]).forEach(store.apply);

@@ -178,15 +178,24 @@ type WorldStatus struct {
 	Tick           uint64       `json:"tick"`
 }
 
-// Only the first four resync reasons end a browser's tracking session.
+// These resync reasons end a browser's tracking session.
 const (
 	ReasonAgentReplaced    = "agent_replaced"
 	ReasonAgentReconnected = "agent_reconnected"
 	ReasonStaleAgent       = "stale_agent"
 	ReasonAgentOffline     = "agent_offline"
+)
 
-	ReasonSlowConsumer = "slow_consumer"
-	ReasonSeqGap       = "seq_gap"
+// These resync reasons keep the current registration and tracking session.
+const (
+	ReasonSlowConsumer                = "slow_consumer"
+	ReasonSeqGap                      = "seq_gap"
+	ReasonSnapshotChunkWithoutBegin   = "snapshot_chunk_without_begin"
+	ReasonSnapshotEpochMismatch       = "snapshot_epoch_mismatch"
+	ReasonInvalidEntityState          = "invalid_entity_state"
+	ReasonSnapshotEndWithoutBegin     = "snapshot_end_without_begin"
+	ReasonSnapshotEntityCountMismatch = "snapshot_entity_count_mismatch"
+	ReasonEpochMismatch               = "epoch_mismatch"
 )
 
 // ResyncRequired tells a browser to discard its state for a target.

@@ -1,8 +1,10 @@
+import { StrictMode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { App } from './App';
+import { darkOutline, markerShapes, swatches } from './lib/entityTypes';
 import { InspectorHub } from './test/inspectorHub';
 import './index.css';
 
@@ -39,7 +41,7 @@ beforeEach(async () => {
   host.style.height = '100vh';
   document.body.appendChild(host);
   root = createRoot(host);
-  flushSync(() => root.render(<App />));
+  flushSync(() => root.render(<StrictMode><App /></StrictMode>));
   await vi.waitFor(() => expect(hub.subscriptions).toEqual(['one']));
   flushSync(() => { hub.schema(); hub.snapshot(); });
   expect(button('Type appearance').disabled).toBe(false);
@@ -137,6 +139,40 @@ it('isolates drafts when a legacy registry changes projects', async () => {
   expect(host.querySelector('#appearance')).toBeNull();
   expect(localStorage.getItem(ocean)).toBeNull();
   expect(localStorage.getItem(mines)).toBeNull();
+});
+
+it('closes the editor safely if the hub announces a missing descriptor', () => {
+  appearance();
+  flushSync(() => hub.send(40, hub.targetHeader().tag(3, 0).varint(1).tag(4, 2).string('Mines')));
+  expect(element('.lamp').textContent).toBe('Resyncing');
+  expect(host.querySelector('#appearance')).toBeNull();
+  expect(element('#toast').textContent).toContain('discarded');
+  expect(button('Type appearance').disabled).toBe(true);
+});
+
+it('uses the same shapes and contrast rules in the picker, list and map', async () => {
+  const canvas = element<HTMLCanvasElement>('#surface');
+  await vi.waitFor(() => expect(canvas.width).toBeGreaterThan(300));
+  const ctx = canvas.getContext('2d')!;
+  const strokes: string[] = [];
+  const stroke = ctx.stroke.bind(ctx);
+  vi.spyOn(ctx, 'stroke').mockImplementation((path?: Path2D) => {
+    if (path) {
+      strokes.push(String(ctx.strokeStyle));
+      stroke(path);
+    } else stroke();
+  });
+  appearance();
+  expect(Array.from(host.querySelectorAll('#swatches button'), (b) => b.getAttribute('aria-label'))).toEqual(swatches);
+  expect(Array.from(host.querySelectorAll('#shape-picker path'), (p) => p.getAttribute('d'))).toEqual(Object.values(markerShapes));
+  await userEvent.fill(element('#marker-hex'), '#010101');
+  click(button('heart'));
+  click(save());
+  expect(element('.select-row .symbol path').getAttribute('d')).toBe(markerShapes.heart);
+  expect(element('.select-row .symbol svg').getAttribute('stroke')).toBe(darkOutline);
+  expect(strokes.at(-1)).toBe(darkOutline);
+  select();
+  expect(element('#detail .detail-scroll').textContent).toContain('9007199254740993');
 });
 
 it.each(['disconnect', 'agent offline', 'agent_replaced', 'agent_reconnected', 'stale_agent', 'agent_offline', 'lost notice'])(

@@ -1,7 +1,8 @@
 import { useState, type CSSProperties } from 'react';
 import { useInspector } from '../../hooks/useInspector';
 import { markerShapes, swatches, validColor, type EntityShape, type MarkerStyle } from '../../lib/entityTypes';
-import { Dialog, DialogHeader, Icon, Marker, Search } from '../Controls';
+import { typeNameMatcher } from '../../lib/filters';
+import { Dialog, DialogHeader, Icon, Marker, Search, ShapeIcon } from '../Controls';
 
 export function TypeAppearance({ initial, close }: { initial: string; close: () => void }) {
   const { defaults, profile, saveProfile, project, selectedTargetId, ready } = useInspector();
@@ -11,7 +12,7 @@ export function TypeAppearance({ initial, close }: { initial: string; close: () 
   const [hex, setHex] = useState<string | null>(null);
   const name = defaults.has(selected) ? selected : defaults.keys().next().value!;
   const style = draft.get(name) ?? defaults.get(name)!;
-  const names = [...defaults.keys()].filter((n) => n.toLowerCase().includes(query.trim().toLowerCase())).sort();
+  const names = [...defaults.keys()].filter(typeNameMatcher(query)).sort();
   const invalid = hex !== null && !validColor.test(hex);
   const change = (patch: Partial<MarkerStyle> | null) => {
     const next = new Map(draft);
@@ -68,7 +69,7 @@ export function TypeAppearance({ initial, close }: { initial: string; close: () 
         <div id="shape-picker">
           {(Object.keys(markerShapes) as EntityShape[]).map((shape) => <button key={shape} aria-label={shape}
             aria-pressed={shape === style.shape} title={shape} onClick={() => change({ shape })}>
-            <svg viewBox="-13 -13 26 26" aria-hidden="true"><path fill="currentColor" fillRule="evenodd" d={markerShapes[shape]} /></svg>
+            <ShapeIcon shape={shape} />
           </button>)}
         </div>
       </div>

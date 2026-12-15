@@ -1,6 +1,7 @@
-import { decodeEntity, readVarintField, type DecodedField, type Value } from '../protocol/decode';
+import { decodeEntity, readRevision, type DecodedField, type Value } from '../protocol/decode';
 import { entityByTag, type Schema } from '../protocol/messages';
 import type { EntityRecord } from '../store/entityStore';
+import { entityLabel } from './entityTypes';
 
 export type ExportMode = 'csv' | 'summary' | 'full';
 
@@ -30,7 +31,7 @@ function valueJSON(value: Value): unknown {
 }
 
 function summary(e: EntityRecord) {
-  return { id: String(e.id), type: e.typeName, space: e.space, position: e.position, revision: String(readVarintField(e.fields, 1000)) };
+  return { id: String(e.id), type: e.typeName, space: e.space, position: e.position, revision: String(readRevision(e.fields)) };
 }
 
 export function fullState(e: EntityRecord, schema: Schema) {
@@ -45,7 +46,7 @@ export function fullState(e: EntityRecord, schema: Schema) {
       unknown: decoded.unknown,
     };
   } catch (error) {
-    throw new Error('Could not decode ' + e.typeName + ' #' + e.id, { cause: error });
+    throw new Error('Could not decode ' + entityLabel(e), { cause: error });
   }
 }
 

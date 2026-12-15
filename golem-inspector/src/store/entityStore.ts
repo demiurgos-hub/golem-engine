@@ -183,7 +183,10 @@ export function createEntityStore(): EntityStore {
         // A schema is announced before its records. Never apply it to the old world.
         discardSnapshot();
         stagedSchema = msg.schema;
-        if (!stagedSchema) return resync('missing_schema');
+        if (!stagedSchema) {
+          schema = null;
+          return resync('missing_schema');
+        }
         bump();
         return;
       }

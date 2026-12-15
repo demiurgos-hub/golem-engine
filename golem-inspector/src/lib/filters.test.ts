@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { EntityFields } from '../protocol/fields';
 import { createEntityStore, type EntityRecord } from '../store/entityStore';
-import { EMPTY_FILTERS, filterEntities, reconcile, spacesOf, startObservation } from './filters';
+import { EMPTY_FILTERS, filterEntities, hasActiveFilters, reconcile, spacesOf, startObservation, typeNameMatcher } from './filters';
 import { DEFAULT_CAMERA, densityGrid, pickEntity } from '../features/map/projection';
 
 function record(id: bigint, typeName: string, space: number): EntityRecord {
@@ -15,6 +15,14 @@ const spaces = spacesOf(rows);
 const watching = { ...startObservation(0), space: 0, selectedId: 2n, following: true, stars: new Set([2n]) };
 
 describe('one space', () => {
+  it('matches type names consistently and detects each active filter', () => {
+    expect(['Actor', 'Crate', 'Reactor'].filter(typeNameMatcher(' aCt '))).toEqual(['Actor', 'Reactor']);
+    expect(hasActiveFilters(EMPTY_FILTERS)).toBe(false);
+    for (const patch of [{ query: '#1' }, { typeNames: ['Actor'] }, { starredOnly: true }]) {
+      expect(hasActiveFilters({ ...EMPTY_FILTERS, ...patch })).toBe(true);
+    }
+  });
+
   it('uses the lowest available space and keeps it until it disappears', () => {
     expect(spaces).toEqual([0, 2, 5]);
     const initial = reconcile(startObservation(0), snap, spaces, EMPTY_FILTERS);

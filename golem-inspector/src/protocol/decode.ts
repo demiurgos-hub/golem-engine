@@ -267,9 +267,9 @@ export function readPosition(entity: SchemaEntity | undefined, fields: EntityFie
   return pos;
 }
 
-/** Reads an unsigned varint field (revision, entity_id) or 0. */
-export function readVarintField(fields: EntityFields, tag: number): bigint {
-  const list = fields.entries.get(tag);
+/** All generated entity states reserve tag 1000 for their unsigned revision. */
+export function readRevision(fields: EntityFields): bigint {
+  const list = fields.entries.get(1000);
   if (!list || list.length === 0) return 0n;
   try {
     const r = new Reader(list[list.length - 1]!);

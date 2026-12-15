@@ -1,5 +1,6 @@
 import { useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useInspector } from '../../hooks/useInspector';
+import { entityLabel } from '../../lib/entityTypes';
 import { EMPTY_FILTERS, hasActiveFilters } from '../../lib/filters';
 import { FilterBar } from '../filters/FilterBar';
 import { Icon, Marker } from '../Controls';
@@ -63,7 +64,7 @@ export function EntityList() {
         {rows.slice(start, end).map((e, offset) => {
           const on = selectedId === e.id;
           const starred = stars.has(e.id);
-          const title = e.typeName + ' #' + e.id;
+          const title = entityLabel(e);
           return <div key={e.id} className={'row' + (on ? ' selected' : '')} style={{ top: (start + offset) * ROW, height: ROW }}>
             <button className="select-row" tabIndex={on ? 0 : -1} aria-pressed={on} title={title} onClick={() => selectEntity(e.id)}>
               <Marker style={marker(e.typeName)} tile />

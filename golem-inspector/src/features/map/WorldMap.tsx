@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type WheelEvent } from 'react';
 import { useInspector, useSelectedEntity } from '../../hooks/useInspector';
+import { entityLabel } from '../../lib/entityTypes';
 import { Icon } from '../Controls';
 import { paint } from './draw';
 import { axisB, DEFAULT_CAMERA, fitCamera, hasPosition, MAX_SCALE, MIN_SCALE, pickEntity, screenToWorld, type Camera } from './projection';
@@ -117,10 +118,10 @@ export function WorldMap() {
         onPointerLeave={() => setCursor(null)} onPointerCancel={() => { drag.current = null; }} />
       {hovered && cursor && hovered.id !== entity?.id &&
         <span id="hover" style={{ left: Math.max(4, Math.min(cursor.x + 12, w - 165)), top: Math.max(cursor.y - 36, 4) }}>
-          {hovered.typeName} #{hovered.id}
+          {entityLabel(hovered)}
         </span>}
       {following && entity && <button className="follow-badge" title="Stop following" onClick={() => setFollowing(false)}>
-        <Icon name="focus" /><span className="truncate">Following {entity.typeName} #{entity.id}</span><Icon name="close" size={14} />
+        <Icon name="focus" /><span className="truncate">Following {entityLabel(entity)}</span><Icon name="close" size={14} />
       </button>}
       <div className={'hud' + (density ? ' with-density' : '')}>
         {world && <span id="cursor">X {world.a.toFixed(2)} · {plane === 'xz' ? 'Z' : 'Y'} {world.b.toFixed(2)}</span>}

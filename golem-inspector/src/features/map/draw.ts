@@ -1,4 +1,4 @@
-import { darkMarker, markerShapes, type MarkerStyle, type Plane } from '../../lib/entityTypes';
+import { darkMarker, darkOutline, entityLabel, markerShapes, type MarkerStyle, type Plane } from '../../lib/entityTypes';
 import type { EntityRecord } from '../../store/entityStore';
 import { axisB, densityGrid, hasPosition, worldToScreen, type Camera } from './projection';
 
@@ -85,7 +85,7 @@ function drawMarker(ctx: CanvasRenderingContext2D, x: number, y: number, style: 
     ctx.globalAlpha = 0.18;
     ctx.fill();
     ctx.globalAlpha = 1;
-    ctx.strokeStyle = dark ? '#adbdca' : style.color;
+    ctx.strokeStyle = dark ? darkOutline : style.color;
     ctx.stroke();
     ctx.beginPath();
     ctx.arc(0, 0, 12, 0, 2 * Math.PI);
@@ -97,7 +97,7 @@ function drawMarker(ctx: CanvasRenderingContext2D, x: number, y: number, style: 
   const path = paths.get(style.shape)!;
   ctx.scale(size / 10, size / 10);
   ctx.lineWidth = 13 / size;
-  ctx.strokeStyle = dark ? '#adbdca' : paper;
+  ctx.strokeStyle = dark ? darkOutline : paper;
   ctx.lineJoin = 'round';
   ctx.stroke(path);
   ctx.fill(path, 'evenodd');
@@ -129,7 +129,7 @@ export function paint(canvas: HTMLCanvasElement, w: number, h: number, cam: Came
   if (selected && hasPosition(selected, plane)) {
     const { sx, sy } = worldToScreen(selected.position.x, axisB(selected, plane), cam, w, h);
     drawMarker(ctx, sx, sy, marker(selected.typeName), 7, true);
-    const label = selected.typeName + ' #' + selected.id;
+    const label = entityLabel(selected);
     ctx.font = '12px "Cascadia Mono", Consolas, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';

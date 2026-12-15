@@ -142,7 +142,8 @@ function useInspectorModel() {
   const key = selectedTarget ? profileKey({ targetId: selectedTarget.targetId, labels: { project } }) : null;
   const [editor, setEditor] = useState<{ targetId: string; session: number; key: string; initial: string } | null>(null);
   const editorValid = editor && editor.targetId === selectedTargetId && editor.session === snap.session &&
-    editor.key === key && selectedTarget?.connected && snap.agentConnected && conn.status === 'connected';
+    editor.key === key && selectedTarget?.connected && snap.agentConnected && conn.status === 'connected' &&
+    !!snap.schema?.entities.length;
   useLayoutEffect(() => {
     if (editor && !editorValid) {
       setEditor(null);

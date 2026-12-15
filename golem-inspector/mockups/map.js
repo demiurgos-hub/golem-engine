@@ -100,7 +100,7 @@ function createMap() {
       ctx.globalAlpha = 0.18
       ctx.fill()
       ctx.globalAlpha = 1
-      ctx.strokeStyle = e.color
+      ctx.strokeStyle = darkMarker(e.color) ? darkOutline : e.color
       ctx.lineWidth = 1.3
       ctx.stroke()
       ctx.beginPath()
@@ -114,7 +114,7 @@ function createMap() {
     const path = markerPaths[e.shape]
     ctx.scale(r / 10, r / 10)
     ctx.lineWidth *= 10 / r
-    if (darkMarker(e.color)) ctx.strokeStyle = '#adbdca'
+    if (darkMarker(e.color)) ctx.strokeStyle = darkOutline
     ctx.stroke(path)
     ctx.fill(path,'evenodd')
     ctx.restore()

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, type ReactNode, type Ref } from 'react';
-import { darkMarker, markerShapes, type MarkerStyle } from '../lib/entityTypes';
+import { darkMarker, darkOutline, markerShapes, type EntityShape, type MarkerStyle } from '../lib/entityTypes';
 
 const icons = {
   down: 'm6 9 6 6 6-6', right: 'm9 6 6 6-6 6', up: 'm6 15 6-6 6 6',
@@ -30,10 +30,15 @@ export function Icon({ name, size = 16 }: { name: keyof typeof icons; size?: num
   </svg>;
 }
 
+export function ShapeIcon({ shape, dark = false }: { shape: EntityShape; dark?: boolean }) {
+  return <svg viewBox="-13 -13 26 26" aria-hidden="true" stroke={dark ? darkOutline : undefined}>
+    <path fill="currentColor" fillRule="evenodd" d={markerShapes[shape]} />
+  </svg>;
+}
+
 export function Marker({ style, tile = false }: { style: MarkerStyle; tile?: boolean }) {
-  return <span aria-hidden="true" className={'symbol' + (tile ? ' tile' : '') + (darkMarker(style.color) ? ' dark-marker' : '')}
-    style={{ color: style.color }}>
-    <svg viewBox="-13 -13 26 26"><path fill="currentColor" fillRule="evenodd" d={markerShapes[style.shape]} /></svg>
+  return <span aria-hidden="true" className={'symbol' + (tile ? ' tile' : '')} style={{ color: style.color }}>
+    <ShapeIcon shape={style.shape} dark={darkMarker(style.color)} />
   </span>;
 }
 

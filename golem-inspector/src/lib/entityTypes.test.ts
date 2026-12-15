@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { defaultMarker, loadProfile, profileKey } from './entityTypes';
+import { darkMarker, defaultMarker, entityLabel, loadProfile, profileKey } from './entityTypes';
 
 describe('type appearance', () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it('labels signed IDs exactly and outlines only dark colors', () => {
+    expect(entityLabel({ typeName: 'Actor', id: -9007199254740993n })).toBe('Actor #-9007199254740993');
+    expect(darkMarker('#010101')).toBe(true);
+    expect(darkMarker('#ffffff')).toBe(false);
+  });
 
   it('shares project keys without colliding with unlabeled targets', () => {
     const project = profileKey({ targetId: 'dev', labels: { project: 'demo' } });

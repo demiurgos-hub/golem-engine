@@ -913,6 +913,66 @@
       }
     },
     {
+      "name": "snapshot_chunk_without_begin",
+      "file": "snapshot_chunk_without_begin.bin",
+      "type": "ResyncRequired",
+      "want": {
+        "targetId": "cave-7",
+        "epoch": 0,
+        "reason": "snapshot_chunk_without_begin"
+      }
+    },
+    {
+      "name": "snapshot_epoch_mismatch",
+      "file": "snapshot_epoch_mismatch.bin",
+      "type": "ResyncRequired",
+      "want": {
+        "targetId": "cave-7",
+        "epoch": 0,
+        "reason": "snapshot_epoch_mismatch"
+      }
+    },
+    {
+      "name": "invalid_entity_state",
+      "file": "invalid_entity_state.bin",
+      "type": "ResyncRequired",
+      "want": {
+        "targetId": "cave-7",
+        "epoch": 0,
+        "reason": "invalid_entity_state"
+      }
+    },
+    {
+      "name": "snapshot_end_without_begin",
+      "file": "snapshot_end_without_begin.bin",
+      "type": "ResyncRequired",
+      "want": {
+        "targetId": "cave-7",
+        "epoch": 0,
+        "reason": "snapshot_end_without_begin"
+      }
+    },
+    {
+      "name": "snapshot_entity_count_mismatch",
+      "file": "snapshot_entity_count_mismatch.bin",
+      "type": "ResyncRequired",
+      "want": {
+        "targetId": "cave-7",
+        "epoch": 0,
+        "reason": "snapshot_entity_count_mismatch"
+      }
+    },
+    {
+      "name": "epoch_mismatch",
+      "file": "epoch_mismatch.bin",
+      "type": "ResyncRequired",
+      "want": {
+        "targetId": "cave-7",
+        "epoch": 0,
+        "reason": "epoch_mismatch"
+      }
+    },
+    {
       "name": "session_replaced",
       "file": "session_replaced.bin",
       "type": "ResyncRequired",

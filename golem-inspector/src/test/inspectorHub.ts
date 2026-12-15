@@ -37,8 +37,9 @@ export class InspectorHub {
       static OPEN = 1;
       readyState = 1;
       constructor() {
-        hub.socket = this as unknown as WebSocket;
-        queueMicrotask(() => hub.socket.onopen?.(new Event('open')));
+        const socket = this as unknown as WebSocket;
+        hub.socket = socket;
+        queueMicrotask(() => socket.onopen?.(new Event('open')));
       }
       send(data: Uint8Array) {
         const message = decodeMessage(data)!;
@@ -57,8 +58,12 @@ export class InspectorHub {
     this.socket.onmessage?.(new MessageEvent('message', { data: frame(tag, body) }));
   }
 
+  targetHeader() {
+    return new Writer().tag(1, 2).string(this.target);
+  }
+
   header() {
-    return new Writer().tag(1, 2).string(this.target).tag(2, 0).varint(1);
+    return this.targetHeader().tag(2, 0).varint(1);
   }
 
   schema(registration = 1, project = this.project, variable = 'hp') {
@@ -67,7 +72,7 @@ export class InspectorHub {
     const actor = new Writer().tag(1, 2).string('Actor').tag(2, 0).varint(1).tag(3, 0).varint(2)
       .tag(5, 2).bytes(field.finish());
     const schema = new Writer().tag(2, 0).varint(2).tag(4, 2).bytes(actor.finish());
-    const body = new Writer().tag(1, 2).string(this.target).tag(2, 2).bytes(schema.finish());
+    const body = this.targetHeader().tag(2, 2).bytes(schema.finish());
     if (registration) body.tag(3, 0).varint(registration).tag(4, 2).string(project);
     this.send(40, body);
   }
