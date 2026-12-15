@@ -13,6 +13,9 @@ import (
 // between ticks. SendBatch copies the outer slice, so descriptors can be reused,
 // but the frame bytes must remain immutable after enqueueing.
 type replicationScratch struct {
+	flush              registry.FlushBuffer
+	streamFrames       [][]byte
+	index              streamIndex
 	spawnData          map[int64][]byte
 	deltaData          map[int64][]byte
 	removalData        map[int64][]byte
@@ -68,6 +71,7 @@ func (s *replicationScratch) reset() {
 // replicationTick borrows scratch for one synchronous tick. Cached payload bytes
 // are immutable; clearing maps never mutates frames queued to the listener.
 type replicationTick struct {
+	public *streamIndex
 	*replicationScratch
 	updates           [][]byte
 	ownerScopedDeltas bool
@@ -78,6 +82,10 @@ type replicationTick struct {
 }
 
 func (s *Server) prepareReplicationTick(result registry.FlushResult) (*replicationTick, error) {
+	return s.prepareTick(result, nil)
+}
+
+func (s *Server) prepareTick(result registry.FlushResult, buf *registry.FlushBuffer) (*replicationTick, error) {
 	scratch := &s.replicationScratch
 	scratch.reset()
 
@@ -90,10 +98,18 @@ func (s *Server) prepareReplicationTick(result registry.FlushResult) (*replicati
 		wrappedFull[id] = wrapped
 	}
 
+	var public *streamIndex
+	if buf != nil {
+		public = &scratch.index
+		public.build(result, buf.Public, s.listener.AppendWrapper())
+	}
 	deltaData := scratch.deltaData
 	eventualChanges := scratch.eventualChanges
 	ownerScopedDeltas := false
 	for i, id := range result.DeltaIDs {
+		if buf != nil && buf.Public[i] {
+			continue
+		}
 		data := result.Deltas[i]
 		deltaData[id] = data
 		if e, ok := s.reg.Get(id); ok && entityIsOwnerScoped(e) {
@@ -118,16 +134,18 @@ func (s *Server) prepareReplicationTick(result registry.FlushResult) (*replicati
 	}
 
 	var updates [][]byte
-	updates = append(updates, result.Spawns...)
-	updates = append(updates, result.Deltas...)
-	for _, id := range result.Removals {
-		updates = append(updates, removalData[id])
+	if buf == nil {
+		updates = append(updates, result.Spawns...)
+		updates = append(updates, result.Deltas...)
+		for _, id := range result.Removals {
+			updates = append(updates, removalData[id])
+		}
 	}
 	cache := (*eventualStateTickCache)(nil)
 	if s.usesDatagramStateUpdates() {
 		cache = newEventualStateTickCache()
 	}
-	return &replicationTick{replicationScratch: scratch, updates: updates, ownerScopedDeltas: ownerScopedDeltas, eventualCache: cache}, nil
+	return &replicationTick{public: public, replicationScratch: scratch, updates: updates, ownerScopedDeltas: ownerScopedDeltas, eventualCache: cache}, nil
 }
 
 func (s *Server) prepareEventualFrames(tick *replicationTick, sessionIDs []int64) error {
@@ -170,7 +188,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 	datagramCapable := s.usesDatagramStateUpdates() && transport == golemnet.TransportWebTransport
 	sessionDatagrams := datagramCapable && !plan.gated
 	var (
-		streamFrames         [][]byte
+		streamFrames         = scratch.streamFrames[:0]
 		eventualDirty        = scratch.eventualDirty[:0]
 		eventualDirectFrames = scratch.eventualPrepared[:0]
 	)
@@ -190,6 +208,16 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 	}
 
 	for _, id := range diff.Stayed {
+		if tick.public != nil {
+			if data := tick.public.lookup(id); data != nil {
+				streamFrames = append(streamFrames, data)
+				if len(spawnData) == 0 {
+					continue
+				}
+			} else if len(deltaData) == 0 && len(spawnData) == 0 {
+				continue
+			}
+		}
 		if authDelta, ok := deltaData[id]; ok {
 			if sessionDatagrams {
 				if ch, ok := eventualChanges[id]; ok {
@@ -254,6 +282,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 	}
 
 	if len(streamFrames) > 0 {
+		defer func() { clear(streamFrames); scratch.streamFrames = streamFrames[:0] }()
 		sent, err := s.sendReplicationStream(sessionID, transport, streamFrames, countAfterSend)
 		if err != nil {
 			if isDisconnectedSessionSend(err) {

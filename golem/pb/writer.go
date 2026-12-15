@@ -12,6 +12,9 @@ type Writer struct {
 	buf []byte
 }
 
+// Reset appends subsequent output to dst, including any existing prefix.
+func (w *Writer) Reset(dst []byte) { w.buf = dst }
+
 // Tag writes a field tag (field number + wire type).
 func (w *Writer) Tag(field, wireType int) *Writer {
 	return w.uvarint(uint64(field<<3 | wireType))

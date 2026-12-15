@@ -37,6 +37,7 @@ type Session struct {
 	closeTransport  func() error
 	abortTransport  func()
 	streamSend      chan [][]byte
+	streamFree      chan [][]byte
 	// tickStamps is the listener's tick stamp (nil for sessions made without
 	// a listener). streamMu orders the stamp check with the enqueue, so a
 	// message queued concurrently cannot overtake the stamp it follows;
@@ -85,6 +86,7 @@ func newSession(id int64, reliable reliableMessageChannel, datagrams datagramCha
 		datagrams:      datagrams,
 		closeTransport: closeTransport,
 		streamSend:     make(chan [][]byte, sendBufSize),
+		streamFree:     make(chan [][]byte, 2),
 		wake:           make(chan struct{}, 1),
 		done:           make(chan struct{}),
 		closeDone:      make(chan struct{}),
@@ -294,7 +296,17 @@ func (s *Session) writeOne(ctx context.Context, now time.Time, budget *datagramD
 		}
 	}
 	if frames, ok := s.tryRecvStream(); ok {
-		return true, s.writeBatch(ctx, frames)
+		err := s.writeBatch(ctx, frames)
+		// Only the writer releases descriptors. Payloads remain immutable and
+		// may be shared by other sessions. Discard unusually large batches.
+		if cap(frames) <= 1024 {
+			clear(frames)
+			select {
+			case s.streamFree <- frames[:0]:
+			default:
+			}
+		}
+		return true, err
 	}
 	return false, nil
 }
@@ -662,7 +674,12 @@ func (s *Session) SendBatch(frames [][]byte) {
 	if len(frames) == 0 {
 		return
 	}
-	s.queueStream(append([][]byte(nil), frames...))
+	var dst [][]byte
+	select {
+	case dst = <-s.streamFree:
+	default:
+	}
+	s.queueStream(append(dst, frames...))
 }
 
 // SendUnreliable queues a single lossy datagram for delivery when supported.

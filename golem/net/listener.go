@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ type Listener struct {
 	onSpaceAck              func(*Session, uint64)
 	onEntityResync          func(*Session, int64)
 	onDisconnect            func(*Session)
+	appendWrapper           func([]byte, []byte) []byte
 	messageWrapper          func([]byte) []byte      // wraps outgoing entity frames (ServerMessage tag 1)
 	worldSnapshotFunc       func() ([][]byte, error) // returns fully-wrapped ServerMessage bytes for world data
 	entitySnapshotFunc      func(sessionID int64) ([]EntitySnapshot, error)
@@ -257,7 +259,17 @@ func (l *Listener) OnDisconnect(fn func(*Session)) { l.onDisconnect = fn }
 
 // SetMessageWrapper registers a function that wraps every outgoing entity
 // frame (broadcasts and snapshots). World frames bypass this wrapper entirely.
-func (l *Listener) SetMessageWrapper(fn func([]byte) []byte) { l.messageWrapper = fn }
+func (l *Listener) SetMessageWrapper(fn func([]byte) []byte) {
+	l.messageWrapper = fn
+	l.appendWrapper = nil
+}
+
+// SetAppendWrapper installs a batch encoder equivalent to the current
+// message wrapper. SetMessageWrapper clears it. Configure before serving.
+func (l *Listener) SetAppendWrapper(fn func([]byte, []byte) []byte) { l.appendWrapper = fn }
+
+// AppendWrapper returns the optional encoder for streaming a batch.
+func (l *Listener) AppendWrapper() func([]byte, []byte) []byte { return l.appendWrapper }
 
 // SetWorldSnapshotFunc registers a closure that returns fully-wrapped
 // ServerMessage bytes for all world data. Called during sendSnapshot to
@@ -355,6 +367,19 @@ func (l *Listener) Send(sessionID int64, data []byte) error {
 // on the first tick after FOI assignment). World data is still sent.
 func (l *Listener) SetInterestEnabled(v bool) { l.interestEnabled = v }
 
+// FilterConnected removes disconnected IDs from ids in place and returns the remaining slice.
+func (l *Listener) FilterConnected(ids []int64) []int64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	dst := ids[:0]
+	for _, id := range ids {
+		if l.sessions[id] != nil {
+			dst = append(dst, id)
+		}
+	}
+	return dst
+}
+
 // SessionIDs returns a snapshot of all currently connected session IDs.
 func (l *Listener) SessionIDs() []int64 {
 	l.mu.RLock()
@@ -363,7 +388,7 @@ func (l *Listener) SessionIDs() []int64 {
 	for id := range l.sessions {
 		ids = append(ids, id)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.Sort(ids)
 	return ids
 }
 

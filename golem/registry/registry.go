@@ -313,10 +313,33 @@ func (r *Registry) trackTickerLocked(id int64, e Entity) {
 // Pre-existing entities get FlushUpdate as before, except that an entity that
 // reports its changes (see DirtyReporter) is only asked when it may have some.
 func (r *Registry) FlushAll() (FlushResult, error) {
+	return r.FlushAllInto(nil)
+}
+
+// FlushBuffer holds storage for a synchronous flush. Public[i] is true
+// only when the encoder certifies Deltas[i] contains no private fields.
+type FlushBuffer struct {
+	Public []bool
+	data   []byte
+	ids    []int64
+	deltas [][]byte
+}
+
+// FlushAllInto is FlushAll with reusable delta storage. With non-nil buf,
+// consume the result before the next use of buf. Do not retain its slices.
+func (r *Registry) FlushAllInto(buf *FlushBuffer) (FlushResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	var result FlushResult
+	if buf != nil {
+		clear(buf.deltas)
+		result.DeltaIDs = buf.ids[:0]
+		result.Deltas = buf.deltas[:0]
+		buf.Public = buf.Public[:0]
+		buf.data = buf.data[:0]
+		defer func() { buf.ids = result.DeltaIDs; buf.deltas = result.Deltas }()
+	}
 
 	// Left nil, which reads as empty, on a tick without spawns.
 	var spawnedIDs map[int64]bool
@@ -350,10 +373,13 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 		if data != nil {
 			result.DeltaIDs = append(result.DeltaIDs, id)
 			result.Deltas = append(result.Deltas, data)
+			if buf != nil {
+				buf.Public = append(buf.Public, false)
+			}
 		}
 	}
 	if len(r.reporters) != 0 {
-		if err := r.flushReportersLocked(&result, spawnedIDs); err != nil {
+		if err := r.flushReportersLocked(&result, spawnedIDs, buf); err != nil {
 			return result, err
 		}
 	}

@@ -216,7 +216,11 @@ func bake(projectRoot string, output func(*schema.Config) (string, error)) error
 		for _, output := range selectIntegrationOutputs(integName, sd) {
 			switch output.role {
 			case entityOutput:
-				if err := generateIntegration(outputRoot, integCfg, integ, entities[output.entityIndex]); err != nil {
+				entity := entities[output.entityIndex]
+				if integName == "go-server" {
+					entity.UpdateTag, _ = envelopeTags(protoData.EnvelopeLayouts().Entity, entity.Name)
+				}
+				if err := generateIntegration(outputRoot, integCfg, integ, entity); err != nil {
 					return err
 				}
 			case sharedOutput:
@@ -323,6 +327,7 @@ func generateIntegration(outputRoot string, integCfg schema.IntegrationConfig, i
 func loadEmbeddedTemplate(path string) (*template.Template, error) {
 	funcs := template.FuncMap{
 		"FullStateProjection": goFullStateProjection,
+		"StreamEncoder":       goStreamEncoder,
 		"OwnedCopy":           goOwnedCopy,
 		"ElemCopy":            goElemCopy,
 		"LowerFirst":          schema.LcFirst,

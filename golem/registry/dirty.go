@@ -30,9 +30,10 @@ type DirtyReporter interface {
 // has changes to flush. The registry creates one per publication and stops
 // listening to it when the entity is deleted or replaced.
 type DirtyHandle struct {
-	q      *dirtyQueue
-	entity Entity
-	id     int64
+	appendDelta func([]byte) ([]byte, bool)
+	q           *dirtyQueue
+	entity      Entity
+	id          int64
 	// stamp is q.gen+1 while the handle is in q.pending. Guarded by q.mu.
 	stamp uint64
 	// retired turns true when the registry drops the entity. Guarded by q.mu.
@@ -42,6 +43,11 @@ type DirtyHandle struct {
 // Entity returns the entity as it was registered, which is the wrapper when a
 // wrapper type embeds the reporting entity.
 func (h *DirtyHandle) Entity() Entity { return h.entity }
+
+// SetDeltaAppender registers the generated encoder during BindDirtyHandle.
+// It must flush exactly like FlushUpdate, appending one update (nothing when
+// clean). True certifies that every field in that update is public.
+func (h *DirtyHandle) SetDeltaAppender(fn func([]byte) ([]byte, bool)) { h.appendDelta = fn }
 
 // Mark queues the entity for the next FlushAll. It is safe to call from any
 // goroutine, including while holding the entity's own lock and from inside
@@ -156,7 +162,7 @@ func (r *Registry) resetPublishedIndexesLocked() {
 // since the previous flush and appends their deltas to result. An entity that
 // returned a delta is queued again, so the next flush polls it once more
 // (resetting its flush mask) even if nothing marks it. Caller holds r.mu.
-func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int64]bool) error {
+func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int64]bool, buf *FlushBuffer) error {
 	batch := r.dirty.take()
 	defer r.dirty.release(batch)
 	for i, h := range batch {
@@ -167,7 +173,18 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 			h.Mark()
 			continue
 		}
-		data, err := h.entity.FlushUpdate()
+		var data []byte
+		var err error
+		public := false
+		if buf != nil && h.appendDelta != nil {
+			start := len(buf.data)
+			buf.data, public = h.appendDelta(buf.data)
+			if len(buf.data) > start {
+				data = buf.data[start:len(buf.data):len(buf.data)]
+			}
+		} else {
+			data, err = h.entity.FlushUpdate()
+		}
 		if err != nil {
 			// Keep this entity and the ones not visited yet for the next flush.
 			for _, rest := range batch[i:] {
@@ -178,6 +195,9 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 		if data != nil {
 			result.DeltaIDs = append(result.DeltaIDs, h.id)
 			result.Deltas = append(result.Deltas, data)
+			if buf != nil {
+				buf.Public = append(buf.Public, public)
+			}
 			h.Mark()
 		}
 	}

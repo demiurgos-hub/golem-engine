@@ -359,6 +359,8 @@ type Server struct {
 	// Visibility policy is point-in-time: mutations after a replication/snapshot
 	// decision apply on the next pass via known-set enter/exit transitions.
 	interestMu sync.Mutex
+	viewers    map[int64][]int64
+	tickDiffs  map[int64]*interest.Diff
 
 	replStatsMu         sync.Mutex
 	replLastTick        uint64
@@ -491,6 +493,7 @@ func NewServer(cfg ServerConfig) *Server {
 		MapDir:                          cfg.MapDir,
 	})
 	s.listener.SetMessageWrapper(WrapEntityUpdate)
+	s.listener.SetAppendWrapper(appendEntityUpdate)
 	if s.interest != nil {
 		s.listener.SetInterestEnabled(true)
 	} else {
@@ -1238,6 +1241,17 @@ func (s *Server) WaitReady(ctx context.Context) error {
 // Safe to call concurrently with AssignFOI / RemoveFOI / visibility APIs /
 // SpawnAvatar; guarded by interestMu.
 func (s *Server) SessionsKnowing(entityID int64) []int64 {
+	if s.interest != nil {
+		s.interestMu.Lock()
+		if s.viewers != nil {
+			ids := slices.Clone(s.viewers[entityID])
+			s.interestMu.Unlock()
+			ids = s.listener.FilterConnected(ids)
+			slices.Sort(ids)
+			return ids
+		}
+		s.interestMu.Unlock()
+	}
 	allSessions := s.listener.SessionIDs()
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
@@ -1333,6 +1347,9 @@ func (s *Server) removeFOI(sessionID int64, keepOrphans bool) {
 	}
 	s.interestMu.Lock()
 	known := s.interest.RemoveFOI(sessionID)
+	for id := range known {
+		s.dropViewer(id, sessionID)
+	}
 	pending := s.switchPendingLocked(sessionID)
 	if keepOrphans && len(known) > 0 {
 		s.keepFOIOrphansLocked(sessionID, known)
@@ -2523,23 +2540,38 @@ func (s *Server) commitBroadcastSnapshotKnown(sessionID int64, entityIDs []int64
 	s.broadcastKnown[sessionID] = known
 }
 
-// copyInterestDiffs deep-copies ComputeDiffs output so callers can release
-// interestMu before consuming the result (manager Diff storage is reused).
-func copyInterestDiffs(in map[int64]*interest.Diff) map[int64]*interest.Diff {
-	out := make(map[int64]*interest.Diff, len(in))
-	for sid, d := range in {
-		if d == nil {
-			out[sid] = nil
-			continue
+// The reverse index follows actual enter and exit decisions, including
+// policy changes. Event sends need only visit the viewers of one entity.
+func (s *Server) dropViewer(id, sid int64) {
+	v := s.viewers[id]
+	if i := slices.Index(v, sid); i >= 0 {
+		if len(v) == 1 {
+			delete(s.viewers, id)
+			return
 		}
-		out[sid] = &interest.Diff{
-			Entered: append([]int64(nil), d.Entered...),
-			Stayed:  append([]int64(nil), d.Stayed...),
-			Exited:  append([]int64(nil), d.Exited...),
-			Space:   d.Space,
-		}
+		v[i] = v[len(v)-1]
+		s.viewers[id] = v[:len(v)-1]
 	}
-	return out
+}
+
+func (s *Server) snapshotDiffs(computed map[int64]*interest.Diff) map[int64]*interest.Diff {
+	if s.tickDiffs == nil {
+		s.tickDiffs = make(map[int64]*interest.Diff, len(computed))
+		s.viewers = make(map[int64][]int64)
+	}
+	// Only this tick calls ComputeDiffs. RemoveFOI can delete the map entry
+	// after unlock but it cannot overwrite an existing diff's backing storage.
+	clear(s.tickDiffs)
+	for sid, d := range computed {
+		for _, id := range d.Exited {
+			s.dropViewer(id, sid)
+		}
+		for _, id := range d.Entered {
+			s.viewers[id] = append(s.viewers[id], sid)
+		}
+		s.tickDiffs[sid] = d
+	}
+	return s.tickDiffs
 }
 
 // runInterestTick performs per-session interest-filtered sends.
@@ -2549,10 +2581,13 @@ func (s *Server) runInterestTick() error {
 	// Taken before the diffs: every request names an entity the session knew
 	// no later than this pass's known-set decision.
 	resyncs := s.takeEntityResyncs()
-	// Manager diffs are reused: copy while locked, before flushing or callbacks.
+	// Snapshot the manager entries before flushing or invoking callbacks.
 	s.interestMu.Lock()
-	s.interest.UpdateGrid(s.reg)
-	computed := s.interest.ComputeDiffsFiltered(s.visibility.Allows)
+	var allow func(int64, int64) bool
+	if s.visibility.HasGroupedEntities() {
+		allow = s.visibility.Allows
+	}
+	computed := s.interest.UpdateDiffs(s.reg, allow)
 	// Plans are made with the known-set decisions so the announced space and
 	// the known set change together.
 	spacesActive := s.spacesActiveLocked()
@@ -2560,7 +2595,7 @@ func (s *Server) runInterestTick() error {
 	if spacesActive {
 		spacePlans = s.planInterestSpacesLocked(computed)
 	}
-	diffs := copyInterestDiffs(computed)
+	diffs := s.snapshotDiffs(computed)
 	// Sessions with an FOI again exit what they kept from a removed FOI.
 	orphanRevisions := s.takeFOIOrphansLocked(diffs)
 	ownershipPending := s.snapshotOwnershipRefreshLocked()
@@ -2568,12 +2603,16 @@ func (s *Server) runInterestTick() error {
 	// Before onUpdates can send events: switching sessions hold their events
 	// until their transition frames are queued.
 	s.beginSpaceTransitionEvents(spacePlans)
-	result, err := s.reg.FlushAll()
+	var buf *registry.FlushBuffer
+	if !s.usesDatagramStateUpdates() && s.onUpdates == nil && !spacesActive && s.listener.AppendWrapper() != nil {
+		buf = &s.replicationScratch.flush
+	}
+	result, err := s.reg.FlushAllInto(buf)
 	if err != nil {
 		return err
 	}
 	defer s.publishReplicationFrame(result)
-	tick, err := s.prepareReplicationTick(result)
+	tick, err := s.prepareTick(result, buf)
 	if err != nil {
 		return err
 	}

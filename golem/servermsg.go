@@ -19,6 +19,12 @@ func wrapServerMessage(field int, data []byte) []byte {
 	return w.Finish()
 }
 
+func appendEntityUpdate(dst, data []byte) []byte {
+	var w pb.Writer
+	w.Reset(dst)
+	return w.Tag(serverMessageEntityField, 2).Bytes(data).Finish()
+}
+
 // WrapEntityUpdate wraps serialized EntityUpdate bytes in a ServerMessage
 // envelope (proto field 1, length-delimited). The Listener applies this
 // transparently to all outgoing entity frames when integrated networking is active.

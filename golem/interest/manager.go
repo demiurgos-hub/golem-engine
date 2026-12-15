@@ -26,6 +26,8 @@ const (
 )
 
 type diffScratch struct {
+	previous            []int64
+	valid               bool
 	diff                Diff
 	queryBuf            []int64
 	candidateMarks      map[int64]uint64
@@ -44,6 +46,7 @@ type diffScratch struct {
 //
 // Not thread-safe; all methods must be called from the game tick goroutine.
 type Manager struct {
+	frame          frameGrid
 	grid           *Grid                                   // space 0 grid
 	grids          map[registry.SpaceID]*Grid              // grids of spaces other than 0, created on demand
 	fois           map[int64]*FOI                          // sessionID → FOI
@@ -525,6 +528,7 @@ func (m *Manager) ComputeDiffsFiltered(allow func(sessionID, entityID int64) boo
 	for sessionID, foi := range m.fois {
 		knownSet := m.known[sessionID]
 		scratch := m.diffFor(sessionID)
+		scratch.valid = false
 		diff := &scratch.diff
 
 		grid, globals := m.grid, m.globals
