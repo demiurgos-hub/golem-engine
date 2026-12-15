@@ -55,3 +55,40 @@ func TestStreamBatchCopyOwnsBytes(t *testing.T) {
 		t.Fatalf("warm batch allocated %v", n)
 	}
 }
+
+func TestStreamLeaseLivesThroughFinalWrite(t *testing.T) {
+	var lease, next StreamLease
+	a := newSession(1, &captureReliableChannel{}, nil, nil)
+	b := newSession(2, &captureReliableChannel{}, nil, nil)
+	payload := []byte{43}
+	frames := [][]byte{payload}
+	a.SendSharedBatch(frames, &lease)
+	b.SendSharedBatch(frames, &lease)
+	b.SendSharedBatch(frames, &next)
+	if !lease.Busy() || next.Busy() {
+		t.Fatal("busy writer must copy")
+	}
+	first, second, copyBatch := <-a.streamSend, <-b.streamSend, <-b.streamSend
+	if &first[0][0] != &payload[0] || &second[0][0] != &payload[0] {
+		t.Fatal("lost shared bytes")
+	}
+	a.releaseStream(first)
+	if !lease.Busy() {
+		t.Fatal("released bytes before last write")
+	}
+	b.releaseStream(second)
+	if lease.Busy() {
+		t.Fatal("no writers remain")
+	}
+	payload[0] = 22
+	if copyBatch[0][0] != 43 {
+		t.Fatal("busy writer retained borrowed bytes")
+	}
+	var stamp listenerTickStamps
+	stamp.Store(&tickStamp{frame: []byte{19}})
+	a.tickStamps = &stamp
+	a.SendSharedBatch(frames, &lease)
+	if got := <-a.streamSend; lease.Busy() || len(got) != 2 || got[0][0] != 19 || got[1][0] != 22 {
+		t.Fatal("stamp missing or retained lease")
+	}
+}

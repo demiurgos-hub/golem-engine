@@ -14,10 +14,18 @@ import (
 // Only deltas certified public by the generated encoder have frames in
 // this table. Negative entries require the normal per-recipient logic.
 type streamIndex struct {
+	arena, spare *streamArena
+	dense        []int32
+	slots        []streamSlot
+	frames       [][]byte
+	shards       [4]streamShard
+}
+
+// A slow writer can keep an earlier tick alive. Use a second arena if
+// needed and retire a still-busy one instead of waiting for a connection.
+type streamArena struct {
 	storage []byte
-	slots   []streamSlot
-	frames  [][]byte
-	shards  [4]streamShard
+	lease   golemnet.StreamLease
 }
 
 type streamSlot struct {
@@ -37,16 +45,36 @@ func (t *streamIndex) slot(id int64) *streamSlot {
 
 func (t *streamIndex) build(result registry.FlushResult, public []bool, wrap func([]byte, []byte) []byte) {
 	n := len(result.DeltaIDs)
-	size := 1 << bits.Len(uint(n+len(result.SpawnIDs))*2)
-	t.slots = slices.Grow(t.slots[:0], size)[:size]
-	clear(t.slots)
+	// Monotonic IDs often fit a compact direct table. Keep the sparse
+	// index for arbitrarily large, widely separated or negative IDs.
+	high := uint64(0)
+	for _, id := range result.DeltaIDs {
+		high = max(high, uint64(id))
+	}
+	for _, id := range result.SpawnIDs {
+		high = max(high, uint64(id))
+	}
+	if high <= uint64(16*(n+len(result.SpawnIDs))) && high < 1<<24 {
+		t.dense = slices.Grow(t.dense[:0], int(high)+1)[:high+1]
+		clear(t.dense)
+	} else {
+		t.dense = t.dense[:0]
+		size := 1 << bits.Len(uint(n+len(result.SpawnIDs))*2)
+		t.slots = slices.Grow(t.slots[:0], size)[:size]
+		clear(t.slots)
+	}
 	clear(t.frames)
 	t.frames = slices.Grow(t.frames[:0], n)[:n]
-	// Sessions copy payloads before this arena is reused.
-	block := t.storage[:0]
+	if t.arena != nil && t.arena.lease.Busy() {
+		t.arena, t.spare = t.spare, t.arena
+	}
+	if t.arena == nil || t.arena.lease.Busy() {
+		t.arena = new(streamArena)
+	}
+	block := t.arena.storage[:0]
 	for i, id := range result.DeltaIDs {
 		if !public[i] {
-			*t.slot(id) = streamSlot{id, -1}
+			t.put(id, -1)
 			continue
 		}
 		data := result.Deltas[i]
@@ -54,19 +82,35 @@ func (t *streamIndex) build(result registry.FlushResult, public []bool, wrap fun
 		start := len(block)
 		block = wrap(block, data)
 		t.frames[i] = block[start:len(block):len(block)]
-		*t.slot(id) = streamSlot{id, i + 1}
+		t.put(id, i+1)
 	}
-	t.storage = block[:0]
+	t.arena.storage = block[:0]
 	if cap(block) > 4<<20 {
-		t.storage = nil
+		t.arena.storage = nil
 	}
 	for _, id := range result.SpawnIDs {
-		*t.slot(id) = streamSlot{id, -1}
+		t.put(id, -1)
 	}
 }
 
+func (t *streamIndex) put(id int64, index int) {
+	if len(t.dense) > 0 {
+		t.dense[id] = int32(index)
+		return
+	}
+	*t.slot(id) = streamSlot{id, index}
+}
+
 func (t *streamIndex) lookup(id int64) ([]byte, bool) {
-	i := t.slot(id).index
+	var i int
+	if len(t.dense) > 0 {
+		if uint64(id) >= uint64(len(t.dense)) {
+			return nil, true
+		}
+		i = int(t.dense[id])
+	} else {
+		i = t.slot(id).index
+	}
 	if i <= 0 {
 		return nil, i == 0
 	}
@@ -177,7 +221,7 @@ func (sh *streamShard) send(t *streamIndex, diffs map[int64]*interest.Diff, sess
 			sh.err = err
 			return
 		}
-		session.SendBatchCopy(frames)
+		session.SendSharedBatch(frames, &t.arena.lease)
 		sh.total.streamBatchedFrames += len(frames)
 		sh.total.streamWireMsgs += chunks
 	}

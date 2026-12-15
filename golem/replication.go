@@ -12,7 +12,8 @@ import (
 // The cached payload fragments are immutable inputs; only the maps are reset
 // between ticks. SendBatch copies the outer slice, so descriptors can be reused,
 // and payloads must be immutable after enqueueing. The buffered stream path
-// uses SendBatchCopy so the index can be overwritten next tick.
+// leases immutable public bytes through the last write and copies
+// mixed batches before enqueueing.
 type replicationScratch struct {
 	sessions           []*Session
 	flush              registry.FlushBuffer

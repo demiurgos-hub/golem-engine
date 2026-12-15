@@ -673,6 +673,43 @@ func (s *Session) SendBatch(frames [][]byte) {
 	s.queueStream(append(dst, frames...))
 }
 
+// StreamLease tracks outstanding writers of one immutable set of frames.
+// Do not copy a lease after use. The owner may recycle the payload only
+// after all calls to SendSharedBatch have returned and Busy reports false.
+type StreamLease struct{ readers atomic.Int64 }
+
+// Busy reports whether a writer might still read the leased bytes. A
+// disconnected session may discard a queued write. Retire busy buffers
+// instead of waiting for a release.
+func (l *StreamLease) Busy() bool { return l.readers.Load() != 0 }
+
+// SendSharedBatch queues immutable frames while sharing their bytes with
+// other sessions. It copies instead when another batch is in flight or a
+// tick stamp could replace the leased descriptors.
+func (s *Session) SendSharedBatch(frames [][]byte, lease *StreamLease) {
+	if len(frames) == 0 {
+		return
+	}
+	c := s.streamCache
+	if lease == nil || c == nil || len(frames) > len(c.frames) || (s.tickStamps != nil && s.tickStamps.Load() != nil) || !c.busy.CompareAndSwap(false, true) {
+		s.SendBatchCopy(frames)
+		return
+	}
+	lease.readers.Add(1)
+	c.lease = lease
+	dst := append(c.frames[:0], frames...)
+	// Match queueStream's stamp check immediately before enqueue. A new
+	// descriptor list must not detach the lease from its release path.
+	if s.tickStamps != nil && s.tickStamps.Load() != nil {
+		s.releaseStream(dst)
+		s.SendBatchCopy(frames)
+		return
+	}
+	if !enqueueOutbound(s, s.streamSend, dst, "reliable batch") {
+		s.releaseStream(dst)
+	}
+}
+
 // SendBatchCopy queues a batch whose bytes the caller may reuse immediately.
 // The storage remains private to this connection until writeBatch returns.
 func (s *Session) SendBatchCopy(frames [][]byte) {
@@ -711,6 +748,7 @@ func (s *Session) SendBatchCopy(frames [][]byte) {
 // batches get independent storage rather than waiting on the tick.
 type streamCache struct {
 	busy    atomic.Bool
+	lease   *StreamLease
 	frames  [64][]byte
 	payload []byte
 }
@@ -718,6 +756,10 @@ type streamCache struct {
 func (s *Session) releaseStream(frames [][]byte) {
 	if c := s.streamCache; c != nil && len(frames) > 0 && &frames[0] == &c.frames[0] {
 		clear(frames)
+		if c.lease != nil {
+			c.lease.readers.Add(-1)
+			c.lease = nil
+		}
 		c.busy.Store(false)
 	}
 }
@@ -959,15 +1001,17 @@ func (s *Session) writeCountedDatagram(ctx context.Context, data []byte, unsuppo
 	return nil
 }
 
-func enqueueOutbound[T any](s *Session, queue chan T, value T, label string) {
+func enqueueOutbound[T any](s *Session, queue chan T, value T, label string) bool {
 	if s.isClosing() {
-		return
+		return false
 	}
 	select {
 	case queue <- value:
 		s.signalWake()
+		return true
 	default:
 		s.closeOnQueueFailure(label, len(queue))
+		return false
 	}
 }
 

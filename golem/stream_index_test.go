@@ -32,3 +32,24 @@ func TestStreamIndexIsolation(t *testing.T) {
 		t.Fatal("aliased raw delta")
 	}
 }
+
+func TestStreamIndexDenseAndSparse(t *testing.T) {
+	var index streamIndex
+	for _, last := range []int64{7, 1 << 40, -44, 8} {
+		r := registry.FlushResult{SpawnIDs: []int64{3}, DeltaIDs: []int64{0, 3, 4, last}, Deltas: [][]byte{{5}, {6}, {7}, {8}}}
+		index.build(r, []bool{true, true, false, true}, appendEntityUpdate)
+		for _, id := range []int64{3, 4} {
+			if d, ok := index.lookup(id); ok || d != nil {
+				t.Fatalf("shared %v", id)
+			}
+		}
+		if d, ok := index.lookup(last); !ok || !bytes.Equal(d, WrapEntityUpdate([]byte{8})) {
+			t.Fatal("missing public frame")
+		}
+		for _, id := range []int64{1, 2, -1, 1 << 49} {
+			if d, ok := index.lookup(id); !ok || d != nil {
+				t.Fatalf("stale frame for %d", id)
+			}
+		}
+	}
+}
