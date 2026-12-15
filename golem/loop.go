@@ -2928,6 +2928,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	arena := &s.diffArena
 	sessions := arena.Sessions
 	hasOwnership := len(ownershipPending) > 0
+	var wakes golemnet.StreamWakes
+	defer wakes.Flush()
 	checkStamp := s.config.SendServerTicks
 	spawnGen := s.spawnGen
 	var total eventualStateSendStats
@@ -3004,7 +3006,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 						owner = slab
 					}
 					batch := slabFrames[fStart:len(slabFrames)]
-					if err := entry.Session.SendSlabBatchPrevalidated(slabBuf, batch, owner, checkStamp); err != nil {
+					if err := wakes.SendSlabBatchPrevalidated(entry.Session, slabBuf, batch, owner, checkStamp); err != nil {
 						if isDisconnectedSessionSend(err) {
 							continue
 						}

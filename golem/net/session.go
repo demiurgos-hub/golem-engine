@@ -24,6 +24,7 @@ type sessionCloseState struct {
 type Session struct {
 	// Keep the wake channel beside the stream queue and its inline batch.
 	ID      int64
+	writer  atomic.Pointer[sessionWriter]
 	wake    chan struct{}
 	streamQ streamQueue
 
@@ -151,52 +152,10 @@ func newWebTransportSession(id int64, session *webtransport.Session, stream *web
 	return s
 }
 
-// writePump drains the session's per-lane queues using ack preemption and
-// guarded bulk drains. Exits when the done channel is closed, ctx is cancelled, or a write fails.
+// writePump runs an isolated writer for a standalone session.
 func (s *Session) writePump(ctx context.Context) {
-	// With no retransmission deadline we can park on a single channel.
-	// Cancellation and beginClose must wake a parked pump too.
-	stopWake := context.AfterFunc(ctx, s.signalWake)
-	defer stopWake()
-	var timer *time.Timer
-	var timerC <-chan time.Time
-	defer func() { stopTimer(timer) }()
-	defer s.closeNow()
-	for {
-		if s.isClosing() || ctx.Err() != nil {
-			return
-		}
-		if err := s.drainOutbound(ctx); err != nil {
-			if !s.isExpectedSessionCloseError(err) {
-				log.Printf("golem/net: session %d write pump closing reason=%s remote=%q transport=%q error=%v", s.ID, classifySessionError(err), s.RemoteAddr, s.TransportKind(), err)
-			}
-			return
-		}
-		if wakeAt, ok := s.nextOutboundWake(time.Now()); ok {
-			delay := time.Until(wakeAt)
-			if delay <= 0 {
-				continue
-			}
-			if timer == nil {
-				timer = time.NewTimer(delay)
-			} else {
-				resetTimer(timer, delay)
-			}
-			timerC = timer.C
-		} else {
-			stopTimer(timer)
-			<-s.wake
-			continue
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.done:
-			return
-		case <-s.wake:
-		case <-timerC:
-		}
-	}
+	var g writeGroup
+	g.serve(ctx, s)
 }
 
 func (s *Session) isExpectedSessionCloseError(err error) bool {
@@ -386,6 +345,12 @@ func (s *Session) tryRecvRawState() ([]byte, bool) {
 }
 
 func (s *Session) signalWake() {
+	if w := s.writer.Load(); w != nil {
+		if w.claim() {
+			w.group.enqueue([]*sessionWriter{w})
+		}
+		return
+	}
 	select {
 	case s.wake <- struct{}{}:
 	default:
@@ -716,7 +681,7 @@ func (s *Session) SendBatchOwnedPrevalidated(frames [][]byte, owner Releaser) er
 // owner once written or discarded. Both slab and frames must remain immutable
 // until owner.Release runs (or indefinitely when owner is nil). When
 // checkStamp is false the caller guarantees tick stamping is disabled.
-func (s *Session) SendSlabBatchPrevalidated(slab []byte, frames []SlabFrame, owner Releaser, checkStamp bool) error {
+func (b *StreamWakes) SendSlabBatchPrevalidated(s *Session, slab []byte, frames []SlabFrame, owner Releaser, checkStamp bool) error {
 	if len(frames) == 0 {
 		if owner != nil {
 			owner.Release()
@@ -736,7 +701,7 @@ func (s *Session) SendSlabBatchPrevalidated(slab []byte, frames []SlabFrame, own
 			return nil
 		}
 		if wasEmpty {
-			s.signalWake()
+			b.add(s)
 		}
 		return nil
 	}
@@ -760,7 +725,7 @@ func (s *Session) SendSlabBatchPrevalidated(slab []byte, frames []SlabFrame, own
 		return nil
 	}
 	if wasEmpty {
-		s.signalWake()
+		b.add(s)
 	}
 	return nil
 }
