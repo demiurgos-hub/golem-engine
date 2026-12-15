@@ -328,6 +328,9 @@ func (s *Synced{{.Name}}) SetPosition(x, y float32) {
 {{- if not .Is3D}}
 		s.golem_storePosXY(s.posX, s.posY)
 {{- end}}
+		if s.golem_dirtyHandle != nil {
+			s.golem_dirtyHandle.MarkPos()
+		}
 		s.revision++
 	}
 }
@@ -354,6 +357,9 @@ func (s *Synced{{.Name}}) SetPosition3D(x, y, z float32) {
 		changed = true
 	}
 	if changed {
+		if s.golem_dirtyHandle != nil {
+			s.golem_dirtyHandle.MarkPos()
+		}
 		s.revision++
 	}
 }
@@ -797,6 +803,9 @@ func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte) ([]byte, uint64, 
 	s.lastFlushMask = _mask
 	s.dirty = 0
 	if _mask == 0 {
+		if s.golem_dirtyHandle != nil {
+			s.golem_dirtyHandle.ClearQueued()
+		}
 		s.mu.Unlock()
 		return _dst, 0, nil
 	}
@@ -924,7 +933,7 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.golem_recordEpoch++
 {{- end}}
 	if _posMoved && s.golem_dirtyHandle != nil {
-		s.golem_dirtyHandle.Mark()
+		s.golem_dirtyHandle.MarkPos()
 	}
 }
 

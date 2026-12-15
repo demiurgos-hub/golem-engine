@@ -2884,10 +2884,26 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	arena := &s.diffArena
 	sessions := arena.Sessions
 	hasOwnership := len(ownershipPending) > 0
+	checkStamp := s.config.SendServerTicks
+	spawnGen := s.spawnGen
 	var total eventualStateSendStats
 	streamFrames := scratch.streamFrames[:0]
 	slabFrames := scratch.slabFrames[:0]
 	si := 0
+
+	// Pre-retain one slab reference per session entry up front so we avoid
+	// 1,000 contended atomic Retain() calls competing with writePump Releases.
+	preRetained := int32(0)
+	retainedUsed := int32(0)
+	if canPoolSlab && len(entries) > 0 {
+		preRetained = int32(len(entries))
+		slab.RetainN(preRetained)
+		defer func() {
+			if unused := preRetained - retainedUsed; unused > 0 {
+				slab.ReleaseN(unused)
+			}
+		}()
+	}
 
 	for i := range entries {
 		entry := &entries[i]
@@ -2901,12 +2917,16 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		span := &sessions[si]
 		si++
 
+		stayedSlots := span.StayedDirect
+		if stayedSlots == nil && span.StayStart < span.StayEnd {
+			stayedSlots = arena.StayedSlots[span.StayStart:span.StayEnd]
+		}
+
 		// Pointer-free SlabFrame fast path for steady-state sessions with only stayed deltas.
-		if defaultWrap && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd && !hasOwnership && !hasSpawns {
-			if span.StayStart == span.StayEnd {
+		if defaultWrap && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd && !hasOwnership {
+			if len(stayedSlots) == 0 {
 				continue
 			}
-			stayedSlots := arena.StayedSlots[span.StayStart:span.StayEnd]
 			slabFrames = slabFrames[:0]
 			maxChunk := 32000
 			hdr := 4
@@ -2916,8 +2936,12 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			}
 			chunks := 0
 			pending := 0
-			oversized := false
+			fallback := false
 			for _, slot := range stayedSlots {
+				if hasSpawns && spawnGen[slot] == tickGen {
+					fallback = true
+					break
+				}
 				if deltaGen[slot] == tickGen {
 					dm := &deltaMeta[slot]
 					var fOff, fLen uint32
@@ -2931,7 +2955,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 						continue
 					}
 					if fLen > 256*1024 {
-						oversized = true
+						fallback = true
 						break
 					}
 					slabFrames = append(slabFrames, golemnet.SlabFrame{Off: fOff, Len: fLen})
@@ -2943,7 +2967,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 					pending += enc
 				}
 			}
-			if !oversized {
+			if !fallback {
 				if len(slabFrames) == 0 {
 					continue
 				}
@@ -2952,10 +2976,10 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				}
 				var owner golemnet.Releaser
 				if canPoolSlab {
-					slab.Retain()
+					retainedUsed++
 					owner = slab
 				}
-				if err := entry.Session.SendSlabBatchPrevalidated(slabBuf, slabFrames, owner); err != nil {
+				if err := entry.Session.SendSlabBatchPrevalidated(slabBuf, slabFrames, owner, checkStamp); err != nil {
 					if isDisconnectedSessionSend(err) {
 						continue
 					}
@@ -2985,8 +3009,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			}
 		}
 
-		if span.StayStart < span.StayEnd {
-			stayedSlots := arena.StayedSlots[span.StayStart:span.StayEnd]
+		if len(stayedSlots) > 0 {
 			for _, slot := range stayedSlots {
 				if deltaGen[slot] == tickGen {
 					dm := &deltaMeta[slot]
@@ -3006,7 +3029,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 						}
 					}
 				}
-				if hasSpawns && s.spawnGen[slot] == tickGen {
+				if hasSpawns && spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
 						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
 							data, ok, err := s.wrappedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull)
@@ -3060,7 +3083,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			}
 			var owner golemnet.Releaser
 			if canPoolSlab {
-				slab.Retain()
+				retainedUsed++
 				owner = slab
 			}
 			if err := entry.Session.SendBatchOwnedPrevalidated(streamFrames, owner); err != nil {

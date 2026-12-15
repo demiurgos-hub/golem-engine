@@ -1,9 +1,6 @@
 package net
 
-import (
-	"sync"
-	"sync/atomic"
-)
+import "sync"
 
 // Releaser is implemented by refcounted buffers handed to Session stream
 // sends. Release is invoked once after the transport writes the batch or when
@@ -39,13 +36,15 @@ type streamQueue struct {
 	tail        int
 	count       int
 	closed      bool
-	atomicCount atomic.Int32
 	pumpScratch streamBatch
 	pumpFrames  [][]byte // reused exclusively by writePump for SlabFrame reconstruction
 }
 
 func (q *streamQueue) len() int {
-	return int(q.atomicCount.Load())
+	q.mu.Lock()
+	n := q.count
+	q.mu.Unlock()
+	return n
 }
 
 func (q *streamQueue) ensureSpaceLocked() bool {
@@ -93,7 +92,6 @@ func (q *streamQueue) push(frames [][]byte, prepend []byte, owner Releaser) (ok,
 	q.tail = (q.tail + 1) & (len(q.ring) - 1)
 	wasEmpty = q.count == 0
 	q.count++
-	q.atomicCount.Store(int32(q.count))
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
@@ -119,7 +117,6 @@ func (q *streamQueue) pushSlab(slab []byte, frames []SlabFrame, prepend []byte, 
 	q.tail = (q.tail + 1) & (len(q.ring) - 1)
 	wasEmpty = q.count == 0
 	q.count++
-	q.atomicCount.Store(int32(q.count))
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
@@ -147,7 +144,6 @@ func (q *streamQueue) pushCopy(data []byte, prepend []byte) (ok, closed, wasEmpt
 	q.tail = (q.tail + 1) & (len(q.ring) - 1)
 	wasEmpty = q.count == 0
 	q.count++
-	q.atomicCount.Store(int32(q.count))
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
@@ -162,7 +158,6 @@ func (q *streamQueue) popForPump() (frames [][]byte, owner Releaser, ok bool) {
 	q.ring[q.head].owner = nil
 	q.head = (q.head + 1) & (len(q.ring) - 1)
 	q.count--
-	q.atomicCount.Store(int32(q.count))
 	owner = q.pumpScratch.owner
 	q.pumpScratch.owner = nil
 	q.mu.Unlock()
@@ -218,7 +213,6 @@ func (q *streamQueue) closeAndDrain() {
 		q.head = 0
 		q.tail = 0
 		q.count = 0
-		q.atomicCount.Store(0)
 	}
 	q.mu.Unlock()
 	for _, owner := range owners {
@@ -251,7 +245,6 @@ func (q *streamQueue) popCopy() ([][]byte, bool) {
 	slot.slabFrames = slot.slabFrames[:0]
 	q.head = (q.head + 1) & (len(q.ring) - 1)
 	q.count--
-	q.atomicCount.Store(int32(q.count))
 	q.mu.Unlock()
 	if owner != nil {
 		owner.Release()

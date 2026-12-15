@@ -25,14 +25,15 @@ type Diff struct {
 
 // SessionDiffSpan describes one session's slices inside a DiffArena.
 type SessionDiffSpan struct {
-	SessionID  int64
-	Space      registry.SpaceID
-	EnterStart int32
-	EnterEnd   int32
-	StayStart  int32
-	StayEnd    int32
-	ExitStart  int32
-	ExitEnd    int32
+	SessionID    int64
+	Space        registry.SpaceID
+	EnterStart   int32
+	EnterEnd     int32
+	StayStart    int32
+	StayEnd      int32
+	ExitStart    int32
+	ExitEnd      int32
+	StayedDirect []uint32 // zero-copy view of session's knownSlots when Entered is empty
 }
 
 // DiffArena holds a tick's per-session diffs in flat reused slices so callers
@@ -98,16 +99,12 @@ type knownEntry struct {
 	id   int64
 }
 
-const (
-	interestEventAdd      uint8 = 1
-	interestEventRemove   uint8 = 2
-	interestEventTeleport uint8 = 3
-	interestEventRingSize       = 128
-)
+const interestEventRingSize = 128
 
+// interestEvent records an arrival position (spawn or teleport) for kinetic
+// bounding certificate validation. Deletes and teleport departures invalidate
+// affected sessions directly via entSlots[slot].knowers.
 type interestEvent struct {
-	kind uint8
-	slot uint32
 	x, y float64
 }
 
@@ -233,9 +230,17 @@ func NewManager(cellSize float64) *Manager {
 	}
 }
 
-func (m *Manager) pushEvent(ev interestEvent) {
-	m.eventRing[m.eventSeq&(interestEventRingSize-1)] = ev
+func (m *Manager) pushEvent(x, y float64) {
+	m.eventRing[m.eventSeq&(interestEventRingSize-1)] = interestEvent{x: x, y: y}
 	m.eventSeq++
+}
+
+func (m *Manager) invalidateKnowers(slot uint32) {
+	for _, sid := range m.entSlots[slot].knowers {
+		if ss := m.sessions[sid]; ss != nil {
+			ss.certValid = false
+		}
+	}
 }
 
 func (m *Manager) invalidateAllCertificates() {
@@ -666,8 +671,9 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 								es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
 								m.invalidateAllCertificates()
 							} else {
+								m.invalidateKnowers(slot)
 								m.grid.moveSlot(es.gridSlot, x, y)
-								m.pushEvent(interestEvent{kind: interestEventTeleport, slot: slot, x: x, y: y})
+								m.pushEvent(x, y)
 							}
 						}
 						continue
@@ -703,12 +709,12 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 							x, y = float64(px), float64(py)
 						}
 						es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
-						m.pushEvent(interestEvent{kind: interestEventAdd, slot: slot, x: x, y: y})
+						m.pushEvent(x, y)
 					}
 				} else if ev.Kind == registry.StructRemoved {
 					if slot, ok := m.slotByID[ev.ID]; ok {
 						wasGlobal := m.entSlots[slot].global
-						m.pushEvent(interestEvent{kind: interestEventRemove, slot: slot})
+						m.invalidateKnowers(slot)
 						m.deleteEntitySlot(slot)
 						if wasGlobal {
 							if _, fresh := addedFresh[ev.ID]; fresh {
@@ -763,10 +769,10 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 					}
 					var x, y float64
 					if es.spatial3D {
-						px, _, pz := es.entity.(registry.Spatial3DEntity).Position3D()
+						px, _, pz := p.Entity.(registry.Spatial3DEntity).Position3D()
 						x, y = float64(px), float64(pz)
 					} else {
-						px, py := es.entity.Position()
+						px, py := p.Entity.Position()
 						x, y = float64(px), float64(py)
 					}
 					gs := &gSlots[es.gridSlot]
@@ -775,7 +781,8 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 						dy := y - gs.y
 						d2 := dx*dx + dy*dy
 						if d2 > thresh2 {
-							m.pushEvent(interestEvent{kind: interestEventTeleport, slot: slot, x: x, y: y})
+							m.invalidateKnowers(slot)
+							m.pushEvent(x, y)
 						} else if d2 > tickMaxStep2 {
 							tickMaxStep2 = d2
 						}
@@ -832,7 +839,8 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 					dy := y - gs.y
 					d2 := dx*dx + dy*dy
 					if d2 > thresh2 {
-						m.pushEvent(interestEvent{kind: interestEventTeleport, slot: slot, x: x, y: y})
+						m.invalidateKnowers(slot)
+						m.pushEvent(x, y)
 					} else if d2 > tickMaxStep2 {
 						tickMaxStep2 = d2
 					}
@@ -1311,41 +1319,66 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 				if ss.certEventSeq < curEventSeq {
 					enterReach := ss.foi.Radius + budget + 1e-6
 					enterReach2 := enterReach * enterReach
-					knownBits := ss.knownBits
-					bitsLen := len(knownBits)
+					safeR := ss.foi.Radius + ss.certMinSlack + 1e-6
+					safeR2 := safeR * safeR
+					ax, ay := ss.certAnchorX, ss.certAnchorY
+					allForeverSafe := true
 					for seq := ss.certEventSeq; seq < curEventSeq; seq++ {
 						ev := m.eventRing[seq&(interestEventRingSize-1)]
-						w := int(ev.slot >> 6)
-						if w < bitsLen && (knownBits[w]&(uint64(1)<<(ev.slot&63))) != 0 {
-							valid = false
-							break
+						edx := ev.x - fx
+						if edx < 0 {
+							edx = -edx
 						}
-						if ev.kind != interestEventRemove {
-							edx := ev.x - fx
+						if edx <= enterReach {
 							edy := ev.y - fy
-							if edx*edx+edy*edy <= enterReach2 {
+							if edy < 0 {
+								edy = -edy
+							}
+							if edy <= enterReach && edx*edx+edy*edy <= enterReach2 {
 								valid = false
 								break
 							}
 						}
+						if allForeverSafe {
+							cdx := ev.x - ax
+							cdy := ev.y - ay
+							if cdx*cdx+cdy*cdy <= safeR2 {
+								allForeverSafe = false
+							}
+						}
+					}
+					if valid && allForeverSafe {
+						ss.certEventSeq = curEventSeq
 					}
 				}
 				if valid {
-					arena.StayedSlots = append(arena.StayedSlots, ss.knownSlots...)
 					if needIDs {
+						arena.StayedSlots = append(arena.StayedSlots, ss.knownSlots...)
 						for _, entry := range ss.knownList {
 							arena.Stayed = append(arena.Stayed, entry.id)
 						}
+						arena.Sessions = append(arena.Sessions, SessionDiffSpan{
+							SessionID:  ss.sessionID,
+							EnterStart: enterStart,
+							EnterEnd:   enterStart,
+							StayStart:  stayStart,
+							StayEnd:    int32(len(arena.StayedSlots)),
+							ExitStart:  exitStart,
+							ExitEnd:    exitStart,
+						})
+					} else {
+						// Zero-copy view of ss.knownSlots (immutable until next tick's ComputeDiffsInto).
+						arena.Sessions = append(arena.Sessions, SessionDiffSpan{
+							SessionID:    ss.sessionID,
+							EnterStart:   enterStart,
+							EnterEnd:     enterStart,
+							StayStart:    stayStart,
+							StayEnd:      stayStart,
+							ExitStart:    exitStart,
+							ExitEnd:      exitStart,
+							StayedDirect: ss.knownSlots,
+						})
 					}
-					arena.Sessions = append(arena.Sessions, SessionDiffSpan{
-						SessionID:  ss.sessionID,
-						EnterStart: enterStart,
-						EnterEnd:   enterStart,
-						StayStart:  stayStart,
-						StayEnd:    int32(len(arena.StayedSlots)),
-						ExitStart:  exitStart,
-						ExitEnd:    exitStart,
-					})
 					continue
 				}
 			}

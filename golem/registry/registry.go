@@ -52,7 +52,6 @@ type FlushedDeltaMeta struct {
 	AuthLen      uint32
 	PubOff       uint32
 	PubLen       uint32
-	OwnerSID     int64
 	HasOwnerDiff bool
 	OwnerScoped  bool
 	HasPub       bool
@@ -547,9 +546,8 @@ func (r *Registry) FlushAllWrappedInto(
 		}
 		if data != nil {
 			var authOff, authLen, pubOff, pubLen uint32
-			var ownerSID int64
 			var hasOwnerDiff, hasPub bool
-			slab, authOff, authLen, pubOff, pubLen, ownerSID, hasOwnerDiff, hasPub, err = r.preparePolledDeltaLocked(id, e, data, slab, wrapField)
+			slab, authOff, authLen, pubOff, pubLen, hasOwnerDiff, hasPub, err = r.preparePolledDeltaLocked(id, e, data, slab, wrapField)
 			if err != nil {
 				return slab, metaOut, flushError(id, e, err)
 			}
@@ -565,7 +563,6 @@ func (r *Registry) FlushAllWrappedInto(
 				AuthLen:      authLen,
 				PubOff:       pubOff,
 				PubLen:       pubLen,
-				OwnerSID:     ownerSID,
 				HasOwnerDiff: hasOwnerDiff,
 				OwnerScoped:  ownerScoped,
 				HasPub:       hasPub,

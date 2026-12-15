@@ -706,8 +706,9 @@ func (s *Session) SendBatchOwnedPrevalidated(frames [][]byte, owner Releaser) er
 }
 
 // SendSlabBatchPrevalidated queues pointer-free slab frame descriptors on the
-// reliable stream lane, releasing owner once written or discarded.
-func (s *Session) SendSlabBatchPrevalidated(slab []byte, frames []SlabFrame, owner Releaser) error {
+// reliable stream lane, releasing owner once written or discarded. When
+// checkStamp is false the caller guarantees tick stamping is disabled.
+func (s *Session) SendSlabBatchPrevalidated(slab []byte, frames []SlabFrame, owner Releaser, checkStamp bool) error {
 	if len(frames) == 0 {
 		if owner != nil {
 			owner.Release()
@@ -720,7 +721,7 @@ func (s *Session) SendSlabBatchPrevalidated(slab []byte, frames []SlabFrame, own
 		}
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
 	}
-	if s.tickStamps == nil || s.tickStamps.Load() == nil {
+	if !checkStamp || s.tickStamps == nil || s.tickStamps.Load() == nil {
 		ok, closed, wasEmpty := s.streamQ.pushSlab(slab, frames, nil, owner)
 		if !ok {
 			if owner != nil {

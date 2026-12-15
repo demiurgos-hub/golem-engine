@@ -36,8 +36,23 @@ func (s *tickSlab) Retain() {
 	s.refs.Add(1)
 }
 
+func (s *tickSlab) RetainN(n int32) {
+	if n > 0 {
+		s.refs.Add(n)
+	}
+}
+
 func (s *tickSlab) Release() {
 	if s.refs.Add(-1) == 0 {
+		if cap(s.buf) <= tickSlabMaxPoolCap {
+			s.buf = s.buf[:0]
+			tickSlabPool.Put(s)
+		}
+	}
+}
+
+func (s *tickSlab) ReleaseN(n int32) {
+	if n > 0 && s.refs.Add(-n) == 0 {
 		if cap(s.buf) <= tickSlabMaxPoolCap {
 			s.buf = s.buf[:0]
 			tickSlabPool.Put(s)

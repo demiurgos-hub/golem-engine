@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+{{- if .Events}}
+	_sync "sync"
+{{- end}}
 	"time"
 
 	"{{.GolemImport}}"
@@ -480,6 +483,13 @@ func (r *CommandRouter) BindAllHandlers(onError CommandErrorHandler) {
 {{- end}}
 {{- if .Events}}
 
+var _golemEventBufPool = _sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256)
+		return &b
+	},
+}
+
 // EventBroadcaster sends typed server events to connected clients on each
 // event's schema delivery lane, through the server event APIs so space
 // switches keep the events ordered behind their transitions.
@@ -500,10 +510,15 @@ func NewEventBroadcaster(srv *golem.Server) *EventBroadcaster {
 // Send{{.Name}} sends a {{.Name}} event to a single session.
 func (_b *EventBroadcaster) Send{{.Name}}(sessionID int64{{range .Fields}}, {{.FieldName}} {{.GoType}}{{end}}) error {
 	_evt := {{.Name}}Event{ {{- range $i, $f := .Fields}}{{if $i}}, {{end}}{{$f.GoName}}: {{$f.FieldName}}{{end}} }
-	var _inner [128]byte
-	var _env [144]byte
-	_data := _pb.AppendFramedMessage(_env[:0], _golemEventTag{{.Name}}Event, _evt.golemAppendMarshal(_inner[:0]))
-	return _b.srv.SendServerEvent(sessionID, golem.{{.DeliveryConst}}, _data)
+	_bp := _golemEventBufPool.Get().(*[]byte)
+	_inner := _evt.golemAppendMarshal((*_bp)[:0])
+	_n := len(_inner)
+	_env := _pb.AppendFramedMessage(_inner, _golemEventTag{{.Name}}Event, _inner)
+	_data := _env[_n:]
+	_err := _b.srv.SendServerEvent(sessionID, golem.{{.DeliveryConst}}, _data)
+	*_bp = _env[:0]
+	_golemEventBufPool.Put(_bp)
+	return _err
 }
 {{- else if eq .Target "entity"}}
 // Broadcast{{.Name}} sends a {{.Name}} event for the given entity.{{if .FOIOnly}}
@@ -511,9 +526,15 @@ func (_b *EventBroadcaster) Send{{.Name}}(sessionID int64{{range .Fields}}, {{.F
 // Must be called from the game tick goroutine when interest management is active.{{end}}
 func (_b *EventBroadcaster) Broadcast{{.Name}}(entityID int64{{range .Fields}}, {{.FieldName}} {{.GoType}}{{end}}) error {
 	_evt := {{.Name}}Event{EntityId: entityID{{range .Fields}}, {{.GoName}}: {{.FieldName}}{{end}}}
-	var _inner [128]byte
-	var _env [144]byte
-	_data := _pb.AppendFramedMessage(_env[:0], _golemEventTag{{.Name}}Event, _evt.golemAppendMarshal(_inner[:0]))
+	_bp := _golemEventBufPool.Get().(*[]byte)
+	_inner := _evt.golemAppendMarshal((*_bp)[:0])
+	_n := len(_inner)
+	_env := _pb.AppendFramedMessage(_inner, _golemEventTag{{.Name}}Event, _inner)
+	_data := _env[_n:]
+	defer func() {
+		*_bp = _env[:0]
+		_golemEventBufPool.Put(_bp)
+	}()
 {{- if .FOIOnly}}
 	for _, _sid := range _b.srv.SessionsKnowing(entityID) {
 		if _err := _b.srv.SendServerEvent(_sid, golem.{{.DeliveryConst}}, _data); _err != nil {
@@ -534,10 +555,15 @@ func (_b *EventBroadcaster) Broadcast{{.Name}}(entityID int64{{range .Fields}}, 
 // Broadcast{{.Name}} sends a {{.Name}} event to all connected sessions.
 func (_b *EventBroadcaster) Broadcast{{.Name}}({{range $i, $f := .Fields}}{{if $i}}, {{end}}{{$f.FieldName}} {{$f.GoType}}{{end}}) error {
 	_evt := {{.Name}}Event{ {{- range $i, $f := .Fields}}{{if $i}}, {{end}}{{$f.GoName}}: {{$f.FieldName}}{{end}} }
-	var _inner [128]byte
-	var _env [144]byte
-	_data := _pb.AppendFramedMessage(_env[:0], _golemEventTag{{.Name}}Event, _evt.golemAppendMarshal(_inner[:0]))
-	return _b.srv.BroadcastServerEvent(golem.{{.DeliveryConst}}, _data)
+	_bp := _golemEventBufPool.Get().(*[]byte)
+	_inner := _evt.golemAppendMarshal((*_bp)[:0])
+	_n := len(_inner)
+	_env := _pb.AppendFramedMessage(_inner, _golemEventTag{{.Name}}Event, _inner)
+	_data := _env[_n:]
+	_err := _b.srv.BroadcastServerEvent(golem.{{.DeliveryConst}}, _data)
+	*_bp = _env[:0]
+	_golemEventBufPool.Put(_bp)
+	return _err
 }
 {{- end}}
 {{end}}

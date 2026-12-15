@@ -40,6 +40,7 @@ type DirtyReporter interface {
 type DirtyHandle struct {
 	inQueue       atomic.Bool
 	retired       atomic.Bool
+	posMoved      atomic.Bool
 	isDirect      bool
 	isOwnerScoped bool
 	interestSlot  uint32 // bound by interest.Manager; ^uint32(0) when unbound
@@ -64,6 +65,25 @@ type PendingDirtyEntity struct {
 // wrapper type embeds the reporting entity.
 func (h *DirtyHandle) Entity() Entity { return h.entity }
 
+// MarkPos records that the entity's position changed and queues it for the
+// next flush and incremental interest grid update.
+func (h *DirtyHandle) MarkPos() {
+	if !h.posMoved.Load() {
+		h.posMoved.Store(true)
+	}
+	h.Mark()
+}
+
+// ClearQueued clears the handle's queued flag. DirectFlushEntity
+// implementations call this while holding their entity mutex when a flush sees
+// zero dirty bits so concurrent Marks are never missed while dirty entities
+// stay queued without atomic stores.
+func (h *DirtyHandle) ClearQueued() {
+	if h.inQueue.Load() {
+		h.inQueue.Store(false)
+	}
+}
+
 // SetInterestSlot binds the interest manager's dense slot onto the handle of
 // entityID so replication and incremental grid updates avoid ID map lookups.
 func (r *Registry) SetInterestSlot(entityID int64, slot uint32) {
@@ -80,13 +100,14 @@ func (r *Registry) ClearInterestSlot(entityID int64) {
 }
 
 // AppendPendingDirty appends all non-retired handles currently queued in the
-// dirty queue to dst so interest.Manager.UpdateGrid can update positions for
-// changed entities without scanning clean ones.
+// dirty queue whose position changed since the previous call to dst so
+// interest.Manager.UpdateGrid updates only entities that actually moved.
 func (r *Registry) AppendPendingDirty(dst []PendingDirtyEntity) []PendingDirtyEntity {
 	q := &r.dirty
 	q.mu.Lock()
 	for _, h := range q.pending {
-		if !h.retired.Load() {
+		if !h.retired.Load() && h.posMoved.Load() {
+			h.posMoved.Store(false)
 			dst = append(dst, PendingDirtyEntity{
 				Entity:       h.entity,
 				ID:           h.id,
@@ -153,6 +174,22 @@ func (q *dirtyQueue) enqueueMany(handles []*DirtyHandle) {
 	for _, h := range handles {
 		if !h.retired.Load() && !h.inQueue.Load() {
 			h.inQueue.Store(true)
+			q.pending = append(q.pending, h)
+		}
+	}
+	q.mu.Unlock()
+}
+
+// enqueueStillQueued appends handles whose inQueue flag stayed true (never
+// cleared while flushing) directly back into q.pending under one mutex lock
+// with zero per-handle atomic stores.
+func (q *dirtyQueue) enqueueStillQueued(handles []*DirtyHandle) {
+	if len(handles) == 0 {
+		return
+	}
+	q.mu.Lock()
+	for _, h := range handles {
+		if !h.retired.Load() {
 			q.pending = append(q.pending, h)
 		}
 	}
@@ -328,6 +365,7 @@ func (r *Registry) flushReportersWrappedLocked(
 	batch := r.dirty.take()
 	defer r.dirty.release(batch)
 	requeue := r.dirty.requeue[:0]
+	var clearedRequeue []*DirtyHandle
 	defer func() {
 		clear(requeue)
 		r.dirty.requeue = requeue[:0]
@@ -337,11 +375,9 @@ func (r *Registry) flushReportersWrappedLocked(
 			continue
 		}
 		if spawnedIDs != nil && spawnedIDs[h.id] {
-			h.inQueue.Store(false)
 			requeue = append(requeue, h)
 			continue
 		}
-		h.inQueue.Store(false)
 		var (
 			rawStart     int
 			rawLen       int
@@ -349,13 +385,15 @@ func (r *Registry) flushReportersWrappedLocked(
 			authLen      uint32
 			pubOff       uint32
 			pubLen       uint32
-			ownerSID     int64
 			hasOwnerDiff bool
 			hasPub       bool
 			ownerScoped  = h.isOwnerScoped
 			err          error
 		)
 		if h.isDirect {
+			// Leave h.inQueue == true while flushing: if dirty, we re-queue h
+			// directly without any atomic store; if clean, Golem_AppendFlushUpdate
+			// clears h.inQueue under the entity lock so no concurrent Mark is lost.
 			if wrapField > 0 {
 				start := len(slab)
 				slab = append(slab, byte(wrapField<<3|2), 0)
@@ -382,7 +420,6 @@ func (r *Registry) flushReportersWrappedLocked(
 						pubOff, pubLen, hasPub = authOff, authLen, true
 					} else {
 						hasOwnerDiff = true
-						ownerSID = r.owners[h.id]
 						if pubMask != 0 {
 							pStart := len(slab)
 							slab = append(slab, byte(wrapField<<3|2), 0)
@@ -427,7 +464,6 @@ func (r *Registry) flushReportersWrappedLocked(
 						pubOff, pubLen, hasPub = authOff, authLen, true
 					} else {
 						hasOwnerDiff = true
-						ownerSID = r.owners[h.id]
 						if pubMask != 0 {
 							pStart := len(slab)
 							slab, err = h.direct.Golem_AppendDeltaMask(slab, pubMask)
@@ -447,16 +483,19 @@ func (r *Registry) flushReportersWrappedLocked(
 				}
 			}
 		} else {
+			h.inQueue.Store(false)
 			var rawDelta []byte
 			rawDelta, err = h.entity.FlushUpdate()
 			if err != nil {
+				clearedRequeue = append(clearedRequeue, h)
 				goto flushErr
 			}
 			if rawDelta == nil {
 				continue
 			}
-			slab, authOff, authLen, pubOff, pubLen, ownerSID, hasOwnerDiff, hasPub, err = r.preparePolledDeltaLocked(h.id, h.entity, rawDelta, slab, wrapField)
+			slab, authOff, authLen, pubOff, pubLen, hasOwnerDiff, hasPub, err = r.preparePolledDeltaLocked(h.id, h.entity, rawDelta, slab, wrapField)
 			if err != nil {
+				clearedRequeue = append(clearedRequeue, h)
 				goto flushErr
 			}
 			if populateDeltas {
@@ -470,12 +509,11 @@ func (r *Registry) flushReportersWrappedLocked(
 				AuthLen:      authLen,
 				PubOff:       pubOff,
 				PubLen:       pubLen,
-				OwnerSID:     ownerSID,
 				HasOwnerDiff: hasOwnerDiff,
 				OwnerScoped:  ownerScoped,
 				HasPub:       hasPub,
 			})
-			requeue = append(requeue, h)
+			clearedRequeue = append(clearedRequeue, h)
 			continue
 		}
 
@@ -490,7 +528,6 @@ func (r *Registry) flushReportersWrappedLocked(
 			AuthLen:      authLen,
 			PubOff:       pubOff,
 			PubLen:       pubLen,
-			OwnerSID:     ownerSID,
 			HasOwnerDiff: hasOwnerDiff,
 			OwnerScoped:  ownerScoped,
 			HasPub:       hasPub,
@@ -499,17 +536,20 @@ func (r *Registry) flushReportersWrappedLocked(
 		continue
 
 	flushErr:
-		requeue = append(requeue, h)
+		if h.isDirect {
+			requeue = append(requeue, h)
+		}
 		for _, rest := range batch[i+1:] {
 			if !rest.retired.Load() {
-				rest.inQueue.Store(false)
 				requeue = append(requeue, rest)
 			}
 		}
-		r.dirty.enqueueMany(requeue)
+		r.dirty.enqueueStillQueued(requeue)
+		r.dirty.enqueueMany(clearedRequeue)
 		return slab, metaOut, flushError(h.id, h.entity, err)
 	}
-	r.dirty.enqueueMany(requeue)
+	r.dirty.enqueueStillQueued(requeue)
+	r.dirty.enqueueMany(clearedRequeue)
 	return slab, metaOut, nil
 }
 
@@ -521,7 +561,7 @@ func (r *Registry) preparePolledDeltaLocked(
 	rawDelta []byte,
 	slab []byte,
 	wrapField int,
-) (newSlab []byte, authOff, authLen, pubOff, pubLen uint32, ownerSID int64, hasOwnerDiff, hasPub bool, err error) {
+) (newSlab []byte, authOff, authLen, pubOff, pubLen uint32, hasOwnerDiff, hasPub bool, err error) {
 	start := len(slab)
 	if wrapField > 0 {
 		slab = pb.AppendFramedMessage(slab, wrapField, rawDelta)
@@ -533,13 +573,13 @@ func (r *Registry) preparePolledDeltaLocked(
 
 	scoped, isScoped := e.(OwnerScopedEntity)
 	if !isScoped {
-		return slab, authOff, authLen, authOff, authLen, 0, false, true, nil
+		return slab, authOff, authLen, authOff, authLen, false, true, nil
 	}
 	deltaEnt, hasDelta := e.(ReplicationDeltaEntity)
 	if !hasDelta {
 		pubRaw, err := scoped.PublicFullUpdate()
 		if err != nil {
-			return slab, 0, 0, 0, 0, 0, false, false, err
+			return slab, 0, 0, 0, 0, false, false, err
 		}
 		pStart := len(slab)
 		if wrapField > 0 {
@@ -547,23 +587,22 @@ func (r *Registry) preparePolledDeltaLocked(
 		} else {
 			slab = append(slab, pubRaw...)
 		}
-		return slab, authOff, authLen, uint32(pStart), uint32(len(slab) - pStart), r.owners[id], true, true, nil
+		return slab, authOff, authLen, uint32(pStart), uint32(len(slab) - pStart), true, true, nil
 	}
 	lastMask := deltaEnt.LastFlushMask()
 	pubMask := scoped.PublicReplicationMask(lastMask)
 	if pubMask == lastMask {
-		return slab, authOff, authLen, authOff, authLen, 0, false, true, nil
+		return slab, authOff, authLen, authOff, authLen, false, true, nil
 	}
-	ownerSID = r.owners[id]
 	if pubMask == 0 {
-		return slab, authOff, authLen, 0, 0, ownerSID, true, false, nil
+		return slab, authOff, authLen, 0, 0, true, false, nil
 	}
 	pubRaw, err := deltaEnt.MarshalDeltaMask(pubMask)
 	if err != nil {
-		return slab, 0, 0, 0, 0, 0, false, false, err
+		return slab, 0, 0, 0, 0, false, false, err
 	}
 	if pubRaw == nil {
-		return slab, authOff, authLen, 0, 0, ownerSID, true, false, nil
+		return slab, authOff, authLen, 0, 0, true, false, nil
 	}
 	pStart := len(slab)
 	if wrapField > 0 {
@@ -571,5 +610,5 @@ func (r *Registry) preparePolledDeltaLocked(
 	} else {
 		slab = append(slab, pubRaw...)
 	}
-	return slab, authOff, authLen, uint32(pStart), uint32(len(slab) - pStart), ownerSID, true, true, nil
+	return slab, authOff, authLen, uint32(pStart), uint32(len(slab) - pStart), true, true, nil
 }
