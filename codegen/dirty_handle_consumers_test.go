@@ -16,6 +16,7 @@ import (
 const goDirtyHandleContract = `package generated
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/demiurgos-hub/golem-engine/golem/interest"
@@ -29,6 +30,19 @@ func dirtyHandleFlush(t *testing.T, r *registry.Registry) registry.FlushResult {
 		t.Fatal(err)
 	}
 	return res
+}
+
+func TestDirectReplicationFrames(t *testing.T) {
+	a := &SyncedActor{entityID: 11}
+	a.SetBlob(bytes.Repeat([]byte{92}, 512))
+	buf := []byte{7}
+	want, err := a.FullUpdate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Golem_AppendFullUpdate(buf, false); got[0] != 7 || !bytes.Equal(got[1:], want) {
+		t.Fatal("full update changed")
+	}
 }
 
 func TestInterestObservesMovementAfterFlush(t *testing.T) {

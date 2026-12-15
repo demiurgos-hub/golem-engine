@@ -5,7 +5,6 @@ import (
 	"log"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -34,7 +33,6 @@ const (
 type sessionWriter struct {
 	group      *writeGroup
 	session    *Session
-	state      atomic.Uint32
 	ctx        context.Context
 	cancelWake func() bool
 	timer      *time.Timer
@@ -44,7 +42,7 @@ type sessionWriter struct {
 // Publication precedes the initial drain, covering sends during OnConnect.
 func (g *writeGroup) serve(ctx context.Context, s *Session) {
 	w := &sessionWriter{group: g, session: s, ctx: ctx}
-	w.state.Store(writerReady)
+	s.writerState.Store(writerReady)
 	w.cancelWake = context.AfterFunc(ctx, s.signalWake)
 	g.mu.Lock()
 	if g.ready.L == nil {
@@ -126,15 +124,15 @@ func (g *writeGroup) unblock() {
 	g.mu.Unlock()
 }
 
-// claim makes the sender responsible for scheduling an idle writer. When
+// claimWriter makes the sender responsible for scheduling an idle writer. When
 // racing the last drain, the running writer takes care of rescheduling.
-func (w *sessionWriter) claim() bool {
+func (s *Session) claimWriter() bool {
 	for {
-		v := w.state.Load()
+		v := s.writerState.Load()
 		if v == writerReady || v == writerStopped {
 			return false
 		}
-		if w.state.CompareAndSwap(v, writerReady) {
+		if s.writerState.CompareAndSwap(v, writerReady) {
 			return v == writerIdle
 		}
 	}
@@ -142,7 +140,7 @@ func (w *sessionWriter) claim() bool {
 
 func (w *sessionWriter) drain() bool {
 	s := w.session
-	w.state.Store(writerRunning)
+	s.writerState.Store(writerRunning)
 	if !s.isClosing() && w.ctx.Err() == nil {
 		if err := s.drainOutbound(w.ctx); err != nil {
 			if !s.isExpectedSessionCloseError(err) {
@@ -151,7 +149,7 @@ func (w *sessionWriter) drain() bool {
 		} else {
 			if at, ok := s.nextOutboundWake(time.Now()); ok {
 				if d := time.Until(at); d <= 0 {
-					w.state.Store(writerReady)
+					s.writerState.Store(writerReady)
 				} else if w.timer == nil {
 					w.timer = time.AfterFunc(d, s.signalWake)
 				} else {
@@ -160,13 +158,13 @@ func (w *sessionWriter) drain() bool {
 			} else if w.timer != nil {
 				w.timer.Stop()
 			}
-			if !w.state.CompareAndSwap(writerRunning, writerIdle) {
+			if !s.writerState.CompareAndSwap(writerRunning, writerIdle) {
 				w.group.enqueue([]*sessionWriter{w})
 			}
 			return false
 		}
 	}
-	w.state.Store(writerStopped)
+	s.writerState.Store(writerStopped)
 	if w.timer != nil {
 		w.timer.Stop()
 	}
@@ -188,7 +186,7 @@ func (b *StreamWakes) add(s *Session) {
 		s.signalWake()
 		return
 	}
-	if !w.claim() {
+	if !s.claimWriter() {
 		return
 	}
 	if b.n > 0 && b.jobs[0].group != w.group {

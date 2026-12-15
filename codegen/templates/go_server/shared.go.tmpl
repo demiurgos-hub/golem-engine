@@ -12,9 +12,7 @@ import (
 	"time"
 
 	"{{.GolemImport}}"
-{{- if .Events}}
 	_pb "{{.GolemImport}}/pb"
-{{- end}}
 	"{{.GolemImport}}/snapshot"
 )
 
@@ -50,7 +48,7 @@ func NewServer(cfg golem.ServerConfig) (*golem.Server, *Runtime) {
 
 // NewRuntime attaches generated serializers and helpers to srv.
 func NewRuntime(srv *golem.Server) *Runtime {
-	srv.SetRemovalSerializer(MarshalEntityRemoved)
+	srv.SetRemovalAppender(appendEntityRemoved)
 	rt := &Runtime{Server: srv}
 {{- if .Commands}}
 	rt.Commands = NewCommandRouter(srv)
@@ -287,6 +285,12 @@ func Register{{.Name}}Wrapper(fn func(*Synced{{.Name}}) golem.Entity) {
 }
 {{- end}}
 {{- end}}
+
+func appendEntityRemoved(dst []byte, entityID int64, revision uint64) []byte {
+	var buf [32]byte
+	msg := EntityRemoved{EntityId: entityID, Revision: revision}
+	return _pb.AppendFramedMessage(dst, _golemEntityTagEntityRemoved, msg.golemAppendMarshal(buf[:0]))
+}
 
 // MarshalEntityRemoved returns a serialized EntityUpdate containing an EntityRemoved payload.
 func MarshalEntityRemoved(entityID int64, revision uint64) ([]byte, error) {

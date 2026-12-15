@@ -393,7 +393,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				slab = append(slab, byte(wrapField<<3|2), 0)
 				entStart := len(slab)
 				var mask uint64
-				slab, mask, err = h.direct.Golem_AppendFlushUpdate(slab)
+				slab, mask, err = h.direct.Golem_AppendFlushUpdate(slab, h)
 				if err != nil {
 					slab = slab[:start]
 					goto flushErr
@@ -447,7 +447,7 @@ func (r *Registry) flushReportersWrappedLocked(
 			} else {
 				entStart := len(slab)
 				var mask uint64
-				slab, mask, err = h.direct.Golem_AppendFlushUpdate(slab)
+				slab, mask, err = h.direct.Golem_AppendFlushUpdate(slab, h)
 				if err != nil {
 					slab = slab[:entStart]
 					goto flushErr

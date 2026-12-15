@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
+	"github.com/demiurgos-hub/golem-engine/golem/pb"
 )
 
 const (
@@ -40,6 +41,13 @@ func acquireTickSlab() *tickSlab {
 	s.frames = s.frames[:0]
 	s.refs.Store(1)
 	return s
+}
+
+// finishEntity patches only the unpublished suffix. Earlier batches may
+// already be reading the preceding bytes, even after an append reallocates.
+func (s *tickSlab) finishEntity(start int) []byte {
+	s.buf = pb.PatchFramedHeader(s.buf, start, serverMessageEntityField)
+	return s.buf[start:len(s.buf):len(s.buf)]
 }
 
 func (s *tickSlab) Retain() {

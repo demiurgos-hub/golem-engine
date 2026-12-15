@@ -22,11 +22,12 @@ type sessionCloseState struct {
 
 // Session represents a single connected client on the active integrated transport.
 type Session struct {
-	// Keep the wake channel beside the stream queue and its inline batch.
-	ID      int64
-	writer  atomic.Pointer[sessionWriter]
-	wake    chan struct{}
-	streamQ streamQueue
+	// Keep scheduling state beside the queue lock for idle-to-ready sends.
+	ID          int64
+	writer      atomic.Pointer[sessionWriter]
+	writerState atomic.Uint32
+	streamQ     streamQueue
+	wake        chan struct{}
 
 	Data       any    // game-specific state; set from OnUpgrade return value before OnConnect fires
 	RemoteAddr string // client address from the upgrade request; set before OnConnect
@@ -346,7 +347,7 @@ func (s *Session) tryRecvRawState() ([]byte, bool) {
 
 func (s *Session) signalWake() {
 	if w := s.writer.Load(); w != nil {
-		if w.claim() {
+		if s.claimWriter() {
 			w.group.enqueue([]*sessionWriter{w})
 		}
 		return

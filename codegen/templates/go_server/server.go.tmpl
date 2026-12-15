@@ -61,7 +61,11 @@ type Synced{{.Name}} struct {
 {{- if .Is3D}}
 	posZ     float32
 {{- end}}
-	// Flush state kept in cache line 0 alongside coordinates and tick vars.
+{{- if not .Is3D}}
+	// golem_posXY packs posX and posY for lock-free 2D Position() reads.
+	golem_posXY _atomic.Uint64
+{{- end}}
+	// Keep position reads beside the lock and dirty mask.
 	dirty         uint64
 	lastFlushMask uint64
 	revision      uint64
@@ -70,10 +74,6 @@ type Synced{{.Name}} struct {
 {{- end}}
 {{- range .OnceVars}}
 	{{.FieldName}} {{.GoType}}
-{{- end}}
-{{- if not .Is3D}}
-	// golem_posXY packs posX and posY for lock-free 2D Position() reads.
-	golem_posXY _atomic.Uint64
 {{- end}}
 	// golem_dirtyHandle tells the registry about the first change since a
 	// flush (see BindDirtyHandle); nil while the registry polls this entity.
@@ -799,14 +799,15 @@ func (s *Synced{{.Name}}) golem_appendDeltaLocked(_dst []byte, _mask uint64) []b
 
 // Golem_AppendFlushUpdate flushes dirty fields directly into dst and returns
 // the extended slice and flushed field mask (0 if nothing changed).
-func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte) ([]byte, uint64, error) {
+// Only the registry may pass its currently dequeued handle.
+func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
 	s.mu.Lock()
 	_mask := s.dirty
 	s.lastFlushMask = _mask
 	s.dirty = 0
 	if _mask == 0 {
-		if s.golem_dirtyHandle != nil {
-			s.golem_dirtyHandle.ClearQueued()
+		if _queued != nil && _queued == s.golem_dirtyHandle {
+			_queued.ClearQueued()
 		}
 		s.mu.Unlock()
 		return _dst, 0, nil
@@ -834,7 +835,7 @@ func (s *Synced{{.Name}}) Golem_AppendDeltaMask(_dst []byte, _mask uint64) ([]by
 
 func (s *Synced{{.Name}}) FlushUpdate() ([]byte, error) {
 	var _buf [128]byte
-	_out, _mask, _err := s.Golem_AppendFlushUpdate(_buf[:0])
+	_out, _mask, _err := s.Golem_AppendFlushUpdate(_buf[:0], nil)
 	if _err != nil || _mask == 0 {
 		return nil, _err
 	}
@@ -872,6 +873,21 @@ func (s *Synced{{.Name}}) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
 	w.Uint64(mask)
 	w.Raw(d.Marshal())
 	return w.Finish(), nil
+}
+
+// Golem_AppendFullUpdate appends the requested view to a replication buffer.
+func (s *Synced{{.Name}}) Golem_AppendFullUpdate(_dst []byte, _public bool) []byte {
+	var _buf [256]byte
+{{- if .HasOwnerVars}}
+	if _public {
+		s.mu.Lock()
+		st := {{template "fullStateLiteral" (FullStateProjection . false)}}
+		s.mu.Unlock()
+		return pb.AppendFramedMessage(_dst, _golemEntityTag{{.Name}}State, st.golemAppendMarshal(_buf[:0]))
+	}
+{{- end}}
+	st := s.{{if .HasOwnedState}}golem_fullStateShared{{else}}FullState{{end}}()
+	return pb.AppendFramedMessage(_dst, _golemEntityTag{{.Name}}State, st.golemAppendMarshal(_buf[:0]))
 }
 
 func (s *Synced{{.Name}}) FullUpdate() ([]byte, error) {

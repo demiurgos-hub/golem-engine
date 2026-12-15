@@ -133,7 +133,7 @@ func TestGenerateGoSharedTemplateIncludesRuntimeHelper(t *testing.T) {
 		"Commands *CommandRouter",
 		"Events *EventBroadcaster",
 		"func NewServer(cfg golem.ServerConfig) (*golem.Server, *Runtime) {",
-		"srv.SetRemovalSerializer(MarshalEntityRemoved)",
+		"srv.SetRemovalAppender(appendEntityRemoved)",
 		"rt.Commands = NewCommandRouter(srv)",
 		"rt.Events = NewEventBroadcaster(srv)",
 		"func (r *Runtime) SaveSnapshot(path string) <-chan error {",
@@ -223,6 +223,7 @@ func TestGenerateGoSharedTemplateMarshalEntityRemovedIncludesRevision(t *testing
 
 	for _, want := range []string{
 		"func MarshalEntityRemoved(entityID int64, revision uint64) ([]byte, error) {",
+		"return _pb.AppendFramedMessage(dst, _golemEntityTagEntityRemoved, msg.golemAppendMarshal(buf[:0]))",
 		"EntityRemoved: &EntityRemoved{EntityId: entityID, Revision: revision}",
 	} {
 		if !strings.Contains(content, want) {

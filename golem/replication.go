@@ -90,6 +90,7 @@ func (s *replicationScratch) reset() {
 // replicationTick borrows scratch for one synchronous tick. Cached payload bytes
 // are immutable; clearing maps never mutates frames queued to the listener.
 type replicationTick struct {
+	slab *tickSlab
 	*replicationScratch
 	updates           [][]byte
 	ownerScopedDeltas bool
@@ -346,6 +347,14 @@ func (s *Server) wrappedExit(tick *replicationTick, id int64, scope replicationS
 		if r, ok := e.(registry.StateRevisioner); ok {
 			revision = r.StateRevision()
 		}
+	}
+	if tick.slab != nil && s.removalAppender != nil {
+		slab := tick.slab
+		start := len(slab.buf)
+		slab.buf = s.removalAppender(append(slab.buf, 0, 0), id, revision)
+		wrapped := slab.finishEntity(start)
+		tick.wrappedRemovals[id] = wrapped
+		return wrapped, nil
 	}
 	reason := removalVisibilityExit
 	if scope == replicationFOI {

@@ -122,6 +122,6 @@ type EntityIDSetter interface {
 // type (not an embedding wrapper that may override FlushUpdate).
 type DirectFlushEntity interface {
 	Golem_DirectFlushSelf() any
-	Golem_AppendFlushUpdate(dst []byte) (out []byte, mask uint64, err error)
+	Golem_AppendFlushUpdate(dst []byte, queued *DirtyHandle) (out []byte, mask uint64, err error)
 	Golem_AppendDeltaMask(dst []byte, mask uint64) (out []byte, err error)
 }

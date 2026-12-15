@@ -249,6 +249,7 @@ type Server struct {
 	onContact            ContactFunc
 	onContact3D          Contact3DFunc
 	removalSerializer    RemovalSerializer
+	removalAppender      func([]byte, int64, uint64) []byte
 	onConnect            func(*Session)
 	onMessage            func(*Session, []byte)
 	onDatagram           func(*Session, []byte)
@@ -917,9 +918,21 @@ func (s *Server) ReplicationStats() ReplicationStats {
 }
 
 // SetRemovalSerializer registers the function used to serialize EntityRemoved
-// messages. Pass the generated synced.MarshalEntityRemoved.
+// messages and clears any previous appender. Pass the generated synced.MarshalEntityRemoved.
 func (s *Server) SetRemovalSerializer(fn RemovalSerializer) {
 	s.removalSerializer = fn
+	s.removalAppender = nil
+}
+
+// SetRemovalAppender registers a generated EntityRemoved serializer that can
+// append directly to a stream batch. Passing nil clears the serializer.
+func (s *Server) SetRemovalAppender(fn func([]byte, int64, uint64) []byte) {
+	if fn == nil {
+		s.SetRemovalSerializer(nil)
+		return
+	}
+	s.removalAppender = fn
+	s.removalSerializer = func(id int64, rev uint64) ([]byte, error) { return fn(nil, id, rev), nil }
 }
 
 // SetCollisionBackend attaches space 0's collision backend to the server. When
@@ -2925,6 +2938,9 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	s.sessionEntries = entries
 
 	tick := &replicationTick{replicationScratch: scratch}
+	if defaultWrap && canPoolSlab {
+		tick.slab = slab
+	}
 	arena := &s.diffArena
 	sessions := arena.Sessions
 	hasOwnership := len(ownershipPending) > 0
@@ -3024,7 +3040,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 
 		if span.EnterStart < span.EnterEnd {
 			for _, id := range arena.Entered[span.EnterStart:span.EnterEnd] {
-				data, ok, err := s.wrappedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull)
+				data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 				if err != nil {
 					clear(streamFrames)
 					scratch.streamFrames = streamFrames[:0]
@@ -3067,7 +3083,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				if hasStayedSpawns && spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
 						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
-							data, ok, err := s.wrappedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull)
+							data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 							if err != nil {
 								clear(streamFrames)
 								scratch.streamFrames = streamFrames[:0]

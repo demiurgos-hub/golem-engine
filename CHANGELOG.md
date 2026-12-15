@@ -15,6 +15,9 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- Interest replication reuses visibility results, encoding buffers and queued stream batches. Rebake the Go server to enable direct encoding for generated entities. Older generated entities keep the ordinary serializer path. Wire formats and schema fingerprints are unchanged.
+- Kinematic circle overlap queries can defer Chipmunk body creation until the scene needs the native space.
+
 - Search Inspector entity IDs with `#` to see prefix matches as you type. Press Enter or leave the field to match the exact ID. Follow stays active while the tracked entity matches.
 - Golem Inspector now shows one space at a time. Use the space selector above the entity list for the whole Workbench. Follow switches spaces automatically when the tracked entity moves.
 - Scribe supports 100,000 definitions including imports and 64 MiB content documents. Gameplay lists still stop at 10,000 entries and schemas at 256 types.

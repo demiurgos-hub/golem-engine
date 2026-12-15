@@ -1,5 +1,7 @@
 package interest
 
+import "github.com/demiurgos-hub/golem-engine/golem/registry"
+
 type cellKey struct {
 	cx, cy int
 }
@@ -29,9 +31,11 @@ type gridSlot struct {
 }
 
 type gridSlotMeta struct {
-	id    int64
-	mSlot uint32
-	alive bool
+	source    registry.Entity
+	id        int64
+	mSlot     uint32
+	spatial3D bool
+	alive     bool
 }
 
 func fastFloor(v float64) int {
@@ -289,6 +293,7 @@ func (g *Grid) removeSlot(slot uint32) {
 	g.removeEntryFromCell(slot, cellKey{cx: int(s.cx), cy: int(s.cy)}, s.denseOff, s.cellIdx)
 	delete(g.idToSlot, m.id)
 	m.alive = false
+	m.source = nil
 	s.denseOff = -1
 	s.cellIdx = -1
 	g.freeSlots = append(g.freeSlots, slot)

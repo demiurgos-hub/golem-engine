@@ -14,6 +14,7 @@ const (
 )
 
 type fullFrameCache struct {
+	slab          *tickSlab
 	authoritative map[int64][]byte
 	public        map[int64][]byte
 }
@@ -33,6 +34,26 @@ func fullUpdateForView(e Entity, view recipientView) ([]byte, error) {
 	return e.FullUpdate()
 }
 
+type fullAppender interface {
+	Golem_DirectFlushSelf() any
+	Golem_AppendFullUpdate([]byte, bool) []byte
+}
+
+func (s *Server) encodeFullFrame(e Entity, view recipientView, slab *tickSlab) ([]byte, error) {
+	if slab != nil {
+		if a, ok := e.(fullAppender); ok && a.Golem_DirectFlushSelf() == any(e) {
+			start := len(slab.buf)
+			slab.buf = a.Golem_AppendFullUpdate(append(slab.buf, 0, 0), bool(view))
+			return slab.finishEntity(start), nil
+		}
+	}
+	raw, err := fullUpdateForView(e, view)
+	if err != nil {
+		return nil, err
+	}
+	return s.listener.Wrap(raw), nil
+}
+
 // wrappedFullForView caches only immutable bytes, with separate maps for each view.
 // Serialization errors retain caller-specific context at the call site.
 func (s *Server) wrappedFullForView(e Entity, view recipientView, cache *fullFrameCache) ([]byte, error) {
@@ -43,11 +64,10 @@ func (s *Server) wrappedFullForView(e Entity, view recipientView, cache *fullFra
 	if frame, ok := frames[e.EntityID()]; ok {
 		return frame, nil
 	}
-	raw, err := fullUpdateForView(e, view)
+	frame, err := s.encodeFullFrame(e, view, cache.slab)
 	if err != nil {
 		return nil, err
 	}
-	frame := s.listener.Wrap(raw)
 	frames[e.EntityID()] = frame
 	return frame, nil
 }
@@ -69,11 +89,11 @@ func (s *Server) wrappedFullForRecipient(e Entity, sessionID int64, view recipie
 	id := e.EntityID()
 	frame, hit := cache.authoritative[id]
 	if !hit {
-		raw, err := fullUpdateForView(e, authoritativeView)
+		var err error
+		frame, err = s.encodeFullFrame(e, authoritativeView, cache.slab)
 		if err != nil {
 			return nil, view, err
 		}
-		frame = s.listener.Wrap(raw)
 	}
 	if !s.sessionOwnsEntity(sessionID, id) {
 		// Ownership moved after the view was chosen.
@@ -262,12 +282,16 @@ func (s *Server) wrappedFullForSession(
 	spawnData map[int64][]byte,
 	authCache, publicCache map[int64][]byte,
 ) ([]byte, bool, error) {
+	return s.wrappedFullInSlab(sessionID, entityID, spawnData, authCache, publicCache, nil)
+}
+
+func (s *Server) wrappedFullInSlab(sessionID, entityID int64, spawnData, authCache, publicCache map[int64][]byte, slab *tickSlab) ([]byte, bool, error) {
 	e, ok := s.reg.Get(entityID)
 	if !ok {
 		return nil, false, nil
 	}
 	view := s.viewForSession(sessionID, e)
-	cache := fullFrameCache{authoritative: authCache, public: publicCache}
+	cache := fullFrameCache{authoritative: authCache, public: publicCache, slab: slab}
 	if view == authoritativeView {
 		if _, hit := authCache[entityID]; !hit {
 			if raw, ok := spawnData[entityID]; ok {
