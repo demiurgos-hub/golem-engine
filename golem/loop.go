@@ -2902,7 +2902,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	for i := range s.flushedMeta {
 		dm := &s.flushedMeta[i]
 		slot := dm.InterestSlot
-		if int(slot) >= slotCap {
+		if uint(slot) >= uint(slotCap) {
 			var ok bool
 			slot, ok = s.interest.LookupSlot(dm.ID)
 			if !ok {

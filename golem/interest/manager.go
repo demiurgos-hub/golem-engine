@@ -654,7 +654,7 @@ func (m *Manager) deleteEntitySlot(slot uint32) {
 // the most recent UpdateGrid call, guaranteeing it cannot appear in any
 // session's Stayed set for this tick.
 func (m *Manager) IsFreshThisTick(slot uint32) bool {
-	return m.updateSeq != 0 && int(slot) < len(m.entSlots) && m.entSlots[slot].freshAtUpdate == m.updateSeq
+	return m.updateSeq != 0 && uint(slot) < uint(len(m.entSlots)) && m.entSlots[slot].freshAtUpdate == m.updateSeq
 }
 
 // Bind the publication once so position reads can walk grid slots in
@@ -1339,7 +1339,7 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 			fx, fy = gs.x, gs.y
 		} else {
 			anchorSlot := ss.anchorSlot
-			anchorOK := int(anchorSlot) < len(entSlots) && entSlots[anchorSlot].alive && entSlots[anchorSlot].id == ss.foi.EntityID
+			anchorOK := uint(anchorSlot) < uint(len(entSlots)) && entSlots[anchorSlot].alive && entSlots[anchorSlot].id == ss.foi.EntityID
 			if !anchorOK {
 				anchorSlot, anchorOK = m.slotByID[ss.foi.EntityID]
 				if anchorOK {

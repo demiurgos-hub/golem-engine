@@ -1,0 +1,75 @@
+package registry
+
+import (
+	"slices"
+	"testing"
+)
+
+func TestRemovalResultSurvivesNextDeletion(t *testing.T) {
+	r := NewRegistry()
+	for _, e := range []Entity{revisionTestEntity{revision: 7}, &reportEntity{id: 2}} {
+		if err := r.Add(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flushAll(t, r)
+	r.DeleteEntity(1)
+	res, err := r.FlushAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.DeleteEntity(2)
+	if !slices.Equal(res.Removals, []int64{1}) || !slices.Equal(res.RemovalRevisions, []uint64{8}) {
+		t.Fatalf("first removal changed: %+v", res)
+	}
+	next, err := r.FlushAll()
+	if err != nil || !slices.Equal(next.Removals, []int64{2}) || !slices.Equal(next.RemovalRevisions, []uint64{1}) {
+		t.Fatalf("second removal: %+v, %v", next, err)
+	}
+}
+
+type directSlotReporter struct{ *reportEntity }
+
+func (e *directSlotReporter) Golem_DirectFlushSelf() any { return e }
+func (e *directSlotReporter) Golem_AppendFlushUpdate(dst []byte, h *DirtyHandle) ([]byte, uint64, error) {
+	data, err := e.FlushUpdate()
+	if len(data) == 0 {
+		h.ClearQueued()
+	}
+	return append(dst, data...), e.lastMask, err
+}
+func (e *directSlotReporter) Golem_AppendDeltaMask([]byte, uint64) ([]byte, error) {
+	panic("unexpected owner mask")
+}
+
+func TestWrappedFlushSlotBounds(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		r := NewRegistry()
+		reporter := &reportEntity{id: 1, accept: true}
+		var entity Entity = reporter
+		if direct {
+			entity = &directSlotReporter{reporter}
+		}
+		if err := r.Add(entity); err != nil {
+			t.Fatal(err)
+		}
+		flushAll(t, r)
+		for i, slot := range []uint32{1, 2, 1 << 31, unboundInterestSlot} {
+			r.SetInterestSlot(1, slot)
+			reporter.Set(uint64(i + 1))
+			var result FlushResult
+			var hot [2]SlotDeltaHot
+			_, meta, n, err := r.FlushAllWrappedInto(&result, nil, 1, false, hot[:], nil, nil)
+			if err != nil || n != 1 {
+				t.Fatalf("direct=%v slot=%d: count %d, %v", direct, slot, n, err)
+			}
+			if slot == 1 {
+				if hot[1].AuthLenFlags == 0 || len(meta) != 0 {
+					t.Fatalf("direct=%v: last slot unused: %+v, meta %+v", direct, hot, meta)
+				}
+			} else if hot != [2]SlotDeltaHot{} || len(meta) != 1 || meta[0].ID != 1 || meta[0].InterestSlot != slot {
+				t.Fatalf("direct=%v slot=%d: expected fallback, got %+v and %+v", direct, slot, hot, meta)
+			}
+		}
+	}
+}

@@ -505,7 +505,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				result.Deltas = append(result.Deltas, rawDelta)
 			}
 			flushedCount++
-			if slot := h.interestSlot; int(slot) < slotLen {
+			if slot := h.interestSlot; uint(slot) < uint(slotLen) {
 				slotHot[slot] = SlotDeltaHot{
 					AuthOff:      authOff,
 					AuthLenFlags: PackSlotDeltaFlags(authLen, hasOwnerDiff, hasPub),
@@ -539,7 +539,7 @@ func (r *Registry) flushReportersWrappedLocked(
 			result.Deltas = append(result.Deltas, slab[rawStart:rawStart+rawLen])
 		}
 		flushedCount++
-		if slot := h.interestSlot; int(slot) < slotLen {
+		if slot := h.interestSlot; uint(slot) < uint(slotLen) {
 			slotHot[slot] = SlotDeltaHot{
 				AuthOff:      authOff,
 				AuthLenFlags: PackSlotDeltaFlags(authLen, hasOwnerDiff, hasPub),

@@ -432,6 +432,7 @@ func (r *Registry) trackTickerLocked(id int64, e Entity) {
 
 // FlushAll collects all pending lifecycle events, space moves and dirty-field
 // deltas into a FlushResult, then resets the tracking state.
+// The returned removal IDs and revisions remain valid across later deletions.
 // Spawned entities get FullUpdate (skipping FlushUpdate to avoid redundancy).
 // Pre-existing entities get FlushUpdate as before, except that an entity that
 // reports its changes (see DirtyReporter) is only asked when it may have some.
@@ -481,8 +482,8 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 		}
 	}
 
-	result.Removals = r.despawned
-	result.RemovalRevisions = r.despawnedRevision
+	result.Removals = append(result.Removals, r.despawned...)
+	result.RemovalRevisions = append(result.RemovalRevisions, r.despawnedRevision...)
 	for _, m := range r.moves {
 		// A spawn already carries the final space; deletions leave tombstones.
 		if m.From != m.To && !spawnedIDs[m.ID] {
