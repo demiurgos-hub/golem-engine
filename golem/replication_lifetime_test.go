@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
 
 type slotTickEntity struct {
@@ -43,6 +46,17 @@ func TestDeliverySlotBounds(t *testing.T) {
 	}
 }
 
+func requireBlindBroadcast(t *testing.T, s *Server) {
+	t.Helper()
+	ids, live := s.listener.SessionIDs(), s.reg.All()
+	s.interestMu.Lock()
+	filtered := s.shouldFilterBroadcastLocked(ids, live, false)
+	s.interestMu.Unlock()
+	if filtered {
+		t.Fatal("expected a blind broadcast after known-set reconciliation")
+	}
+}
+
 func TestBlindBroadcastIgnoresCallbackBatchEdits(t *testing.T) {
 	for _, lane := range []StateUpdateLane{StateUpdateLaneStream, StateUpdateLaneDatagram} {
 		t.Run(string(lane), func(t *testing.T) {
@@ -58,9 +72,10 @@ func TestBlindBroadcastIgnoresCallbackBatchEdits(t *testing.T) {
 				}
 			}
 			rig.tick(t) // Reconcile the known set before testing blind delivery.
-			readSpaceTokens(t, rig.conns[0])
+			rig.tickTokens(t, 0)
 
 			a.flush, b.flush = []byte("delta-a"), []byte("delta-b")
+			requireBlindBroadcast(t, rig.srv)
 			called := false
 			rig.srv.OnUpdates(func(batch [][]byte) {
 				called = true
@@ -71,10 +86,51 @@ func TestBlindBroadcastIgnoresCallbackBatchEdits(t *testing.T) {
 				batch[1] = nil
 			})
 			rig.tick(t)
-			got := readSpaceTokens(t, rig.conns[0])
+			got := rig.tickTokens(t, 0)
 			slices.Sort(got)
 			if !called || !slices.Equal(got, []string{"delta-a", "delta-b"}) {
 				t.Fatalf("callback called=%v, client received %q", called, got)
+			}
+		})
+	}
+}
+
+func TestWebTransportBlindBroadcastIgnoresCallbackBatchEdits(t *testing.T) {
+	for _, lane := range []StateUpdateLane{StateUpdateLaneStream, StateUpdateLaneDatagram} {
+		t.Run(string(lane), func(t *testing.T) {
+			s, peer, stream, _ := replicationTestPeerWith(t, ServerConfig{StateUpdateLane: lane})
+			e := &replicationContractEntity{interestTickEntity: interestTickEntity{id: 1, full: []byte("spawn"), revision: 1}}
+			if err := s.CreateEntity(e); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.runBroadcastTick(); err != nil {
+				t.Fatal(err)
+			}
+			if got := decodeServerTokens(t, mustReadReliableFrame(t, stream)); !slices.Equal(got, []string{"spawn"}) {
+				t.Fatalf("initial spawn = %q", got)
+			}
+			requireBlindBroadcast(t, s)
+			e.flush, e.revision = []byte("original-delta"), 2
+			called := false
+			s.OnUpdates(func(batch [][]byte) {
+				if len(batch) != 1 || !bytes.Equal(batch[0], e.flush) {
+					t.Fatalf("callback batch = %q", batch)
+				}
+				called = true
+				batch[0] = []byte("replacement")
+			})
+			if err := s.runBroadcastTick(); err != nil {
+				t.Fatal(err)
+			}
+			if !called {
+				t.Fatal("missing callback")
+			}
+			if lane == StateUpdateLaneDatagram {
+				if got := receiveReplicationDatagram(t, peer); !bytes.HasSuffix(got, e.flush) {
+					t.Fatalf("datagram = %q", got)
+				}
+			} else if got := decodeServerTokens(t, mustReadReliableFrame(t, stream)); !slices.Equal(got, []string{string(e.flush)}) {
+				t.Fatalf("reliable delta = %q", got)
 			}
 		})
 	}
@@ -516,6 +572,43 @@ func assertInterestScratchCleared(t *testing.T, s *Server) {
 	}
 }
 
+func requireOversizedReliableFrame(t *testing.T, err error, payload []byte) {
+	t.Helper()
+	want := fmt.Sprintf("reliable message size %d exceeds max reliable message %d", len(WrapEntityUpdate(payload)), netwire.MaxReliableMessageBytes)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("send error = %v, want %q", err, want)
+	}
+}
+
+func TestFailedInterestPassLeavesOrphanRevisionUnchanged(t *testing.T) {
+	rig := newSpaceTestRig(t, true, 2)
+	s := rig.srv
+	anchor := &interestTickEntity{id: 1, full: []byte("anchor")}
+	if err := s.CreateEntity(anchor); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateEntity(&interestTickEntity{id: 2, full: []byte("target"), revision: 20}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sid := range rig.ids {
+		s.AssignFOI(sid, 1, 5, 1)
+	}
+	rig.tick(t)
+	for i := range rig.ids {
+		if got := rig.tickTokens(t, i); !slices.Contains(got, "target") {
+			t.Fatalf("initial view = %q", got)
+		}
+	}
+	s.RemoveFOI(rig.ids[0])
+	s.DeleteEntity(2)
+	anchor.flush = make([]byte, netwire.MaxReliableMessageBytes+1)
+	requireOversizedReliableFrame(t, rig.run(), anchor.flush)
+	if rev, ok := s.foiOrphanKnown[rig.ids[0]][2]; !ok || rev != 0 {
+		t.Fatalf("failed delivery changed orphan revision to %d, present=%v", rev, ok)
+	}
+	assertInterestScratchCleared(t, s)
+}
+
 func TestWebTransportInterestScratchLifetime(t *testing.T) {
 	s, peer, stream, sid := replicationTestPeerWith(t, ServerConfig{CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram})
 	e := &replicationContractEntity{interestTickEntity: interestTickEntity{id: 1, full: []byte("anchor"), revision: 1}}
@@ -542,12 +635,11 @@ func TestWebTransportInterestScratchLifetime(t *testing.T) {
 	// A simultaneous oversized spawn fails the stream send after preparing
 	// the next stayed delta, before datagrams can be submitted.
 	e.revision++
-	if err := s.CreateEntity(&interestTickEntity{id: 2, full: make([]byte, 256*1024+1)}); err != nil {
+	oversized := make([]byte, netwire.MaxReliableMessageBytes+1)
+	if err := s.CreateEntity(&interestTickEntity{id: 2, full: oversized}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.runInterestTick(); err == nil {
-		t.Fatal("oversized spawn was accepted")
-	}
+	requireOversizedReliableFrame(t, s.runInterestTick(), oversized)
 	assertInterestScratchCleared(t, s)
 }
 
@@ -583,10 +675,8 @@ func TestInterestScratchLifetime(t *testing.T) {
 			}
 			assertInterestScratchCleared(t, s)
 			// Oversized deltas fail during delivery, after session snapshots are borrowed.
-			e.flush = make([]byte, 256*1024+1)
-			if err := s.runInterestTick(); err == nil {
-				t.Fatal("oversized update was accepted")
-			}
+			e.flush = make([]byte, netwire.MaxReliableMessageBytes+1)
+			requireOversizedReliableFrame(t, s.runInterestTick(), e.flush)
 			assertInterestScratchCleared(t, s)
 			if cap(s.sessionEntries) < 2 || cap(s.replicationScratch.streamFrames) < 2 {
 				t.Error("scratch storage was discarded")

@@ -46,15 +46,16 @@ func checkRandomInterest(t *testing.T, spaced bool, ticks int) {
 	var borrowed, borrowedWithEnters bool
 	for tick := 0; tick < ticks; tick++ {
 		if spaced {
-			// A deleted anchor keeps its last space until it returns.
+			// A deleted anchor keeps its last space until it returns in another.
 			switch tick % 40 {
 			case 5:
 				reg.DeleteEntity(ents[1].id)
 				ents[1] = nil
 			case 11:
+				spaces[1] = (spaces[1] + 1) % 3
 				add(1, 2)
 			}
-			if i := rng.Intn(len(ents)); ents[i] != nil {
+			if i := rng.Intn(len(ents)); i != 1 {
 				spaces[i] = (spaces[i] + 1) % 3
 				if !reg.SetSpace(ents[i].id, spaces[i]) {
 					t.Fatal("move failed")

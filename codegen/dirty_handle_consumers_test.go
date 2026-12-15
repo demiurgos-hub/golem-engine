@@ -29,9 +29,11 @@ func TestRetainDirectUpdatesWithInterestClient(t *testing.T) {
 	s := golem.NewServer(golem.ServerConfig{TickRate: 60, CellSize: 8, StateUpdateLane: golem.StateUpdateLaneStream})
 	e := &SyncedCounter{entityID: 257}
 	s.OnConnect(func(session *golem.Session) {
-		if err := s.CreateEntity(e); err != nil {
-			t.Error(err)
-			return
+		if _, exists := s.Get(e.EntityID()); !exists {
+			if err := s.CreateEntity(e, session.ID); err != nil {
+				t.Error(err)
+				return
+			}
 		}
 		s.AssignFOI(session.ID, e.EntityID(), 10, 1)
 	})
@@ -52,11 +54,17 @@ func TestRetainDirectUpdatesWithInterestClient(t *testing.T) {
 			t.Errorf("server stopped: %v", err)
 		}
 	}()
-	conn, _, err := websocket.Dial(ctx, "ws"+httpServer.URL[4:], nil)
-	if err != nil {
-		t.Fatal(err)
+	dial := func() *websocket.Conn {
+		t.Helper()
+		conn, _, err := websocket.Dial(ctx, "ws"+httpServer.URL[4:], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn
 	}
-	defer conn.CloseNow()
+	owner := dial()
+	defer owner.CloseNow()
+	var other *websocket.Conn
 	var retained [][][]byte
 	var expected [][]byte
 	for step := range 3 {
@@ -68,7 +76,16 @@ func TestRetainDirectUpdatesWithInterestClient(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		_, frame, err := conn.Read(ctx)
+		_, ownerFrame, err := owner.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if step == 0 {
+			// Admit the second client only once the owner has its spawn.
+			other = dial()
+			defer other.CloseNow()
+		}
+		_, frame, err := other.Read(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -90,8 +107,17 @@ func TestRetainDirectUpdatesWithInterestClient(t *testing.T) {
 				public, err = e.MarshalDeltaMask(counterFieldScore)
 			}
 		}
-		if err != nil || !bytes.Equal(frame, golem.WrapEntityUpdate(public)) {
-			t.Fatalf("step %d: non-owner received %x, expected public update %x, err %v", step, frame, public, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if step > 0 && bytes.Equal(auth, public) {
+			t.Fatalf("step %d: no owner-only change", step)
+		}
+		if !bytes.Equal(ownerFrame, golem.WrapEntityUpdate(auth)) {
+			t.Fatalf("step %d: owner received %x, expected authoritative update %x", step, ownerFrame, auth)
+		}
+		if !bytes.Equal(frame, golem.WrapEntityUpdate(public)) {
+			t.Fatalf("step %d: non-owner received %x, expected public update %x", step, frame, public)
 		}
 		retained = append(retained, batch)
 		expected = append(expected, auth)
