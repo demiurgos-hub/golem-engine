@@ -330,13 +330,6 @@ func (s *Synced{{.Name}}) SetPosition(x, y float32) {
 		changed = true
 	}
 	if changed {
-		if s.golem_dirtyHandle != nil {
-{{- if not .Is3D}}
-			s.golem_dirtyHandle.MarkPosXY(s.posX, s.posY)
-{{- else}}
-			s.golem_dirtyHandle.MarkPosXY(s.posX, s.posZ)
-{{- end}}
-		}
 {{- if not .Is3D}}
 		s.golem_storePosXY(s.posX, s.posY)
 {{- end}}
@@ -366,9 +359,6 @@ func (s *Synced{{.Name}}) SetPosition3D(x, y, z float32) {
 		changed = true
 	}
 	if changed {
-		if s.golem_dirtyHandle != nil {
-			s.golem_dirtyHandle.MarkPosXY(s.posX, s.posZ)
-		}
 		s.revision++
 	}
 }
@@ -922,7 +912,6 @@ func (s *Synced{{.Name}}) PublicReplicationMask(mask uint64) uint64 {
 func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_posMoved := s.posX != st.PosX || s.posY != st.PosY{{if .Is3D}} || s.posZ != st.PosZ{{end}}
 	s.entityID = st.EntityId
 	s.posX = st.PosX
 	s.posY = st.PosY
@@ -948,13 +937,6 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 {{- if .SnapshotReuse}}
 	s.golem_recordEpoch++
 {{- end}}
-	if _posMoved && s.golem_dirtyHandle != nil {
-{{- if .Is3D}}
-		s.golem_dirtyHandle.MarkPosXY(st.PosX, st.PosZ)
-{{- else}}
-		s.golem_dirtyHandle.MarkPosXY(st.PosX, st.PosY)
-{{- end}}
-	}
 }
 
 {{define "fullStateLiteral"}}&{{.Name}}State{

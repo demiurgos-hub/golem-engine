@@ -3,7 +3,6 @@ package collisioncp
 import (
 	"math"
 	"reflect"
-	"unsafe"
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"github.com/demiurgos-hub/golem-engine/golem/collision/internal/querygeom"
@@ -13,16 +12,11 @@ import (
 // bodyEntry holds a registered entity's cp body, shape, trigger flag, and
 // whether the body is dynamic (physics-simulated) or kinematic (game-driven).
 type bodyEntry struct {
-	body     *cp.Body
-	shape    *cp.Shape
-	shapeDef collision.Shape
-	layer    uint32
-	mask     uint32
-	x, y     float64
-	trigger  bool
-	dynamic  bool
-	dirty    bool
-	gridSlot uint32
+	circle  *circleItem // only before materializeSpace
+	body    *cp.Body
+	shape   *cp.Shape
+	trigger bool
+	dynamic bool
 }
 
 // CpBackend implements collision.Backend using jakecoffman/cp (Chipmunk2D port).
@@ -36,18 +30,14 @@ type bodyEntry struct {
 // SetVelocity and Space are additional methods available on the concrete
 // *CpBackend type only; they are not part of collision.Backend.
 type CpBackend struct {
+	circles circleGrid
 	space   *cp.Space
 	entries map[int64]bodyEntry
-	// dirtyList holds entity IDs whose shape needs ReindexShape before cp
-	// queries or Step. Using a flat list avoids per-update map writes.
-	dirtyList []int64
-	// spaceActive turns true once cp.Space is actually needed (Space, Step,
-	// ReadBack, AddDynamic, SetVelocity). Until then kinematic bodies live only
-	// in grid, avoiding Chipmunk BBTree pair-list churn in query-only mode.
-	spaceActive  bool
-	spaceExposed bool
-	hasDynamic   bool
-	grid         cpGrid
+	// dirty holds shapes whose body moved (Update) or that were just
+	// registered since the space last indexed them. Chipmunk reindexes shapes
+	// only in Space.Step, so the BBQuery-based queries flush these first to
+	// find shapes where they are now rather than where the last step left them.
+	dirty map[*cp.Shape]struct{}
 }
 
 // New creates a CpBackend with a zero-gravity space.
@@ -56,60 +46,29 @@ func New() *CpBackend {
 	return &CpBackend{
 		space:   space,
 		entries: make(map[int64]bodyEntry),
+		dirty:   make(map[*cp.Shape]struct{}),
 	}
 }
 
-// materializeSpace creates Chipmunk bodies and shapes for any kinematic
-// entries that were deferred while running in query-only mode.
+// materializeSpace hands off all deferred circles at their current positions.
+// A stepped or exposed space can move bodies without going through Update.
 func (b *CpBackend) materializeSpace() {
-	if b.spaceActive {
+	if b.circles.disabled {
 		return
 	}
-	b.spaceActive = true
+	b.circles.disable()
 	for id, e := range b.entries {
-		if e.body != nil {
-			continue
-		}
+		c := e.circle
 		body := cp.NewKinematicBody()
-		body.SetPosition(cp.Vector{X: e.x, Y: e.y})
-		body.UserData = id
-		cpShape := newCPShape(body, e.shapeDef, e.layer, e.mask, e.trigger)
-		if cpShape == nil {
-			continue
-		}
-		b.space.AddBody(body)
-		b.space.AddShape(cpShape)
-		e.body = body
-		e.shape = cpShape
-		e.dirty = false
-		b.entries[id] = e
+		body.SetPosition(cp.Vector{X: c.x, Y: c.y})
+		b.registerBody(id, body, collision.Circle{R: c.radius}, uint32(c.filter.Categories), uint32(c.filter.Mask), e.trigger, false)
 	}
-}
-
-func newCPShape(body *cp.Body, shape collision.Shape, layer, mask uint32, trigger bool) *cp.Shape {
-	var cpShape *cp.Shape
-	switch s := shape.(type) {
-	case collision.Circle:
-		cpShape = cp.NewCircle(body, s.R, cp.Vector{})
-	case collision.AABB:
-		cpShape = cp.NewBox(body, s.W, s.H, 0)
-	default:
-		return nil
-	}
-	// cp uses uint for layer/mask categories; convert from uint32.
-	cpShape.SetFilter(cp.NewShapeFilter(cp.NO_GROUP, uint(layer), uint(mask)))
-	cpShape.SetSensor(trigger)
-	return cpShape
 }
 
 // Space returns the underlying cp.Space for callers that need direct access
 // (e.g. to set gravity, damping, or add static terrain shapes).
 func (b *CpBackend) Space() *cp.Space {
 	b.materializeSpace()
-	if !b.spaceExposed {
-		b.spaceExposed = true
-		b.flushDirty()
-	}
 	return b.space
 }
 
@@ -118,26 +77,14 @@ func (b *CpBackend) Space() *cp.Space {
 // contacts but does not autonomously move kinematic bodies.
 // Unrecognised shape types are silently ignored.
 func (b *CpBackend) Add(entityID int64, shape collision.Shape, layer, mask uint32, trigger bool) {
-	var gridEnt cpGridEntry
-	switch s := shape.(type) {
-	case collision.Circle:
-		gridEnt = cpGridEntry{id: entityID, r: s.R, layer: layer, mask: mask, isCircle: true}
-	case collision.AABB:
-		gridEnt = cpGridEntry{id: entityID, hw: s.W / 2, hh: s.H / 2, layer: layer, mask: mask}
-	default:
-		return
-	}
-	if !b.spaceActive {
-		gridSlot := b.grid.insert(gridEnt)
-		b.entries[entityID] = bodyEntry{
-			shapeDef: shape,
-			layer:    layer,
-			mask:     mask,
-			trigger:  trigger,
-			gridSlot: gridSlot,
+	if c, ok := shape.(collision.Circle); ok && !b.circles.disabled && c.R > 0 && !math.IsInf(c.R, 0) {
+		if _, exists := b.entries[entityID]; !exists {
+			filter := cp.NewShapeFilter(cp.NO_GROUP, uint(layer), uint(mask))
+			b.entries[entityID] = bodyEntry{circle: b.circles.add(entityID, c.R, 0, 0, filter), trigger: trigger}
+			return
 		}
-		return
 	}
+	b.materializeSpace()
 	body := cp.NewKinematicBody()
 	b.registerBody(entityID, body, shape, layer, mask, trigger, false)
 }
@@ -159,11 +106,6 @@ func (b *CpBackend) Add(entityID int64, shape collision.Shape, layer, mask uint3
 //
 // Unrecognised shape types are silently ignored.
 func (b *CpBackend) AddDynamic(entityID int64, shape collision.Shape, layer, mask uint32, trigger bool, mass, moment, x, y float64) {
-	switch shape.(type) {
-	case collision.Circle, collision.AABB:
-	default:
-		return
-	}
 	b.materializeSpace()
 	body := cp.NewBody(mass, moment)
 	body.SetPosition(cp.Vector{X: x, Y: y})
@@ -173,47 +115,33 @@ func (b *CpBackend) AddDynamic(entityID int64, shape collision.Shape, layer, mas
 func (b *CpBackend) registerBody(entityID int64, body *cp.Body, shape collision.Shape, layer, mask uint32, trigger, dynamic bool) {
 	body.UserData = entityID
 
-	var gridEnt cpGridEntry
+	var cpShape *cp.Shape
 	switch s := shape.(type) {
 	case collision.Circle:
-		gridEnt = cpGridEntry{id: entityID, r: s.R, layer: layer, mask: mask, isCircle: true}
+		cpShape = cp.NewCircle(body, s.R, cp.Vector{})
 	case collision.AABB:
-		gridEnt = cpGridEntry{id: entityID, hw: s.W / 2, hh: s.H / 2, layer: layer, mask: mask}
+		cpShape = cp.NewBox(body, s.W, s.H, 0)
 	default:
 		return
 	}
-	cpShape := newCPShape(body, shape, layer, mask, trigger)
-	if cpShape == nil {
-		return
-	}
+
+	// cp uses uint for layer/mask categories; convert from uint32.
+	cpShape.SetFilter(cp.NewShapeFilter(cp.NO_GROUP, uint(layer), uint(mask)))
+	cpShape.SetSensor(trigger)
 
 	b.space.AddBody(body)
 	b.space.AddShape(cpShape)
 
-	pos := body.Position()
-	gridEnt.x = pos.X
-	gridEnt.y = pos.Y
-	var gridSlot uint32
-	if dynamic {
-		b.hasDynamic = true
-	} else {
-		gridSlot = b.grid.insert(gridEnt)
-	}
+	b.entries[entityID] = bodyEntry{body: body, shape: cpShape, trigger: trigger, dynamic: dynamic}
+	b.markDirty(cpShape)
+}
 
-	b.entries[entityID] = bodyEntry{
-		body:     body,
-		shape:    cpShape,
-		shapeDef: shape,
-		layer:    layer,
-		mask:     mask,
-		x:        pos.X,
-		y:        pos.Y,
-		trigger:  trigger,
-		dynamic:  dynamic,
-		dirty:    true,
-		gridSlot: gridSlot,
+// markDirty records that shape must be reindexed before the next query.
+func (b *CpBackend) markDirty(shape *cp.Shape) {
+	if b.dirty == nil {
+		b.dirty = make(map[*cp.Shape]struct{})
 	}
-	b.dirtyList = append(b.dirtyList, entityID)
+	b.dirty[shape] = struct{}{}
 }
 
 // flushDirty reindexes every dirty shape so BBQuery sees current positions.
@@ -221,21 +149,16 @@ func (b *CpBackend) registerBody(entityID int64, body *cp.Body, shape collision.
 // another query) cannot be reindexed; the shapes stay dirty until a later
 // query or the next Step indexes them.
 func (b *CpBackend) flushDirty() {
-	if len(b.dirtyList) == 0 || spaceLocked(b.space) {
+	b.materializeSpace()
+	if len(b.dirty) == 0 || spaceLocked(b.space) {
 		return
 	}
-	for _, id := range b.dirtyList {
-		e, ok := b.entries[id]
-		if !ok || !e.dirty {
-			continue
-		}
-		e.dirty = false
-		b.entries[id] = e
-		if e.shape.Space() == b.space {
-			b.space.ReindexShape(e.shape)
+	for shape := range b.dirty {
+		if shape.Space() == b.space {
+			b.space.ReindexShape(shape)
 		}
 	}
-	b.dirtyList = b.dirtyList[:0]
+	clear(b.dirty)
 }
 
 // spaceLockedField locates cp.Space's unexported lock counter; the port
@@ -247,16 +170,7 @@ func spaceLocked(s *cp.Space) bool {
 	if !spaceLockedKnown {
 		return false
 	}
-	switch spaceLockedField.Type.Kind() {
-	case reflect.Int:
-		return *(*int)(unsafe.Add(unsafe.Pointer(s), spaceLockedField.Offset)) != 0
-	case reflect.Int32:
-		return *(*int32)(unsafe.Add(unsafe.Pointer(s), spaceLockedField.Offset)) != 0
-	case reflect.Int64:
-		return *(*int64)(unsafe.Add(unsafe.Pointer(s), spaceLockedField.Offset)) != 0
-	default:
-		return reflect.ValueOf(s).Elem().FieldByIndex(spaceLockedField.Index).Int() != 0
-	}
+	return reflect.ValueOf(s).Elem().FieldByIndex(spaceLockedField.Index).Int() != 0
 }
 
 // Remove unregisters the entity's body and shape from the space.
@@ -265,16 +179,15 @@ func (b *CpBackend) Remove(entityID int64) {
 	if !ok {
 		return
 	}
-	if !e.dynamic {
-		b.grid.remove(e.gridSlot)
+	if e.circle != nil {
+		b.circles.remove(e.circle)
+		delete(b.entries, entityID)
+		return
 	}
-	if e.shape != nil {
-		b.space.RemoveShape(e.shape)
-	}
-	if e.body != nil {
-		b.space.RemoveBody(e.body)
-	}
+	b.space.RemoveShape(e.shape)
+	b.space.RemoveBody(e.body)
 	delete(b.entries, entityID)
+	delete(b.dirty, e.shape)
 }
 
 // Set replaces the shape, layer, mask, and trigger flag for a registered
@@ -292,23 +205,25 @@ func (b *CpBackend) Set(entityID int64, shape collision.Shape, layer, mask uint3
 	if !ok {
 		return
 	}
-	posX, posY := e.x, e.y
-	if e.body != nil {
-		pos := e.body.Position()
-		posX, posY = pos.X, pos.Y
+	if c := e.circle; c != nil {
+		b.Remove(entityID)
+		b.Add(entityID, shape, layer, mask, trigger)
+		b.Update(entityID, c.x, c.y)
+		return
 	}
+	pos := e.body.Position()
 	isDynamic := e.dynamic
 	if isDynamic {
 		mass := e.body.Mass()
 		moment := e.body.Moment()
 		vel := e.body.Velocity()
 		b.Remove(entityID)
-		b.AddDynamic(entityID, shape, layer, mask, trigger, mass, moment, posX, posY)
+		b.AddDynamic(entityID, shape, layer, mask, trigger, mass, moment, pos.X, pos.Y)
 		b.SetVelocity(entityID, vel.X, vel.Y)
 	} else {
 		b.Remove(entityID)
 		b.Add(entityID, shape, layer, mask, trigger)
-		b.Update(entityID, posX, posY)
+		b.Update(entityID, pos.X, pos.Y)
 	}
 }
 
@@ -321,17 +236,12 @@ func (b *CpBackend) Update(entityID int64, x, y float64) {
 	if !ok || e.dynamic {
 		return
 	}
-	e.x = x
-	e.y = y
-	b.grid.move(e.gridSlot, x, y)
-	if e.body != nil {
-		e.body.SetPosition(cp.Vector{X: x, Y: y})
-		if !e.dirty {
-			e.dirty = true
-			b.dirtyList = append(b.dirtyList, entityID)
-		}
+	if e.circle != nil {
+		b.circles.update(e.circle, x, y)
+		return
 	}
-	b.entries[entityID] = e
+	e.body.SetPosition(cp.Vector{X: x, Y: y})
+	b.markDirty(e.shape)
 }
 
 // SetVelocity sets the velocity of a registered entity's cp body. This is the
@@ -342,10 +252,13 @@ func (b *CpBackend) Update(entityID int64, x, y float64) {
 // Keep a concrete *CpBackend reference (the same one passed to
 // Server.SetCollisionBackend) to call it.
 func (b *CpBackend) SetVelocity(entityID int64, vx, vy float64) {
-	b.materializeSpace()
 	e, ok := b.entries[entityID]
-	if !ok || e.body == nil {
+	if !ok {
 		return
+	}
+	if e.circle != nil {
+		b.materializeSpace()
+		e = b.entries[entityID]
 	}
 	e.body.SetVelocityVector(cp.Vector{X: vx, Y: vy})
 }
@@ -366,13 +279,7 @@ func (b *CpBackend) Step(dt float64) []collision.Contact {
 	// Advance physics; integrates dynamic bodies and resolves collision
 	// response. No-op for kinematic bodies. Step reindexes every shape.
 	b.space.Step(dt)
-	for _, id := range b.dirtyList {
-		if e, ok := b.entries[id]; ok && e.dirty {
-			e.dirty = false
-			b.entries[id] = e
-		}
-	}
-	b.dirtyList = b.dirtyList[:0]
+	clear(b.dirty)
 
 	// Seen set prevents reporting the same pair twice (ShapeQuery visits
 	// each pair from both sides).
@@ -446,12 +353,7 @@ func (b *CpBackend) Step(dt float64) []collision.Contact {
 // implement it; custom entity types must add SetPosition to receive
 // physics-corrected positions.
 func (b *CpBackend) ReadBack(fn func(entityID int64, x, y float64)) {
-	if !b.spaceActive {
-		for id, e := range b.entries {
-			fn(id, e.x, e.y)
-		}
-		return
-	}
+	b.materializeSpace()
 	b.space.EachBody(func(body *cp.Body) {
 		id, ok := body.UserData.(int64)
 		if !ok {
@@ -468,9 +370,6 @@ func (b *CpBackend) ReadBack(fn func(entityID int64, x, y float64)) {
 // Uses a bounding-box broadphase via space.BBQuery followed by exact
 // narrowphase per entity; no persistent shape is registered.
 func (b *CpBackend) OverlapBox(cx, cy, hw, hh float64, layerMask uint32) []int64 {
-	if !b.spaceExposed && !b.hasDynamic {
-		return b.grid.overlapBox(cx, cy, hw, hh, layerMask)
-	}
 	b.flushDirty()
 	bb := cp.NewBBForExtents(cp.Vector{X: cx, Y: cy}, hw, hh)
 	filter := cp.NewShapeFilter(cp.NO_GROUP, cp.ALL_CATEGORIES, uint(layerMask))
@@ -497,8 +396,8 @@ func (b *CpBackend) OverlapBox(cx, cy, hw, hh float64, layerMask uint32) []int64
 // the circle centred at (cx, cy) with the given radius.
 // Only entities whose layer has at least one bit in layerMask are returned.
 func (b *CpBackend) OverlapCircle(cx, cy, radius float64, layerMask uint32) []int64 {
-	if !b.spaceExposed && !b.hasDynamic {
-		return b.grid.overlapCircle(cx, cy, radius, layerMask)
+	if ids, ok := b.circles.overlap(cx, cy, radius, layerMask); ok {
+		return ids
 	}
 	b.flushDirty()
 	bb := cp.NewBBForCircle(cp.Vector{X: cx, Y: cy}, radius)
@@ -582,9 +481,6 @@ func (b *CpBackend) castSegment(px, py, qx, qy, qhw, qhh float64, layerMask uint
 	segLen := math.Sqrt(dx*dx + dy*dy)
 	if segLen == 0 {
 		return nil
-	}
-	if !b.spaceExposed && !b.hasDynamic {
-		return b.grid.castSegment(px, py, qx, qy, qhw, qhh, layerMask, collectAll)
 	}
 	b.flushDirty()
 

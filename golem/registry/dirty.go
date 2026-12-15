@@ -1,7 +1,6 @@
 package registry
 
 import (
-	"math"
 	"sync"
 	"sync/atomic"
 
@@ -35,54 +34,20 @@ type DirtyReporter interface {
 // DirtyHandle is how one published DirtyReporter tells its registry that it
 // has changes to flush. The registry creates one per publication and stops
 // listening to it when the entity is deleted or replaced.
-//
-// Fields are ordered so all hot UpdateGrid and FlushAll fields stay within
-// cache line 0 (bytes 0..63).
 type DirtyHandle struct {
-	inQueue       atomic.Bool       // 0
-	retired       atomic.Bool       // 1
-	posForce      atomic.Bool       // 2: fallback when 0-arg MarkPos is used
-	isDirect      bool              // 3
-	isOwnerScoped bool              // 4
-	isGlobal      bool              // 5
-	_             [2]byte           // 6..7
-	interestSlot  uint32            // 8..11: bound by interest.Manager; unboundInterestSlot when unbound
-	gridSlot      uint32            // 12..15: bound space-0 Grid slot; unboundInterestSlot when unbound/global
-	posXY         atomic.Uint64     // 16..23: packed float32 (x, y) written by MarkPosXY
-	lastGridPosXY uint64            // 24..31: last posXY synced into interest.Grid (tick goroutine only)
-	id            int64             // 32..39
-	q             *dirtyQueue       // 40..47
-	direct        DirectFlushEntity // 48..63
-	// Cache line 1 (cold on steady-state fast path):
-	entity      Entity
-	ownerScoped OwnerScopedEntity
+	inQueue       atomic.Bool
+	retired       atomic.Bool
+	isDirect      bool
+	isOwnerScoped bool
+	interestSlot  uint32
+	id            int64
+	q             *dirtyQueue
+	direct        DirectFlushEntity
+	entity        Entity
+	ownerScoped   OwnerScopedEntity
 }
 
 const unboundInterestSlot = ^uint32(0)
-
-// UnboundSlot is the sentinel value indicating an unbound interest or grid slot.
-const UnboundSlot = unboundInterestSlot
-
-func packPosXY(x, y float32) uint64 {
-	return uint64(math.Float32bits(x)) | (uint64(math.Float32bits(y)) << 32)
-}
-
-// PendingDirtyEntity is one pending dirty entity snapshotted from the dirty
-// queue for incremental interest grid updates.
-type PendingDirtyEntity struct {
-	Entity       Entity
-	ID           int64
-	InterestSlot uint32
-}
-
-// MovedPos is one entity whose 2D horizontal coordinates changed since the
-// previous UpdateGrid call, carrying bound interest and grid slots so
-// UpdateGrid avoids Entity interface dispatch and secondary slot lookups.
-type MovedPos struct {
-	InterestSlot uint32
-	GridSlot     uint32
-	X, Y         float32
-}
 
 // SlotDeltaHot holds one frame descriptor. A zero value means no delta.
 // The caller clears the table between ticks.
@@ -124,22 +89,6 @@ func PackSlotDeltaFlags(authLen uint32, hasOwnerDiff, hasPub bool) uint32 {
 // wrapper type embeds the reporting entity.
 func (h *DirtyHandle) Entity() Entity { return h.entity }
 
-// MarkPosXY records the entity's latest 2D interest-plane coordinates and
-// queues it for the next flush and incremental interest grid update.
-func (h *DirtyHandle) MarkPosXY(x, y float32) {
-	h.posXY.Store(packPosXY(x, y))
-	h.Mark()
-}
-
-// MarkPos records that the entity's position changed and queues it for the
-// next flush and incremental interest grid update.
-func (h *DirtyHandle) MarkPos() {
-	if !h.posForce.Load() {
-		h.posForce.Store(true)
-	}
-	h.Mark()
-}
-
 // ClearQueued clears the handle's queued flag. DirectFlushEntity
 // implementations call this while holding their entity mutex when a flush sees
 // zero dirty bits so concurrent Marks are never missed while dirty entities
@@ -150,108 +99,13 @@ func (h *DirtyHandle) ClearQueued() {
 	}
 }
 
-// SetInterestSlot binds the interest manager's dense slot onto the handle of
-// entityID so replication and incremental grid updates avoid ID map lookups.
+// SetInterestSlot binds the server's dense replication slot to this publication.
 func (r *Registry) SetInterestSlot(entityID int64, slot uint32) {
-	r.mu.RLock()
+	r.mu.Lock()
 	if h := r.reporters[entityID]; h != nil {
 		h.interestSlot = slot
-		if slot == unboundInterestSlot {
-			h.gridSlot = unboundInterestSlot
-		}
 	}
-	r.mu.RUnlock()
-}
-
-// SetInterestSlots binds both the interest manager's dense entity slot and
-// space-0 grid slot onto entityID's handle and synchronizes its baseline grid
-// coordinates. Pass UnboundSlot for gridSlot when the entity is global or
-// outside space 0.
-func (r *Registry) SetInterestSlots(entityID int64, interestSlot, gridSlot uint32, x, y float32) {
-	r.mu.RLock()
-	if h := r.reporters[entityID]; h != nil {
-		h.interestSlot = interestSlot
-		h.gridSlot = gridSlot
-		h.lastGridPosXY = packPosXY(x, y)
-	}
-	r.mu.RUnlock()
-}
-
-// ClearInterestSlot clears the bound interest and grid slots for entityID.
-func (r *Registry) ClearInterestSlot(entityID int64) {
-	r.SetInterestSlot(entityID, unboundInterestSlot)
-}
-
-// AppendMovedPos snapshots non-retired, non-global dirty handles whose
-// position changed since the previous UpdateGrid call without per-handle
-// atomic stores. Entities with bound grid slots are appended to dst (16 bytes
-// each, pointer-free); unbound or 0-arg MarkPos handles go to fallback.
-func (r *Registry) AppendMovedPos(dst []MovedPos, fallback []PendingDirtyEntity) ([]MovedPos, []PendingDirtyEntity) {
-	q := &r.dirty
-	q.mu.Lock()
-	for _, h := range q.pending {
-		if h.retired.Load() || h.isGlobal {
-			continue
-		}
-		if h.posForce.Load() {
-			h.posForce.Store(false)
-			fallback = append(fallback, PendingDirtyEntity{
-				Entity:       h.entity,
-				ID:           h.id,
-				InterestSlot: h.interestSlot,
-			})
-			continue
-		}
-		raw := h.posXY.Load()
-		if raw == h.lastGridPosXY {
-			continue
-		}
-		h.lastGridPosXY = raw
-		if h.gridSlot == unboundInterestSlot || h.interestSlot == unboundInterestSlot {
-			fallback = append(fallback, PendingDirtyEntity{
-				Entity:       h.entity,
-				ID:           h.id,
-				InterestSlot: h.interestSlot,
-			})
-			continue
-		}
-		dst = append(dst, MovedPos{
-			InterestSlot: h.interestSlot,
-			GridSlot:     h.gridSlot,
-			X:            math.Float32frombits(uint32(raw)),
-			Y:            math.Float32frombits(uint32(raw >> 32)),
-		})
-	}
-	q.mu.Unlock()
-	return dst, fallback
-}
-
-// AppendPendingDirty appends all non-retired handles currently queued in the
-// dirty queue whose position changed since the previous call to dst so
-// interest.Manager.UpdateGrid updates only entities that actually moved.
-func (r *Registry) AppendPendingDirty(dst []PendingDirtyEntity) []PendingDirtyEntity {
-	q := &r.dirty
-	q.mu.Lock()
-	for _, h := range q.pending {
-		if h.retired.Load() {
-			continue
-		}
-		forced := h.posForce.Load()
-		if forced {
-			h.posForce.Store(false)
-		}
-		raw := h.posXY.Load()
-		if forced || raw != h.lastGridPosXY {
-			h.lastGridPosXY = raw
-			dst = append(dst, PendingDirtyEntity{
-				Entity:       h.entity,
-				ID:           h.id,
-				InterestSlot: h.interestSlot,
-			})
-		}
-	}
-	q.mu.Unlock()
-	return dst
+	r.mu.Unlock()
 }
 
 // Mark queues the entity for the next FlushAll. It is safe to call from any
@@ -353,23 +207,7 @@ func (r *Registry) trackPublishedLocked(id int64, e Entity) {
 
 	r.trackTickerLocked(id, e)
 	if reporter, ok := e.(DirtyReporter); ok {
-		var px, py float32
-		if sp, ok3D := e.(Spatial3DEntity); ok3D {
-			px, _, py = sp.Position3D()
-		} else {
-			px, py = e.Position()
-		}
-		packedPos := packPosXY(px, py)
-		h := &DirtyHandle{
-			q:             &r.dirty,
-			entity:        e,
-			id:            id,
-			interestSlot:  unboundInterestSlot,
-			gridSlot:      unboundInterestSlot,
-			isGlobal:      e.IsGlobal(),
-			lastGridPosXY: packedPos,
-		}
-		h.posXY.Store(packedPos)
+		h := &DirtyHandle{q: &r.dirty, entity: e, id: id, interestSlot: unboundInterestSlot}
 		if df, ok := e.(DirectFlushEntity); ok && any(e) == df.Golem_DirectFlushSelf() {
 			h.direct = df
 			h.isDirect = true

@@ -18,6 +18,7 @@ const goDirtyHandleContract = `package generated
 import (
 	"testing"
 
+	"github.com/demiurgos-hub/golem-engine/golem/interest"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
@@ -28,6 +29,36 @@ func dirtyHandleFlush(t *testing.T, r *registry.Registry) registry.FlushResult {
 		t.Fatal(err)
 	}
 	return res
+}
+
+func TestInterestObservesMovementAfterFlush(t *testing.T) {
+	r := registry.NewRegistry()
+	a, b := &SyncedActor{entityID: 1}, &SyncedActor{entityID: 2}
+	b.SetPosition(20, 1)
+	for _, e := range []*SyncedActor{a, b} {
+		if err := r.Add(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	managers := []*interest.Manager{interest.NewManager(16), interest.NewManager(16)}
+	var ar interest.DiffArena
+	for _, m := range managers {
+		m.AssignFOI(1, 1, 5, 1)
+		m.UpdateGrid(r)
+		m.ComputeDiffsInto(&ar, nil)
+	}
+	dirtyHandleFlush(t, r)
+	dirtyHandleFlush(t, r)
+	b.SetPosition(2, 1)
+	dirtyHandleFlush(t, r)
+	dirtyHandleFlush(t, r)
+	for i, m := range managers {
+		m.UpdateGrid(r)
+		m.ComputeDiffsInto(&ar, nil)
+		if len(ar.Entered) != 1 || ar.Entered[0] != 2 {
+			t.Fatalf("manager %d missed movement after flush: %v", i, ar.Entered)
+		}
+	}
 }
 
 func TestDirtyHandleFlushesOnlyChangedEntities(t *testing.T) {

@@ -214,8 +214,6 @@ type Manager struct {
 	updateSeq       uint64
 	structEpoch     uint64 // bumped whenever an anchor entity is removed/replaced or grids rebuild
 	structBuf       []registry.StructEvent
-	movedPosBuf     []registry.MovedPos
-	pendingDirtyBuf []registry.PendingDirtyEntity
 	enteredSlotsBuf []knownEntry
 	cumMaxDisp      float64
 	teleportThresh2 float64
@@ -704,7 +702,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 								es.global = true
 								m.addSpace0Global(id, slot)
 							}
-							reg.SetInterestSlots(id, slot, registry.UnboundSlot, 0, 0)
+							reg.SetInterestSlot(id, slot)
 							m.invalidateAllCertificates()
 						} else {
 							var x, y float64
@@ -725,7 +723,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 								m.grid.moveSlot(es.gridSlot, x, y)
 								m.pushEvent(x, y)
 							}
-							reg.SetInterestSlots(id, slot, es.gridSlot, float32(x), float32(y))
+							reg.SetInterestSlot(id, slot)
 						}
 						continue
 					}
@@ -753,7 +751,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 					m.addLiveSlot(slot)
 					if isGlobal {
 						m.addSpace0Global(id, slot)
-						reg.SetInterestSlots(id, slot, registry.UnboundSlot, 0, 0)
+						reg.SetInterestSlot(id, slot)
 						m.invalidateAllCertificates()
 					} else {
 						var x, y float64
@@ -765,7 +763,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 							x, y = float64(px), float64(py)
 						}
 						es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
-						reg.SetInterestSlots(id, slot, es.gridSlot, float32(x), float32(y))
+						reg.SetInterestSlot(id, slot)
 						m.pushEvent(x, y)
 					}
 				} else if ev.Kind == registry.StructRemoved {
@@ -804,89 +802,13 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 			thresh2 := m.teleportThresh2
 			tickMaxStep2 := 0.0
 
-			if reg.AllDirectReporters() {
-				// Every published entity is a concrete generated Synced* entity:
-				// positions change only via SetPosition/ApplyState, which update
-				// DirtyHandle.posXY, so only handles whose posXY differs from
-				// lastGridPosXY can have moved.
-				moved, fallback := reg.AppendMovedPos(m.movedPosBuf[:0], m.pendingDirtyBuf[:0])
-				invCell := grid.invCellSize
-				for i := range moved {
-					p := &moved[i]
-					x := float64(p.X)
-					y := float64(p.Y)
-					gSlot := p.GridSlot
-					gs := &gSlots[gSlot]
-					if gs.x != x || gs.y != y {
-						dx := x - gs.x
-						dy := y - gs.y
-						d2 := dx*dx + dy*dy
-						if d2 > thresh2 {
-							m.invalidateKnowers(p.InterestSlot)
-							m.pushEvent(x, y)
-						} else if d2 > tickMaxStep2 {
-							tickMaxStep2 = d2
-						}
-						gs.x = x
-						gs.y = y
-						newCX := int32(fastFloor(x * invCell))
-						newCY := int32(fastFloor(y * invCell))
-						if gs.cx != newCX || gs.cy != newCY {
-							grid.moveSlotCrossCell(gSlot, int(newCX), int(newCY))
-						}
-					}
-				}
-				m.movedPosBuf = moved[:0]
-				for i := range fallback {
-					p := &fallback[i]
-					slot := p.InterestSlot
-					if int(slot) >= len(slots) || !slots[slot].alive || slots[slot].id != p.ID {
-						var ok bool
-						slot, ok = m.slotByID[p.ID]
-						if !ok {
-							continue
-						}
-					}
-					es := &slots[slot]
-					if es.global {
-						reg.SetInterestSlots(p.ID, slot, registry.UnboundSlot, 0, 0)
-						continue
-					}
-					var x, y float64
-					if es.spatial3D {
-						px, _, pz := p.Entity.(registry.Spatial3DEntity).Position3D()
-						x, y = float64(px), float64(pz)
-					} else {
-						px, py := p.Entity.Position()
-						x, y = float64(px), float64(py)
-					}
-					reg.SetInterestSlots(p.ID, slot, es.gridSlot, float32(x), float32(y))
-					gs := &gSlots[es.gridSlot]
-					if gs.x != x || gs.y != y {
-						dx := x - gs.x
-						dy := y - gs.y
-						d2 := dx*dx + dy*dy
-						if d2 > thresh2 {
-							m.invalidateKnowers(slot)
-							m.pushEvent(x, y)
-						} else if d2 > tickMaxStep2 {
-							tickMaxStep2 = d2
-						}
-						grid.moveSlot(es.gridSlot, x, y)
-					}
-				}
-				clear(fallback)
-				m.pendingDirtyBuf = fallback[:0]
-				if tickMaxStep2 > 0 {
-					m.cumMaxDisp += math.Sqrt(tickMaxStep2)
-				}
-				return
-			}
-
+			// FlushAll may drain the dirty queue before UpdateGrid. Each manager
+			// compares the published positions against its own last observations.
+			direct := reg.AllDirectReporters()
 			for _, slot := range m.liveSlots {
 				es := &slots[slot]
 				e := es.entity
-				if e.IsGlobal() != es.global {
+				if !direct && e.IsGlobal() != es.global {
 					m.structEpoch++
 					if e.IsGlobal() {
 						grid.removeSlot(es.gridSlot)
@@ -965,17 +887,15 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 		if slot, ok := m.slotByID[id]; ok {
 			es := &m.entSlots[slot]
 			es.freshAtUpdate = 0
-			if es.entity != e {
-				es.entity = e
-				_, es.spatial3D = e.(registry.Spatial3DEntity)
-			}
+			es.entity = e
+			_, es.spatial3D = e.(registry.Spatial3DEntity)
 			if isGlobal {
 				if !es.global {
 					m.grid.removeSlot(es.gridSlot)
 					es.global = true
 					m.addSpace0Global(id, slot)
 				}
-				reg.SetInterestSlots(id, slot, registry.UnboundSlot, 0, 0)
+				reg.SetInterestSlot(id, slot)
 				continue
 			}
 			var x, y float64
@@ -996,7 +916,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 					m.grid.moveSlot(es.gridSlot, x, y)
 				}
 			}
-			reg.SetInterestSlots(id, slot, es.gridSlot, float32(x), float32(y))
+			reg.SetInterestSlot(id, slot)
 			continue
 		}
 
@@ -1020,7 +940,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 		m.addLiveSlot(slot)
 		if isGlobal {
 			m.addSpace0Global(id, slot)
-			reg.SetInterestSlots(id, slot, registry.UnboundSlot, 0, 0)
+			reg.SetInterestSlot(id, slot)
 		} else {
 			var x, y float64
 			if is3D {
@@ -1031,7 +951,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 				x, y = float64(px), float64(py)
 			}
 			es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
-			reg.SetInterestSlots(id, slot, es.gridSlot, float32(x), float32(y))
+			reg.SetInterestSlot(id, slot)
 		}
 	}
 
@@ -1068,10 +988,8 @@ func (m *Manager) updateGridSpaced(reg *registry.Registry) {
 
 		if slot, ok := m.slotByID[id]; ok {
 			es := &m.entSlots[slot]
-			if es.entity != e {
-				es.entity = e
-				_, es.spatial3D = e.(registry.Spatial3DEntity)
-			}
+			es.entity = e
+			_, es.spatial3D = e.(registry.Spatial3DEntity)
 			if isGlobal {
 				if es.global && es.space == space {
 					continue
