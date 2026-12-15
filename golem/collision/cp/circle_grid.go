@@ -25,6 +25,7 @@ type circleItem struct {
 	filter cp.ShapeFilter
 	cell   circleCell
 	index  int
+	placed bool
 }
 
 func (g *circleGrid) disable() {

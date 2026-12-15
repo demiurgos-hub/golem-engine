@@ -13,6 +13,7 @@ import (
 // between ticks. SendBatch copies the outer slice, so descriptors can be reused,
 // but the frame bytes must remain immutable after enqueueing.
 type replicationScratch struct {
+	sessions           []*Session
 	flush              registry.FlushBuffer
 	streamFrames       [][]byte
 	index              streamIndex
@@ -209,12 +210,10 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 
 	for _, id := range diff.Stayed {
 		if tick.public != nil {
-			if data := tick.public.lookup(id); data != nil {
-				streamFrames = append(streamFrames, data)
-				if len(spawnData) == 0 {
-					continue
+			if data, ordinary := tick.public.lookup(id); ordinary {
+				if data != nil {
+					streamFrames = append(streamFrames, data)
 				}
-			} else if len(deltaData) == 0 && len(spawnData) == 0 {
 				continue
 			}
 		}

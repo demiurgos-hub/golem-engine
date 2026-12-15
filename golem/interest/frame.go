@@ -56,7 +56,7 @@ func (f *frameGrid) bucket(c cellKey) int {
 }
 func (f *frameGrid) slot(id int64) int {
 	mask := len(f.ids) - 1
-	for slot := int(uint64(id)^(uint64(id)>>16)^(uint64(id)>>32)) & mask; ; slot = (slot + 1) & mask {
+	for slot := int(uint64(id)*0x9e3779b97f4a7c15>>32) & mask; ; slot = (slot + 1) & mask {
 		i := f.ids[slot]
 		if i == 0 || f.points[i].id == id {
 			return slot

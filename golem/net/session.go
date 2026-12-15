@@ -329,13 +329,11 @@ func (s *Session) nextOutboundWake(now time.Time) (time.Time, bool) {
 // nextReliablePacketForWrite selects the next reliable ordered/unordered packet,
 // preferring fresh sends before retries when a drain still has fresh-reserve left.
 func (s *Session) nextReliablePacketForWrite(now time.Time, allowResend bool, preferFresh bool, dst []byte) ([]byte, bool, bool, error) {
-	passes := []bool{allowResend}
-	if preferFresh {
-		passes = passes[:0]
-		passes = append(passes, false)
-		if allowResend {
-			passes = append(passes, true)
-		}
+	order := [2]bool{allowResend}
+	passes := order[:1]
+	if preferFresh && allowResend {
+		order = [2]bool{false, true}
+		passes = order[:]
 	}
 	for _, passAllowResend := range passes {
 		s.protocolMu.Lock()

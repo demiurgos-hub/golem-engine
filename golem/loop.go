@@ -2620,6 +2620,16 @@ func (s *Server) runInterestTick() error {
 	if s.onUpdates != nil && len(tick.updates) > 0 {
 		s.onUpdates(tick.updates)
 	}
+	if tick.public != nil && len(ownershipPending) == 0 && len(orphanRevisions) == 0 {
+		total, err := s.sendInterestStream(tick, diffs)
+		if err != nil {
+			return err
+		}
+		s.recordOrphanRemovals(result)
+		s.cleanupVisibilityForRemovals(result.Removals)
+		s.storeReplicationSnapshot(total.streamBatchedFrames, total.streamWireMsgs, 0, 0, len(result.Deltas))
+		return nil
+	}
 	sessionIDs := s.listener.SessionIDs()
 	if err := s.prepareEventualFrames(tick, sessionIDs); err != nil {
 		return err

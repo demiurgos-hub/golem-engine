@@ -211,6 +211,15 @@ func (b *CpBackend) Update(entityID int64, x, y float64) {
 	}
 	e.body.SetPosition(cp.Vector{X: x, Y: y})
 	b.circles.update(e.circle, x, y)
+	// Kinematic Add inserts at the origin. Index the first placement even
+	// when subsequent queries use the grid, or Chipmunk retains a quadratic
+	// number of overlapping pairs at the origin until the first Step.
+	if e.circle != nil && !b.circles.disabled && !e.circle.placed && !spaceLocked(b.space) {
+		e.circle.placed = true
+		b.space.ReindexShape(e.shape)
+		delete(b.dirty, e.shape)
+		return
+	}
 	b.markDirty(e.shape)
 }
 

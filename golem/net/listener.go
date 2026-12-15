@@ -31,6 +31,7 @@ type Listener struct {
 
 	mu              sync.RWMutex
 	sessions        map[int64]*Session
+	sortedSessions  []*Session
 	pendingSessions map[*Session]struct{}
 	// tickStamp is the frame that leads each session's first stream message
 	// of a tick (SetTickStamp); nil when stamping is off.
@@ -378,6 +379,30 @@ func (l *Listener) FilterConnected(ids []int64) []int64 {
 		}
 	}
 	return dst
+}
+
+// AppendSessions appends a snapshot ordered by session ID. Sessions can
+// close concurrently, just as they can after a SessionIDs call.
+func (l *Listener) AppendSessions(dst []*Session) []*Session {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.sortedSessions == nil && len(l.sessions) > 0 {
+		sorted := make([]*Session, 0, len(l.sessions))
+		for _, s := range l.sessions {
+			sorted = append(sorted, s)
+		}
+		slices.SortFunc(sorted, func(a, b *Session) int {
+			if a.ID < b.ID {
+				return -1
+			}
+			if a.ID > b.ID {
+				return 1
+			}
+			return 0
+		})
+		l.sortedSessions = sorted
+	}
+	return append(dst, l.sortedSessions...)
 }
 
 // SessionIDs returns a snapshot of all currently connected session IDs.
@@ -1099,6 +1124,7 @@ func (l *Listener) addSession(s *Session) bool {
 	if l.closing {
 		return false
 	}
+	l.sortedSessions = nil
 	l.sessions[s.ID] = s
 	return true
 }
@@ -1106,6 +1132,7 @@ func (l *Listener) addSession(s *Session) bool {
 func (l *Listener) removeSession(s *Session) {
 	l.mu.Lock()
 	delete(l.pendingSessions, s)
+	l.sortedSessions = nil
 	delete(l.sessions, s.ID)
 	l.mu.Unlock()
 	l.outboundLogMu.Lock()
