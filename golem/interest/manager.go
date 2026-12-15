@@ -867,7 +867,15 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 				if es.global {
 					continue
 				}
-				x, y := interestPosition(e, es.spatial3D)
+				// Keep projection inline in the per-entity scans. The compiler
+				// cannot inline interestPosition across both interface calls.
+				var px, py float32
+				if es.spatial3D {
+					px, _, py = e.(registry.Spatial3DEntity).Position3D()
+				} else {
+					px, py = e.Position()
+				}
+				x, y := float64(px), float64(py)
 				gs := &gSlots[es.gridSlot]
 				if gs.x != x || gs.y != y {
 					dx := x - gs.x
@@ -1024,7 +1032,13 @@ func (m *Manager) updateGridSpaced(reg *registry.Registry) {
 				continue
 			}
 
-			x, y := interestPosition(e, es.spatial3D)
+			var px, py float32
+			if es.spatial3D {
+				px, _, py = e.(registry.Spatial3DEntity).Position3D()
+			} else {
+				px, py = e.Position()
+			}
+			x, y := float64(px), float64(py)
 			if !es.global && es.space == space {
 				g := m.gridIn(space)
 				gs := &g.slots[es.gridSlot]

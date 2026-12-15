@@ -1448,7 +1448,7 @@ func (s *Server) takeFOIOrphansLocked(diffs map[int64]*interest.Diff) map[int64]
 // recordOrphanRemovals stores the removal revisions of entities deleted this
 // tick that sessions still hold as RemoveFOI orphans, so their later exits are
 // not discarded by clients as stale. Tick goroutine only.
-func (s *Server) recordOrphanRemovals(result registry.FlushResult) {
+func (s *Server) recordOrphanRemovals(result *registry.FlushResult) {
 	if len(result.Removals) == 0 {
 		return
 	}
@@ -2676,10 +2676,16 @@ func (s *Server) runInterestTick() error {
 			continue
 		}
 	}
+	s.finishInterestPass(&result, total, len(result.Deltas))
+	return nil
+}
+
+// finishInterestPass runs only after successful delivery. The stream arena
+// can flush deltas straight to slots without populating result.Deltas.
+func (s *Server) finishInterestPass(result *registry.FlushResult, total eventualStateSendStats, deltasFlushed int) {
 	s.recordOrphanRemovals(result)
 	s.cleanupVisibilityForRemovals(result.Removals)
-	s.storeReplicationSnapshot(total.streamBatchedFrames, total.streamWireMsgs, total.datagramBatchedFrames, total.datagramWirePayloads, len(result.Deltas))
-	return nil
+	s.storeReplicationSnapshot(total.streamBatchedFrames, total.streamWireMsgs, total.datagramBatchedFrames, total.datagramWirePayloads, deltasFlushed)
 }
 
 // prepareDeltaSlots starts a new stream pass. Default wrapping needs the
@@ -2855,9 +2861,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				continue
 			}
 		}
-		s.recordOrphanRemovals(result)
-		s.cleanupVisibilityForRemovals(result.Removals)
-		s.storeReplicationSnapshot(total.streamBatchedFrames, total.streamWireMsgs, total.datagramBatchedFrames, total.datagramWirePayloads, deltasFlushed)
+		s.finishInterestPass(&result, total, deltasFlushed)
 		return nil
 	}
 
@@ -3119,9 +3123,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		}
 	}
 
-	s.recordOrphanRemovals(result)
-	s.cleanupVisibilityForRemovals(result.Removals)
-	s.storeReplicationSnapshot(total.streamBatchedFrames, total.streamWireMsgs, total.datagramBatchedFrames, total.datagramWirePayloads, deltasFlushed)
+	s.finishInterestPass(&result, total, deltasFlushed)
 	return nil
 }
 
