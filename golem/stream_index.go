@@ -14,10 +14,12 @@ import (
 // Only deltas certified public by the generated encoder have frames in
 // this table. Negative entries require the normal per-recipient logic.
 type streamIndex struct {
-	slots  []streamSlot
-	frames [][]byte
-	shards [4]streamShard
+	storage []byte
+	slots   []streamSlot
+	frames  [][]byte
+	shards  [4]streamShard
 }
+
 type streamSlot struct {
 	id    int64
 	index int
@@ -32,6 +34,7 @@ func (t *streamIndex) slot(id int64) *streamSlot {
 		}
 	}
 }
+
 func (t *streamIndex) build(result registry.FlushResult, public []bool, wrap func([]byte, []byte) []byte) {
 	n := len(result.DeltaIDs)
 	size := 1 << bits.Len(uint(n+len(result.SpawnIDs))*2)
@@ -39,22 +42,23 @@ func (t *streamIndex) build(result registry.FlushResult, public []bool, wrap fun
 	clear(t.slots)
 	clear(t.frames)
 	t.frames = slices.Grow(t.frames[:0], n)[:n]
-	// Blocks are immutable after enqueue and never recycled while the
-	// network may retain a slice. Bound retention by a slow connection.
-	var block []byte
+	// Sessions copy payloads before this arena is reused.
+	block := t.storage[:0]
 	for i, id := range result.DeltaIDs {
 		if !public[i] {
 			*t.slot(id) = streamSlot{id, -1}
 			continue
 		}
 		data := result.Deltas[i]
-		if cap(block)-len(block) < len(data)+6 {
-			block = make([]byte, 0, max(len(data)+6, min(16384, (n-i)*32)))
-		}
+
 		start := len(block)
 		block = wrap(block, data)
 		t.frames[i] = block[start:len(block):len(block)]
 		*t.slot(id) = streamSlot{id, i + 1}
+	}
+	t.storage = block[:0]
+	if cap(block) > 4<<20 {
+		t.storage = nil
 	}
 	for _, id := range result.SpawnIDs {
 		*t.slot(id) = streamSlot{id, -1}
@@ -157,7 +161,7 @@ func (sh *streamShard) send(t *streamIndex, diffs map[int64]*interest.Diff, sess
 			sh.err = err
 			return
 		}
-		session.SendBatch(frames)
+		session.SendBatchCopy(frames)
 		sh.total.streamBatchedFrames += len(frames)
 		sh.total.streamWireMsgs += chunks
 	}

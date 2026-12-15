@@ -525,6 +525,15 @@ func (l *Listener) Wrap(data []byte) []byte { return l.wrap(data) }
 // SendBatch queues a set of pre-wrapped frames to a specific session. The
 // caller is responsible for wrapping each entity frame before enqueueing.
 func (l *Listener) SendBatch(sessionID int64, frames [][]byte) error {
+	return l.sendBatch(sessionID, frames, false)
+}
+
+// SendBatchCopy copies the bytes before returning, for tick-local encoders.
+func (l *Listener) SendBatchCopy(sessionID int64, frames [][]byte) error {
+	return l.sendBatch(sessionID, frames, true)
+}
+
+func (l *Listener) sendBatch(sessionID int64, frames [][]byte, copyBytes bool) error {
 	if len(frames) == 0 {
 		return nil
 	}
@@ -537,7 +546,11 @@ func (l *Listener) SendBatch(sessionID int64, frames [][]byte) error {
 	if !ok {
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
 	}
-	s.SendBatch(frames)
+	if copyBytes {
+		s.SendBatchCopy(frames)
+	} else {
+		s.SendBatch(frames)
+	}
 	return nil
 }
 

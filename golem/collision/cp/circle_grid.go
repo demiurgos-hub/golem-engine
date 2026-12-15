@@ -14,7 +14,8 @@ import (
 type circleGrid struct {
 	disabled    bool
 	inv, radius float64
-	buckets     map[circleCell][]*circleItem
+	buckets     [][]*circleItem
+	count       int
 }
 
 type circleCell struct{ x, y int }
@@ -33,6 +34,17 @@ func (g *circleGrid) disable() {
 	g.buckets = nil
 }
 
+func (g *circleGrid) bucket(key circleCell) int {
+	return (key.x*73856093 ^ key.y*19349663) & (len(g.buckets) - 1)
+}
+
+func (g *circleGrid) insert(p *circleItem) {
+	i := g.bucket(p.cell)
+	p.index = len(g.buckets[i])
+	g.buckets[i] = append(g.buckets[i], p)
+	g.count++
+}
+
 func (g *circleGrid) add(id int64, radius, x, y float64, filter cp.ShapeFilter) *circleItem {
 	if g.disabled {
 		return nil
@@ -43,7 +55,16 @@ func (g *circleGrid) add(id int64, radius, x, y float64, filter cp.ShapeFilter) 
 	}
 	if g.buckets == nil {
 		g.inv = 1 / (16 * radius)
-		g.buckets = make(map[circleCell][]*circleItem)
+		g.buckets = make([][]*circleItem, 64)
+	} else if g.count >= len(g.buckets)/2 {
+		old := g.buckets
+		g.buckets = make([][]*circleItem, 2*len(old))
+		g.count = 0
+		for _, list := range old {
+			for _, p := range list {
+				g.insert(p)
+			}
+		}
 	}
 	g.radius = max(g.radius, radius)
 	p := &circleItem{id: id, shape: querygeom.Circle(radius), filter: filter, index: -1}
@@ -55,16 +76,14 @@ func (g *circleGrid) remove(p *circleItem) {
 	if g.disabled || p == nil || p.index < 0 {
 		return
 	}
-	list := g.buckets[p.cell]
+	i := g.bucket(p.cell)
+	list := g.buckets[i]
 	last := len(list) - 1
 	list[p.index] = list[last]
 	list[p.index].index = p.index
 	list[last] = nil
-	if last == 0 {
-		delete(g.buckets, p.cell)
-	} else {
-		g.buckets[p.cell] = list[:last]
-	}
+	g.buckets[i] = list[:last]
+	g.count--
 	p.index = -1
 }
 
@@ -78,9 +97,8 @@ func (g *circleGrid) update(p *circleItem, x, y float64) {
 		return
 	}
 	g.remove(p)
-	list := g.buckets[key]
-	p.cell, p.index = key, len(list)
-	g.buckets[key] = append(list, p)
+	p.cell = key
+	g.insert(p)
 }
 
 func (g *circleGrid) overlap(x, y, r float64, mask uint32) ([]int64, bool) {
@@ -99,8 +117,9 @@ func (g *circleGrid) overlap(x, y, r float64, mask uint32) ([]int64, bool) {
 	minY, maxY := int(math.Floor((y-reach)*g.inv)), int(math.Floor((y+reach)*g.inv))
 	for i := minX; i <= maxX; i++ {
 		for j := minY; j <= maxY; j++ {
-			for _, p := range g.buckets[circleCell{i, j}] {
-				if !filter.Reject(p.filter) && querygeom.OverlapCircle(x, y, r, p.x, p.y, p.shape) {
+			key := circleCell{i, j}
+			for _, p := range g.buckets[g.bucket(key)] {
+				if p.cell == key && !filter.Reject(p.filter) && querygeom.OverlapCircle(x, y, r, p.x, p.y, p.shape) {
 					out = append(out, p.id)
 				}
 			}

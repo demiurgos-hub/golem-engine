@@ -673,11 +673,46 @@ func (s *Session) SendBatch(frames [][]byte) {
 	s.queueStream(append(dst, frames...))
 }
 
+// SendBatchCopy queues a batch whose bytes the caller may reuse immediately.
+// The storage remains private to this connection until writeBatch returns.
+func (s *Session) SendBatchCopy(frames [][]byte) {
+	if len(frames) == 0 {
+		return
+	}
+	var storage []byte
+	var dst [][]byte
+	c := s.streamCache
+	if c != nil && len(frames) <= len(c.frames) && (s.tickStamps == nil || s.tickStamps.Load() == nil) && c.busy.CompareAndSwap(false, true) {
+		dst = c.frames[:len(frames)]
+		storage = c.payload[:0]
+	} else {
+		c = nil
+		dst = make([][]byte, len(frames))
+	}
+	if cap(storage) == 0 {
+		total := 0
+		for _, frame := range frames {
+			total += len(frame)
+		}
+		storage = make([]byte, 0, max(512, total))
+	}
+	for i, frame := range frames {
+		start := len(storage)
+		storage = append(storage, frame...)
+		dst[i] = storage[start:len(storage):len(storage)]
+	}
+	if c != nil && cap(storage) <= 16384 {
+		c.payload = storage[:0]
+	}
+	s.queueStream(dst)
+}
+
 // One batch is normally in flight per connection. Busy writers and larger
 // batches get independent storage rather than waiting on the tick.
 type streamCache struct {
-	busy   atomic.Bool
-	frames [64][]byte
+	busy    atomic.Bool
+	frames  [64][]byte
+	payload []byte
 }
 
 func (s *Session) releaseStream(frames [][]byte) {
@@ -789,6 +824,11 @@ func (s *Session) queueStream(frames [][]byte) {
 	defer s.streamMu.Unlock()
 	stamped := s.stampLocked(s.tickStamps.Load(), frames)
 	if len(stamped) != len(frames) {
+		// A stamp can be enabled between borrowing storage and enqueuing.
+		// The replacement descriptors still point into the old payload.
+		if c := s.streamCache; c != nil && len(frames) > 0 && &frames[0] == &c.frames[0] {
+			c.payload = nil
+		}
 		s.releaseStream(frames)
 	}
 	enqueueOutbound(s, s.streamSend, stamped, "reliable batch")

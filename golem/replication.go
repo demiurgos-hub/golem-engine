@@ -11,7 +11,8 @@ import (
 // replicationScratch holds lookup maps reused by filtered broadcast and interest ticks.
 // The cached payload fragments are immutable inputs; only the maps are reset
 // between ticks. SendBatch copies the outer slice, so descriptors can be reused,
-// but the frame bytes must remain immutable after enqueueing.
+// and payloads must be immutable after enqueueing. The buffered stream path
+// uses SendBatchCopy so the index can be overwritten next tick.
 type replicationScratch struct {
 	sessions           []*Session
 	flush              registry.FlushBuffer
@@ -282,7 +283,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 
 	if len(streamFrames) > 0 {
 		defer func() { clear(streamFrames); scratch.streamFrames = streamFrames[:0] }()
-		sent, err := s.sendReplicationStream(sessionID, transport, streamFrames, countAfterSend)
+		sent, err := s.submitReplicationStream(sessionID, transport, streamFrames, countAfterSend, tick.public != nil)
 		if err != nil {
 			if isDisconnectedSessionSend(err) {
 				return stats, true, nil
@@ -369,6 +370,9 @@ const (
 // sendReplicationStream preserves the caller's validation/counting order.
 // These are submission counts; physical-success accounting belongs to net.
 func (s *Server) sendReplicationStream(sessionID int64, transport golemnet.Transport, frames [][]byte, order streamCountOrder) (eventualStateSendStats, error) {
+	return s.submitReplicationStream(sessionID, transport, frames, order, false)
+}
+func (s *Server) submitReplicationStream(sessionID int64, transport golemnet.Transport, frames [][]byte, order streamCountOrder, borrowed bool) (eventualStateSendStats, error) {
 	var stats eventualStateSendStats
 	var count int
 	if order == countBeforeSend {
@@ -378,7 +382,13 @@ func (s *Server) sendReplicationStream(sessionID int64, transport golemnet.Trans
 			return stats, err
 		}
 	}
-	if err := s.listener.SendBatch(sessionID, frames); err != nil {
+	var err error
+	if borrowed {
+		err = s.listener.SendBatchCopy(sessionID, frames)
+	} else {
+		err = s.listener.SendBatch(sessionID, frames)
+	}
+	if err != nil {
 		return stats, err
 	}
 	if order == countAfterSend {

@@ -28,8 +28,7 @@ func TestStreamIndexIsolation(t *testing.T) {
 		t.Fatal("absent", frame)
 	}
 	result.Deltas[0][0] = 42
-	index.build(result, []bool{true, false, true}, wrap)
 	if old[1] != 7 {
-		t.Fatal("reused a queued frame")
+		t.Fatal("aliased raw delta")
 	}
 }

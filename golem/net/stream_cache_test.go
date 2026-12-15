@@ -34,3 +34,24 @@ func TestStreamBatchLease(t *testing.T) {
 		t.Fatal("stamping leaked lease")
 	}
 }
+
+func TestStreamBatchCopyOwnsBytes(t *testing.T) {
+	s := newSession(1, &captureReliableChannel{}, nil, nil)
+	frames := [][]byte{{5}, {6}}
+	s.SendBatchCopy(frames)
+	frames[0][0] = 42
+	s.SendBatchCopy(frames)
+	frames[0][0] = 63
+	a, b := <-s.streamSend, <-s.streamSend
+	if a[0][0] != 5 || b[0][0] != 42 {
+		t.Fatal("live payload aliased")
+	}
+	s.releaseStream(a)
+	s.releaseStream(b)
+	if n := testing.AllocsPerRun(100, func() {
+		s.SendBatchCopy(frames)
+		s.releaseStream(<-s.streamSend)
+	}); n != 0 {
+		t.Fatalf("warm batch allocated %v", n)
+	}
+}

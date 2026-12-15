@@ -22,6 +22,7 @@ type frameGrid struct {
 	pad         float64
 	views       []frameView
 }
+
 type frameView struct {
 	sid     int64
 	foi     *FOI
@@ -43,12 +44,14 @@ type framePoint struct {
 	next int
 	cell cellKey
 }
+
 type neighborhood struct {
 	epoch      uint64
 	foi        *FOI
 	center     pos
 	candidates []neighbor
 }
+
 type neighbor struct {
 	index int
 	known bool
@@ -58,6 +61,7 @@ func dist2(a, b pos) float64 {
 	x, y := a.x-b.x, a.y-b.y
 	return x*x + y*y
 }
+
 func (f *frameGrid) reset(n int) {
 	size := 1 << bits.Len(uint(n)*2)
 	f.points = slices.Grow(f.points[:0], n+1)[:1]
@@ -66,9 +70,11 @@ func (f *frameGrid) reset(n int) {
 	clear(f.ids)
 	f.epoch++
 }
+
 func (f *frameGrid) bucket(c cellKey) int {
 	return (c.cx*73856093 ^ c.cy*19349663) & (len(f.cells) - 1)
 }
+
 func (f *frameGrid) slot(id int64) int {
 	mask := len(f.ids) - 1
 	for slot := int(uint64(id)*0x9e3779b97f4a7c15>>32) & mask; ; slot = (slot + 1) & mask {
@@ -191,8 +197,8 @@ func (m *Manager) indexFrame() {
 		bucket := f.bucket(p.cell)
 		p.next, f.cells[bucket] = f.cells[bucket], i
 	}
-
 }
+
 func (n *neighborhood) valid(f *frameGrid, foi *FOI, center pos, reach float64) bool {
 	if n.epoch != f.epoch || n.foi != foi || !(dist2(n.center, center) <= f.pad*f.pad) {
 		return false
