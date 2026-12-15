@@ -19,10 +19,19 @@ func TestRemovalResultSurvivesNextDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.DeleteEntity(2)
+	if _, ok := r.PendingRemovalRevision(1); ok {
+		t.Fatal("flushed removal is still pending")
+	}
+	if rev, ok := r.PendingRemovalRevision(2); !ok || rev != 1 {
+		t.Fatalf("pending removal = %d, %v", rev, ok)
+	}
 	if !slices.Equal(res.Removals, []int64{1}) || !slices.Equal(res.RemovalRevisions, []uint64{8}) {
 		t.Fatalf("first removal changed: %+v", res)
 	}
 	next, err := r.FlushAll()
+	if _, ok := r.PendingRemovalRevision(2); ok {
+		t.Fatal("pending removal survived its flush")
+	}
 	if err != nil || !slices.Equal(next.Removals, []int64{2}) || !slices.Equal(next.RemovalRevisions, []uint64{1}) {
 		t.Fatalf("second removal: %+v, %v", next, err)
 	}

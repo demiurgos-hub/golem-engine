@@ -600,6 +600,19 @@ func flushError(id int64, e Entity, err error) error {
 	return fmt.Errorf("flushing entity %d (%s): %w", id, e.TypeName(), err)
 }
 
+// PendingRemovalRevision returns the most recent deletion revision for id
+// queued since the last successful flush. It does not consume the removal.
+func (r *Registry) PendingRemovalRevision(id int64) (uint64, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for i := len(r.despawned) - 1; i >= 0; i-- {
+		if r.despawned[i] == id {
+			return r.despawnedRevision[i], true
+		}
+	}
+	return 0, false
+}
+
 func removalRevision(e Entity) uint64 {
 	if r, ok := e.(StateRevisioner); ok {
 		return r.StateRevision() + 1

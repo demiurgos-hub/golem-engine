@@ -366,6 +366,10 @@ func (s *Server) wrappedExit(tick *replicationTick, id int64, scope replicationS
 		if r, ok := e.(registry.StateRevisioner); ok {
 			revision = r.StateRevision()
 		}
+	} else {
+		// OnUpdates can delete an entity after the flush but before the
+		// filtered diff. Clients would discard a revision-zero exit as stale.
+		revision, _ = s.reg.PendingRemovalRevision(id)
 	}
 	if tick.slab != nil && s.removalAppender != nil {
 		slab := tick.slab

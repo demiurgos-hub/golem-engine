@@ -384,6 +384,7 @@ func TestInterestOwnerSpawnDelta(t *testing.T) {
 	if err := srv.runInterestTick(); err != nil {
 		t.Fatalf("enter tick: %v", err)
 	}
+	assertInterestScratchCleared(t, srv)
 	batchA := mustReadWrappedMessages(t, clientA, 1)[0]
 	batchB := mustReadWrappedMessages(t, clientB, 1)[0]
 
@@ -408,6 +409,7 @@ func TestInterestOwnerSpawnDelta(t *testing.T) {
 	if err := srv.runInterestTick(); err != nil {
 		t.Fatalf("delta tick: %v", err)
 	}
+	assertInterestScratchCleared(t, srv)
 	ownerDelta := mustReadWrappedMessages(t, ownerConn, 1)[0]
 	otherDelta := mustReadWrappedMessages(t, otherConn, 1)[0]
 	if !containsPayload(ownerDelta, []byte("auth-delta-2")) {

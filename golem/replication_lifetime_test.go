@@ -1,6 +1,8 @@
 package golem
 
 import (
+	"bytes"
+	"fmt"
 	"net/http/httptest"
 	"slices"
 	"testing"
@@ -78,37 +80,75 @@ func TestBlindBroadcastIgnoresCallbackBatchEdits(t *testing.T) {
 }
 
 func TestDeletionDuringUpdatesKeepsRemovalSnapshot(t *testing.T) {
-	s := NewServer(ServerConfig{StateUpdateLane: StateUpdateLaneStream})
-	var serialized, observed []RemovedEntity
-	s.SetRemovalSerializer(func(id int64, rev uint64) ([]byte, error) {
-		serialized = append(serialized, RemovedEntity{ID: id, Revision: rev})
-		return []byte("removed"), nil
-	})
-	s.ObserveReplication(func(f ReplicationFrame) { observed = append(observed, f.Removed...) })
-	for _, id := range []int64{1, 2} {
-		if err := s.CreateEntity(&interestTickEntity{id: id, revision: 10 * uint64(id), full: []byte("spawn")}); err != nil {
-			t.Fatal(err)
-		}
-		s.SetEntityVisibilityGroup(id, "party")
-	}
-	if err := s.runBroadcastTick(); err != nil {
-		t.Fatal(err)
-	}
-	s.DeleteEntity(1)
-	s.OnUpdates(func([][]byte) { s.DeleteEntity(2) })
-	if err := s.runBroadcastTick(); err != nil {
-		t.Fatal(err)
-	}
-	s.OnUpdates(nil)
-	if s.visibility.EntityGroup(1) != "" || s.visibility.EntityGroup(2) != "party" {
-		t.Errorf("wrong visibility cleanup after first deletion")
-	}
-	if err := s.runBroadcastTick(); err != nil {
-		t.Fatal(err)
-	}
-	want := []RemovedEntity{{ID: 1, Revision: 11}, {ID: 2, Revision: 21}}
-	if !slices.Equal(observed, want) || !slices.Equal(serialized, want) || s.visibility.HasGroupedEntities() {
-		t.Fatalf("removals observed %+v serialized %+v, want %+v", observed, serialized, want)
+	for _, mode := range []string{"filtered", "interest", "spaced"} {
+		t.Run(mode, func(t *testing.T) {
+			rig := newSpaceTestRig(t, mode != "filtered", 1)
+			s, sid, client := rig.srv, rig.ids[0], rig.conns[0]
+			var serialized, observed []RemovedEntity
+			s.SetRemovalSerializer(func(id int64, rev uint64) ([]byte, error) {
+				serialized = append(serialized, RemovedEntity{ID: id, Revision: rev})
+				return fmt.Appendf(nil, "removed:%d@%d", id, rev), nil
+			})
+			s.ObserveReplication(func(f ReplicationFrame) { observed = append(observed, f.Removed...) })
+			var space SpaceID
+			if mode == "spaced" {
+				space = 3
+			}
+			if rig.interestMode {
+				if err := s.CreateEntityIn(space, &interestTickEntity{id: 3, full: []byte("anchor")}); err != nil {
+					t.Fatal(err)
+				}
+				s.AssignFOI(sid, 3, 10, 1)
+			}
+			s.JoinVisibilityGroup(sid, "party")
+			for _, id := range []int64{1, 2} {
+				e := &interestTickEntity{id: id, revision: 10 * uint64(id), full: fmt.Appendf(nil, "spawn:%d", id)}
+				if err := s.CreateEntityIn(space, e); err != nil {
+					t.Fatal(err)
+				}
+				s.SetEntityVisibilityGroup(id, "party")
+			}
+			rig.tick(t)
+			if got := readSpaceTokens(t, client); !slices.Contains(got, "spawn:1") || !slices.Contains(got, "spawn:2") {
+				t.Fatalf("initial spawns = %q", got)
+			}
+			s.DeleteEntity(1)
+			s.OnUpdates(func([][]byte) { s.DeleteEntity(2) })
+			rig.tick(t)
+			s.OnUpdates(nil)
+			want := []RemovedEntity{{ID: 1, Revision: 11}, {ID: 2, Revision: 21}}
+			if !slices.Equal(observed, want[:1]) {
+				t.Fatalf("first flush observer received %+v", observed)
+			}
+			// Filtered broadcast reads the live set after OnUpdates. Interest
+			// has already decided this tick's exits before calling OnUpdates.
+			first := []string{"removed:1@11"}
+			if !rig.interestMode {
+				first = append(first, "removed:2@21")
+			}
+			got := readSpaceTokens(t, client)
+			slices.Sort(got)
+			if !slices.Equal(got, first) {
+				t.Fatalf("first deletion = %q, want %q", got, first)
+			}
+			if s.visibility.EntityGroup(1) != "" || s.visibility.EntityGroup(2) != "party" {
+				t.Errorf("wrong visibility cleanup after first deletion")
+			}
+			rig.tick(t)
+			wantSerialized := want
+			if rig.interestMode {
+				if got := readSpaceTokens(t, client); !slices.Equal(got, []string{"removed:2@21"}) {
+					t.Fatalf("callback deletion = %q", got)
+				}
+			} else {
+				expectNoMessage(t, client)
+				// The second flush still serializes the removal for the update batch.
+				wantSerialized = append(wantSerialized, want[1])
+			}
+			if !slices.Equal(observed, want) || !slices.Equal(serialized, wantSerialized) || s.visibility.HasGroupedEntities() {
+				t.Fatalf("removals observed %+v serialized %+v, want %+v and %+v", observed, serialized, want, wantSerialized)
+			}
+		})
 	}
 }
 
@@ -164,29 +204,103 @@ func TestRetainUpdatesAcrossTicks(t *testing.T) {
 func TestArenaOrphanRemovalRevision(t *testing.T) {
 	for _, lane := range []StateUpdateLane{StateUpdateLaneStream, StateUpdateLaneDatagram} {
 		t.Run(string(lane), func(t *testing.T) {
-			s := NewServer(ServerConfig{CellSize: 8, StateUpdateLane: lane})
-			s.SetRemovalSerializer(func(int64, uint64) ([]byte, error) { return []byte("gone"), nil })
-			e := &interestTickEntity{id: 1, full: []byte("spawn"), revision: 17}
-			if err := s.CreateEntity(e); err != nil {
-				t.Fatal(err)
+			s, _, stream, sid := replicationTestPeerWith(t, ServerConfig{CellSize: 8, StateUpdateLane: lane})
+			s.SetRemovalSerializer(func(id int64, rev uint64) ([]byte, error) {
+				return fmt.Appendf(nil, "removed:%d@%d", id, rev), nil
+			})
+			for _, e := range []*interestTickEntity{
+				{id: 1, full: []byte("spawn"), revision: 17},
+				{id: 2, x: 30, full: []byte("new-anchor")},
+			} {
+				if err := s.CreateEntity(e); err != nil {
+					t.Fatal(err)
+				}
 			}
-			s.AssignFOI(10, 1, 5, 1)
+			s.AssignFOI(sid, 1, 5, 1)
 			if err := s.runInterestTick(); err != nil {
 				t.Fatal(err)
+			}
+			if got := decodeServerTokens(t, mustReadReliableFrame(t, stream)); !slices.Equal(got, []string{"spawn"}) {
+				t.Fatalf("initial spawn = %q", got)
 			}
 			// Model the interval between computing the diff and flushing the registry.
 			s.interest.UpdateGrid(s.reg)
 			s.diffArena.NeedStayedIDs = s.usesDatagramStateUpdates()
 			s.interest.ComputeDiffsInto(&s.diffArena, nil)
-			s.RemoveFOI(10)
+			s.RemoveFOI(sid)
 			s.DeleteEntity(1)
 			if err := s.deliverInterestArenaTick(nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			if got := s.foiOrphanKnown[10][1]; got != 18 {
+			if got := s.foiOrphanKnown[sid][1]; got != 18 {
 				t.Fatalf("recorded revision %d, want 18", got)
 			}
+			assertInterestScratchCleared(t, s)
+			s.AssignFOI(sid, 2, 5, 1)
+			if err := s.runInterestTick(); err != nil {
+				t.Fatal(err)
+			}
+			got := decodeServerTokens(t, mustReadReliableFrame(t, stream))
+			got = append(got, decodeServerTokens(t, mustReadReliableFrame(t, stream))...)
+			if !slices.Equal(got, []string{"new-anchor", "removed:1@18"}) {
+				t.Fatalf("reassigned client received %q", got)
+			}
 		})
+	}
+}
+
+func assertInterestScratchCleared(t *testing.T, s *Server) {
+	t.Helper()
+	for _, entry := range s.sessionEntries[:cap(s.sessionEntries)] {
+		if entry.Session != nil {
+			t.Fatal("session reference retained")
+		}
+	}
+	for _, span := range s.diffArena.Sessions[:cap(s.diffArena.Sessions)] {
+		if span.StayedDirect != nil {
+			t.Fatal("borrowed slots retained")
+		}
+	}
+	sc := &s.replicationScratch
+	for _, f := range sc.streamFrames[:cap(sc.streamFrames)] {
+		if f != nil {
+			t.Fatal("stream frame retained")
+		}
+	}
+	for _, p := range sc.eventualPrepared[:cap(sc.eventualPrepared)] {
+		if p.frame.datagram != nil || p.frame.stream != nil {
+			t.Fatal("prepared datagram or stream fallback retained")
+		}
+	}
+	if len(sc.spawnData)+len(sc.deltaData)+len(sc.removalData)+len(sc.wrappedFull)+
+		len(sc.wrappedDeltas)+len(sc.wrappedRemovals)+len(sc.wrappedPublicFull)+
+		len(sc.wrappedPublicDelta)+len(sc.eventualChanges)+len(sc.eventualFrames) != 0 {
+		t.Error("cached replication data retained")
+	}
+}
+
+func TestWebTransportInterestScratchLifetime(t *testing.T) {
+	s, peer, stream, sid := replicationTestPeerWith(t, ServerConfig{CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram})
+	e := &replicationContractEntity{interestTickEntity: interestTickEntity{id: 1, full: []byte("anchor"), revision: 1}}
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	s.AssignFOI(sid, 1, 5, 1)
+	if err := s.runInterestTick(); err != nil {
+		t.Fatal(err)
+	}
+	_ = mustReadReliableFrame(t, stream)
+	e.flush = []byte("compact-delta")
+	e.revision++
+	if err := s.runInterestTick(); err != nil {
+		t.Fatal(err)
+	}
+	if cap(s.replicationScratch.eventualPrepared) == 0 {
+		t.Fatal("prepared frame path was not exercised")
+	}
+	assertInterestScratchCleared(t, s)
+	if got := receiveReplicationDatagram(t, peer); !bytes.Contains(got, e.flush) {
+		t.Fatalf("datagram lost delta: %q", got)
 	}
 }
 
@@ -210,48 +324,23 @@ func TestInterestScratchLifetime(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			check := func() {
-				t.Helper()
-				for _, entry := range s.sessionEntries[:cap(s.sessionEntries)] {
-					if entry.Session != nil {
-						t.Error("session reference retained")
-						break
-					}
-				}
-				for _, span := range s.diffArena.Sessions[:cap(s.diffArena.Sessions)] {
-					if span.StayedDirect != nil {
-						t.Error("borrowed slots retained")
-						break
-					}
-				}
-				scratch := &s.replicationScratch
-				for _, f := range scratch.streamFrames[:cap(scratch.streamFrames)] {
-					if f != nil {
-						t.Error("stream frame retained")
-						break
-					}
-				}
-				if len(scratch.wrappedFull)+len(scratch.wrappedDeltas)+len(scratch.deltaData) != 0 {
-					t.Error("cached frames retained")
-				}
-			}
 			if err := s.runInterestTick(); err != nil {
 				t.Fatal(err)
 			}
-			check()
+			assertInterestScratchCleared(t, s)
 			b.CloseNow()
 			waitForSessionIDs(t, s, 1)
 			e.flush = []byte("change")
 			if err := s.runInterestTick(); err != nil {
 				t.Fatal(err)
 			}
-			check()
+			assertInterestScratchCleared(t, s)
 			// Oversized deltas fail during delivery, after session snapshots are borrowed.
 			e.flush = make([]byte, 256*1024+1)
 			if err := s.runInterestTick(); err == nil {
 				t.Fatal("oversized update was accepted")
 			}
-			check()
+			assertInterestScratchCleared(t, s)
 			if cap(s.sessionEntries) < 2 || cap(s.replicationScratch.streamFrames) < 2 {
 				t.Error("scratch storage was discarded")
 			}
