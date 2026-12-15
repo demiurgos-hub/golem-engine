@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,8 @@ type DirtyReporter interface {
 // has changes to flush. The registry creates one per publication and stops
 // listening to it when the entity is deleted or replaced.
 type DirtyHandle struct {
+	position    atomic.Uint64
+	spatial     bool
 	appendDelta func([]byte) ([]byte, bool)
 	q           *dirtyQueue
 	entity      Entity
@@ -57,6 +60,47 @@ func (h *DirtyHandle) Entity() Entity { return h.entity }
 // Encoders on distinct entities may run concurrently under the registry
 // lock and must not invoke application callbacks or access the registry.
 func (h *DirtyHandle) SetDeltaAppender(fn func([]byte) ([]byte, bool)) { h.appendDelta = fn }
+
+// BindInterestPosition opts a non-global entity into projected position
+// snapshots during BindDirtyHandle. Use X/Y for 2D and X/Z for 3D.
+// Publish every change before releasing the entity lock, including restores.
+func (h *DirtyHandle) BindInterestPosition(x, y float32) {
+	h.spatial = true
+	h.UpdateInterestPosition(x, y)
+}
+
+// UpdateInterestPosition publishes both coordinates atomically. It is a
+// no-op on nil and non-spatial handles, including generated wrappers.
+func (h *DirtyHandle) UpdateInterestPosition(x, y float32) {
+	if h != nil && h.spatial {
+		h.position.Store(uint64(math.Float32bits(x)) | uint64(math.Float32bits(y))<<32)
+	}
+}
+
+// InterestPoint is one entity's projection onto the interest plane.
+type InterestPoint struct {
+	ID   int64
+	X, Y float32
+}
+
+// AppendInterestPositions appends a single-space snapshot when every
+// published entity reports positions. Otherwise it returns dst and false.
+func (r *Registry) AppendInterestPositions(dst []InterestPoint) ([]InterestPoint, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.reporting) != len(r.entities) || len(r.spaces) != 0 {
+		return dst, false
+	}
+	start := len(dst)
+	for _, h := range r.reporting {
+		if !h.spatial {
+			return dst[:start], false
+		}
+		p := h.position.Load()
+		dst = append(dst, InterestPoint{h.id, math.Float32frombits(uint32(p)), math.Float32frombits(uint32(p >> 32))})
+	}
+	return dst, true
+}
 
 // Mark queues the entity for the next FlushAll. It is safe to call from any
 // goroutine, including while holding the entity's own lock and from inside

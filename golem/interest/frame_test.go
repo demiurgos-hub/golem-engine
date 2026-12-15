@@ -9,6 +9,11 @@ import (
 )
 
 func TestFrameMatchesGrid(t *testing.T) {
+	for _, n := range []int{32, 520} {
+		testFrameMatchesGrid(t, n)
+	}
+}
+func testFrameMatchesGrid(t *testing.T, sessions int) {
 	r := rand.New(rand.NewSource(42))
 	reg := registry.NewRegistry()
 	a, b := NewManager(5), NewManager(5)
@@ -20,9 +25,9 @@ func TestFrameMatchesGrid(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for i := range 32 {
+	for i := range sessions {
 		for _, m := range []*Manager{a, b} {
-			m.AssignFOI(int64(i), entities[i].id, 10, 3)
+			m.AssignFOI(int64(i), entities[i%100].id, 10, 3)
 		}
 	}
 	for tick := range 240 {
@@ -56,7 +61,7 @@ func TestFrameMatchesGrid(t *testing.T) {
 			}
 		}
 		var allow func(int64, int64) bool
-		if tick%3 == 1 {
+		if tick%3 == 1 && tick < 160 {
 			allow = func(s, id int64) bool { return (s+id)%7 != 0 }
 		}
 		got := a.UpdateDiffs(reg, allow)

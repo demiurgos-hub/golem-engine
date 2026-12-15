@@ -15,6 +15,7 @@ import (
 // pad of their reference positions. Check exact distances at the boundary.
 // Teleports, spawns and deletions do not have to wait for the next rebuild.
 type frameGrid struct {
+	snapshot    []registry.InterestPoint
 	points      []framePoint // stable indices until the epoch changes, zero is empty
 	cells, ids  []int
 	rows        []int // last point index at each registry offset, checked against the live ID
@@ -126,13 +127,24 @@ func (m *Manager) diffViews(views []frameView, allow func(int64, int64) bool) {
 }
 
 func (m *Manager) buildFrame(reg *registry.Registry) bool {
-	m.allBuf = reg.AppendAll(m.allBuf[:0])
-	defer func() { clear(m.allBuf); m.allBuf = m.allBuf[:0] }()
-	if reg.SpacesInUse() {
-		return false
-	}
 	f := &m.frame
-	n := len(m.allBuf)
+	var ok bool
+	f.snapshot, ok = reg.AppendInterestPositions(f.snapshot[:0])
+	if !ok {
+		m.allBuf = reg.AppendAll(m.allBuf[:0])
+		defer func() { clear(m.allBuf); m.allBuf = m.allBuf[:0] }()
+		if reg.SpacesInUse() {
+			return false
+		}
+		for _, e := range m.allBuf {
+			if e.IsGlobal() {
+				return false
+			}
+			x, y := interestPosition(e)
+			f.snapshot = append(f.snapshot, registry.InterestPoint{ID: e.EntityID(), X: float32(x), Y: float32(y)})
+		}
+	}
+	n := len(f.snapshot)
 	if len(f.points) == 0 || len(f.points)+n >= len(f.ids) || len(f.ids) > 8*n {
 		f.reset(n)
 	}
@@ -141,13 +153,9 @@ func (m *Manager) buildFrame(reg *registry.Registry) bool {
 
 	f.pad = m.grid.cellSize / 8
 	f.rows = slices.Grow(f.rows[:0], n)[:n]
-	for row, e := range m.allBuf {
-		if e.IsGlobal() {
-			return false
-		}
-		id := e.EntityID()
-		x, y := interestPosition(e)
-		loc := pos{x, y}
+	for row, e := range f.snapshot {
+		id := e.ID
+		loc := pos{float64(e.X), float64(e.Y)}
 		i := f.rows[row]
 		if i == 0 || f.points[i].id != id {
 			slot := f.slot(id)
@@ -180,13 +188,19 @@ func (m *Manager) buildFrame(reg *registry.Registry) bool {
 	}
 	if len(f.views) == 0 {
 		for sid, foi := range m.fois {
-			f.views = append(f.views, frameView{sid: sid, foi: foi, known: m.known[sid], scratch: m.diffFor(sid)})
+			scratch := m.diffScratch[sid]
+			if scratch == nil {
+				scratch = m.diffFor(sid)
+			}
+			f.views = append(f.views, frameView{sid: sid, foi: foi, known: m.known[sid], scratch: scratch})
 		}
 	}
 	for i := range f.views {
 		view := &f.views[i]
 		foi := view.foi
-		view.anchor = f.ids[f.slot(foi.EntityID)]
+		if view.anchor == 0 || view.anchor >= len(f.points) || f.points[view.anchor].id != foi.EntityID {
+			view.anchor = f.ids[f.slot(foi.EntityID)]
+		}
 		p := &f.points[view.anchor]
 		if p.live != f.tick || !(foi.Radius >= 0 && foi.Margin >= 0) || math.IsInf(foi.Radius+foi.Margin, 0) {
 			return false
@@ -230,6 +244,7 @@ func (m *Manager) frameDiff(view *frameView, allow func(int64, int64) bool) {
 	sid, foi, scratch := view.sid, view.foi, view.scratch
 	center := f.points[view.anchor].pos
 	d := &scratch.diff
+	previous, entries := d.Stayed, d.Entered
 	d.Space = 0
 	d.Entered = d.Entered[:0]
 	d.Exited = d.Exited[:0]
@@ -243,11 +258,23 @@ func (m *Manager) frameDiff(view *frameView, allow func(int64, int64) bool) {
 		outer := math.Nextafter(foi.Radius+2*f.pad, math.Inf(1))
 		n.epoch, n.foi, n.center = f.epoch, foi, center
 		n.candidates = n.candidates[:0]
-		for id := range known {
-			p := &f.points[f.ids[f.slot(id)]]
-			if p.live != f.tick || !(dist2(p.ref, center) <= reach*reach) {
-				d.Exited = append(d.Exited, id)
-				delete(known, id)
+		// A missing anchor freezes previous members without listing them in
+		// Stayed. Recover the complete set on return from that path.
+		if len(previous)+len(entries) != len(known) {
+			previous = previous[:0]
+			entries = nil
+			for id := range known {
+				previous = append(previous, id)
+			}
+		}
+		// Otherwise scan the compact lists before reusing their storage.
+		for _, ids := range [2][]int64{previous, entries} {
+			for _, id := range ids {
+				p := &f.points[f.ids[f.slot(id)]]
+				if p.live != f.tick || !(dist2(p.ref, center) <= reach*reach) {
+					d.Exited = append(d.Exited, id)
+					delete(known, id)
+				}
 			}
 		}
 		lo := m.grid.toCell(center.x-reach, center.y-reach)

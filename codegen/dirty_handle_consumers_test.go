@@ -46,6 +46,7 @@ func TestStreamDeltaParity(t *testing.T) {
  wrapper := &wrappedBeacon{SyncedBeacon: &SyncedBeacon{entityID: 72}}
  if err := r.Add(a); err != nil {t.Fatal(err)}
  if err := r.Add(wrapper); err != nil {t.Fatal(err)}
+ if _,ok:=r.AppendInterestPositions(nil);ok { t.Fatal("wrapper must use Position") }
  dirtyHandleFlush(t,r)
  var buf registry.FlushBuffer
  if _, err := r.FlushAllInto(&buf); err != nil || !wrapper.called {t.Fatal("skipped custom flush", err)}
@@ -60,6 +61,25 @@ func TestStreamDeltaParity(t *testing.T) {
   }
   if clean, err := r.FlushAllInto(&buf); err!=nil || len(clean.Deltas)!=0 || a.LastFlushMask()!=0 { t.Fatal("uncleared delta",err) }
  }
+}
+
+func TestInterestPositions(t *testing.T) {
+ r := registry.NewRegistry()
+ a := &SyncedActor{entityID: 7}
+ a.SetPosition(10,-5)
+ if err:=r.Add(a);err!=nil {t.Fatal(err)}
+ check:=func(){
+  t.Helper()
+  points,ok:=r.AppendInterestPositions(nil)
+  x,y:=a.Position()
+  if !ok||len(points)!=1||points[0]!=(registry.InterestPoint{ID:7,X:x,Y:y}){t.Fatalf("position %v want %v %v",points,x,y)}
+ }
+ check()
+ state:=a.FullState()
+ a.SetPosition(-7,100)
+ check()
+ a.ApplyState(state)
+ check()
 }
 
 func TestDirtyHandleFlushesOnlyChangedEntities(t *testing.T) {

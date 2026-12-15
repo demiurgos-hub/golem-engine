@@ -139,6 +139,11 @@ func (s *Synced{{.Name}}) BindDirtyHandle(h *golem.DirtyHandle) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.golem_dirtyHandle = h
+{{- if not .Global}}
+	if h != nil && h.Entity() == s {
+		h.BindInterestPosition(s.posX, {{if .Is3D}}s.posZ{{else}}s.posY{{end}})
+	}
+{{- end}}
 {{- if StreamEncoder .}}
 	s.golem_repoll = false
 	if h != nil && h.Entity() == s {
@@ -316,6 +321,9 @@ func (s *Synced{{.Name}}) SetPosition(x, y float32) {
 		changed = true
 	}
 	if changed {
+{{- if not .Global}}
+		s.golem_dirtyHandle.UpdateInterestPosition(s.posX, {{if .Is3D}}s.posZ{{else}}s.posY{{end}})
+{{- end}}
 		s.revision++
 	}
 }
@@ -342,6 +350,9 @@ func (s *Synced{{.Name}}) SetPosition3D(x, y, z float32) {
 		changed = true
 	}
 	if changed {
+{{- if not .Global}}
+		s.golem_dirtyHandle.UpdateInterestPosition(s.posX, {{if .Is3D}}s.posZ{{else}}s.posY{{end}})
+{{- end}}
 		s.revision++
 	}
 }
@@ -808,6 +819,9 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.posY = st.PosY
 {{- if .Is3D}}
 	s.posZ = st.PosZ
+{{- end}}
+{{- if not .Global}}
+	s.golem_dirtyHandle.UpdateInterestPosition(s.posX, {{if .Is3D}}s.posZ{{else}}s.posY{{end}})
 {{- end}}
 	s.revision = st.Revision
 {{- range .AllVars}}
