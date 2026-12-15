@@ -356,18 +356,18 @@ func (r *Registry) ReadStructEvents(sinceVer uint64, dst []StructEvent) ([]Struc
 	ver := r.structVer.Load()
 	if sinceVer == ver {
 		r.mu.RUnlock()
-		return dst[:0], ver, true
+		return dst, ver, true
 	}
 	if sinceVer < r.structLogBase || sinceVer > ver {
 		r.mu.RUnlock()
-		return dst[:0], ver, false
+		return dst, ver, false
 	}
 	start := int(sinceVer - r.structLogBase)
 	if start > len(r.structLog) {
 		r.mu.RUnlock()
-		return dst[:0], ver, false
+		return dst, ver, false
 	}
-	dst = append(dst[:0], r.structLog[start:]...)
+	dst = append(dst, r.structLog[start:]...)
 	r.mu.RUnlock()
 	return dst, ver, true
 }

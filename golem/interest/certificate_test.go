@@ -3,67 +3,38 @@ package interest
 import (
 	"math"
 	"math/rand"
-	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
-// TestComputeDiffsIntoCertificatesMatchBruteForce drives randomized entity
-// movement, teleports, spawns, deletes, ID reuse, and FOI updates across
-// thousands of ticks, comparing ComputeDiffsInto (with kinetic bounding
-// certificates) against a fresh reference Manager on every single tick.
+// Check the grid and certificate paths against an exhaustive distance test.
+// The reference keeps its own visibility history for hysteresis and exits.
 func TestComputeDiffsIntoCertificatesMatchBruteForce(t *testing.T) {
 	rng := rand.New(rand.NewSource(99))
 	reg := registry.NewRegistry()
-	fastMgr := NewManager(16)
-	refMgr := NewManager(16)
-
-	const numSessions = 40
-	const worldSize = 160.0
-
-	ents := make(map[int64]*testEntity)
-	nextID := int64(1)
-
-	addEnt := func(id int64, x, y float64) *testEntity {
-		e := &testEntity{id: id, x: x, y: y}
+	m := NewManager(16)
+	const numSessions, worldSize = 40, 160.0
+	var ents [numSessions + 120]*testEntity
+	var known [numSessions]map[int64]bool
+	add := func(i int, id int64) {
+		e := &testEntity{id: id, x: rng.Float64() * worldSize, y: rng.Float64() * worldSize}
 		if err := reg.Add(e); err != nil {
-			t.Fatalf("Add(%d): %v", id, err)
+			t.Fatal(err)
 		}
-		ents[id] = e
-		return e
+		ents[i] = e
 	}
-
-	// Create session anchors and initial NPCs.
-	anchors := make([]int64, numSessions)
-	for i := 0; i < numSessions; i++ {
-		id := nextID
-		nextID++
-		addEnt(id, rng.Float64()*worldSize, rng.Float64()*worldSize)
-		anchors[i] = id
-		sid := int64(1000 + i)
-		fastMgr.AssignFOI(sid, id, 24, 4)
-		refMgr.AssignFOI(sid, id, 24, 4)
+	for i := range ents {
+		add(i, int64(i+1))
+		if i < numSessions {
+			m.AssignFOI(int64(1000+i), ents[i].id, 24, 4)
+			known[i] = make(map[int64]bool)
+		}
 	}
-	for i := 0; i < 120; i++ {
-		id := nextID
-		nextID++
-		addEnt(id, rng.Float64()*worldSize, rng.Float64()*worldSize)
-	}
-
+	nextID := int64(len(ents) + 1)
 	var arena DiffArena
-	arena.NeedStayedIDs = true
-
-	norm := func(ids []int64) []int64 {
-		if len(ids) == 0 {
-			return nil
-		}
-		out := append([]int64(nil), ids...)
-		slices.Sort(out)
-		return out
-	}
-
+	var borrowed, borrowedWithEnters bool
 	for tick := 0; tick < 2500; tick++ {
 		// Move entities smoothly (most steps small, occasional teleport).
 		for _, e := range ents {
@@ -80,47 +51,86 @@ func TestComputeDiffsIntoCertificatesMatchBruteForce(t *testing.T) {
 			}
 		}
 
-		// Occasional spawn / delete / same-ID replacement of non-anchor entities.
 		if tick%5 == 0 {
-			for id := range ents {
-				if id <= int64(numSessions) {
+			i := numSessions + rng.Intn(len(ents)-numSessions)
+			id := ents[i].id
+			reg.DeleteEntity(id)
+			if rng.Intn(3) != 0 {
+				id = nextID
+				nextID++
+			}
+			add(i, id)
+		}
+		var allow func(int64, int64) bool
+		if tick%13 == 0 {
+			allow = func(sid, id int64) bool { return (sid+id)%7 != 0 }
+		}
+		arena.NeedStayedIDs = tick%2 == 0
+		m.UpdateGrid(reg)
+		m.ComputeDiffsInto(&arena, allow)
+		if len(arena.Sessions) != numSessions {
+			t.Fatalf("tick %d: %d sessions", tick, len(arena.Sessions))
+		}
+		for i, sp := range arena.Sessions {
+			sid := int64(1000 + i)
+			if sp.SessionID != sid {
+				t.Fatalf("session %d: got %d", sid, sp.SessionID)
+			}
+			ax, ay := ents[i].Position()
+			prev := known[i]
+			now := make(map[int64]bool, len(prev))
+			var enter, stay, exit []int64
+			for _, e := range ents {
+				if allow != nil && !allow(sid, e.id) {
 					continue
 				}
-				reg.DeleteEntity(id)
-				delete(ents, id)
-				if rng.Intn(3) == 0 {
-					// Reuse the same ID at a new random location in the same tick.
-					addEnt(id, rng.Float64()*worldSize, rng.Float64()*worldSize)
+				x, y := e.Position()
+				dx, dy := float64(x)-float64(ax), float64(y)-float64(ay)
+				dist2 := dx*dx + dy*dy
+				if prev[e.id] && dist2 <= 28*28 {
+					stay = append(stay, e.id)
+				} else if dist2 <= 24*24 {
+					enter = append(enter, e.id)
 				} else {
-					nid := nextID
-					nextID++
-					addEnt(nid, rng.Float64()*worldSize, rng.Float64()*worldSize)
+					continue
 				}
-				break
+				now[e.id] = true
 			}
-		}
-
-		fastMgr.UpdateGrid(reg)
-		fastMgr.ComputeDiffsInto(&arena, nil)
-
-		refMgr.UpdateGrid(reg)
-		refDiffs := refMgr.ComputeDiffs()
-
-		if len(arena.Sessions) != len(refDiffs) {
-			t.Fatalf("tick %d: session count = %d, want %d", tick, len(arena.Sessions), len(refDiffs))
-		}
-		for i := range arena.Sessions {
-			sp := &arena.Sessions[i]
-			want := refDiffs[sp.SessionID]
-			gotEnter := norm(arena.Entered[sp.EnterStart:sp.EnterEnd])
-			gotStay := norm(arena.Stayed[sp.StayStart:sp.StayEnd])
-			gotExit := norm(arena.Exited[sp.ExitStart:sp.ExitEnd])
-			if !reflect.DeepEqual(gotEnter, norm(want.Entered)) ||
-				!reflect.DeepEqual(gotStay, norm(want.Stayed)) ||
-				!reflect.DeepEqual(gotExit, norm(want.Exited)) {
-				t.Fatalf("tick %d session %d mismatch:\n  got  enter=%v stay=%v exit=%v\n  want enter=%v stay=%v exit=%v",
-					tick, sp.SessionID, gotEnter, gotStay, gotExit, norm(want.Entered), norm(want.Stayed), norm(want.Exited))
+			for id := range prev {
+				if !now[id] {
+					exit = append(exit, id)
+				}
 			}
+			known[i] = now
+			check := func(kind string, got, want []int64) {
+				t.Helper()
+				got = slices.Clone(got)
+				slices.Sort(got)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Fatalf("tick %d session %d %s: got %v, want %v", tick, sid, kind, got, want)
+				}
+			}
+			check("enter", arena.Entered[sp.EnterStart:sp.EnterEnd], enter)
+			check("exit", arena.Exited[sp.ExitStart:sp.ExitEnd], exit)
+			if arena.NeedStayedIDs {
+				check("stay", arena.Stayed[sp.StayStart:sp.StayEnd], stay)
+			}
+			slots := sp.StayedDirect
+			if slots == nil {
+				slots = arena.StayedSlots[sp.StayStart:sp.StayEnd]
+			} else if len(slots) > 0 {
+				borrowed = true
+				borrowedWithEnters = borrowedWithEnters || len(enter) > 0
+			}
+			ids := make([]int64, len(slots))
+			for j, slot := range slots {
+				ids[j] = m.entSlots[slot].id
+			}
+			check("stayed slots", ids, stay)
 		}
+	}
+	if !borrowed || !borrowedWithEnters {
+		t.Fatal("missing borrowed-slot coverage")
 	}
 }

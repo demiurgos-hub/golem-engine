@@ -76,3 +76,33 @@ func TestWrappedFlushSlotBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestReadStructEventsAppends(t *testing.T) {
+	r := NewRegistry()
+	start := r.StructVersion()
+	for id := int64(1); id <= maxStructLog+1; id++ {
+		if err := r.Add(&reportEntity{id: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	end := r.StructVersion()
+	for _, tc := range []struct {
+		since   uint64
+		covered bool
+		count   int
+	}{{start, false, 0}, {end + 1, false, 0}, {end, true, 0}, {end - 2, true, 2}} {
+		prefix := StructEvent{ID: -1}
+		dst := make([]StructEvent, 1, 3)
+		dst[0] = prefix
+		got, version, covered := r.ReadStructEvents(tc.since, dst)
+		if version != end || covered != tc.covered || len(got) != 1+tc.count || got[0] != prefix {
+			t.Errorf("since %d: events %v version %d covered %v", tc.since, got, version, covered)
+			continue
+		}
+		for i, ev := range got[1:] {
+			if ev.Kind != StructAdded || ev.ID != int64(maxStructLog+i) {
+				t.Errorf("event %d: %+v", i, ev)
+			}
+		}
+	}
+}

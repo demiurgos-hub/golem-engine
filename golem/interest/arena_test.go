@@ -37,3 +37,40 @@ func TestDiffArenaResetReleasesBorrowedSlots(t *testing.T) {
 		t.Fatal("reset must release the borrowed slice without modifying the session")
 	}
 }
+
+func TestAppendSessionExited(t *testing.T) {
+	for _, allow := range []func(int64, int64) bool{nil, func(int64, int64) bool { return true }} {
+		r := registry.NewRegistry()
+		for _, id := range []int64{1, 2} {
+			if err := r.Add(&testEntity{id: id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m := NewManager(8)
+		for _, sid := range []int64{30, 10, 20} {
+			m.AssignFOI(sid, 1, 5, 1)
+		}
+		var a DiffArena
+		m.UpdateGrid(r)
+		m.ComputeDiffsInto(&a, allow)
+		r.DeleteEntity(2)
+		m.UpdateGrid(r)
+		m.ComputeDiffsInto(&a, allow)
+		a.AppendSessionExited(20, []int64{3, 4})
+		a.AppendSessionExited(20, []int64{5})
+		a.AppendSessionExited(25, []int64{6})
+		a.AppendSessionExited(40, []int64{7})
+		if len(a.Sessions) != 3 {
+			t.Fatal(a.Sessions)
+		}
+		for i, sp := range a.Sessions {
+			want := []int64{2}
+			if i == 1 {
+				want = append(want, 3, 4, 5)
+			}
+			if got := a.Exited[sp.ExitStart:sp.ExitEnd]; sp.SessionID != int64(10*(i+1)) || !slices.Equal(got, want) {
+				t.Fatalf("span %d session %d exits %v, want %v", i, sp.SessionID, got, want)
+			}
+		}
+	}
+}

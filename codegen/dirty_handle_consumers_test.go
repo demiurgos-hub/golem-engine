@@ -6,6 +6,98 @@ import (
 	"testing"
 )
 
+const goScalarFlushContract = `package generated
+
+import (
+	"bytes"
+	"slices"
+	"testing"
+
+	"github.com/demiurgos-hub/golem-engine/golem"
+	"github.com/demiurgos-hub/golem-engine/golem/interest"
+	"github.com/demiurgos-hub/golem-engine/golem/pb"
+	"github.com/demiurgos-hub/golem-engine/golem/registry"
+)
+
+func TestDirectWrappedScalarFlush(t *testing.T) {
+	r := registry.NewRegistry()
+	m := interest.NewManager(8)
+	var result registry.FlushResult
+	var slab []byte
+	var hot [1]registry.SlotDeltaHot
+	var owner [1]registry.SlotDeltaOwner
+	const id = 257
+	for generation := range 2 {
+		if generation != 0 {
+			r.DeleteEntity(id)
+		}
+		e := &SyncedCounter{entityID: id}
+		if err := r.Add(e); err != nil {
+			t.Fatal(err)
+		}
+		m.UpdateGrid(r)
+		if slot, ok := m.LookupSlot(id); !ok || slot != 0 || !r.AllDirectReporters() {
+			t.Fatalf("direct slot not bound: %d, %v", slot, ok)
+		}
+		// Encode the generated Delta message independently of the direct
+		// scalar writer, including explicit zeroes and signed varints.
+		ordinary := func(mask uint64) []byte {
+			d := e.deltaFromMaskLocked(mask)
+			return pb.AppendFramedMessage(nil, _golemEntityTagCounterDelta, d.golemAppendMarshal(nil))
+		}
+		flush := func(mask, public uint64) {
+			t.Helper()
+			clear(hot[:])
+			buf, meta, n, err := r.FlushAllWrappedInto(&result, slab[:0], 1, true, hot[:], owner[:], nil)
+			slab = buf
+			if err != nil || len(meta) != 0 || e.LastFlushMask() != mask {
+				t.Fatalf("mask %x: err %v, fallback %v, last %x", mask, err, meta, e.LastFlushMask())
+			}
+			if mask == 0 {
+				if n != 0 || len(result.Deltas) != 0 || len(slab) != 0 || hot[0].AuthLenFlags != 0 {
+					t.Fatal("unexpected clean delta")
+				}
+				return
+			}
+			raw := ordinary(mask)
+			if n != 1 || !slices.Equal(result.DeltaIDs, []int64{id}) || len(result.Deltas) != 1 || !bytes.Equal(result.Deltas[0], raw) {
+				t.Fatalf("mask %x: raw deltas %x, want %x", mask, result.Deltas, raw)
+			}
+			auth := golem.WrapEntityUpdate(raw)
+			h := hot[0]
+			flags := registry.PackSlotDeltaFlags(uint32(len(auth)), public != mask, public != 0)
+			if h.AuthLenFlags != flags || !bytes.Equal(slab[h.AuthOff:h.AuthOff+uint32(len(auth))], auth) {
+				t.Fatalf("mask %x: descriptor %+v, slab %x, want flags %x auth %x", mask, h, slab, flags, auth)
+			}
+			if public != mask {
+				var want []byte
+				if public != 0 {
+					want = golem.WrapEntityUpdate(ordinary(public))
+				}
+				o := owner[0]
+				if o.ID != id || !bytes.Equal(slab[o.PubOff:o.PubOff+o.PubLen], want) {
+					t.Fatalf("mask %x: public descriptor %+v, want %x", mask, o, want)
+				}
+			}
+		}
+		flush(0, 0)
+		if !slices.Equal(result.SpawnIDs, []int64{id}) {
+			t.Fatalf("generation %d: spawn IDs %v", generation, result.SpawnIDs)
+		}
+		e.SetScore(-7)
+		flush(counterFieldScore, counterFieldScore)
+		e.SetBalance(-99)
+		flush(counterFieldBalance, 0)
+		e.SetScore(0)
+		e.SetBalance(0)
+		flush(counterFieldScore|counterFieldBalance, counterFieldScore)
+		flush(0, 0)
+		e.SetPosition(-3, 5)
+		flush(counterFieldPosX|counterFieldPosY, counterFieldPosX|counterFieldPosY)
+	}
+}
+`
+
 // goDirtyHandleContract registers generated server entities in a registry and
 // checks that the registry flushes them only after a change, with the same
 // output as polling: the changes from before publication on the flush after

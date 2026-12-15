@@ -40,7 +40,7 @@ type SessionDiffSpan struct {
 // can release interestMu without per-session slice/map allocations.
 type DiffArena struct {
 	Sessions    []SessionDiffSpan
-	BySession   map[int64]int32 // sessionID -> index in Sessions
+	BySession   map[int64]int32 // optional caller index, unused by ComputeDiffsInto
 	Entered     []int64
 	Stayed      []int64  // entity IDs (populated when NeedStayedIDs is true)
 	StayedSlots []uint32 // dense entity slots matching Manager.LookupSlot
@@ -70,8 +70,10 @@ func (a *DiffArena) AppendSessionExited(sessionID int64, extra []int64) {
 	if len(extra) == 0 {
 		return
 	}
-	idx, ok := a.BySession[sessionID]
-	if !ok {
+	idx := sort.Search(len(a.Sessions), func(i int) bool {
+		return a.Sessions[i].SessionID >= sessionID
+	})
+	if idx == len(a.Sessions) || a.Sessions[idx].SessionID != sessionID {
 		return
 	}
 	span := &a.Sessions[idx]
