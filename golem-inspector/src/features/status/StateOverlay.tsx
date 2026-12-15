@@ -1,9 +1,10 @@
 import { useConnectionStore, useEntityStore, useInspector } from '../../hooks/useInspector';
+import { isSnapshotReady } from '../../store/entityStore';
 
 export function StateOverlay() {
   const conn = useConnectionStore();
   const entity = useEntityStore();
-  const { client, entityStore, selectedTargetId, selectedTarget, targets, targetsLoading } = useInspector();
+  const { client, entityStore, selectedTargetId, agentOffline, targets, targetsLoading } = useInspector();
 
   if (conn.status === 'protocol_error') {
     return (
@@ -43,7 +44,10 @@ export function StateOverlay() {
       </div>
     );
   }
-  if (selectedTarget && !selectedTarget.connected) {
+  if (agentOffline) {
+    if (isSnapshotReady(entity)) {
+      return <div className="overlay-toast offline-snapshot" role="status">Server offline. Showing the last snapshot.</div>;
+    }
     return (
       <div className="overlay overlay--warn">
         <h3>Server offline</h3>

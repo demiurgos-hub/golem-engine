@@ -318,6 +318,16 @@ summary .badge {margin-left:5px;display:inline-block}
   max-width: min(90%, 32rem);
 }
 
+.offline-snapshot {
+  top: 4rem;
+  bottom: auto;
+  width: max-content;
+  pointer-events: none;
+  color: var(--amber);
+  border-color: var(--amber);
+  background: var(--panel);
+}
+
 .progress {
   width: min(16rem, 70vw);
   height: 0.35rem;

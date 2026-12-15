@@ -207,7 +207,8 @@ export function createEntityStore(): EntityStore {
       case 'worldStatus':
         epoch = msg.epoch;
         tick = msg.tick;
-        if (agentConnected && !msg.agentConnected) clearInternal('disconnected');
+        // The hub retains the last world while offline. Resync sends it without another schema.
+        if (agentConnected && !msg.agentConnected) session += 1;
         agentConnected = msg.agentConnected;
         observeState = msg.observeState;
         statusEntityCount = msg.entityCount;

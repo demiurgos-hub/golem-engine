@@ -16,6 +16,7 @@ function entity(id: bigint, space = 0) {
 export class InspectorHub {
   targets = ['one'];
   project = 'Mines';
+  connected = true;
   sent: Message[] = [];
   socket!: WebSocket;
   target = 'one';
@@ -28,7 +29,7 @@ export class InspectorHub {
       if (url.endsWith('/auth/session')) return Promise.resolve(Response.json({ authDisabled: true }));
       if (url.endsWith('/api/targets')) return Promise.resolve(Response.json({
         targets: this.targets.map((targetId) => ({
-          targetId, labels: { project: this.project }, connected: true, ready: true, entityCount: 1, viewerCount: 1,
+          targetId, labels: { project: this.project }, connected: this.connected, ready: true, entityCount: 1, viewerCount: 1,
         })),
       }));
       return fetch(url, init);
@@ -78,6 +79,7 @@ export class InspectorHub {
   }
 
   status(connected: boolean) {
+    this.connected = connected;
     this.send(41, this.header().tag(4, 0).varint(1).tag(5, 0).varint(Number(connected)));
   }
 
@@ -85,13 +87,13 @@ export class InspectorHub {
     this.send(42, this.header().tag(3, 2).string(reason));
   }
 
-  snapshot(ids: bigint[] = [1042n]) {
+  snapshot(ids: bigint[] = [1042n], { connected = true } = {}) {
     this.send(12, this.header().tag(3, 0).varint(++this.seq).tag(5, 0).varint(ids.length));
     const chunk = this.header().tag(3, 0).varint(++this.seq);
     for (const id of ids) chunk.tag(4, 2).bytes(entity(id));
     this.send(13, chunk);
     this.send(14, this.header().tag(3, 0).varint(++this.seq));
-    this.status(true);
+    this.status(connected);
   }
 
   batch(spawn: bigint[], remove: bigint[], moves: [bigint, number][] = []) {

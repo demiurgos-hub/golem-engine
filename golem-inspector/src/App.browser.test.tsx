@@ -199,6 +199,38 @@ it.each(['disconnect', 'agent offline', 'agent_replaced', 'agent_reconnected', '
   },
 );
 
+it('keeps the last world readable during agent loss and resyncs it without another schema', async () => {
+  select();
+  follow();
+  flushSync(() => hub.status(false));
+  expect(element('.lamp').textContent).toBe('Offline');
+  expect(element('.offline-snapshot').textContent).toContain('last snapshot');
+  expect(host.querySelector('.follow-badge, .row.selected')).toBeNull();
+  expect(button('Star Actor #1042').disabled).toBe(true);
+  await poll();
+  expect(host.querySelector('.overlay')).toBeNull();
+  select();
+  expect(element('#detail .detail-scroll').textContent).toContain('9007199254740993');
+  expect(element<HTMLButtonElement>('[title^="Toggle Follow"]').disabled).toBe(true);
+  expect(button('Copy ID').disabled).toBe(true);
+  expect(button('Export').disabled).toBe(true);
+  expect(button('Type appearance').disabled).toBe(true);
+
+  click(button('Resync'));
+  flushSync(() => hub.snapshot([1042n], { connected: false }));
+  expect(hub.sent.filter((msg) => msg.type === 'resync')).toHaveLength(1);
+  expect(element('.lamp').textContent).toBe('Offline');
+  expect(element('.select-row').title).toBe('Actor #1042');
+  expect(button('Star Actor #1042').disabled).toBe(true);
+
+  flushSync(() => { hub.schema(2); hub.snapshot(); });
+  await poll();
+  expect(element('.lamp').textContent).toBe('Live');
+  expect(host.querySelector('.offline-snapshot')).toBeNull();
+  expect(host.querySelector('.row.selected')).toBeNull();
+  expect(button('Star Actor #1042').disabled).toBe(false);
+});
+
 it('preserves stars and Follow on manual resync and queue overflow within one registration', () => {
   star();
   click(button('Starred only'));

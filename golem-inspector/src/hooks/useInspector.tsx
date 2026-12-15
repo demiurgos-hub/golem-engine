@@ -93,6 +93,7 @@ function useInspectorModel() {
   const snap = useSyncExternalStore(entityStore.subscribe, entityStore.getState, entityStore.getState);
   const conn = useSyncExternalStore(connectionStore.subscribe, connectionStore.getState, connectionStore.getState);
   const selectedTarget = targets.find((t) => t.targetId === selectedTargetId) ?? null;
+  const agentOffline = selectedTarget?.connected === false || (!snap.agentConnected && snap.statusEntityCount !== null);
   const ready = conn.status === 'connected' && isSnapshotReady(snap) && snap.agentConnected &&
     snap.targetId === selectedTargetId && !!selectedTarget?.connected;
   const canUseSnapshot = () => {
@@ -175,7 +176,7 @@ function useInspectorModel() {
   const searchRef = useRef<HTMLInputElement>(null);
   const typesRef = useRef<HTMLButtonElement>(null);
   return {
-    entityStore, connectionStore, debugLog, client, snap, ready, canUseSnapshot, notice, notify,
+    entityStore, connectionStore, debugLog, client, snap, agentOffline, ready, canUseSnapshot, notice, notify,
     filters, setFilters, spaces, changeSpace, ...view, ...observation, selectEntity, toggleStar,
     center, centerRequest, setFollowing, searchRef, typesRef,
     targets, targetsLoading, targetsError, selectedTargetId, selectedTarget, selectTarget,

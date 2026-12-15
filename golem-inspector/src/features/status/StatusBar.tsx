@@ -8,12 +8,11 @@ const OBSERVE_NAMES: Record<number, string> = { [ObserveState.Idle]: 'idle', [Ob
 export function LiveStatus() {
   const conn = useConnectionStore();
   const entity = useEntityStore();
-  const { ready, selectedTarget } = useInspector();
+  const { ready, agentOffline } = useInspector();
   const label = conn.status === 'protocol_error' ? 'Protocol error' :
     conn.status !== 'connected' ? conn.status :
     entity.needsResync ? 'Resyncing' : entity.snapshotProgress ? 'Snapshot' :
-    selectedTarget?.connected === false || (!entity.agentConnected && entity.statusEntityCount !== null) ? 'Offline' :
-    ready ? 'Live' : 'Waiting';
+    agentOffline ? 'Offline' : ready ? 'Live' : 'Waiting';
   return <span className={ready ? 'lamp' : 'lamp held'} title={label}>{label}</span>;
 }
 

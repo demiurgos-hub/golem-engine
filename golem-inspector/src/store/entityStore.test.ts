@@ -133,16 +133,31 @@ describe('entityStore', () => {
     expect(store.getState()).toMatchObject({ schema: null, ready: false, resyncReason: 'missing_schema' });
   });
 
-  it('ends tracking when the agent goes offline on an open browser socket', () => {
+  it('ends tracking once but keeps the last world and its schema for offline resync', () => {
     const store = storeFor();
-    snapshot(1, 1, [1]).forEach(store.apply);
+    store.apply({ type: 'targetSchema', targetId: T, schema, registrationId: 1n, project: 'Mines' });
+    snapshot(1, 1, [1]).slice(1).forEach(store.apply);
     const status = (agentConnected: boolean) => store.apply({ type: 'worldStatus', targetId: T, epoch: 1,
-      entityCount: 1, ready: true, agentConnected, observeState: ObserveState.Ready, tick: 10 });
+      entityCount: 1, ready: true, agentConnected, observeState: agentConnected ? ObserveState.Ready : ObserveState.Idle, tick: 10 });
     status(true);
-    const before = store.getState().session;
+    const before = store.getState();
     status(false);
     status(false);
-    expect(store.getState()).toMatchObject({ session: before + 1, ready: false, schema: null });
+    expect(store.getState()).toMatchObject({ session: before.session + 1, agentConnected: false, project: 'Mines', ready: true });
+    expect(store.getState().entities).toBe(before.entities);
+    expect(store.getState().schema).toBe(before.schema);
+
+    store.clear('manual_resync');
+    snapshot(1, 4, [1]).slice(1).forEach(store.apply);
+    status(false);
+    expect(isSnapshotReady(store.getState())).toBe(true);
+    expect(store.getState().entities.get(1n)?.typeName).toBe('Actor');
+    expect(store.getState().session).toBe(before.session + 1);
+
+    store.apply({ type: 'targetSchema', targetId: T, schema, registrationId: 2n });
+    expect(store.getState().session).toBe(before.session + 2);
+    expect(store.getState().entities.size).toBe(0);
+    expect(store.getState().schema).toBeNull();
   });
 
   it('distinguishes adjacent signed 64-bit IDs throughout the wire and store lifecycle', () => {
