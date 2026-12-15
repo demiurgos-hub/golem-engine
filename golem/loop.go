@@ -1145,6 +1145,16 @@ func (s *Server) SendServerEvent(sessionID int64, delivery EventDelivery, event 
 	return s.listener.SendEvent(sessionID, delivery, event, WrapServerEvent(event))
 }
 
+// SendServerEventTo sends one marshalled event on its delivery lane to
+// each listed session, skipping disconnected sessions. It wraps the event
+// once. The caller must not modify the event after sending it.
+func (s *Server) SendServerEventTo(sessionIDs []int64, delivery EventDelivery, event []byte) error {
+	if len(sessionIDs) == 0 {
+		return nil
+	}
+	return s.listener.SendEventTo(sessionIDs, delivery, event, WrapServerEvent(event))
+}
+
 // BroadcastServerEvent sends one marshalled ServerEvent to every connected
 // session on the chosen delivery lane, with the same stream fallback and
 // space-switch ordering as SendServerEvent.

@@ -8,6 +8,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Go servers can send a session event to a list of recipients with `Server.SendServerEventTo`. Re-run `golem-bake` for the typed `Multicast<Event>` helpers. They share one encoding across recipients and skip disconnected sessions.
 - Golem Inspector’s Workbench adds searchable type filters, one search box for types and IDs, session stars, keyboard shortcuts, camera follow and a density overlay. Customize each type’s color and symbol per project in your browser.
 - Copy an entity’s ID or JSON and download filtered summaries as CSV or JSON, or full decoded state as JSON.
 - Navigation geometry sidecars can mark terrain with the Unity a–d cell diagonal. Upgrade the Go reader before exporting this new geometry kind. Existing sidecars keep their original interpretation.

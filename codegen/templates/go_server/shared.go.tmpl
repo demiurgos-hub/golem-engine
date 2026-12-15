@@ -504,6 +504,14 @@ func (_b *EventBroadcaster) Send{{.Name}}(sessionID int64{{range .Fields}}, {{.F
 	_se := &ServerEvent{Payload: &ServerEvent_{{.Name}}Event{ {{.Name}}Event: _evt}}
 	return _b.srv.SendServerEvent(sessionID, golem.{{.DeliveryConst}}, _se.Marshal())
 }
+
+// Multicast{{.Name}} sends the same {{.Name}} event to each listed session.
+// It skips disconnected sessions and encodes the event only once.
+func (_b *EventBroadcaster) Multicast{{.Name}}(_sessionIDs []int64{{range .Fields}}, {{.FieldName}} {{.GoType}}{{end}}) error {
+	_evt := &{{.Name}}Event{ {{- range $i, $f := .Fields}}{{if $i}}, {{end}}{{$f.GoName}}: {{$f.FieldName}}{{end}} }
+	_se := &ServerEvent{Payload: &ServerEvent_{{.Name}}Event{ {{.Name}}Event: _evt}}
+	return _b.srv.SendServerEventTo(_sessionIDs, golem.{{.DeliveryConst}}, _se.Marshal())
+}
 {{- else if eq .Target "entity"}}
 // Broadcast{{.Name}} sends a {{.Name}} event for the given entity.{{if .FOIOnly}}
 // Delivered only to sessions that have the entity in their FOI.
