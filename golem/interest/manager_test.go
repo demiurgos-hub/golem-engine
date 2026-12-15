@@ -177,10 +177,21 @@ func TestComputeDiffsProjects3DEntitiesOntoXZPlane(t *testing.T) {
 	mgr.AssignFOI(10, anchor.id, 5, 1)
 
 	mgr.UpdateGrid(reg)
-	diff := mgr.ComputeDiffs()[10]
-	if got, want := sortedIDs(diff.Entered), []int64{1, 2}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("entered = %v, want %v", got, want)
+	assertDiff(t, "initial", mgr.ComputeDiffs()[10], 0, []int64{1, 2}, nil, nil)
+	above.y, above.z = 0, 20
+	distantZ.y, distantZ.z = 100, 0
+	mgr.UpdateGrid(reg)
+	assertDiff(t, "single-space move", mgr.ComputeDiffs()[10], 0, []int64{3}, []int64{1}, []int64{2})
+
+	for _, id := range []int64{1, 2, 3} {
+		reg.SetSpace(id, 3)
 	}
+	mgr.UpdateGrid(reg)
+	assertDiff(t, "transfer", mgr.ComputeDiffs()[10], 3, nil, []int64{1, 3}, nil)
+	above.y, above.z = 100, 0
+	distantZ.y, distantZ.z = 0, 20
+	mgr.UpdateGrid(reg)
+	assertDiff(t, "multi-space move", mgr.ComputeDiffs()[10], 3, []int64{2}, []int64{1}, []int64{3})
 }
 
 func TestComputeDiffsCandidateMarksTrackRepeatedChurn(t *testing.T) {

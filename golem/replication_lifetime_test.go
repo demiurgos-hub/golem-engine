@@ -201,6 +201,31 @@ func TestRetainUpdatesAcrossTicks(t *testing.T) {
 	}
 }
 
+func TestInterestReplacementResendsFullState(t *testing.T) {
+	rig := newSpaceTestRig(t, true, 1)
+	s := rig.srv
+	if err := s.CreateEntity(&interestTickEntity{id: 1, full: []byte("anchor")}); err != nil {
+		t.Fatal(err)
+	}
+	s.AssignFOI(rig.ids[0], 1, 10, 2)
+	if err := s.CreateEntity(&interestTickEntity{id: 2, x: 9, full: []byte("old")}); err != nil {
+		t.Fatal(err)
+	}
+	rig.tick(t)
+	if got := readSpaceTokens(t, rig.conns[0]); !slices.Contains(got, "old") {
+		t.Fatalf("initial spawn = %q", got)
+	}
+	// Inside the exit margin, only an existing member can see this replacement.
+	s.DeleteEntity(2)
+	if err := s.CreateEntity(&interestTickEntity{id: 2, x: 11, full: []byte("replacement")}); err != nil {
+		t.Fatal(err)
+	}
+	rig.tick(t)
+	if got := readSpaceTokens(t, rig.conns[0]); !slices.Equal(got, []string{"replacement"}) {
+		t.Fatalf("same-ID replacement = %q", got)
+	}
+}
+
 func TestArenaOrphanRemovalRevision(t *testing.T) {
 	for _, lane := range []StateUpdateLane{StateUpdateLaneStream, StateUpdateLaneDatagram} {
 		t.Run(string(lane), func(t *testing.T) {
@@ -302,6 +327,16 @@ func TestWebTransportInterestScratchLifetime(t *testing.T) {
 	if got := receiveReplicationDatagram(t, peer); !bytes.Contains(got, e.flush) {
 		t.Fatalf("datagram lost delta: %q", got)
 	}
+	// A simultaneous oversized spawn fails the stream send after preparing
+	// the next stayed delta, before datagrams can be submitted.
+	e.revision++
+	if err := s.CreateEntity(&interestTickEntity{id: 2, full: make([]byte, 256*1024+1)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runInterestTick(); err == nil {
+		t.Fatal("oversized spawn was accepted")
+	}
+	assertInterestScratchCleared(t, s)
 }
 
 func TestInterestScratchLifetime(t *testing.T) {

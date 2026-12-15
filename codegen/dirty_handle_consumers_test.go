@@ -10,14 +10,98 @@ const goScalarFlushContract = `package generated
 
 import (
 	"bytes"
+	"context"
+	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket"
 	"github.com/demiurgos-hub/golem-engine/golem"
 	"github.com/demiurgos-hub/golem-engine/golem/interest"
 	"github.com/demiurgos-hub/golem-engine/golem/pb"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
+
+func TestRetainDirectUpdatesWithInterestClient(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s := golem.NewServer(golem.ServerConfig{TickRate: 60, CellSize: 8, StateUpdateLane: golem.StateUpdateLaneStream})
+	e := &SyncedCounter{entityID: 257}
+	s.OnConnect(func(session *golem.Session) {
+		if err := s.CreateEntity(e); err != nil {
+			t.Error(err)
+			return
+		}
+		s.AssignFOI(session.ID, e.EntityID(), 10, 1)
+	})
+	batches := make(chan [][]byte, 3)
+	s.OnUpdates(func(batch [][]byte) {
+		select {
+		case batches <- batch:
+		case <-ctx.Done():
+		}
+	})
+	httpServer := httptest.NewServer(s.WebSocketHandler())
+	defer httpServer.Close()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != context.Canceled {
+			t.Errorf("server stopped: %v", err)
+		}
+	}()
+	conn, _, err := websocket.Dial(ctx, "ws"+httpServer.URL[4:], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	var retained [][][]byte
+	var expected [][]byte
+	for step := range 3 {
+		if step > 0 {
+			if err := s.Post(func(*golem.Server) {
+				e.SetScore(int32(step))
+				e.SetBalance(int64(-step))
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, frame, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var batch [][]byte
+		select {
+		case batch = <-batches:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		var auth, public []byte
+		if step == 0 {
+			auth, err = e.FullUpdate()
+			if err == nil {
+				public, err = e.PublicFullUpdate()
+			}
+		} else {
+			auth, err = e.MarshalDeltaMask(counterFieldScore | counterFieldBalance)
+			if err == nil {
+				public, err = e.MarshalDeltaMask(counterFieldScore)
+			}
+		}
+		if err != nil || !bytes.Equal(frame, golem.WrapEntityUpdate(public)) {
+			t.Fatalf("step %d: non-owner received %x, expected public update %x, err %v", step, frame, public, err)
+		}
+		retained = append(retained, batch)
+		expected = append(expected, auth)
+	}
+	for i, b := range retained {
+		if len(b) != 1 || cap(b) != 1 || cap(b[0]) != len(b[0]) || !bytes.Equal(b[0], expected[i]) {
+			t.Fatalf("step %d: retained %x, want authoritative update %x", i, b, expected[i])
+		}
+	}
+}
 
 func TestDirectWrappedScalarFlush(t *testing.T) {
 	r := registry.NewRegistry()
