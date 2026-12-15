@@ -141,6 +141,9 @@ message Resync { string target_id = 1; }
 message TargetSchema {
   string target_id = 1;
   Schema schema = 2;
+  // Assigned by the hub on registration, stable across stream resyncs.
+  uint64 registration_id = 3;
+  string project = 4;
 }
 
 message WorldStatus {

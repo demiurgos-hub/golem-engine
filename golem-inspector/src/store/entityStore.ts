@@ -1,6 +1,6 @@
 import { readPosition, type Position } from '../protocol/decode';
 import { EntityFields } from '../protocol/fields';
-import { entityByTag, ObserveState, type EntityState, type Message, type Schema, type SchemaEntity } from '../protocol/messages';
+import { endsSession, entityByTag, ObserveState, type EntityState, type Message, type Schema, type SchemaEntity } from '../protocol/messages';
 
 /** One entity as the UI sees it; replaced (never mutated) on every change. */
 export interface EntityRecord {
@@ -20,6 +20,8 @@ export interface SnapshotProgress {
 
 export interface EntityStoreSnapshot {
   targetId: string | null;
+  /** null for legacy hubs, empty string for a registration without a project label. */
+  project: string | null;
   schema: Schema | null;
   entities: ReadonlyMap<bigint, EntityRecord>;
   epoch: number;
@@ -39,6 +41,10 @@ export interface EntityStoreSnapshot {
   updateCount: number;
 }
 
+export function isSnapshotReady(snap: EntityStoreSnapshot): boolean {
+  return snap.ready && !!snap.schema && !snap.snapshotProgress && !snap.needsResync;
+}
+
 export interface EntityStore {
   getState(): EntityStoreSnapshot;
   subscribe(listener: () => void): () => void;
@@ -50,8 +56,8 @@ export interface EntityStore {
 }
 
 interface PendingSnapshot {
+  schema: Schema;
   epoch: number;
-  lastSeq: number;
   tick: number;
   expectedCount: number;
   entities: Map<bigint, EntityRecord>;
@@ -65,6 +71,9 @@ export function makeRecord(schema: Schema | null, e: EntityState): EntityRecord 
 
 export function createEntityStore(): EntityStore {
   let targetId: string | null = null;
+  let registrationId = 0n;
+  let project: string | null = null;
+  let stagedSchema: Schema | null = null;
   let schema: Schema | null = null;
   let entities = new Map<bigint, EntityRecord>();
   let epoch = 0;
@@ -88,6 +97,7 @@ export function createEntityStore(): EntityStore {
   const rebuild = () => {
     cached = {
       targetId,
+      project,
       schema,
       entities,
       epoch,
@@ -114,20 +124,32 @@ export function createEntityStore(): EntityStore {
     for (const l of listeners) l();
   };
 
-  const clearInternal = (reason?: string) => {
+  const discardSnapshot = () => {
     entities = new Map();
     pending = null;
     hasSeq = false;
     seq = 0;
     ready = false;
+  };
+
+  const endSession = () => {
+    session += 1;
+    agentConnected = false;
+    registrationId = 0n;
+    project = null;
+    stagedSchema = schema = null;
+    statusEntityCount = null;
+  };
+
+  const clearInternal = (reason?: string) => {
+    discardSnapshot();
     // A transport close must not latch needsResync, or the next open would
     // resync on top of its own subscribe.
     if (reason && reason !== 'disconnected') {
       needsResync = true;
       resyncReason = reason;
     } else {
-      session += 1;
-      agentConnected = false;
+      endSession();
       needsResync = false;
       resyncReason = null;
     }
@@ -153,24 +175,36 @@ export function createEntityStore(): EntityStore {
   const apply = (msg: Message) => {
     if ('targetId' in msg && msg.targetId && msg.targetId !== targetId) return;
     switch (msg.type) {
-      case 'targetSchema':
-        schema = msg.schema;
+      case 'targetSchema': {
+        const nextId = msg.registrationId ?? 0n;
+        if (registrationId && nextId !== registrationId) endSession();
+        registrationId = nextId;
+        project = nextId ? msg.project ?? '' : null;
+        // A schema is announced before its records. Never apply it to the old world.
+        discardSnapshot();
+        stagedSchema = msg.schema;
+        if (!stagedSchema) return resync('missing_schema');
         bump();
         return;
+      }
       case 'error':
         lastError = { code: msg.code, message: msg.message };
         bump();
         return;
       case 'resyncRequired':
-        // The hub can replace the agent without closing the browser socket.
-        if (['agent_replaced', 'agent_reconnected', 'stale_agent'].includes(msg.reason)) session += 1;
+        if (endsSession(msg.reason)) {
+          // Legacy hubs send the replacement schema before the reason.
+          const legacySchema = registrationId ? null : stagedSchema;
+          endSession();
+          stagedSchema = legacySchema;
+        }
         epoch = msg.epoch;
         resync(msg.reason || 'resync_required');
         return;
       case 'worldStatus':
         epoch = msg.epoch;
         tick = msg.tick;
-        if (agentConnected && !msg.agentConnected) session += 1;
+        if (agentConnected && !msg.agentConnected) clearInternal('disconnected');
         agentConnected = msg.agentConnected;
         observeState = msg.observeState;
         statusEntityCount = msg.entityCount;
@@ -180,29 +214,37 @@ export function createEntityStore(): EntityStore {
         if (lastError?.code === 'target_not_found') lastError = null;
         bump();
         return;
-      case 'snapshotBegin':
+      case 'snapshotBegin': {
         // A snapshot is a fresh baseline; the hub's per-connection seq may
         // continue from earlier frames.
+        const descriptor = stagedSchema ?? schema;
+        if (!descriptor) return resync('missing_schema');
+        needsResync = false;
+        resyncReason = null;
+        ready = false;
         epoch = msg.epoch;
         seq = msg.seq;
         hasSeq = true;
-        pending = { epoch: msg.epoch, lastSeq: msg.seq, tick: msg.tick, expectedCount: msg.entityCount, entities: new Map() };
+        pending = { schema: descriptor, epoch, tick: msg.tick, expectedCount: msg.entityCount, entities: new Map() };
         if (lastError?.code === 'target_not_found') lastError = null;
         bump();
         return;
+      }
       case 'snapshotChunk': {
         if (!pending) return resync('snapshot_chunk_without_begin');
         if (msg.epoch !== pending.epoch) return resync('snapshot_epoch_mismatch');
         if (!nextSeq(msg.seq)) return;
-        for (const e of msg.entities) pending.entities.set(e.id, makeRecord(schema, e));
-        pending.lastSeq = msg.seq;
+        for (const e of msg.entities) pending.entities.set(e.id, makeRecord(pending.schema, e));
         bump();
         return;
       }
       case 'snapshotEnd': {
         if (!pending) return resync('snapshot_end_without_begin');
-        if (msg.epoch !== pending.epoch) return resync('snapshot_epoch_mismatch');
+        if (msg.epoch !== pending.epoch || epoch !== pending.epoch) return resync('snapshot_epoch_mismatch');
         if (!nextSeq(msg.seq)) return;
+        if (pending.entities.size !== pending.expectedCount) return resync('snapshot_entity_count_mismatch');
+        schema = pending.schema;
+        stagedSchema = null;
         entities = pending.entities;
         tick = pending.tick;
         pending = null;
@@ -255,12 +297,9 @@ export function createEntityStore(): EntityStore {
     },
     setTarget(next) {
       targetId = next;
-      schema = null;
       epoch = 0;
       tick = 0;
-      agentConnected = false;
       observeState = ObserveState.Idle;
-      statusEntityCount = null;
       lastError = null;
       clearInternal();
       bump();

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { Writer } from '../protocol/codec';
 import { decodeMessage, ObserveState, type Message, type Schema } from '../protocol/messages';
-import { createEntityStore } from './entityStore';
+import { createEntityStore, isSnapshotReady } from './entityStore';
+import { fullState } from '../lib/export';
 
 const schema: Schema = {
   fingerprint: 'f',
@@ -59,6 +60,83 @@ function storeFor(target = T) {
 }
 
 describe('entityStore', () => {
+  it('distinguishes overlapping registrations even when the replacement notice was lost', () => {
+    const store = storeFor();
+    const recover = (registrationId: bigint, project?: string) => {
+      store.apply({ type: 'resyncRequired', targetId: T, epoch: 1, reason: 'slow_consumer' });
+      store.apply({ type: 'targetSchema', targetId: T, schema, registrationId, project });
+      snapshot(1, 1, [1]).slice(1).forEach(store.apply);
+    };
+    recover(1n, 'Old');
+    const session = store.getState().session;
+    recover(1n, 'Old');
+    expect(store.getState()).toMatchObject({ session, project: 'Old' });
+    recover(2n);
+    expect(store.getState()).toMatchObject({ session: session + 1, project: '' });
+    recover(2n);
+    expect(store.getState().session).toBe(session + 1);
+  });
+
+  it('publishes the schema with its snapshot in both registration orders', () => {
+    for (const legacy of [false, true]) {
+      const store = storeFor();
+      snapshot(1, 1, [1]).forEach(store.apply);
+      const original = store.getState();
+      const changed = structuredClone(schema);
+      changed.entities[0]!.fields[3]!.name = 'temperature';
+      const announce = () => store.apply({ type: 'targetSchema', targetId: T, schema: changed, registrationId: legacy ? undefined : 2n });
+      const replace = () => store.apply({ type: 'resyncRequired', targetId: T, epoch: 1, reason: 'agent_replaced' });
+      if (legacy) announce(); else replace();
+      expect(isSnapshotReady(store.getState())).toBe(false);
+      expect(store.getState().entities.size).toBe(0);
+      if (legacy) replace(); else announce();
+      const [, begin, chunk, end] = snapshot(1, 1, [1]);
+      store.apply(begin!);
+      store.apply(chunk!);
+      expect(store.getState().schema).toBeNull();
+      store.apply(end!);
+      const current = store.getState();
+      expect(current.session).toBe(original.session + 1);
+      expect(isSnapshotReady(current)).toBe(true);
+      expect(fullState(original.entities.get(1n)!, original.schema!).variables).toEqual({ hp: 5 });
+      expect(fullState(current.entities.get(1n)!, current.schema!).variables).toEqual({ temperature: 5 });
+    }
+  });
+
+  it('rejects a partial, superseded or mismatched snapshot and recovers without another schema', () => {
+    const store = storeFor();
+    const [announce, begin, chunk, end] = snapshot(1, 1, [1]);
+    store.apply(announce!);
+    store.apply(begin!);
+    store.apply({ type: 'snapshotChunk', targetId: T, epoch: 1, seq: 2, entities: [] });
+    store.apply(end!);
+    expect(store.getState().resyncReason).toBe('snapshot_entity_count_mismatch');
+    store.apply(begin!);
+    store.apply(chunk!);
+    store.apply(announce!);
+    store.apply(end!);
+    expect(store.getState().resyncReason).toBe('snapshot_end_without_begin');
+    store.apply(begin!);
+    store.apply(chunk!);
+    store.apply({ type: 'snapshotEnd', targetId: T, epoch: 2, seq: 3 });
+    expect(store.getState().resyncReason).toBe('snapshot_epoch_mismatch');
+    expect(store.getState().schema).toBeNull();
+    snapshot(2, 4, [1]).slice(1).forEach(store.apply);
+    expect(isSnapshotReady(store.getState())).toBe(true);
+  });
+
+  it('ends tracking when the agent goes offline on an open browser socket', () => {
+    const store = storeFor();
+    snapshot(1, 1, [1]).forEach(store.apply);
+    const status = (agentConnected: boolean) => store.apply({ type: 'worldStatus', targetId: T, epoch: 1,
+      entityCount: 1, ready: true, agentConnected, observeState: ObserveState.Ready, tick: 10 });
+    status(true);
+    const before = store.getState().session;
+    status(false);
+    status(false);
+    expect(store.getState()).toMatchObject({ session: before + 1, ready: false, schema: null });
+  });
+
   it('distinguishes adjacent signed 64-bit IDs throughout the wire and store lifecycle', () => {
     const store = storeFor();
     snapshot(1, 1, []).forEach(store.apply);

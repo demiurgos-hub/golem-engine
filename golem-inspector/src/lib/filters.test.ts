@@ -9,7 +9,8 @@ function record(id: bigint, typeName: string, space: number): EntityRecord {
 }
 
 const rows = [record(3n, 'Crate', 2), record(1n, 'Actor', 0), record(2n, 'Actor', 2), record(4n, 'Actor', 5)];
-const snap = { ...createEntityStore().getState(), ready: true, entities: new Map(rows.map((e) => [e.id, e])) };
+const snap = { ...createEntityStore().getState(), ready: true, entities: new Map(rows.map((e) => [e.id, e])),
+  schema: { fingerprint: 'f', dimensions: 2, removedTag: 3, types: [], entities: [] } };
 const spaces = spacesOf(rows);
 const watching = { ...startObservation(0), space: 0, selectedId: 2n, following: true, stars: new Set([2n]) };
 

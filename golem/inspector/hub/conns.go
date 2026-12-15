@@ -116,27 +116,30 @@ func (c *clientConn) enqueue(h *Hub, item [][]byte) {
 		}
 	}
 	c.overflows = append(keep, now)
-	if len(c.overflows) > 3 {
-		h.metrics.inc("closes_total", "role", "client", "reason", "slow_consumer")
-		c.closeWith(closeSlowConsumer, "slow_consumer")
+	if len(c.overflows) > 3 || c.target == nil {
+		h.metrics.inc("closes_total", "role", "client", "reason", wire.ReasonSlowConsumer)
+		c.closeWith(closeSlowConsumer, wire.ReasonSlowConsumer)
 		return
 	}
-	for drained := false; !drained; {
+	c.discardQueue()
+	h.metrics.inc("resync_total", "reason", wire.ReasonSlowConsumer)
+	t := c.target
+	// The discarded backlog may contain the only notice of an agent replacement.
+	recovery := [][]byte{
+		wire.Encode(&wire.ResyncRequired{TargetID: t.id, Epoch: t.world.epoch, Reason: wire.ReasonSlowConsumer}),
+		t.schemaFrame,
+	}
+	c.queue <- append(recovery, h.snapshotItemLocked(c, t)...)
+}
+
+// Only the holder of Hub.mu can enqueue, so the queue stays empty after draining.
+func (c *clientConn) discardQueue() {
+	for {
 		select {
 		case <-c.queue:
 		default:
-			drained = true
+			return
 		}
-	}
-	h.metrics.inc("resync_total", "reason", "slow_consumer")
-	recovery := [][]byte{}
-	if t := c.target; t != nil {
-		recovery = append(recovery, wire.Encode(&wire.ResyncRequired{TargetID: t.id, Epoch: t.world.epoch, Reason: "slow_consumer"}))
-		recovery = append(recovery, h.snapshotItemLocked(c, t)...)
-	}
-	select {
-	case c.queue <- recovery:
-	default:
 	}
 }
 
@@ -377,8 +380,8 @@ func (h *Hub) serveClient(c *clientConn) {
 					wcancel()
 					if err != nil {
 						if errors.Is(err, context.DeadlineExceeded) {
-							h.metrics.inc("closes_total", "role", "client", "reason", "slow_consumer")
-							c.closeWith(closeSlowConsumer, "slow_consumer")
+							h.metrics.inc("closes_total", "role", "client", "reason", wire.ReasonSlowConsumer)
+							c.closeWith(closeSlowConsumer, wire.ReasonSlowConsumer)
 						} else {
 							c.closeWith(websocket.StatusGoingAway, "write_failed")
 						}

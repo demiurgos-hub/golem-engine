@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { WireError } from './codec';
 import { decodeEntity, readPosition, readVarintField, type Value } from './decode';
 import { EntityFields } from './fields';
-import { decodeMessage, encodePing, encodeResync, encodeSubscribe, entityByTag, VersionError, type Message, type Schema } from './messages';
+import { decodeMessage, encodePing, encodeResync, encodeSubscribe, endsSession, entityByTag, VersionError, type Message, type Schema } from './messages';
 
 // Golden fixtures written by `go test ./golem/inspector/wire -update`.
 const fixtureDir = fileURLToPath(new URL('../../../golem/inspector/wire/testdata/', import.meta.url));
@@ -49,6 +49,12 @@ describe('golden fixtures', () => {
     const { type, ...body } = msg as Message;
     expect(type).toBe(lowerFirst(fixture.type));
     expect(normalize(body)).toEqual(normalize(fixture.want));
+    if (msg?.type === 'resyncRequired') expect(endsSession(msg.reason)).toBe(fixture.name.startsWith('session_'));
+  });
+
+  it('keeps the hub registration ID exact and accepts legacy schemas', () => {
+    expect(decodeMessage(load('registered_schema.bin'))).toMatchObject({ registrationId: 9007199254740993n, project: 'Mines' });
+    expect(decodeMessage(load('target_schema.bin'))).not.toHaveProperty('registrationId');
   });
 
   it('encodes browser messages byte-for-byte like Go', () => {

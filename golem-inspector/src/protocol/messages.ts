@@ -7,6 +7,11 @@ import { Reader, Writer, WireError, WIRE_BYTES, WIRE_VARINT } from './codec';
 
 export const PROTOCOL_VERSION = 1;
 
+/** Mirrors the hub's session-ending ResyncRequired reasons, including legacy hubs. */
+export function endsSession(reason: string): boolean {
+  return ['agent_replaced', 'agent_reconnected', 'stale_agent', 'agent_offline'].includes(reason);
+}
+
 export enum FieldKind {
   Scalar = 0,
   Custom = 1,
@@ -95,7 +100,7 @@ export type Message =
   | { type: 'error'; code: string; message: string; targetId: string }
   | { type: 'subscribe'; targetId: string }
   | { type: 'resync'; targetId: string }
-  | { type: 'targetSchema'; targetId: string; schema: Schema | null }
+  | { type: 'targetSchema'; targetId: string; schema: Schema | null; registrationId?: bigint; project?: string }
   | { type: 'worldStatus'; targetId: string; epoch: number; entityCount: number; ready: boolean; agentConnected: boolean; observeState: ObserveState; tick: number }
   | { type: 'resyncRequired'; targetId: string; epoch: number; reason: string };
 
@@ -413,6 +418,8 @@ function decodeBody(type: MessageType, r: Reader): Message {
         const { field: f, wire: w } = r.tag();
         if (f === 1) m.targetId = str(r, f, w);
         else if (f === 2) m.schema = decodeSchema(sub(r, f, w));
+        else if (f === 3) m.registrationId = u64(r, f, w);
+        else if (f === 4) m.project = str(r, f, w);
         else r.skip(w);
       }
       return m;

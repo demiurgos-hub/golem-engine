@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { Writer } from '../protocol/codec';
 import { decodeMessage, type Schema } from '../protocol/messages';
-import { makeRecord } from '../store/entityStore';
+import { createEntityStore, makeRecord } from '../store/entityStore';
 import { exportBlob, fullState } from './export';
 
 const id = 9007199254740993n;
@@ -39,11 +39,26 @@ describe('copy and export', () => {
   });
 
   it('retains the original snapshot across batches and includes all matching records', async () => {
-    const input = new Map(Array.from({ length: 1500 }, (_, i) => [i, { ...actor, id: BigInt(i) }]));
-    const pending = exportBlob([...input.values()], schema, 'full');
-    input.set(1499, { ...actor, space: 4 });
+    const store = createEntityStore();
+    const targetId = 'cave';
+    store.setTarget(targetId);
+    store.apply({ type: 'targetSchema', targetId, schema });
+    store.apply({ type: 'snapshotBegin', targetId, seq: 1, epoch: 1, tick: 1, entityCount: 1500 });
+    store.apply({ type: 'snapshotChunk', targetId, seq: 2, epoch: 1,
+      entities: Array.from({ length: 1500 }, (_, i) => ({ typeTag: 1, state, id: BigInt(i), space: 3 })) });
+    store.apply({ type: 'snapshotEnd', targetId, seq: 3, epoch: 1 });
+    const captured = store.getState();
+    const pending = exportBlob([...captured.entities.values()], captured.schema!, 'full');
+    store.apply({ type: 'batch', targetId, seq: 4, epoch: 1, tick: 2,
+      spawns: [{ id: 1500n, typeTag: 1, state }], removals: [{ id: 1498n, revision: 1 }],
+      moves: [{ id: 1499n, space: 4 }],
+      deltas: [{ id: 1499n, typeTag: 2, revision: 1, mask: 2n, delta: new Writer().tag(2, 0).varint(17).finish() }] });
+    expect(store.getState().entities.has(1498n)).toBe(false);
+    expect(fullState(store.getState().entities.get(1499n)!, schema)).toMatchObject({ space: 4, variables: { int64: '17' } });
+    store.apply({ type: 'targetSchema', targetId, schema: { ...schema, entities: [] } });
     const output = JSON.parse(await (await pending).text());
     expect(output).toHaveLength(1500);
+    expect(output[1498].id).toBe('1498');
     expect(output[1499]).toMatchObject({ space: 3, id: '1499', variables: { int64: String(-id) } });
   });
 

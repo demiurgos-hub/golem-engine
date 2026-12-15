@@ -5,7 +5,7 @@ import { defaultPlane, defaultMarker, loadProfile, profileKey, type Profile, typ
 import { EMPTY_FILTERS, filterEntities, reconcile, spacesOf, startObservation, type ClientFilters } from '../lib/filters';
 import { createConnectionStore, type ConnectionState } from '../store/connectionStore';
 import { createDebugLog } from '../store/debugLog';
-import { createEntityStore, type EntityRecord, type EntityStoreSnapshot } from '../store/entityStore';
+import { createEntityStore, isSnapshotReady, type EntityRecord, type EntityStoreSnapshot } from '../store/entityStore';
 
 type InspectorContextValue = ReturnType<typeof useInspectorModel>;
 const InspectorContext = createContext<InspectorContextValue | null>(null);
@@ -100,8 +100,13 @@ function useInspectorModel() {
   const snap = useSyncExternalStore(entityStore.subscribe, entityStore.getState, entityStore.getState);
   const conn = useSyncExternalStore(connectionStore.subscribe, connectionStore.getState, connectionStore.getState);
   const selectedTarget = targets.find((t) => t.targetId === selectedTargetId) ?? null;
-  const ready = conn.status === 'connected' && snap.ready && snap.agentConnected && !snap.snapshotProgress &&
-    !snap.needsResync && snap.targetId === selectedTargetId && selectedTarget?.connected !== false;
+  const ready = conn.status === 'connected' && isSnapshotReady(snap) && snap.agentConnected &&
+    snap.targetId === selectedTargetId && !!selectedTarget?.connected;
+  const canUseSnapshot = () => {
+    const current = entityStore.getState();
+    return ready && current.session === snap.session && current.schema === snap.schema && isSnapshotReady(current) &&
+      current.agentConnected && connectionStore.getState().status === 'connected';
+  };
   const [notice, notify] = useState('');
   useEffect(() => {
     if (!notice) return;
@@ -155,7 +160,7 @@ function useInspectorModel() {
   const searchRef = useRef<HTMLInputElement>(null);
   const typesRef = useRef<HTMLButtonElement>(null);
   return {
-    entityStore, connectionStore, debugLog, client, ready, notice, notify,
+    entityStore, connectionStore, debugLog, client, snap, ready, canUseSnapshot, notice, notify,
     filters, setFilters, spaces, changeSpace, ...view, ...observation, selectEntity, toggleStar,
     center, centerRequest, setFollowing, searchRef, typesRef,
     targets, targetsLoading, targetsError, selectedTargetId, selectedTarget, selectTarget,
@@ -176,8 +181,7 @@ export function useInspector(): InspectorContextValue {
 }
 
 export function useEntityStore(): EntityStoreSnapshot {
-  const { entityStore } = useInspector();
-  return useSyncExternalStore(entityStore.subscribe, entityStore.getState, entityStore.getState);
+  return useInspector().snap;
 }
 
 export function useConnectionStore(): ConnectionState {

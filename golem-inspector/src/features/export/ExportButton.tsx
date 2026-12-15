@@ -4,14 +4,14 @@ import { exportBlob, type ExportMode } from '../../lib/export';
 import { Dialog, DialogHeader, Icon } from '../Controls';
 
 export function ExportButton() {
-  const { filteredEntities, ready, space, notify } = useInspector();
+  const { filteredEntities, ready, canUseSnapshot, space, notify } = useInspector();
   const { schema } = useEntityStore();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const disabled = !ready || !schema || !filteredEntities.length || busy;
   const close = () => setOpen(false);
   const download = async (mode: ExportMode) => {
-    if (disabled) return;
+    if (disabled || !canUseSnapshot()) return;
     close();
     setBusy(true);
     try {

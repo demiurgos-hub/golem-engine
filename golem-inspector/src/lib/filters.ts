@@ -1,4 +1,4 @@
-import type { EntityRecord, EntityStoreSnapshot } from '../store/entityStore';
+import { isSnapshotReady, type EntityRecord, type EntityStoreSnapshot } from '../store/entityStore';
 
 export interface ClientFilters {
   query: string;
@@ -40,7 +40,7 @@ export function reconcile(
   previous: Observation, snap: EntityStoreSnapshot, spaces: readonly number[], filters: ClientFilters,
 ): Observation {
   const current = previous.session === snap.session ? previous : startObservation(snap.session);
-  if (!snap.ready || snap.snapshotProgress || snap.needsResync) return current;
+  if (!isSnapshotReady(snap)) return current;
 
   let { space, stars, selectedId, following } = current;
   if (stars.size && [...stars].some((id) => !snap.entities.has(id))) {

@@ -9,7 +9,7 @@ import { FieldTree } from './ValueTree';
 export function EntityDetail({ edit }: { edit: (name: string) => void }) {
   const entity = useSelectedEntity();
   const { schema } = useEntityStore();
-  const { marker, stars, toggleStar, setFollowing, following, center, selectEntity, ready, notify, selectedTarget } = useInspector();
+  const { marker, stars, toggleStar, setFollowing, following, center, selectEntity, ready, canUseSnapshot, notify, selectedTarget } = useInspector();
   const schemaEntity = entity ? entityByTag(schema, entity.typeTag) : undefined;
   const decoded = useMemo(
     () => (entity && schema && schemaEntity ? decodeEntity(schema, schemaEntity, entity.fields) : null),
@@ -17,7 +17,7 @@ export function EntityDetail({ edit }: { edit: (name: string) => void }) {
   );
   const [manualCopy, setManualCopy] = useState('');
   const copy = async (json: boolean) => {
-    if (!entity || !schema || !ready) return;
+    if (!entity || !schema || !canUseSnapshot()) return;
     let text: string;
     try {
       text = json ? JSON.stringify(fullState(entity, schema), null, 2) : String(entity.id);

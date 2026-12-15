@@ -21,6 +21,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Golem Inspector keeps exported and copied data paired with the correct schema when a server is replaced. Slow connections now detect replacements even when both servers reuse the same entity IDs.
 - The 2D `golem/nav/pathing` backend now reaches the correct cell on 57- and 113-step routes, including turns and westbound or northbound searches that could hang.
 - Golem Inspector preserves exact 64-bit entity IDs and lets you scroll through every result beyond the first 1,000 matches.
 - Concurrent cold starts can share an identical navigation cache file when Windows blocks replacement while another worker is reading it.

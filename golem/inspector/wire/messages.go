@@ -161,8 +161,10 @@ type Resync struct {
 
 // TargetSchema sends a target's schema to a browser before its snapshot.
 type TargetSchema struct {
-	TargetID string  `json:"targetId"`
-	Schema   *Schema `json:"schema"`
+	TargetID       string  `json:"targetId"`
+	Schema         *Schema `json:"schema"`
+	RegistrationID uint64  `json:"registrationId,omitempty"`
+	Project        string  `json:"project,omitempty"`
 }
 
 // WorldStatus summarizes a target for a browser.
@@ -175,6 +177,17 @@ type WorldStatus struct {
 	ObserveState   ObserveState `json:"observeState"`
 	Tick           uint64       `json:"tick"`
 }
+
+// Only the first four resync reasons end a browser's tracking session.
+const (
+	ReasonAgentReplaced    = "agent_replaced"
+	ReasonAgentReconnected = "agent_reconnected"
+	ReasonStaleAgent       = "stale_agent"
+	ReasonAgentOffline     = "agent_offline"
+
+	ReasonSlowConsumer = "slow_consumer"
+	ReasonSeqGap       = "seq_gap"
+)
 
 // ResyncRequired tells a browser to discard its state for a target.
 type ResyncRequired struct {
@@ -423,6 +436,10 @@ func decodeBody(tag int, buf []byte, parent *reader) Message {
 				sub := newReader(r.bytesField(f, wt))
 				v.Schema = decodeSchema(sub)
 				r.adopt(sub)
+			case 3:
+				v.RegistrationID = r.uint64Field(f, wt)
+			case 4:
+				v.Project = r.stringField(f, wt)
 			default:
 				r.skip(wt)
 			}
@@ -744,6 +761,8 @@ func (m *TargetSchema) encodeBody(w *pb.Writer) {
 	if m.Schema != nil {
 		putMessage(w, 2, m.Schema.Encode())
 	}
+	putUint(w, 3, m.RegistrationID)
+	putString(w, 4, m.Project)
 }
 
 func (m *WorldStatus) encodeBody(w *pb.Writer) {

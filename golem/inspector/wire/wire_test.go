@@ -139,8 +139,14 @@ func fixtureMessages() []struct {
 		{"subscribe", &Subscribe{TargetID: "cave-7"}},
 		{"resync", &Resync{TargetID: "cave-7"}},
 		{"target_schema", &TargetSchema{TargetID: "cave-7", Schema: fixtureSchema()}},
+		{"registered_schema", &TargetSchema{TargetID: "cave-7", Schema: fixtureSchema(), RegistrationID: 1<<53 + 1, Project: "Mines"}},
 		{"world_status", &WorldStatus{TargetID: "cave-7", Epoch: 2, EntityCount: 1, Ready: true, AgentConnected: true, ObserveState: ObserveReady, Tick: 905}},
-		{"resync_required", &ResyncRequired{TargetID: "cave-7", Epoch: 2, Reason: "seq_gap"}},
+		{"resync_required", &ResyncRequired{TargetID: "cave-7", Epoch: 2, Reason: ReasonSeqGap}},
+		{"slow_consumer", &ResyncRequired{TargetID: "cave-7", Reason: ReasonSlowConsumer}},
+		{"session_replaced", &ResyncRequired{TargetID: "cave-7", Reason: ReasonAgentReplaced}},
+		{"session_reconnected", &ResyncRequired{TargetID: "cave-7", Reason: ReasonAgentReconnected}},
+		{"session_stale", &ResyncRequired{TargetID: "cave-7", Reason: ReasonStaleAgent}},
+		{"session_offline", &ResyncRequired{TargetID: "cave-7", Reason: ReasonAgentOffline}},
 	}
 }
 

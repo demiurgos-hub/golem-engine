@@ -45,13 +45,14 @@ type Hub struct {
 	metrics  *metrics
 	handler  http.Handler
 
-	mu          sync.Mutex
-	targets     map[string]*target
-	agents      map[*agentConn]struct{}
-	clients     map[*clientConn]struct{}
-	pending     int
-	pendingByIP map[string]int
-	closed      bool
+	mu                 sync.Mutex
+	lastRegistrationID uint64
+	targets            map[string]*target
+	agents             map[*agentConn]struct{}
+	clients            map[*clientConn]struct{}
+	pending            int
+	pendingByIP        map[string]int
+	closed             bool
 
 	shuttingDown atomic.Bool
 	stop         chan struct{}
@@ -203,10 +204,10 @@ func (h *Hub) sweep(now time.Time) {
 	for _, t := range h.targets {
 		switch {
 		case t.agent != nil && now.Sub(t.lastMessageAt) > h.cfg.AgentHeartbeatTimeout:
-			t.agent.closeWith(closeStaleAgent, "stale_agent")
-			h.purgeLocked(t, "stale_agent")
+			t.agent.closeWith(closeStaleAgent, wire.ReasonStaleAgent)
+			h.purgeLocked(t, wire.ReasonStaleAgent)
 		case t.agent == nil && now.Sub(t.disconnectedAt) > h.cfg.AgentHeartbeatTimeout:
-			h.purgeLocked(t, "agent_offline")
+			h.purgeLocked(t, wire.ReasonAgentOffline)
 		}
 	}
 	for c := range h.clients {
@@ -230,11 +231,13 @@ func (h *Hub) purgeLocked(t *target, reason string) {
 	}
 	for c := range t.viewers {
 		h.metrics.inc("resync_total", "reason", reason)
+		// A full queue must not turn a terminal notice into a snapshot of the removed world.
+		c.target = nil
+		c.discardQueue()
 		c.enqueue(h, [][]byte{
 			wire.Encode(&wire.ResyncRequired{TargetID: t.id, Epoch: t.world.epoch, Reason: reason}),
 			wire.Encode(&wire.Error{Code: "target_not_found", Message: "target went offline", TargetID: t.id}),
 		})
-		c.target = nil
 	}
 	if t.agent != nil {
 		t.agent.target = nil
@@ -271,9 +274,9 @@ func (h *Hub) registerLocked(a *agentConn, reg *wire.Register, now time.Time) (c
 		old.target = nil
 		h.metrics.inc("closes_total", "role", "agent", "reason", "replaced")
 		old.closeWith(closeReplaced, "replaced")
-		resync = "agent_replaced"
+		resync = wire.ReasonAgentReplaced
 	} else if t.world.ready || t.world.epoch > 0 {
-		resync = "agent_reconnected"
+		resync = wire.ReasonAgentReconnected
 	}
 	if t.stopTimer != nil {
 		t.stopTimer.Stop()
@@ -284,7 +287,10 @@ func (h *Hub) registerLocked(a *agentConn, reg *wire.Register, now time.Time) (c
 	t.agent = a
 	t.labels = reg.Labels
 	t.schema = reg.Schema
-	t.schemaFrame = wire.Encode(&wire.TargetSchema{TargetID: t.id, Schema: reg.Schema})
+	h.lastRegistrationID++
+	t.schemaFrame = wire.Encode(&wire.TargetSchema{
+		TargetID: t.id, Schema: reg.Schema, RegistrationID: h.lastRegistrationID, Project: reg.Labels["project"],
+	})
 	t.engineVersion = reg.EngineVersion
 	t.registeredAt, t.connectedAt, t.lastMessageAt = now, now, now
 	t.lastError = ""
@@ -292,12 +298,12 @@ func (h *Hub) registerLocked(a *agentConn, reg *wire.Register, now time.Time) (c
 	t.wantObserve = false
 	t.observeState = wire.ObserveIdle
 	for c := range t.viewers {
-		item := [][]byte{t.schemaFrame}
+		var item [][]byte
 		if resync != "" {
 			h.metrics.inc("resync_total", "reason", resync)
 			item = append(item, wire.Encode(&wire.ResyncRequired{TargetID: t.id, Reason: resync}))
 		}
-		c.enqueue(h, append(item, h.statusFrame(t)))
+		c.enqueue(h, append(item, t.schemaFrame, h.statusFrame(t)))
 	}
 	if len(t.viewers) > 0 {
 		h.startLocked(t, now)
@@ -373,7 +379,7 @@ func (h *Hub) snapshotChunkLocked(t *target, m *wire.SnapshotChunk, now time.Tim
 		h.snapshotFailedLocked(t, "snapshot_epoch_mismatch", now)
 		return
 	case m.Seq != p.seq+1:
-		h.snapshotFailedLocked(t, "seq_gap", now)
+		h.snapshotFailedLocked(t, wire.ReasonSeqGap, now)
 		return
 	}
 	p.seq = m.Seq
@@ -397,7 +403,7 @@ func (h *Hub) snapshotEndLocked(t *target, m *wire.SnapshotEnd, now time.Time) {
 		h.snapshotFailedLocked(t, "snapshot_epoch_mismatch", now)
 		return
 	case m.Seq != p.seq+1:
-		h.snapshotFailedLocked(t, "seq_gap", now)
+		h.snapshotFailedLocked(t, wire.ReasonSeqGap, now)
 		return
 	case uint64(len(p.entities)) != p.count:
 		h.snapshotFailedLocked(t, "snapshot_entity_count_mismatch", now)
@@ -439,8 +445,8 @@ func (h *Hub) batchLocked(t *target, b *wire.Batch, now time.Time) {
 		return // stale frames from an earlier epoch, or before the snapshot
 	}
 	if b.Seq != w.seq+1 {
-		t.lastError = "seq_gap"
-		h.resetWorldLocked(t, "seq_gap")
+		t.lastError = wire.ReasonSeqGap
+		h.resetWorldLocked(t, wire.ReasonSeqGap)
 		h.requestSnapshotLocked(t, now)
 		return
 	}

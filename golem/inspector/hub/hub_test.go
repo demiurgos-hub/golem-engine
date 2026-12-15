@@ -507,6 +507,85 @@ func TestPendingAgentLimit(t *testing.T) {
 	th.agent("ok-2", nil) // registration freed the pending slot
 }
 
+func TestOverflowRecoversRegistrationAndPreservesPurge(t *testing.T) {
+	h := newTestHub(t, nil).hub
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now()
+	register := func(project string) *wire.TargetSchema {
+		t.Helper()
+		a := &agentConn{send: make(chan []byte, 1), done: make(chan struct{})}
+		reg := &wire.Register{TargetID: "cave", Schema: testSchema(), Labels: map[string]string{"project": project}}
+		if code, reason := h.registerLocked(a, reg, now); code != 0 {
+			t.Fatal(reason)
+		}
+		msg, err := wire.Decode(h.targets["cave"].schemaFrame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return msg.(*wire.TargetSchema)
+	}
+	first := register("one")
+	target := h.targets["cave"]
+	c := &clientConn{queue: make(chan [][]byte, 1), done: make(chan struct{})}
+	h.acquireLocked(c, target, now)
+	snapshot := func() {
+		h.snapshotBeginLocked(target, &wire.SnapshotBegin{Epoch: 1, Seq: 1, EntityCount: 1}, now)
+		h.snapshotChunkLocked(target, &wire.SnapshotChunk{Epoch: 1, Seq: 2, Entities: []wire.EntityState{
+			{ID: 42, TypeTag: 1, State: actorState(42, 0, 5)},
+		}}, now)
+		h.snapshotEndLocked(target, &wire.SnapshotEnd{Epoch: 1, Seq: 3}, now)
+	}
+	read := func() []wire.Message {
+		t.Helper()
+		if len(c.queue) == 0 {
+			t.Fatal("empty recovery queue")
+		}
+		var messages []wire.Message
+		for _, frame := range <-c.queue {
+			m, err := wire.Decode(frame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			messages = append(messages, m)
+		}
+		return messages
+	}
+	checkRecovery := func(want *wire.TargetSchema, ready bool) {
+		t.Helper()
+		msgs := read()
+		got := msgs[1].(*wire.TargetSchema)
+		if msgs[0].(*wire.ResyncRequired).Reason != wire.ReasonSlowConsumer ||
+			got.RegistrationID != want.RegistrationID || got.Project != want.Project ||
+			msgs[len(msgs)-1].(*wire.WorldStatus).Ready != ready {
+			t.Fatalf("wrong recovery for %s: %+v", want.Project, msgs)
+		}
+		if ready && msgs[3].(*wire.SnapshotChunk).Entities[0].ID != 42 {
+			t.Fatal("missing recovery entity")
+		}
+	}
+	snapshot()
+	c.enqueue(h, [][]byte{h.statusFrame(target)})
+	checkRecovery(first, true)
+	replacement := register("two")
+	if first.RegistrationID == 0 || replacement.RegistrationID <= first.RegistrationID || replacement.Project != "two" {
+		t.Fatalf("registration did not advance: %+v -> %+v", first, replacement)
+	}
+	// Drop the queued replacement before the new agent supplies any data.
+	c.enqueue(h, [][]byte{h.statusFrame(target)})
+	checkRecovery(replacement, false)
+	snapshot()
+	c.enqueue(h, [][]byte{h.statusFrame(target)})
+	checkRecovery(replacement, true)
+	c.enqueue(h, [][]byte{h.statusFrame(target)})
+	h.purgeLocked(target, wire.ReasonStaleAgent)
+	msgs := read()
+	if len(msgs) != 2 || msgs[0].(*wire.ResyncRequired).Reason != wire.ReasonStaleAgent ||
+		msgs[1].(*wire.Error).Code != "target_not_found" || c.target != nil {
+		t.Fatalf("lost terminal notice: %+v", msgs)
+	}
+}
+
 func TestSlowClientIsResyncedThenClosed(t *testing.T) {
 	th := newTestHub(t, func(c *Config) { c.ClientQueueItems = 1 })
 	agent := th.agent("cave-1", nil)

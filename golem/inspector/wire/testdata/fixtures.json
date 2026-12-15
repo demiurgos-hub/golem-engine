@@ -650,6 +650,235 @@
       }
     },
     {
+      "name": "registered_schema",
+      "file": "registered_schema.bin",
+      "type": "TargetSchema",
+      "want": {
+        "targetId": "cave-7",
+        "schema": {
+          "fingerprint": "abc123",
+          "dimensions": 3,
+          "removedTag": 5,
+          "entities": [
+            {
+              "name": "Actor",
+              "stateTag": 1,
+              "deltaTag": 2,
+              "global": false,
+              "fields": [
+                {
+                  "name": "entity_id",
+                  "tag": 1,
+                  "bit": -1,
+                  "sync": "",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "int64",
+                  "keyType": "",
+                  "role": "identity"
+                },
+                {
+                  "name": "pos_x",
+                  "tag": 2,
+                  "bit": 0,
+                  "sync": "",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "float",
+                  "keyType": "",
+                  "role": "position"
+                },
+                {
+                  "name": "pos_y",
+                  "tag": 3,
+                  "bit": 1,
+                  "sync": "",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "float",
+                  "keyType": "",
+                  "role": "position"
+                },
+                {
+                  "name": "pos_z",
+                  "tag": 4,
+                  "bit": 2,
+                  "sync": "",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "float",
+                  "keyType": "",
+                  "role": "position"
+                },
+                {
+                  "name": "revision",
+                  "tag": 1000,
+                  "bit": -1,
+                  "sync": "",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "uint64",
+                  "keyType": "",
+                  "role": "revision"
+                },
+                {
+                  "name": "name",
+                  "tag": 5,
+                  "bit": -1,
+                  "sync": "once",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "string",
+                  "keyType": "",
+                  "role": "variable"
+                },
+                {
+                  "name": "health",
+                  "tag": 6,
+                  "bit": 3,
+                  "sync": "tick",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "int32",
+                  "keyType": "",
+                  "role": "variable"
+                },
+                {
+                  "name": "gold",
+                  "tag": 7,
+                  "bit": 4,
+                  "sync": "tick",
+                  "ownerOnly": true,
+                  "kind": 0,
+                  "type": "uint32",
+                  "keyType": "",
+                  "role": "variable"
+                },
+                {
+                  "name": "tags",
+                  "tag": 8,
+                  "bit": 5,
+                  "sync": "tick",
+                  "ownerOnly": false,
+                  "kind": 2,
+                  "type": "string",
+                  "keyType": "",
+                  "role": "variable"
+                },
+                {
+                  "name": "stats",
+                  "tag": 9,
+                  "bit": 6,
+                  "sync": "tick",
+                  "ownerOnly": false,
+                  "kind": 3,
+                  "type": "int32",
+                  "keyType": "string",
+                  "role": "variable"
+                },
+                {
+                  "name": "held",
+                  "tag": 10,
+                  "bit": 7,
+                  "sync": "tick",
+                  "ownerOnly": false,
+                  "kind": 1,
+                  "type": "Item",
+                  "keyType": "",
+                  "role": "variable"
+                }
+              ],
+              "is3d": true
+            },
+            {
+              "name": "Marker",
+              "stateTag": 3,
+              "deltaTag": 4,
+              "global": true,
+              "fields": [
+                {
+                  "name": "entity_id",
+                  "tag": 1,
+                  "bit": -1,
+                  "sync": "",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "int64",
+                  "keyType": "",
+                  "role": "identity"
+                },
+                {
+                  "name": "pos_x",
+                  "tag": 2,
+                  "bit": 0,
+                  "sync": "",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "float",
+                  "keyType": "",
+                  "role": "position"
+                },
+                {
+                  "name": "pos_y",
+                  "tag": 3,
+                  "bit": 1,
+                  "sync": "",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "float",
+                  "keyType": "",
+                  "role": "position"
+                },
+                {
+                  "name": "revision",
+                  "tag": 1000,
+                  "bit": -1,
+                  "sync": "",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "uint64",
+                  "keyType": "",
+                  "role": "revision"
+                }
+              ],
+              "is3d": false
+            }
+          ],
+          "types": [
+            {
+              "name": "Item",
+              "fields": [
+                {
+                  "name": "name",
+                  "tag": 1,
+                  "bit": -1,
+                  "sync": "",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "string",
+                  "keyType": "",
+                  "role": ""
+                },
+                {
+                  "name": "qty",
+                  "tag": 2,
+                  "bit": -1,
+                  "sync": "",
+                  "ownerOnly": false,
+                  "kind": 0,
+                  "type": "int32",
+                  "keyType": "",
+                  "role": ""
+                }
+              ]
+            }
+          ]
+        },
+        "registrationId": 9007199254740993,
+        "project": "Mines"
+      }
+    },
+    {
       "name": "world_status",
       "file": "world_status.bin",
       "type": "WorldStatus",
@@ -671,6 +900,56 @@
         "targetId": "cave-7",
         "epoch": 2,
         "reason": "seq_gap"
+      }
+    },
+    {
+      "name": "slow_consumer",
+      "file": "slow_consumer.bin",
+      "type": "ResyncRequired",
+      "want": {
+        "targetId": "cave-7",
+        "epoch": 0,
+        "reason": "slow_consumer"
+      }
+    },
+    {
+      "name": "session_replaced",
+      "file": "session_replaced.bin",
+      "type": "ResyncRequired",
+      "want": {
+        "targetId": "cave-7",
+        "epoch": 0,
+        "reason": "agent_replaced"
+      }
+    },
+    {
+      "name": "session_reconnected",
+      "file": "session_reconnected.bin",
+      "type": "ResyncRequired",
+      "want": {
+        "targetId": "cave-7",
+        "epoch": 0,
+        "reason": "agent_reconnected"
+      }
+    },
+    {
+      "name": "session_stale",
+      "file": "session_stale.bin",
+      "type": "ResyncRequired",
+      "want": {
+        "targetId": "cave-7",
+        "epoch": 0,
+        "reason": "stale_agent"
+      }
+    },
+    {
+      "name": "session_offline",
+      "file": "session_offline.bin",
+      "type": "ResyncRequired",
+      "want": {
+        "targetId": "cave-7",
+        "epoch": 0,
+        "reason": "agent_offline"
       }
     }
   ],
