@@ -44,6 +44,7 @@ func TestChipmunkQueryAdapterContract(t *testing.T) {
 func TestChipmunkPrimitiveUsesCurrentMeasurements(t *testing.T) {
 	b := New()
 	b.Add(1, collision.AABB{W: 2, H: 4}, 1, 1, false)
+	_ = b.Space()
 	e := b.entries[1]
 	e.body.SetAngle(math.Pi / 2)
 	b.Space().ReindexShape(e.shape)

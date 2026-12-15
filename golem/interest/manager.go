@@ -98,6 +98,19 @@ type knownEntry struct {
 	id   int64
 }
 
+const (
+	interestEventAdd      uint8 = 1
+	interestEventRemove   uint8 = 2
+	interestEventTeleport uint8 = 3
+	interestEventRingSize       = 128
+)
+
+type interestEvent struct {
+	kind uint8
+	slot uint32
+	x, y float64
+}
+
 type sessionState struct {
 	sessionID  int64
 	anchorSlot uint32 // cached manager slot for foi.EntityID
@@ -105,7 +118,19 @@ type sessionState struct {
 	space      registry.SpaceID
 	knownBits  []uint64
 	knownList  []knownEntry
-	diff       Diff // reused by ComputeDiffs / ComputeDiffsFiltered
+	knownSlots []uint32 // 1:1 with knownList for fast slice copy on certificate hit
+	diff       Diff     // reused by ComputeDiffs / ComputeDiffsFiltered
+
+	// Kinetic bounding certificate: guarantees Entered == ∅ and Exited == ∅
+	// while dA + (m.cumMaxDisp - certDisp0) < certMinSlack and no event in
+	// eventRing[certEventSeq..m.eventSeq) affected this session.
+	certValid    bool
+	certFOI      FOI
+	certAnchorX  float64
+	certAnchorY  float64
+	certDisp0    float64
+	certEventSeq uint64
+	certMinSlack float64
 }
 
 func (ss *sessionState) hasBit(slot uint32) bool {
@@ -172,26 +197,50 @@ type Manager struct {
 	candGen []uint32
 	gen     uint32
 
-	// Fast-path UpdateGrid cache: skips AppendAll when registry structure is unchanged.
-	lastReg       *registry.Registry
-	lastStructVer uint64
+	// Fast-path UpdateGrid & kinetic bounding certificate state.
+	lastReg         *registry.Registry
+	lastStructVer   uint64
+	structBuf       []registry.StructEvent
+	pendingDirtyBuf []registry.PendingDirtyEntity
+	cumMaxDisp      float64
+	teleportThresh2 float64
+	eventRing       [interestEventRingSize]interestEvent
+	eventSeq        uint64
+	fullInvalidSeq  uint64
 }
 
 // NewManager creates a Manager backed by spatial hash grids with the given cell size.
 func NewManager(cellSize float64) *Manager {
-	return &Manager{
-		grid:           NewGrid(cellSize),
-		grids:          make(map[registry.SpaceID]*Grid),
-		sessions:       make(map[int64]*sessionState),
-		anchorFOIs:     make(map[int64]map[int64]struct{}),
-		globals:        make(map[int64]uint32),
-		globalsBySpace: make(map[registry.SpaceID]map[int64]uint32),
-		entitySpace:    make(map[int64]registry.SpaceID),
-		sessionSpace:   make(map[int64]registry.SpaceID),
-		removedGlobals: make(map[int64]struct{}),
-		diffs:          make(map[int64]*Diff),
-		slotByID:       make(map[int64]uint32),
+	thresh := cellSize * 0.25
+	if thresh < 1.0 {
+		thresh = 1.0
 	}
+	return &Manager{
+		grid:            NewGrid(cellSize),
+		grids:           make(map[registry.SpaceID]*Grid),
+		sessions:        make(map[int64]*sessionState),
+		anchorFOIs:      make(map[int64]map[int64]struct{}),
+		globals:         make(map[int64]uint32),
+		globalsBySpace:  make(map[registry.SpaceID]map[int64]uint32),
+		entitySpace:     make(map[int64]registry.SpaceID),
+		sessionSpace:    make(map[int64]registry.SpaceID),
+		removedGlobals:  make(map[int64]struct{}),
+		diffs:           make(map[int64]*Diff),
+		slotByID:        make(map[int64]uint32),
+		teleportThresh2: thresh * thresh,
+		eventSeq:        1,
+		fullInvalidSeq:  1,
+	}
+}
+
+func (m *Manager) pushEvent(ev interestEvent) {
+	m.eventRing[m.eventSeq&(interestEventRingSize-1)] = ev
+	m.eventSeq++
+}
+
+func (m *Manager) invalidateAllCertificates() {
+	m.eventSeq++
+	m.fullInvalidSeq = m.eventSeq
 }
 
 // interestPosition returns the 2D plane coordinates used for field-of-interest
@@ -241,6 +290,7 @@ func (m *Manager) maybeFreeDeadSlot(slot uint32) {
 func (m *Manager) addKnown(ss *sessionState, slot uint32, id int64) {
 	ss.setBit(slot)
 	ss.knownList = append(ss.knownList, knownEntry{slot: slot, id: id})
+	ss.knownSlots = append(ss.knownSlots, slot)
 	m.entSlots[slot].knowers = append(m.entSlots[slot].knowers, ss.sessionID)
 }
 
@@ -268,6 +318,8 @@ func (m *Manager) removeKnownBySlot(ss *sessionState, slot uint32) {
 			last := len(list) - 1
 			list[i] = list[last]
 			ss.knownList = list[:last]
+			ss.knownSlots[i] = ss.knownSlots[last]
+			ss.knownSlots = ss.knownSlots[:last]
 			break
 		}
 	}
@@ -280,6 +332,8 @@ func (m *Manager) removeKnownAtIndex(ss *sessionState, idx int) {
 	last := len(ss.knownList) - 1
 	ss.knownList[idx] = ss.knownList[last]
 	ss.knownList = ss.knownList[:last]
+	ss.knownSlots[idx] = ss.knownSlots[last]
+	ss.knownSlots = ss.knownSlots[:last]
 	m.removeKnower(entry.slot, ss.sessionID)
 }
 
@@ -336,6 +390,7 @@ func (m *Manager) AssignFOI(sessionID, entityID int64, radius, margin float64) {
 		Margin:   margin,
 	}
 	ss.anchorSlot = ^uint32(0)
+	ss.certValid = false
 }
 
 // RemoveFOI removes a session's field of interest and clears its known set
@@ -562,48 +617,239 @@ func (m *Manager) deleteEntitySlot(slot uint32) {
 func (m *Manager) UpdateGrid(reg *registry.Registry) {
 	if m.spaced || reg.SpacesInUse() {
 		m.lastReg = nil
+		m.invalidateAllCertificates()
 		m.updateGridSpaced(reg)
 		return
 	}
 
-	// Fast path: when no entity was added, deleted, replaced, or moved between
-	// spaces since the previous call, update positions directly from liveSlots
-	// with zero registry copies and zero map lookups.
-	structVer := reg.StructVersion()
-	if reg == m.lastReg && structVer == m.lastStructVer {
-		if len(m.removedGlobals) > 0 {
-			clear(m.removedGlobals)
+	// Incremental single-space path: consumes only structural add/remove events
+	// since the previous call instead of copying and rescanning every entity.
+	if reg == m.lastReg {
+		events, curVer, covered := reg.ReadStructEvents(m.lastStructVer, m.structBuf[:0])
+		if covered {
+			if len(m.removedGlobals) > 0 {
+				clear(m.removedGlobals)
+			}
+			var addedFresh map[int64]struct{}
+			var prevGlobalRemoved map[int64]struct{}
+			for i := range events {
+				ev := &events[i]
+				if ev.Kind == registry.StructAdded {
+					e := ev.Entity
+					id := ev.ID
+					delete(m.removedGlobals, id)
+					isGlobal := e.IsGlobal()
+					if slot, exists := m.slotByID[id]; exists {
+						es := &m.entSlots[slot]
+						es.entity = e
+						_, es.spatial3D = e.(registry.Spatial3DEntity)
+						reg.SetInterestSlot(id, slot)
+						if isGlobal {
+							if !es.global {
+								m.grid.removeSlot(es.gridSlot)
+								es.global = true
+								m.addSpace0Global(id, slot)
+							}
+							m.invalidateAllCertificates()
+						} else {
+							var x, y float64
+							if es.spatial3D {
+								px, _, pz := e.(registry.Spatial3DEntity).Position3D()
+								x, y = float64(px), float64(pz)
+							} else {
+								px, py := e.Position()
+								x, y = float64(px), float64(py)
+							}
+							if es.global {
+								m.removeSpace0Global(id, slot)
+								es.global = false
+								es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
+								m.invalidateAllCertificates()
+							} else {
+								m.grid.moveSlot(es.gridSlot, x, y)
+								m.pushEvent(interestEvent{kind: interestEventTeleport, slot: slot, x: x, y: y})
+							}
+						}
+						continue
+					}
+					if _, hadPrev := prevGlobalRemoved[id]; !hadPrev {
+						if addedFresh == nil {
+							addedFresh = make(map[int64]struct{}, 2)
+						}
+						addedFresh[id] = struct{}{}
+					}
+					slot := m.allocSlot(id)
+					_, is3D := e.(registry.Spatial3DEntity)
+					es := &m.entSlots[slot]
+					es.entity = e
+					es.id = id
+					es.space = 0
+					es.global = isGlobal
+					es.spatial3D = is3D
+					es.alive = true
+					m.slotByID[id] = slot
+					m.addLiveSlot(slot)
+					reg.SetInterestSlot(id, slot)
+					if isGlobal {
+						m.addSpace0Global(id, slot)
+						m.invalidateAllCertificates()
+					} else {
+						var x, y float64
+						if is3D {
+							px, _, pz := e.(registry.Spatial3DEntity).Position3D()
+							x, y = float64(px), float64(pz)
+						} else {
+							px, py := e.Position()
+							x, y = float64(px), float64(py)
+						}
+						es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
+						m.pushEvent(interestEvent{kind: interestEventAdd, slot: slot, x: x, y: y})
+					}
+				} else if ev.Kind == registry.StructRemoved {
+					if slot, ok := m.slotByID[ev.ID]; ok {
+						wasGlobal := m.entSlots[slot].global
+						m.pushEvent(interestEvent{kind: interestEventRemove, slot: slot})
+						m.deleteEntitySlot(slot)
+						if wasGlobal {
+							if _, fresh := addedFresh[ev.ID]; fresh {
+								delete(m.removedGlobals, ev.ID)
+							} else {
+								if prevGlobalRemoved == nil {
+									prevGlobalRemoved = make(map[int64]struct{}, 2)
+								}
+								prevGlobalRemoved[ev.ID] = struct{}{}
+							}
+							m.invalidateAllCertificates()
+						}
+					}
+				}
+			}
+			for id := range prevGlobalRemoved {
+				if _, live := m.slotByID[id]; !live {
+					m.removedGlobals[id] = struct{}{}
+				} else {
+					delete(m.removedGlobals, id)
+				}
+			}
+			clear(events)
+			m.structBuf = events[:0]
+			m.lastStructVer = curVer
+
+			grid := m.grid
+			slots := m.entSlots
+			gSlots := grid.slots
+			thresh2 := m.teleportThresh2
+			tickMaxStep2 := 0.0
+
+			if reg.AllDirectReporters() {
+				// Every published entity is a concrete generated Synced* entity:
+				// positions change only via SetPosition/ApplyState, which mark
+				// the dirty handle, so only pending dirty handles can have moved.
+				pending := reg.AppendPendingDirty(m.pendingDirtyBuf[:0])
+				for i := range pending {
+					p := &pending[i]
+					slot := p.InterestSlot
+					if int(slot) >= len(slots) || !slots[slot].alive || slots[slot].id != p.ID {
+						var ok bool
+						slot, ok = m.slotByID[p.ID]
+						if !ok {
+							continue
+						}
+						reg.SetInterestSlot(p.ID, slot)
+					}
+					es := &slots[slot]
+					if es.global {
+						continue
+					}
+					var x, y float64
+					if es.spatial3D {
+						px, _, pz := es.entity.(registry.Spatial3DEntity).Position3D()
+						x, y = float64(px), float64(pz)
+					} else {
+						px, py := es.entity.Position()
+						x, y = float64(px), float64(py)
+					}
+					gs := &gSlots[es.gridSlot]
+					if gs.x != x || gs.y != y {
+						dx := x - gs.x
+						dy := y - gs.y
+						d2 := dx*dx + dy*dy
+						if d2 > thresh2 {
+							m.pushEvent(interestEvent{kind: interestEventTeleport, slot: slot, x: x, y: y})
+						} else if d2 > tickMaxStep2 {
+							tickMaxStep2 = d2
+						}
+						grid.moveSlot(es.gridSlot, x, y)
+					}
+				}
+				clear(pending)
+				m.pendingDirtyBuf = pending[:0]
+				if tickMaxStep2 > 0 {
+					m.cumMaxDisp += math.Sqrt(tickMaxStep2)
+				}
+				return
+			}
+
+			for _, slot := range m.liveSlots {
+				es := &slots[slot]
+				e := es.entity
+				if e.IsGlobal() != es.global {
+					if e.IsGlobal() {
+						grid.removeSlot(es.gridSlot)
+						es.global = true
+						m.addSpace0Global(es.id, slot)
+					} else {
+						m.removeSpace0Global(es.id, slot)
+						es.global = false
+						var x, y float64
+						if es.spatial3D {
+							px, _, pz := e.(registry.Spatial3DEntity).Position3D()
+							x, y = float64(px), float64(pz)
+						} else {
+							px, py := e.Position()
+							x, y = float64(px), float64(py)
+						}
+						es.gridSlot = grid.insertWithMSlot(es.id, x, y, slot)
+						gSlots = grid.slots
+					}
+					m.invalidateAllCertificates()
+					continue
+				}
+				if es.global {
+					continue
+				}
+				var x, y float64
+				if es.spatial3D {
+					px, _, pz := e.(registry.Spatial3DEntity).Position3D()
+					x, y = float64(px), float64(pz)
+				} else {
+					px, py := e.Position()
+					x, y = float64(px), float64(py)
+				}
+				gs := &gSlots[es.gridSlot]
+				if gs.x != x || gs.y != y {
+					dx := x - gs.x
+					dy := y - gs.y
+					d2 := dx*dx + dy*dy
+					if d2 > thresh2 {
+						m.pushEvent(interestEvent{kind: interestEventTeleport, slot: slot, x: x, y: y})
+					} else if d2 > tickMaxStep2 {
+						tickMaxStep2 = d2
+					}
+					grid.moveSlot(es.gridSlot, x, y)
+				}
+			}
+			if tickMaxStep2 > 0 {
+				m.cumMaxDisp += math.Sqrt(tickMaxStep2)
+			}
+			return
 		}
-		grid := m.grid
-		slots := m.entSlots
-		gSlots := grid.slots
-		for _, slot := range m.liveSlots {
-			es := &slots[slot]
-			e := es.entity
-			if e.IsGlobal() != es.global {
-				goto fullSingleSpace
-			}
-			if es.global {
-				continue
-			}
-			var x, y float64
-			if es.spatial3D {
-				px, _, pz := e.(registry.Spatial3DEntity).Position3D()
-				x, y = float64(px), float64(pz)
-			} else {
-				px, py := e.Position()
-				x, y = float64(px), float64(py)
-			}
-			gs := &gSlots[es.gridSlot]
-			if gs.x != x || gs.y != y {
-				grid.moveSlot(es.gridSlot, x, y)
-			}
-		}
-		return
+		clear(events)
+		m.structBuf = events[:0]
 	}
 
-fullSingleSpace:
-	structVer = reg.StructVersion()
+	m.invalidateAllCertificates()
+	structVer := reg.StructVersion()
 	m.allBuf = reg.AppendAll(m.allBuf[:0])
 	defer func() { clear(m.allBuf); m.allBuf = m.allBuf[:0] }()
 	if reg.SpacesInUse() {
@@ -625,6 +871,7 @@ fullSingleSpace:
 			if es.entity != e {
 				es.entity = e
 				_, es.spatial3D = e.(registry.Spatial3DEntity)
+				reg.SetInterestSlot(id, slot)
 			}
 			if isGlobal {
 				if !es.global {
@@ -668,6 +915,7 @@ fullSingleSpace:
 		es.alive = true
 		m.slotByID[id] = slot
 		m.addLiveSlot(slot)
+		reg.SetInterestSlot(id, slot)
 		if isGlobal {
 			m.addSpace0Global(id, slot)
 		} else {
@@ -991,6 +1239,9 @@ func (m *Manager) ComputeDiffsInto(arena *DiffArena, allow func(sessionID, entit
 
 // computeDiffsIntoFastSingleSpace is the inlined zero-closure, zero-map fast
 // path for single-space servers with no visibility groups and no global entities.
+// It uses exact kinetic bounding certificates so sessions whose anchor and
+// nearby entities cannot have crossed the enter or exit boundary skip spatial
+// scanning while producing mathematically identical Entered/Stayed/Exited sets.
 func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool) {
 	grid := m.grid
 	overflowEmpty := len(grid.overflow) == 0
@@ -1004,6 +1255,9 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 	candGen := m.candGen
 	entSlots := m.entSlots
 	gSlots := grid.slots
+	cumDisp := m.cumMaxDisp
+	curEventSeq := m.eventSeq
+	fullInvalidSeq := m.fullInvalidSeq
 
 	for _, ss := range m.sessionList {
 		enterStart := int32(len(arena.Entered))
@@ -1021,6 +1275,7 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 			}
 		}
 		if !anchorOK || entSlots[anchorSlot].global {
+			ss.certValid = false
 			// Missing anchor: exit dead known entities, freeze live ones.
 			for i := len(ss.knownList) - 1; i >= 0; i-- {
 				entry := ss.knownList[i]
@@ -1043,16 +1298,77 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 
 		gs := &gSlots[entSlots[anchorSlot].gridSlot]
 		fx, fy := gs.x, gs.y
-		exitR := ss.foi.Radius + ss.foi.Margin
-		enterR2 := ss.foi.Radius * ss.foi.Radius
+
+		// Kinetic certificate check: exact triangle-inequality bound.
+		if ss.certValid && ss.certFOI == ss.foi && ss.certEventSeq >= fullInvalidSeq && (curEventSeq-ss.certEventSeq) <= interestEventRingSize {
+			adx := fx - ss.certAnchorX
+			ady := fy - ss.certAnchorY
+			dA := math.Sqrt(adx*adx + ady*ady)
+			dMax := cumDisp - ss.certDisp0
+			budget := dA + dMax
+			if budget < ss.certMinSlack-1e-6 {
+				valid := true
+				if ss.certEventSeq < curEventSeq {
+					enterReach := ss.foi.Radius + budget + 1e-6
+					enterReach2 := enterReach * enterReach
+					knownBits := ss.knownBits
+					bitsLen := len(knownBits)
+					for seq := ss.certEventSeq; seq < curEventSeq; seq++ {
+						ev := m.eventRing[seq&(interestEventRingSize-1)]
+						w := int(ev.slot >> 6)
+						if w < bitsLen && (knownBits[w]&(uint64(1)<<(ev.slot&63))) != 0 {
+							valid = false
+							break
+						}
+						if ev.kind != interestEventRemove {
+							edx := ev.x - fx
+							edy := ev.y - fy
+							if edx*edx+edy*edy <= enterReach2 {
+								valid = false
+								break
+							}
+						}
+					}
+				}
+				if valid {
+					arena.StayedSlots = append(arena.StayedSlots, ss.knownSlots...)
+					if needIDs {
+						for _, entry := range ss.knownList {
+							arena.Stayed = append(arena.Stayed, entry.id)
+						}
+					}
+					arena.Sessions = append(arena.Sessions, SessionDiffSpan{
+						SessionID:  ss.sessionID,
+						EnterStart: enterStart,
+						EnterEnd:   enterStart,
+						StayStart:  stayStart,
+						StayEnd:    int32(len(arena.StayedSlots)),
+						ExitStart:  exitStart,
+						ExitEnd:    exitStart,
+					})
+					continue
+				}
+			}
+		}
+
+		enterR := ss.foi.Radius
+		margin := ss.foi.Margin
+		exitR := enterR + margin
+		enterR2 := enterR * enterR
 		exitR2 := exitR * exitR
 		gen := m.nextGen()
 		candGen = m.candGen
 
-		minCX := int(math.Floor((fx - exitR) * invCell))
-		maxCX := int(math.Floor((fx + exitR) * invCell))
-		minCY := int(math.Floor((fy - exitR) * invCell))
-		maxCY := int(math.Floor((fy + exitR) * invCell))
+		minSlack := margin
+		exitTightR := exitR - minSlack
+		exitTightR2 := exitTightR * exitTightR
+		enterTightR := enterR + minSlack
+		enterTightR2 := enterTightR * enterTightR
+
+		minCX := fastFloor((fx - exitR) * invCell)
+		maxCX := fastFloor((fx + exitR) * invCell)
+		minCY := fastFloor((fy - exitR) * invCell)
+		maxCY := fastFloor((fy + exitR) * invCell)
 
 		if overflowEmpty && denseW > 0 {
 			if minCX < dMinX {
@@ -1089,11 +1405,30 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 							if needIDs {
 								arena.Stayed = append(arena.Stayed, e.id)
 							}
+							if d2 > exitTightR2 {
+								s := exitR - math.Sqrt(d2)
+								if s < minSlack {
+									minSlack = s
+									exitTightR = exitR - minSlack
+									exitTightR2 = exitTightR * exitTightR
+									enterTightR = enterR + minSlack
+									enterTightR2 = enterTightR * enterTightR
+								}
+							}
 						} else if d2 <= enterR2 {
 							arena.Entered = append(arena.Entered, e.id)
 							m.addKnown(ss, ms, e.id)
 							knownBits = ss.knownBits
 							bitsLen = len(knownBits)
+						} else if d2 < enterTightR2 {
+							s := math.Sqrt(d2) - enterR
+							if s < minSlack {
+								minSlack = s
+								exitTightR = exitR - minSlack
+								exitTightR2 = exitTightR * exitTightR
+								enterTightR = enterR + minSlack
+								enterTightR2 = enterTightR * enterTightR
+							}
 						}
 					}
 				}
@@ -1122,9 +1457,28 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 							if needIDs {
 								arena.Stayed = append(arena.Stayed, e.id)
 							}
+							if d2 > exitTightR2 {
+								s := exitR - math.Sqrt(d2)
+								if s < minSlack {
+									minSlack = s
+									exitTightR = exitR - minSlack
+									exitTightR2 = exitTightR * exitTightR
+									enterTightR = enterR + minSlack
+									enterTightR2 = enterTightR * enterTightR
+								}
+							}
 						} else if d2 <= enterR2 {
 							arena.Entered = append(arena.Entered, e.id)
 							m.addKnown(ss, ms, e.id)
+						} else if d2 < enterTightR2 {
+							s := math.Sqrt(d2) - enterR
+							if s < minSlack {
+								minSlack = s
+								exitTightR = exitR - minSlack
+								exitTightR2 = exitTightR * exitTightR
+								enterTightR = enterR + minSlack
+								enterTightR2 = enterTightR * enterTightR
+							}
 						}
 					}
 				}
@@ -1138,6 +1492,14 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 				m.removeKnownAtIndex(ss, i)
 			}
 		}
+
+		ss.certValid = minSlack > 1e-6
+		ss.certFOI = ss.foi
+		ss.certAnchorX = fx
+		ss.certAnchorY = fy
+		ss.certDisp0 = cumDisp
+		ss.certEventSeq = curEventSeq
+		ss.certMinSlack = minSlack
 
 		arena.Sessions = append(arena.Sessions, SessionDiffSpan{
 			SessionID:  ss.sessionID,
@@ -1160,6 +1522,7 @@ func (m *Manager) computeSessionDiff(
 	emitExit func(int64),
 	outSpace *registry.SpaceID,
 ) {
+	ss.certValid = false
 	sessionID := ss.sessionID
 	foi := ss.foi
 	grid, globals := m.grid, m.globals

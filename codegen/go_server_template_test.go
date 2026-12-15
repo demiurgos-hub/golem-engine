@@ -842,10 +842,10 @@ func TestGenerateGoSharedTemplateRoutesDatagramEventDeliveries(t *testing.T) {
 	for _, want := range []string{
 		"if _err := _b.srv.SendServerEvent(_sid, golem.EventUnreliable, _data); _err != nil {",
 		"if _err := _b.srv.BroadcastServerEvent(golem.EventReliableOrdered, _data); _err != nil {",
-		"return _b.srv.SendServerEvent(sessionID, golem.EventReliableUnordered, _se.Marshal())",
-		"return _b.srv.BroadcastServerEvent(golem.EventStream, _se.Marshal())",
+		"return _b.srv.SendServerEvent(sessionID, golem.EventReliableUnordered, _data)",
+		"return _b.srv.BroadcastServerEvent(golem.EventStream, _data)",
 		"if _err := _b.srv.SendServerEvent(_sid, golem.EventStream, _data); _err != nil {",
-		"return _b.srv.SendServerEvent(sessionID, golem.EventStream, _se.Marshal())",
+		"return _b.srv.SendServerEvent(sessionID, golem.EventStream, _data)",
 		"if _err := _b.srv.BroadcastServerEvent(golem.EventStream, _data); _err != nil {",
 	} {
 		if !strings.Contains(content, want) {

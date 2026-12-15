@@ -16,6 +16,8 @@ func TestRegistrationBookkeeping(t *testing.T) {
 			} else {
 				b.Add(42, shape, 4, 8, true)
 				b.Update(42, 5, 6)
+				// Materialize cp.Space before inspecting internal Chipmunk bodies/shapes.
+				_ = b.Space()
 			}
 			e := b.entries[42]
 			if e.body.UserData != int64(42) || e.shape.Body() != e.body || !e.trigger || e.dynamic != dynamic || !e.shape.Sensor() || e.shape.Filter.Categories != 4 || e.shape.Filter.Mask != 8 {

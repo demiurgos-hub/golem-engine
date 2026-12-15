@@ -22,16 +22,40 @@ type FlushResult struct {
 	Moves []SpaceMove
 }
 
-// FlushedDeltaMeta holds per-delta replication metadata captured under the
-// registry lock during FlushAllWrappedInto so replication skips redundant
-// registry lookups, re-wrapping, and identical public re-marshaling.
+// StructEventKind identifies a single-space published entity change.
+type StructEventKind uint8
+
+const (
+	// StructAdded records a newly published entity.
+	StructAdded StructEventKind = iota + 1
+	// StructRemoved records a deleted published entity.
+	StructRemoved
+)
+
+// StructEvent records one published entity addition or deletion for
+// incremental interest grid updates.
+type StructEvent struct {
+	Kind   StructEventKind
+	ID     int64
+	Entity Entity
+}
+
+const maxStructLog = 256
+
+// FlushedDeltaMeta holds pointer-free offsets into the tick slab plus
+// precomputed owner metadata so replication avoids GC write barriers and
+// redundant lookups.
 type FlushedDeltaMeta struct {
 	ID           int64
-	WrappedAuth  []byte
-	WrappedPub   []byte
+	InterestSlot uint32
+	AuthOff      uint32
+	AuthLen      uint32
+	PubOff       uint32
+	PubLen       uint32
 	OwnerSID     int64
 	HasOwnerDiff bool
 	OwnerScoped  bool
+	HasPub       bool
 }
 
 // Reset clears the slices in FlushResult while retaining backing capacity.
@@ -52,11 +76,14 @@ func (r *FlushResult) Reset() {
 // lifecycle events to connected clients. It also tracks entity ownership for
 // command authority validation.
 type Registry struct {
-	mu           sync.RWMutex
-	entities     map[int64]Entity
-	published    []Entity      // dense slice of published entities for fast AppendAll
-	publishedIdx map[int64]int // entityID → index in published
-	structVer    atomic.Uint64 // incremented on every published add/delete/replace/space-move
+	mu             sync.RWMutex
+	entities       map[int64]Entity
+	published      []Entity      // dense slice of published entities for fast AppendAll
+	publishedIdx   map[int64]int // entityID → index in published
+	structVer      atomic.Uint64 // incremented on every published add/delete/replace/space-move
+	structLogBase  uint64        // structVer immediately before structLog[0]
+	structLog      []StructEvent // bounded incremental structural change log
+	nonDirectCount atomic.Int64  // published entities that are NOT bare DirectFlushEntity reporters
 	// tickers holds the published entities that implement Ticker, kept with
 	// entities so TickAll visits only them.
 	tickers map[int64]Ticker
@@ -295,6 +322,57 @@ func (r *Registry) StructVersion() uint64 {
 	return r.structVer.Load()
 }
 
+// AllDirectReporters reports whether every currently published entity is a
+// concrete generated DirectFlushEntity reporter. Lock-free.
+func (r *Registry) AllDirectReporters() bool {
+	return r.nonDirectCount.Load() == 0
+}
+
+func (r *Registry) recordStructEventLocked(ver uint64, ev StructEvent) {
+	if len(r.structLog) >= maxStructLog {
+		// Drop the oldest half so incremental consumers stay covered across normal ticks.
+		half := len(r.structLog) / 2
+		copy(r.structLog, r.structLog[half:])
+		clear(r.structLog[len(r.structLog)-half:])
+		r.structLog = r.structLog[:len(r.structLog)-half]
+		r.structLogBase += uint64(half)
+	}
+	if len(r.structLog) == 0 {
+		r.structLogBase = ver - 1
+	}
+	r.structLog = append(r.structLog, ev)
+}
+
+func (r *Registry) resetStructLogLocked(ver uint64) {
+	clear(r.structLog)
+	r.structLog = r.structLog[:0]
+	r.structLogBase = ver
+}
+
+// ReadStructEvents appends structural changes since sinceVer into dst and
+// returns the extended slice, the current structural version, and whether the
+// bounded log covered the full interval since sinceVer.
+func (r *Registry) ReadStructEvents(sinceVer uint64, dst []StructEvent) ([]StructEvent, uint64, bool) {
+	r.mu.RLock()
+	ver := r.structVer.Load()
+	if sinceVer == ver {
+		r.mu.RUnlock()
+		return dst[:0], ver, true
+	}
+	if sinceVer < r.structLogBase || sinceVer > ver {
+		r.mu.RUnlock()
+		return dst[:0], ver, false
+	}
+	start := int(sinceVer - r.structLogBase)
+	if start > len(r.structLog) {
+		r.mu.RUnlock()
+		return dst[:0], ver, false
+	}
+	dst = append(dst[:0], r.structLog[start:]...)
+	r.mu.RUnlock()
+	return dst, ver, true
+}
+
 // Len returns the number of published entities, excluding provisional entries.
 func (r *Registry) Len() int {
 	r.mu.RLock()
@@ -423,12 +501,14 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 
 // FlushAllWrappedInto is FlushAll writing into caller-reused FlushResult,
 // byte slab, and FlushedDeltaMeta slices. When wrapField > 0, delta payloads
-// are framed directly in the slab with a protobuf ServerMessage field header
-// so both wrapped and unwrapped views share the same contiguous memory.
+// are framed directly in the slab with a protobuf ServerMessage field header.
+// When populateDeltas is false, result.DeltaIDs and result.Deltas are omitted
+// so callers that consume metaOut directly avoid slice-header write barriers.
 func (r *Registry) FlushAllWrappedInto(
 	result *FlushResult,
 	slab []byte,
 	wrapField int,
+	populateDeltas bool,
 	metaOut []FlushedDeltaMeta,
 ) ([]byte, []FlushedDeltaMeta, error) {
 	result.Reset()
@@ -466,29 +546,35 @@ func (r *Registry) FlushAllWrappedInto(
 			return slab, metaOut, flushError(id, e, err)
 		}
 		if data != nil {
-			var wrappedAuth, wrappedPub []byte
+			var authOff, authLen, pubOff, pubLen uint32
 			var ownerSID int64
-			var hasOwnerDiff bool
-			slab, wrappedAuth, wrappedPub, ownerSID, hasOwnerDiff, err = r.preparePolledDeltaLocked(id, e, data, slab, wrapField)
+			var hasOwnerDiff, hasPub bool
+			slab, authOff, authLen, pubOff, pubLen, ownerSID, hasOwnerDiff, hasPub, err = r.preparePolledDeltaLocked(id, e, data, slab, wrapField)
 			if err != nil {
 				return slab, metaOut, flushError(id, e, err)
 			}
 			_, ownerScoped := e.(OwnerScopedEntity)
-			result.DeltaIDs = append(result.DeltaIDs, id)
-			result.Deltas = append(result.Deltas, data)
+			if populateDeltas {
+				result.DeltaIDs = append(result.DeltaIDs, id)
+				result.Deltas = append(result.Deltas, data)
+			}
 			metaOut = append(metaOut, FlushedDeltaMeta{
 				ID:           id,
-				WrappedAuth:  wrappedAuth,
-				WrappedPub:   wrappedPub,
+				InterestSlot: unboundInterestSlot,
+				AuthOff:      authOff,
+				AuthLen:      authLen,
+				PubOff:       pubOff,
+				PubLen:       pubLen,
 				OwnerSID:     ownerSID,
 				HasOwnerDiff: hasOwnerDiff,
 				OwnerScoped:  ownerScoped,
+				HasPub:       hasPub,
 			})
 		}
 	}
 	if len(r.reporters) != 0 {
 		var err error
-		slab, metaOut, err = r.flushReportersWrappedLocked(result, spawnedIDs, slab, wrapField, metaOut)
+		slab, metaOut, err = r.flushReportersWrappedLocked(result, spawnedIDs, slab, wrapField, populateDeltas, metaOut)
 		if err != nil {
 			return slab, metaOut, err
 		}

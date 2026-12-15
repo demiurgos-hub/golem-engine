@@ -12,15 +12,26 @@ type Releaser interface {
 	Release()
 }
 
+// SlabFrame identifies one pre-wrapped frame inside a shared refcounted byte
+// slab using pointer-free offsets so enqueueing batches incurs zero GC write
+// barriers and zero slice-header copies.
+type SlabFrame struct {
+	Off uint32
+	Len uint32
+}
+
 type streamBatch struct {
-	frames [][]byte
-	inline []byte
-	owner  Releaser
+	frames     [][]byte
+	slab       []byte
+	slabFrames []SlabFrame
+	inline     []byte
+	owner      Releaser
 }
 
 // streamQueue is a bounded FIFO ring buffer (cap sendBufSize) that recycles
-// per-slot [][]byte headers and inline single-frame byte slices so steady-state
-// replication and stream events allocate zero heap memory.
+// per-slot [][]byte headers, pointer-free SlabFrame slices, and inline
+// single-frame byte slices so steady-state replication and stream events
+// allocate zero heap memory.
 type streamQueue struct {
 	mu          sync.Mutex
 	ring        []streamBatch
@@ -30,6 +41,7 @@ type streamQueue struct {
 	closed      bool
 	atomicCount atomic.Int32
 	pumpScratch streamBatch
+	pumpFrames  [][]byte // reused exclusively by writePump for SlabFrame reconstruction
 }
 
 func (q *streamQueue) len() int {
@@ -70,11 +82,39 @@ func (q *streamQueue) push(frames [][]byte, prepend []byte, owner Releaser) (ok,
 		return false, false, false
 	}
 	slot := &q.ring[q.tail]
+	slot.slab = nil
+	slot.slabFrames = slot.slabFrames[:0]
 	slot.frames = slot.frames[:0]
 	if prepend != nil {
 		slot.frames = append(slot.frames, prepend)
 	}
 	slot.frames = append(slot.frames, frames...)
+	slot.owner = owner
+	q.tail = (q.tail + 1) & (len(q.ring) - 1)
+	wasEmpty = q.count == 0
+	q.count++
+	q.atomicCount.Store(int32(q.count))
+	q.mu.Unlock()
+	return true, false, wasEmpty
+}
+
+func (q *streamQueue) pushSlab(slab []byte, frames []SlabFrame, prepend []byte, owner Releaser) (ok, closed, wasEmpty bool) {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return false, true, false
+	}
+	if !q.ensureSpaceLocked() {
+		q.mu.Unlock()
+		return false, false, false
+	}
+	slot := &q.ring[q.tail]
+	slot.slab = slab
+	slot.slabFrames = append(slot.slabFrames[:0], frames...)
+	slot.frames = slot.frames[:0]
+	if prepend != nil {
+		slot.frames = append(slot.frames, prepend)
+	}
 	slot.owner = owner
 	q.tail = (q.tail + 1) & (len(q.ring) - 1)
 	wasEmpty = q.count == 0
@@ -95,6 +135,8 @@ func (q *streamQueue) pushCopy(data []byte, prepend []byte) (ok, closed, wasEmpt
 		return false, false, false
 	}
 	slot := &q.ring[q.tail]
+	slot.slab = nil
+	slot.slabFrames = slot.slabFrames[:0]
 	slot.inline = append(slot.inline[:0], data...)
 	slot.frames = slot.frames[:0]
 	if prepend != nil {
@@ -121,16 +163,36 @@ func (q *streamQueue) popForPump() (frames [][]byte, owner Releaser, ok bool) {
 	q.head = (q.head + 1) & (len(q.ring) - 1)
 	q.count--
 	q.atomicCount.Store(int32(q.count))
-	frames = q.pumpScratch.frames
 	owner = q.pumpScratch.owner
 	q.pumpScratch.owner = nil
 	q.mu.Unlock()
-	return frames, owner, true
+
+	if len(q.pumpScratch.slabFrames) > 0 {
+		pf := q.pumpFrames[:0]
+		if len(q.pumpScratch.frames) > 0 {
+			pf = append(pf, q.pumpScratch.frames...)
+		}
+		slab := q.pumpScratch.slab
+		for _, sf := range q.pumpScratch.slabFrames {
+			pf = append(pf, slab[sf.Off:sf.Off+sf.Len])
+		}
+		q.pumpFrames = pf
+		return pf, owner, true
+	}
+	return q.pumpScratch.frames, owner, true
 }
 
 func (q *streamQueue) finishPump(owner Releaser) {
-	clear(q.pumpScratch.frames)
-	q.pumpScratch.frames = q.pumpScratch.frames[:0]
+	if len(q.pumpFrames) > 0 {
+		clear(q.pumpFrames)
+		q.pumpFrames = q.pumpFrames[:0]
+	}
+	if len(q.pumpScratch.frames) > 0 {
+		clear(q.pumpScratch.frames)
+		q.pumpScratch.frames = q.pumpScratch.frames[:0]
+	}
+	q.pumpScratch.slab = nil
+	q.pumpScratch.slabFrames = q.pumpScratch.slabFrames[:0]
 	if owner != nil {
 		owner.Release()
 	}
@@ -150,6 +212,8 @@ func (q *streamQueue) closeAndDrain() {
 			}
 			clear(q.ring[idx].frames)
 			q.ring[idx].frames = q.ring[idx].frames[:0]
+			q.ring[idx].slab = nil
+			q.ring[idx].slabFrames = q.ring[idx].slabFrames[:0]
 		}
 		q.head = 0
 		q.tail = 0
@@ -162,8 +226,8 @@ func (q *streamQueue) closeAndDrain() {
 	}
 }
 
-// popCopy pops one batch and returns a detached copy of its frames slice (and
-// copies any inline frame bytes) for white-box tests.
+// popCopy pops one batch and returns a detached copy of its frames slice for
+// white-box tests.
 func (q *streamQueue) popCopy() ([][]byte, bool) {
 	q.mu.Lock()
 	if q.count == 0 {
@@ -171,14 +235,20 @@ func (q *streamQueue) popCopy() ([][]byte, bool) {
 		return nil, false
 	}
 	slot := &q.ring[q.head]
-	out := make([][]byte, len(slot.frames))
-	for i, f := range slot.frames {
-		out[i] = append([]byte(nil), f...)
+	total := len(slot.frames) + len(slot.slabFrames)
+	out := make([][]byte, 0, total)
+	for _, f := range slot.frames {
+		out = append(out, append([]byte(nil), f...))
+	}
+	for _, sf := range slot.slabFrames {
+		out = append(out, append([]byte(nil), slot.slab[sf.Off:sf.Off+sf.Len]...))
 	}
 	owner := slot.owner
 	slot.owner = nil
 	clear(slot.frames)
 	slot.frames = slot.frames[:0]
+	slot.slab = nil
+	slot.slabFrames = slot.slabFrames[:0]
 	q.head = (q.head + 1) & (len(q.ring) - 1)
 	q.count--
 	q.atomicCount.Store(int32(q.count))

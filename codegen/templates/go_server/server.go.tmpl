@@ -897,6 +897,7 @@ func (s *Synced{{.Name}}) PublicReplicationMask(mask uint64) uint64 {
 func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_posMoved := s.posX != st.PosX || s.posY != st.PosY{{if .Is3D}} || s.posZ != st.PosZ{{end}}
 	s.entityID = st.EntityId
 	s.posX = st.PosX
 	s.posY = st.PosY
@@ -922,6 +923,9 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 {{- if .SnapshotReuse}}
 	s.golem_recordEpoch++
 {{- end}}
+	if _posMoved && s.golem_dirtyHandle != nil {
+		s.golem_dirtyHandle.Mark()
+	}
 }
 
 {{define "fullStateLiteral"}}&{{.Name}}State{

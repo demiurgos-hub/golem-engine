@@ -29,6 +29,13 @@ type Session struct {
 	// Changing it does not alter runtime routing or transport capabilities.
 	Transport Transport
 
+	// Hot producer-side stream delivery fields grouped together to minimize
+	// cache-line touches during per-tick replication delivery.
+	closeState atomic.Pointer[sessionCloseState]
+	tickStamps *listenerTickStamps
+	wake       chan struct{}
+	streamQ    streamQueue
+
 	actualTransport Transport
 	reliable        reliableMessageChannel
 	datagrams       datagramChannel
@@ -36,25 +43,17 @@ type Session struct {
 	protocolMu      sync.Mutex
 	closeTransport  func() error
 	abortTransport  func()
-	streamQ         streamQueue
-	// tickStamps is the listener's tick stamp (nil for sessions made without
-	// a listener). streamMu orders the stamp check with the enqueue, so a
-	// message queued concurrently cannot overtake the stamp it follows;
-	// lastStamp is the stamp this session received last.
-	tickStamps     *listenerTickStamps
-	streamMu       sync.Mutex
-	lastStamp      *tickStamp
-	unreliableSend chan []byte
-	rawStateSend   chan []byte
-	eventualSend   chan eventualStateDatagram
-	wake           chan struct{}
-	packetScratch  []byte
+	streamMu        sync.Mutex
+	lastStamp       *tickStamp
+	unreliableSend  chan []byte
+	rawStateSend    chan []byte
+	eventualSend    chan eventualStateDatagram
+	packetScratch   []byte
 
-	closeState atomic.Pointer[sessionCloseState]
-	done       chan struct{}
-	closeDone  chan struct{}
-	closeOnce  sync.Once
-	abortOnce  sync.Once
+	done      chan struct{}
+	closeDone chan struct{}
+	closeOnce sync.Once
+	abortOnce sync.Once
 
 	// eventLane packs the session's server event lane state so off-tick
 	// senders never see a torn pair: eventStreamOnlyBit sends datagram-lane
@@ -703,6 +702,61 @@ func (s *Session) SendBatchOwnedPrevalidated(frames [][]byte, owner Releaser) er
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
 	}
 	s.queueStreamWithOwner(frames, owner)
+	return nil
+}
+
+// SendSlabBatchPrevalidated queues pointer-free slab frame descriptors on the
+// reliable stream lane, releasing owner once written or discarded.
+func (s *Session) SendSlabBatchPrevalidated(slab []byte, frames []SlabFrame, owner Releaser) error {
+	if len(frames) == 0 {
+		if owner != nil {
+			owner.Release()
+		}
+		return nil
+	}
+	if s.isClosing() {
+		if owner != nil {
+			owner.Release()
+		}
+		return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
+	}
+	if s.tickStamps == nil || s.tickStamps.Load() == nil {
+		ok, closed, wasEmpty := s.streamQ.pushSlab(slab, frames, nil, owner)
+		if !ok {
+			if owner != nil {
+				owner.Release()
+			}
+			if !closed {
+				s.closeOnQueueFailure("reliable batch", sendBufSize)
+			}
+			return nil
+		}
+		if wasEmpty {
+			s.signalWake()
+		}
+		return nil
+	}
+	s.streamMu.Lock()
+	st := s.tickStamps.Load()
+	var prepend []byte
+	if st != nil && st != s.lastStamp {
+		s.lastStamp = st
+		prepend = st.frame
+	}
+	ok, closed, wasEmpty := s.streamQ.pushSlab(slab, frames, prepend, owner)
+	s.streamMu.Unlock()
+	if !ok {
+		if owner != nil {
+			owner.Release()
+		}
+		if !closed {
+			s.closeOnQueueFailure("reliable batch", sendBufSize)
+		}
+		return nil
+	}
+	if wasEmpty {
+		s.signalWake()
+	}
 	return nil
 }
 

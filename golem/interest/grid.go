@@ -1,7 +1,5 @@
 package interest
 
-import "math"
-
 type cellKey struct {
 	cx, cy int
 }
@@ -26,12 +24,21 @@ type gridCellEntry struct {
 }
 
 type gridSlot struct {
-	id      int64
-	x, y    float64
-	ck      cellKey
-	cellIdx int32
-	mSlot   uint32
-	alive   bool
+	id       int64
+	x, y     float64
+	ck       cellKey
+	denseOff int32 // cached offset into denseCells, or -1 if in overflow
+	cellIdx  int32
+	mSlot    uint32
+	alive    bool
+}
+
+func fastFloor(v float64) int {
+	i := int(v)
+	if v < float64(i) {
+		return i - 1
+	}
+	return i
 }
 
 // Grid is a spatial hash grid that allows efficient spatial queries.
@@ -67,8 +74,8 @@ func NewGrid(cellSize float64) *Grid {
 
 func (g *Grid) toCell(x, y float64) cellKey {
 	return cellKey{
-		cx: int(math.Floor(x * g.invCellSize)),
-		cy: int(math.Floor(y * g.invCellSize)),
+		cx: fastFloor(x * g.invCellSize),
+		cy: fastFloor(y * g.invCellSize),
 	}
 }
 
@@ -153,16 +160,28 @@ func (g *Grid) ensureDense(ck cellKey) bool {
 			}
 		}
 	}
+	// Refresh cached denseOff on all live slots after denseCells layout change.
+	for i := range g.slots {
+		s := &g.slots[i]
+		if !s.alive {
+			continue
+		}
+		if g.inDense(s.ck.cx, s.ck.cy) {
+			s.denseOff = int32(g.denseOffset(s.ck.cx, s.ck.cy))
+		} else {
+			s.denseOff = -1
+		}
+	}
 	return true
 }
 
-func (g *Grid) addEntryToCell(e gridCellEntry, ck cellKey) int32 {
+func (g *Grid) addEntryToCell(e gridCellEntry, ck cellKey) (cellIdx int32, denseOff int32) {
 	if g.ensureDense(ck) {
 		off := g.denseOffset(ck.cx, ck.cy)
 		cell := g.denseCells[off]
 		idx := int32(len(cell))
 		g.denseCells[off] = append(cell, e)
-		return idx
+		return idx, int32(off)
 	}
 	if g.overflow == nil {
 		g.overflow = make(map[uint64][]gridCellEntry)
@@ -171,20 +190,19 @@ func (g *Grid) addEntryToCell(e gridCellEntry, ck cellKey) int32 {
 	cell := g.overflow[k]
 	idx := int32(len(cell))
 	g.overflow[k] = append(cell, e)
-	return idx
+	return idx, -1
 }
 
-func (g *Grid) removeEntryFromCell(slot uint32, ck cellKey, cellIdx int32) {
-	if g.inDense(ck.cx, ck.cy) {
-		off := g.denseOffset(ck.cx, ck.cy)
-		cell := g.denseCells[off]
+func (g *Grid) removeEntryFromCell(slot uint32, ck cellKey, denseOff, cellIdx int32) {
+	if denseOff >= 0 {
+		cell := g.denseCells[denseOff]
 		last := len(cell) - 1
 		if int(cellIdx) != last {
 			moved := cell[last]
 			cell[cellIdx] = moved
 			g.slots[moved.slot].cellIdx = cellIdx
 		}
-		g.denseCells[off] = cell[:last]
+		g.denseCells[denseOff] = cell[:last]
 		return
 	}
 	k := packCellKey(ck.cx, ck.cy)
@@ -201,18 +219,6 @@ func (g *Grid) removeEntryFromCell(slot uint32, ck cellKey, cellIdx int32) {
 	} else {
 		g.overflow[k] = cell
 	}
-}
-
-func (g *Grid) updateEntryPos(ck cellKey, cellIdx int32, x, y float64) {
-	if g.inDense(ck.cx, ck.cy) {
-		e := &g.denseCells[g.denseOffset(ck.cx, ck.cy)][cellIdx]
-		e.x = x
-		e.y = y
-		return
-	}
-	e := &g.overflow[packCellKey(ck.cx, ck.cy)][cellIdx]
-	e.x = x
-	e.y = y
 }
 
 // Insert adds an entity at the given position. If the entity already exists
@@ -236,15 +242,16 @@ func (g *Grid) insertWithMSlot(id int64, x, y float64, mSlot uint32) uint32 {
 		g.slots = append(g.slots, gridSlot{})
 	}
 	ck := g.toCell(x, y)
-	cellIdx := g.addEntryToCell(gridCellEntry{id: id, x: x, y: y, slot: slot, mSlot: mSlot}, ck)
+	cellIdx, denseOff := g.addEntryToCell(gridCellEntry{id: id, x: x, y: y, slot: slot, mSlot: mSlot}, ck)
 	g.slots[slot] = gridSlot{
-		id:      id,
-		x:       x,
-		y:       y,
-		ck:      ck,
-		cellIdx: cellIdx,
-		mSlot:   mSlot,
-		alive:   true,
+		id:       id,
+		x:        x,
+		y:        y,
+		ck:       ck,
+		denseOff: denseOff,
+		cellIdx:  cellIdx,
+		mSlot:    mSlot,
+		alive:    true,
 	}
 	g.idToSlot[id] = slot
 	g.count++
@@ -265,9 +272,10 @@ func (g *Grid) removeSlot(slot uint32) {
 	if !s.alive {
 		return
 	}
-	g.removeEntryFromCell(slot, s.ck, s.cellIdx)
+	g.removeEntryFromCell(slot, s.ck, s.denseOff, s.cellIdx)
 	delete(g.idToSlot, s.id)
 	s.alive = false
+	s.denseOff = -1
 	s.cellIdx = -1
 	g.freeSlots = append(g.freeSlots, slot)
 	g.count--
@@ -290,11 +298,19 @@ func (g *Grid) moveSlot(slot uint32, x, y float64) {
 	s.y = y
 	newCK := g.toCell(x, y)
 	if s.ck == newCK {
-		g.updateEntryPos(s.ck, s.cellIdx, x, y)
+		if s.denseOff >= 0 {
+			e := &g.denseCells[s.denseOff][s.cellIdx]
+			e.x = x
+			e.y = y
+			return
+		}
+		e := &g.overflow[packCellKey(s.ck.cx, s.ck.cy)][s.cellIdx]
+		e.x = x
+		e.y = y
 		return
 	}
-	g.removeEntryFromCell(slot, s.ck, s.cellIdx)
-	s.cellIdx = g.addEntryToCell(gridCellEntry{id: s.id, x: x, y: y, slot: slot, mSlot: s.mSlot}, newCK)
+	g.removeEntryFromCell(slot, s.ck, s.denseOff, s.cellIdx)
+	s.cellIdx, s.denseOff = g.addEntryToCell(gridCellEntry{id: s.id, x: x, y: y, slot: slot, mSlot: s.mSlot}, newCK)
 	s.ck = newCK
 }
 
@@ -330,10 +346,10 @@ func (g *Grid) QueryInto(cx, cy, radius float64, dst []int64) []int64 {
 		return result
 	}
 	r2 := radius * radius
-	minCX := int(math.Floor((cx - radius) * g.invCellSize))
-	maxCX := int(math.Floor((cx + radius) * g.invCellSize))
-	minCY := int(math.Floor((cy - radius) * g.invCellSize))
-	maxCY := int(math.Floor((cy + radius) * g.invCellSize))
+	minCX := fastFloor((cx - radius) * g.invCellSize)
+	maxCX := fastFloor((cx + radius) * g.invCellSize)
+	minCY := fastFloor((cy - radius) * g.invCellSize)
+	maxCY := fastFloor((cy + radius) * g.invCellSize)
 
 	if len(g.overflow) == 0 {
 		if g.denseW == 0 {

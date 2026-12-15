@@ -85,7 +85,8 @@ func (r *Registry) moveLocked(id int64, space SpaceID) {
 	if from == space {
 		return
 	}
-	r.structVer.Add(1)
+	ver := r.structVer.Add(1)
+	r.resetStructLogLocked(ver)
 	r.setSpaceLocked(id, space)
 	if r.moveGen == nil {
 		r.moveGen = make(map[int64]uint64)

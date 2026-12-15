@@ -26,6 +26,7 @@ type replicationScratch struct {
 	eventualDirty      []eventualStateChange
 	eventualPrepared   []eventualPreparedFrame
 	streamFrames       [][]byte                // reused per-session stream batch builder
+	slabFrames         []golemnet.SlabFrame    // reused pointer-free per-session slab frame builder
 	updates            [][]byte                // reused OnUpdates callback slice
 	spaced             []registry.SpacedEntity // live entities with spaces (filtered broadcast); emptied by releaseSpaced
 }

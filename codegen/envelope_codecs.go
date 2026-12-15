@@ -20,11 +20,15 @@ func writeGoEnvelope(b *strings.Builder, layout schema.EnvelopeLayout) {
 		w("type %s_%s struct { %s *%s }", name, v.MessageType, v.MessageType, v.MessageType)
 		w("func (*%s_%s) is%sPayload() {}", name, v.MessageType, name)
 	}
-	if name == "EntityUpdate" && len(layout.Variants) > 0 {
+	if (name == "EntityUpdate" || name == "ServerEvent") && len(layout.Variants) > 0 {
+		prefix := "_golemEntityTag"
+		if name == "ServerEvent" {
+			prefix = "_golemEventTag"
+		}
 		w("")
 		w("const (")
 		for _, v := range layout.Variants {
-			w("\t_golemEntityTag%s = %d", v.MessageType, v.Tag)
+			w("\t%s%s = %d", prefix, v.MessageType, v.Tag)
 		}
 		w(")")
 	}
