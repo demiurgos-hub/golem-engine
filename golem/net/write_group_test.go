@@ -94,3 +94,16 @@ func TestWriteGroupIsolationAndOrdering(t *testing.T) {
 		t.Fatalf("left %d workers, %d active and %d pending", g.workers, g.active, len(g.list)-g.head)
 	}
 }
+
+func TestIdleReliablePollAllocations(t *testing.T) {
+	s := newSession(1, &captureReliableChannel{}, &captureDatagramChannel{}, nil)
+	now := time.Now()
+	if got := testing.AllocsPerRun(1000, func() {
+		_, ok, _, err := s.nextReliablePacketForWrite(now, true, true, nil)
+		if ok || err != nil {
+			t.Fatalf("unexpected packet on empty lane: %v %v", ok, err)
+		}
+	}); got != 0 {
+		t.Fatalf("empty poll allocated %v times", got)
+	}
+}

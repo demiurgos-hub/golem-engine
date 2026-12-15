@@ -759,7 +759,7 @@ func (s *Synced{{.Name}}) golem_appendDeltaLocked(_dst []byte, _mask uint64) []b
 	return _dst
 {{- else if HasDirectScalarDelta .}}
 	_start := len(_dst)
-	_dst = append(_dst, byte(uint(_golemEntityTag{{.Name}}Delta)<<3|2), 0)
+	_dst = append(_dst, 0, 0)
 	if s.entityID != 0 {
 		_dst = pb.AppendTag(_dst, 1, 0)
 		_dst = pb.AppendInt64(_dst, s.entityID)
@@ -877,17 +877,21 @@ func (s *Synced{{.Name}}) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
 
 // Golem_AppendFullUpdate appends the requested view to a replication buffer.
 func (s *Synced{{.Name}}) Golem_AppendFullUpdate(_dst []byte, _public bool) []byte {
-	var _buf [256]byte
+	var st *{{.Name}}State
+	s.mu.Lock()
 {{- if .HasOwnerVars}}
 	if _public {
-		s.mu.Lock()
-		st := {{template "fullStateLiteral" (FullStateProjection . false)}}
-		s.mu.Unlock()
-		return pb.AppendFramedMessage(_dst, _golemEntityTag{{.Name}}State, st.golemAppendMarshal(_buf[:0]))
+		st = {{template "fullStateLiteral" (FullStateProjection . false)}}
+	} else {
+		st = {{template "fullStateLiteral" (FullStateProjection . true)}}
 	}
+{{- else}}
+	st = {{template "fullStateLiteral" (FullStateProjection . true)}}
 {{- end}}
-	st := s.{{if .HasOwnedState}}golem_fullStateShared{{else}}FullState{{end}}()
-	return pb.AppendFramedMessage(_dst, _golemEntityTag{{.Name}}State, st.golemAppendMarshal(_buf[:0]))
+	s.mu.Unlock()
+	_start := len(_dst)
+	_dst = st.golemAppendMarshal(append(_dst, 0, 0))
+	return pb.PatchFramedHeader(_dst, _start, _golemEntityTag{{.Name}}State)
 }
 
 func (s *Synced{{.Name}}) FullUpdate() ([]byte, error) {
@@ -973,7 +977,6 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	_start := len(_dst)
 	_b := _dst[:_start+_max]
 	_ = _b[_start+_max-1]
-	_b[_start] = byte(uint(_golemEntityTag{{.Name}}Delta)<<3 | 2)
 	_p := _start + 2
 	if s.entityID != 0 {
 		_b[_p] = 0x08
@@ -1009,6 +1012,7 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 {{- end}}
 	_n := _p - (_start + 2)
 	if _golemEntityTag{{.Name}}Delta < 16 && _n < 0x80 {
+		_b[_start] = byte((_golemEntityTag{{.Name}}Delta & 15)<<3 | 2)
 		_b[_start+1] = byte(_n)
 		_dst = _b[:_p]
 	} else {

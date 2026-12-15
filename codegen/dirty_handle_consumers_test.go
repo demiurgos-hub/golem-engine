@@ -32,6 +32,16 @@ func dirtyHandleFlush(t *testing.T, r *registry.Registry) registry.FlushResult {
 	return res
 }
 
+func TestFullUpdateReusesDestination(t *testing.T) {
+	a:=&SyncedActor{entityID: 11}
+	buf:=make([]byte,0,128)
+	if got:=testing.AllocsPerRun(1000,func(){
+		buf=a.Golem_AppendFullUpdate(buf[:0],false)
+	});got!=0{
+		t.Fatalf("simple full update allocated %v times",got)
+	}
+}
+
 func TestDirectReplicationFrames(t *testing.T) {
 	a := &SyncedActor{entityID: 11}
 	a.SetBlob(bytes.Repeat([]byte{92}, 512))

@@ -289,15 +289,10 @@ func (s *Session) nextOutboundWake(now time.Time) (time.Time, bool) {
 // nextReliablePacketForWrite selects the next reliable ordered/unordered packet,
 // preferring fresh sends before retries when a drain still has fresh-reserve left.
 func (s *Session) nextReliablePacketForWrite(now time.Time, allowResend bool, preferFresh bool, dst []byte) ([]byte, bool, bool, error) {
-	passes := []bool{allowResend}
-	if preferFresh {
-		passes = passes[:0]
-		passes = append(passes, false)
-		if allowResend {
-			passes = append(passes, true)
-		}
-	}
-	for _, passAllowResend := range passes {
+	// Try fresh packets first when a reserve remains. A second pass
+	// is only needed if this call is also allowed to retransmit.
+	passAllowResend := allowResend && !preferFresh
+	for {
 		s.protocolMu.Lock()
 		packet, ok, resend, err := s.protocol.nextReliablePacketInto(datagramLaneReliableOrdered, now, passAllowResend, dst)
 		if err == nil && !ok {
@@ -307,8 +302,11 @@ func (s *Session) nextReliablePacketForWrite(now time.Time, allowResend bool, pr
 		if err != nil || ok {
 			return packet, ok, resend, err
 		}
+		if passAllowResend || !allowResend {
+			return nil, false, false, nil
+		}
+		passAllowResend = true
 	}
-	return nil, false, false, nil
 }
 
 func (s *Session) nextEventualStatePacketForWrite(now time.Time, dst []byte) ([]byte, bool, error) {

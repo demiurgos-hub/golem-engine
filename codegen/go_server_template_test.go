@@ -223,7 +223,7 @@ func TestGenerateGoSharedTemplateMarshalEntityRemovedIncludesRevision(t *testing
 
 	for _, want := range []string{
 		"func MarshalEntityRemoved(entityID int64, revision uint64) ([]byte, error) {",
-		"return _pb.AppendFramedMessage(dst, _golemEntityTagEntityRemoved, msg.golemAppendMarshal(buf[:0]))",
+		"return _pb.PatchFramedHeader(dst, start, _golemEntityTagEntityRemoved)",
 		"EntityRemoved: &EntityRemoved{EntityId: entityID, Revision: revision}",
 	} {
 		if !strings.Contains(content, want) {
