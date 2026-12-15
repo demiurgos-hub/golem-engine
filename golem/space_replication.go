@@ -377,8 +377,10 @@ func (s *Server) queueSpaceTransition(sessionID int64, transport golemnet.Transp
 // its revision from fallback, so clients do not discard the removal as older
 // than the state they hold.
 func (s *Server) wrappedExitWithFallback(tick *replicationTick, id int64, scope replicationScope, fallback map[int64]uint64) ([]byte, error) {
-	revision, ok := fallback[id]
-	if !ok {
+	// Zero means the old view has no recorded deletion. OnUpdates may
+	// have queued one since the flush, just as for a normal exit.
+	revision := fallback[id]
+	if revision == 0 {
 		return s.wrappedExit(tick, id, scope)
 	}
 	if _, removed := tick.wrappedRemovals[id]; removed {

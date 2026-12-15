@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 )
 
 type slotTickEntity struct {
@@ -79,6 +80,102 @@ func TestBlindBroadcastIgnoresCallbackBatchEdits(t *testing.T) {
 	}
 }
 
+func revisionRemovalToken(id int64, rev uint64) ([]byte, error) {
+	return fmt.Appendf(nil, "removed:%d@%d", id, rev), nil
+}
+
+// A marker queued after the tick bounds the reliable frames even when the
+// client should receive nothing. A quiet timeout could miss a late duplicate.
+func (r *spaceTestRig) tickTokens(t *testing.T, index int) []string {
+	t.Helper()
+	const end = "end-of-tick"
+	if err := r.srv.listener.SendBatch(r.ids[index], [][]byte{WrapEntityUpdate([]byte(end))}); err != nil {
+		t.Fatal(err)
+	}
+	var tokens []string
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case msg, ok := <-r.conns[index].msgs:
+			if !ok {
+				t.Fatal("connection closed before tick marker")
+			}
+			tokens = append(tokens, decodeServerTokens(t, msg)...)
+			if len(tokens) != 0 && tokens[len(tokens)-1] == end {
+				return tokens[:len(tokens)-1]
+			}
+		case <-deadline:
+			t.Fatalf("missing tick marker after %q", tokens)
+		}
+	}
+}
+
+func TestCallbackDeletionDuringFOIExit(t *testing.T) {
+	for _, mode := range []string{"orphan-first", "orphan-last", "space-transition"} {
+		t.Run(mode, func(t *testing.T) {
+			clients, orphan := 2, 0
+			if mode == "orphan-last" {
+				orphan = 1
+			} else if mode == "space-transition" {
+				clients = 1
+			}
+			rig := newSpaceTestRig(t, true, clients)
+			s := rig.srv
+			s.SetRemovalSerializer(revisionRemovalToken)
+			for _, e := range []*interestTickEntity{
+				{id: 1, full: []byte("near")},
+				{id: 2, full: []byte("target"), revision: 20},
+				{id: 3, x: 50, full: []byte("far")},
+			} {
+				if err := s.CreateEntity(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, sid := range rig.ids {
+				s.AssignFOI(sid, 1, 5, 1)
+			}
+			rig.tick(t)
+			for i := range rig.ids {
+				if got := rig.tickTokens(t, i); !slices.Contains(got, "target") {
+					t.Fatalf("client %d initial view = %q", i, got)
+				}
+			}
+			// A normal exit can populate the shared frame cache before the
+			// orphan exit. Both orders must yield the same deletion revision.
+			s.RemoveFOI(rig.ids[orphan])
+			if mode == "space-transition" {
+				s.SetSessionSpace(rig.ids[orphan], 3)
+			} else {
+				for _, sid := range rig.ids {
+					s.AssignFOI(sid, 3, 5, 1)
+				}
+			}
+			s.DeleteEntity(1) // Trigger OnUpdates after the exits have been planned.
+			s.OnUpdates(func([][]byte) { s.DeleteEntity(2) })
+			rig.tick(t)
+			s.OnUpdates(nil)
+			for i := range rig.ids {
+				got := rig.tickTokens(t, i)
+				want := []string{"far", "removed:1@1", "removed:2@21"}
+				if mode == "space-transition" {
+					want = []string{"removed:1@1", "removed:2@21", "changed:3:1", "settled:1"}
+				}
+				slices.Sort(got)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Errorf("client %d exit = %q, want %q", i, got, want)
+				}
+			}
+			rig.tick(t)
+			for i := range rig.ids {
+				if got := rig.tickTokens(t, i); len(got) != 0 {
+					t.Errorf("client %d received extra frames %q", i, got)
+				}
+			}
+		})
+	}
+}
+
 func TestDeletionDuringUpdatesKeepsRemovalSnapshot(t *testing.T) {
 	for _, mode := range []string{"filtered", "interest", "spaced"} {
 		t.Run(mode, func(t *testing.T) {
@@ -87,7 +184,7 @@ func TestDeletionDuringUpdatesKeepsRemovalSnapshot(t *testing.T) {
 			var serialized, observed []RemovedEntity
 			s.SetRemovalSerializer(func(id int64, rev uint64) ([]byte, error) {
 				serialized = append(serialized, RemovedEntity{ID: id, Revision: rev})
-				return fmt.Appendf(nil, "removed:%d@%d", id, rev), nil
+				return revisionRemovalToken(id, rev)
 			})
 			s.ObserveReplication(func(f ReplicationFrame) { observed = append(observed, f.Removed...) })
 			var space SpaceID
@@ -141,7 +238,9 @@ func TestDeletionDuringUpdatesKeepsRemovalSnapshot(t *testing.T) {
 					t.Fatalf("callback deletion = %q", got)
 				}
 			} else {
-				expectNoMessage(t, client)
+				if got := rig.tickTokens(t, 0); len(got) != 0 {
+					t.Fatalf("duplicate callback deletion = %q", got)
+				}
 				// The second flush still serializes the removal for the update batch.
 				wantSerialized = append(wantSerialized, want[1])
 			}
@@ -230,9 +329,7 @@ func TestArenaOrphanRemovalRevision(t *testing.T) {
 	for _, lane := range []StateUpdateLane{StateUpdateLaneStream, StateUpdateLaneDatagram} {
 		t.Run(string(lane), func(t *testing.T) {
 			s, _, stream, sid := replicationTestPeerWith(t, ServerConfig{CellSize: 8, StateUpdateLane: lane})
-			s.SetRemovalSerializer(func(id int64, rev uint64) ([]byte, error) {
-				return fmt.Appendf(nil, "removed:%d@%d", id, rev), nil
-			})
+			s.SetRemovalSerializer(revisionRemovalToken)
 			for _, e := range []*interestTickEntity{
 				{id: 1, full: []byte("spawn"), revision: 17},
 				{id: 2, x: 30, full: []byte("new-anchor")},
