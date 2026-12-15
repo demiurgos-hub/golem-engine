@@ -24,7 +24,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 - If a game server disconnects, Golem Inspector keeps its last snapshot available for inspection and Resync while the hub retains the target.
 - Clear filters now works on the first click during an Inspector ID search, even when the prefix has no exact match.
-- Resizing the Inspector map or opening the protocol log preserves pan and zoom. Live entity updates no longer scroll the list back to an old selection.
+- Switching Inspector map planes fits the new plane and keeps the followed entity centered. Resizing the map or opening the protocol log preserves pan and zoom.
+- Live entity updates no longer scroll the Inspector list back to an old selection.
 - Switching targets leaves one Inspector Workbench open. Disconnecting or changing servers clears Starred only and discards unsaved appearance edits with a notice. Ordinary resyncs preserve your stars, Follow and appearance draft.
 - Golem Inspector keeps exported and copied data paired with the correct schema when a server is replaced. Slow connections now detect replacements even when both servers reuse the same entity IDs.
 - The 2D `golem/nav/pathing` backend now reaches the correct cell on 57- and 113-step routes, including turns and westbound or northbound searches that could hang.

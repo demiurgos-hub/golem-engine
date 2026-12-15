@@ -426,6 +426,29 @@ it('preserves the world center and scale on resize and log toggles, and still fi
   }
 });
 
+it('fits a new plane during Follow and keeps the tracked entity centered at the new scale', async () => {
+  flushSync(() => hub.snapshot([1042n, 9n], { y: new Map([[9n, 500]]) }));
+  const canvas = element<HTMLCanvasElement>('#surface');
+  await vi.waitFor(() => expect(canvas.width).toBeGreaterThan(300));
+  const cursor = async () => {
+    await userEvent.pointer({ target: canvas, coords: { x: canvas.clientWidth / 2 + 100, y: canvas.clientHeight / 2 } });
+    return element('#cursor').textContent!.split(' · ');
+  };
+  click(button('Fit map'));
+  const [fittedX] = await cursor();
+  await page.getByRole('button', { name: 'XZ' }).click();
+  click(button('Zoom in'));
+  select();
+  follow();
+  expect(element('#percent').textContent).toBe('125%');
+  await page.getByRole('button', { name: 'XY' }).click();
+  expect(element('#percent').textContent).toBe('100%');
+  expect(element('.follow-badge').textContent).toContain('1042');
+  expect(await cursor()).toEqual([fittedX, 'Y 0.00']);
+  flushSync(() => hub.batch([], [], [[1042n, 7]]));
+  expect(await cursor()).toEqual([fittedX, 'Y 0.00']);
+});
+
 it('keeps zoom on a followed move and refits when the user chooses another space', async () => {
   flushSync(() => hub.snapshot([1n, 1042n]));
   await vi.waitFor(() => expect(element<HTMLCanvasElement>('#surface').width).toBeGreaterThan(300));

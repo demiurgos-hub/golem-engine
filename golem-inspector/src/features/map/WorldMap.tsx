@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type WheelEvent } from 'react';
 import { useInspector, useSelectedEntity } from '../../hooks/useInspector';
-import { entityLabel } from '../../lib/entityTypes';
+import { entityLabel, type Plane } from '../../lib/entityTypes';
 import { Icon } from '../Controls';
 import { paint } from './draw';
 import { axisB, DEFAULT_CAMERA, fitCamera, hasPosition, MAX_SCALE, MIN_SCALE, pickEntity, screenToWorld, type Camera } from './projection';
@@ -17,8 +17,8 @@ export function WorldMap() {
   const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
   const drag = useRef<{ id: number; x: number; y: number; camera: Camera; moved: boolean } | null>(null);
   const lastCenter = useRef(centerRequest);
-  const fitted = useRef('');
-  const baseScale = useRef(DEFAULT_CAMERA.scale);
+  const lastView = useRef<{ plane: Plane; space: number | null } | null>(null);
+  const [baseScale, setBaseScale] = useState(DEFAULT_CAMERA.scale);
 
   useEffect(() => {
     const node = canvas.current!;
@@ -35,16 +35,18 @@ export function WorldMap() {
 
   useLayoutEffect(() => {
     if (!w || !h) return;
-    // Resizing changes the viewport, not the world position or zoom.
-    const key = [plane, space].join('/');
     let next = camera;
+    // Fit a new plane before centering. Only an automatic move on the same plane keeps zoom.
+    const planeChanged = lastView.current?.plane !== plane;
+    if ((planeChanged || lastView.current?.space !== space) && filteredEntities.some((e) => hasPosition(e, plane))) {
+      if (planeChanged || !following) {
+        next = fitCamera(filteredEntities, plane, w, h);
+        setBaseScale(next.scale);
+      }
+      lastView.current = { plane, space };
+    }
     if (entity && hasPosition(entity, plane) && (following || lastCenter.current !== centerRequest)) {
-      fitted.current = key;
-      next = { ca: entity.position.x, cb: axisB(entity, plane), scale: camera.scale };
-    } else if (fitted.current !== key && filteredEntities.some((e) => hasPosition(e, plane))) {
-      fitted.current = key;
-      next = fitCamera(filteredEntities, plane, w, h);
-      baseScale.current = next.scale;
+      next = { ca: entity.position.x, cb: axisB(entity, plane), scale: next.scale };
     }
     lastCenter.current = centerRequest;
     if (next.ca !== camera.ca || next.cb !== camera.cb || next.scale !== camera.scale) {
@@ -57,7 +59,7 @@ export function WorldMap() {
   const fit = () => {
     setFollowing(false);
     const next = fitCamera(filteredEntities, plane, w, h);
-    baseScale.current = next.scale;
+    setBaseScale(next.scale);
     setCamera(next);
   };
   const zoom = (factor: number, x = w / 2, y = h / 2) => {
@@ -128,7 +130,7 @@ export function WorldMap() {
       </div>
       <div className="zoom float-bar">
         <button className="square" title="Zoom out" aria-label="Zoom out" onClick={() => zoom(0.8)}><Icon name="minus" /></button>
-        <span id="percent">{Math.round(camera.scale / baseScale.current * 100)}%</span>
+        <span id="percent">{Math.round(camera.scale / baseScale * 100)}%</span>
         <button className="square" title="Zoom in" aria-label="Zoom in" onClick={() => zoom(1.25)}><Icon name="plus" /></button>
         <div className="divider" />
         <button className="square" aria-label="Fit map" title="Fit map" onClick={fit}><Icon name="fit" /></button>
