@@ -4,7 +4,7 @@ import { markerShapes, swatches, validColor, type EntityShape, type MarkerStyle 
 import { Dialog, DialogHeader, Icon, Marker, Search } from '../Controls';
 
 export function TypeAppearance({ initial, close }: { initial: string; close: () => void }) {
-  const { defaults, profile, saveProfile, selectedTarget } = useInspector();
+  const { defaults, profile, saveProfile, project, selectedTargetId, ready } = useInspector();
   const [draft, setDraft] = useState(() => new Map(profile));
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(initial);
@@ -74,10 +74,10 @@ export function TypeAppearance({ initial, close }: { initial: string; close: () 
       </div>
     </div>
     <footer className="modal-actions">
-      <span id="appearance-status" className="truncate">{invalid ? 'Use a six-digit hex color' : selectedTarget?.labels.project
-        ? 'Project · ' + selectedTarget.labels.project : 'Target · ' + selectedTarget?.targetId}</span>
+      <span id="appearance-status" className="truncate">{invalid ? 'Use a six-digit hex color' : project
+        ? 'Project · ' + project : 'Target · ' + selectedTargetId}</span>
       <button className="outline" onClick={close}>Cancel</button>
-      <button className="primary" disabled={invalid} onClick={() => { saveProfile(draft); close(); }}>Save changes</button>
+      <button className="primary" disabled={invalid || !ready} onClick={() => saveProfile(draft)}>Save changes</button>
     </footer>
   </Dialog>;
 }

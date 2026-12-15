@@ -18,12 +18,12 @@ const shortcuts = [
 ];
 
 function Workbench() {
-  const { client, ready, notice, defaults, searchRef, typesRef, center, setFollowing, following, selectedTarget, selectedTargetId } = useInspector();
+  const { client, ready, notice, defaults, searchRef, typesRef, center, setFollowing, following, selectedTargetId,
+    session, editing, editAppearance, closeAppearance } = useInspector();
   const entity = useSelectedEntity();
   const conn = useConnectionStore();
   const [debug, setDebug] = useState(false);
   const [help, setHelp] = useState(false);
-  const [editing, setEditing] = useState<string | null>(null);
   const handleKey = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.isComposing ||
         document.querySelector('dialog[open]')) return;
@@ -63,15 +63,15 @@ function Workbench() {
         <Icon name="refresh" />
       </button>
       <button className="outline appearance-button" title="Type appearance" aria-label="Type appearance"
-        disabled={!selectedTarget || !defaults.size} onClick={() => setEditing(entity?.typeName ?? defaults.keys().next().value ?? null)}>
+        disabled={!ready || !defaults.size} onClick={() => editAppearance(entity?.typeName ?? defaults.keys().next().value!)}>
         <Icon name="palette" /><span>Type appearance</span>
       </button>
       <button className="square subtle" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" onClick={() => setHelp(true)}><Icon name="keyboard" /></button>
     </header>
-    <main key={selectedTargetId}>
+    <main key={session}>
       <EntityList />
       <section id="world"><WorldMap /><StateOverlay /></section>
-      <EntityDetail edit={setEditing} />
+      <EntityDetail edit={editAppearance} />
     </main>
     {debug && <DebugPanel />}
     <StatusBar debugOpen={debug} onToggleDebug={() => setDebug(!debug)} />
@@ -81,8 +81,7 @@ function Workbench() {
       <div className="modal-body">{shortcuts.map(([key, name]) =>
         <div className="pair" key={key}>{name}<kbd>{key}</kbd></div>)}</div>
     </Dialog>}
-    {editing && selectedTarget && defaults.size > 0 &&
-      <TypeAppearance key={selectedTargetId} initial={editing} close={() => setEditing(null)} />}
+    {editing && <TypeAppearance initial={editing} close={closeAppearance} />}
   </div>;
 }
 

@@ -1,5 +1,5 @@
 ---
-description: golem-inspector — React/Vite Workbench, single-space filtering, map, project appearance and exports served by the hub.
+description: golem-inspector — React/Vite Workbench, session tracking, single-space filtering, map, project appearance, exports and browser tests.
 globs:
   - golem-inspector/**/*
 alwaysApply: false
@@ -13,8 +13,10 @@ The Workbench is read-only and entity-only. Keep authentication, target selectio
 
 `InspectorProvider` derives one active space and a shared set of matches for list, map, details, density and export. The client receives the whole target. Never re-subscribe for a filter change. Resolve Follow against the complete snapshot before restricting to a space. Keep zoom on automatic moves and stop on manual space changes or excluded entities. Default to the lowest present space, hide the selector in single-space worlds and keep the active space on zero matches. Reset filters on target changes.
 
-Keep entity IDs as bigint through the wire decoder, store and UI. Session stars survive ordinary resyncs and moves. Clear stars and tracking on disconnect, agent replacement or target change. Only reconcile missing IDs against complete snapshots. Type Appearance uses one marker definition for SVG and canvas, with browser-local overrides by project label (target ID fallback) and exact schema type name.
+Keep entity and registration IDs as bigint. Session stars, tracking and appearance drafts survive ordinary resyncs and moves. Clear stars, Starred only and tracking on disconnect, agent replacement or target change. Check the hub registration ID even on slow-consumer recovery. Legacy hubs use resync reasons and registry project labels. Only reconcile missing IDs against complete snapshots. Publish the schema with its validated snapshot.
+
+Type Appearance uses one marker definition for SVG and canvas, with browser-local overrides by project label (target ID fallback) and exact schema type name. Bind edits to the target, session and profile key at open. Discard drafts with a notice when that identity changes or the connection ends.
 
 Render only visible list rows. Decode full state only for selected details and explicit copy/export requests. Export every filtered record from a single complete snapshot, regardless of the viewport. Serialize 64-bit values as decimal strings and bytes as base64.
 
-Run `npm test`, `npm run typecheck` and `npm run build` in `golem-inspector/`.
+Run `npm test`, `npm run test:browser`, `npm run typecheck` and `npm run build` in `golem-inspector/`. The mounted Workbench suite uses Vitest Browser Mode with Playwright Chromium and encoded hub frames.

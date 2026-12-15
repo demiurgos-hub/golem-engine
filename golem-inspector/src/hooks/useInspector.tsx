@@ -25,10 +25,9 @@ function useInspectorModel() {
   const connectionStore = useMemo(() => createConnectionStore(DEFAULT_WS_URL), []);
   const debugLog = useMemo(() => createDebugLog(), []);
 
-  const [filters, setFilters] = useState<ClientFilters>(EMPTY_FILTERS);
+  const [savedFilters, setFilters] = useState<ClientFilters>(EMPTY_FILTERS);
   const [selectedTargetId, setSelectedTargetId] = useState<string | null>(requestedRef.current);
   const selectedTargetRef = useRef(selectedTargetId);
-  selectedTargetRef.current = selectedTargetId;
   const [targets, setTargets] = useState<InspectorTarget[]>([]);
   const [targetsLoading, setTargetsLoading] = useState(true);
   const [targetsError, setTargetsError] = useState<string | null>(null);
@@ -45,7 +44,7 @@ function useInspectorModel() {
   }, [client]);
 
   const selectTarget = useCallback(
-    (targetId: string) => {
+    (targetId: string | null) => {
       if (selectedTargetRef.current === targetId) return;
       selectedTargetRef.current = targetId;
       setSelectedTargetId(targetId);
@@ -56,7 +55,7 @@ function useInspectorModel() {
       setFilters(EMPTY_FILTERS);
       entityStore.setTarget(targetId);
       replaceSearch(targetId);
-      if (client.isOpen()) client.subscribe(targetId);
+      if (targetId && client.isOpen()) client.subscribe(targetId);
     },
     [client, entityStore],
   );
@@ -64,28 +63,22 @@ function useInspectorModel() {
   useEffect(() => {
     const controller = new AbortController();
     const url = targetsUrlFromWs(DEFAULT_WS_URL);
+    let fetching = false;
     const refresh = async () => {
+      if (fetching) return;
+      fetching = true;
       try {
         const next = await fetchTargets(url, controller.signal);
+        if (controller.signal.aborted) return;
         setTargets(next);
         setTargetsError(null);
         const chosen = chooseTargetId(next, requestedRef.current, selectedTargetRef.current);
         requestedRef.current = null;
-        if (chosen && chosen !== selectedTargetRef.current) {
-          selectTarget(chosen);
-        } else if (!chosen && selectedTargetRef.current !== null) {
-          // The target went away; keep showing nothing rather than stale data.
-          selectedTargetRef.current = null;
-          setSelectedTargetId(null);
-
-          setPlaneOverride(null);
-          setFilters(EMPTY_FILTERS);
-          entityStore.setTarget(null);
-          replaceSearch(null);
-        }
+        selectTarget(chosen);
       } catch (err) {
         if (!controller.signal.aborted) setTargetsError(err instanceof Error ? err.message : 'Target registry failed');
       } finally {
+        fetching = false;
         if (!controller.signal.aborted) setTargetsLoading(false);
       }
     };
@@ -95,7 +88,7 @@ function useInspectorModel() {
       controller.abort();
       window.clearInterval(timer);
     };
-  }, [entityStore, selectTarget]);
+  }, [selectTarget]);
 
   const snap = useSyncExternalStore(entityStore.subscribe, entityStore.getState, entityStore.getState);
   const conn = useSyncExternalStore(connectionStore.subscribe, connectionStore.getState, connectionStore.getState);
@@ -116,17 +109,21 @@ function useInspectorModel() {
 
   const spaces = useMemo(() => spacesOf(snap.entities.values()), [snap.entities]);
   const [previous, setObservation] = useState(() => startObservation(snap.session));
+  // Reset the dependent filter in the same render that drops the old session's stars.
+  const filters = previous.session !== snap.session && savedFilters.starredOnly
+    ? { ...savedFilters, starredOnly: false } : savedFilters;
   const observation = reconcile(previous, snap, spaces, filters);
   const { space, stars, following, selectedId } = observation;
   // Render the destination and new selection together, even if the old space just vanished.
   useLayoutEffect(() => {
+    if (filters !== savedFilters) setFilters(filters);
     if (previous === observation) return;
     if (previous.following && !following && previous.session === snap.session) {
       notify(previous.selectedId !== null && snap.entities.has(previous.selectedId)
         ? 'Follow stopped because the entity is filtered out.' : 'Follow stopped because the entity was removed.');
     }
     setObservation(observation);
-  }, [previous, observation, following, snap]);
+  }, [previous, observation, following, snap, filters, savedFilters]);
 
   const view = useMemo(() => filterEntities(snap.entities.values(), space, filters, stars),
     [snap.entities, space, filters, stars]);
@@ -141,16 +138,33 @@ function useInspectorModel() {
     setObservation({ ...observation, stars: next });
   };
 
-  const key = selectedTarget ? profileKey(selectedTarget) : null;
+  const project = (snap.project ?? selectedTarget?.labels.project ?? '').trim();
+  const key = selectedTarget ? profileKey({ targetId: selectedTarget.targetId, labels: { project } }) : null;
+  const [editor, setEditor] = useState<{ targetId: string; session: number; key: string; initial: string } | null>(null);
+  const editorValid = editor && editor.targetId === selectedTargetId && editor.session === snap.session &&
+    editor.key === key && selectedTarget?.connected && snap.agentConnected && conn.status === 'connected';
+  useLayoutEffect(() => {
+    if (editor && !editorValid) {
+      setEditor(null);
+      notify('Connection or project changed. Unsaved appearance changes were discarded.');
+    }
+  }, [editor, editorValid]);
+  const editAppearance = (initial: string) => {
+    if (selectedTargetId && key && canUseSnapshot()) {
+      setEditor({ targetId: selectedTargetId, session: snap.session, key, initial });
+    }
+  };
+  const closeAppearance = () => setEditor(null);
   const [profiles, setProfiles] = useState(() => new Map<string, Profile>());
   const profile = useMemo<Profile>(() => key ? profiles.get(key) ?? loadProfile(key) : new Map(), [profiles, key]);
   const defaults = useMemo(() => new Map(snap.schema?.entities.map((e, i) => [e.name, defaultMarker(e.name, i)])), [snap.schema]);
   const marker = useCallback((name: string) => profile.get(name) ?? defaults.get(name) ?? defaultMarker(name, -1), [profile, defaults]);
   const saveProfile = (draft: Profile) => {
-    if (!key) return;
-    setProfiles(new Map(profiles).set(key, draft));
+    if (!editor || !editorValid || !canUseSnapshot() || selectedTargetRef.current !== editor.targetId) return;
+    setProfiles((previous) => new Map(previous).set(editor.key, draft));
+    closeAppearance();
     try {
-      localStorage.setItem(key, JSON.stringify(Object.fromEntries(draft)));
+      localStorage.setItem(editor.key, JSON.stringify(Object.fromEntries(draft)));
       notify('Type appearance saved');
     } catch {
       notify('Browser storage unavailable. Changes last until reload.');
@@ -165,7 +179,8 @@ function useInspectorModel() {
     center, centerRequest, setFollowing, searchRef, typesRef,
     targets, targetsLoading, targetsError, selectedTargetId, selectedTarget, selectTarget,
     plane: planeOverride ?? defaultPlane(snap.schema), setPlane: setPlaneOverride,
-    defaults, marker, profile, saveProfile,
+    defaults, marker, profile, project, saveProfile, editAppearance, closeAppearance,
+    editing: editorValid ? editor.initial : null,
   };
 }
 

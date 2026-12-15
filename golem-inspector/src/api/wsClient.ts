@@ -99,12 +99,12 @@ export function createWsClient(options: WsClientOptions): WsClient {
   };
 
   // A target can disappear and come back (container restart); retry once.
-  const scheduleSubscribeRetry = () => {
-    if (stopped || subscribeRetryTimer) return;
+  const scheduleSubscribeRetry = (targetId: string) => {
+    if (stopped || subscribeRetryTimer || targetId !== getTargetId()) return;
     subscribeRetryTimer = setTimeout(() => {
       subscribeRetryTimer = null;
       const s = entityStore.getState();
-      if (!s.ready && !s.snapshotProgress) sendSubscribe();
+      if (targetId === getTargetId() && !s.ready && !s.snapshotProgress) sendSubscribe();
     }, 750);
   };
 
@@ -137,7 +137,7 @@ export function createWsClient(options: WsClientOptions): WsClient {
       return;
     }
     entityStore.apply(msg);
-    if (msg.type === 'error' && msg.code === 'target_not_found') scheduleSubscribeRetry();
+    if (msg.type === 'error' && msg.code === 'target_not_found') scheduleSubscribeRetry(msg.targetId);
     const s = entityStore.getState();
     if (s.needsResync && !prevNeedsResync) {
       const targetId = getTargetId();
@@ -206,6 +206,9 @@ export function createWsClient(options: WsClientOptions): WsClient {
       connectionStore.noteDisconnected();
     },
     subscribe(targetId) {
+      if (subscribeRetryTimer) clearTimeout(subscribeRetryTimer);
+      subscribeRetryTimer = null;
+      prevNeedsResync = false;
       send(encodeSubscribe(targetId));
     },
     resync() {

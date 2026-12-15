@@ -9,7 +9,7 @@ import { FieldTree } from './ValueTree';
 export function EntityDetail({ edit }: { edit: (name: string) => void }) {
   const entity = useSelectedEntity();
   const { schema } = useEntityStore();
-  const { marker, stars, toggleStar, setFollowing, following, center, selectEntity, ready, canUseSnapshot, notify, selectedTarget } = useInspector();
+  const { marker, stars, toggleStar, setFollowing, following, center, selectEntity, ready, canUseSnapshot, notify } = useInspector();
   const schemaEntity = entity ? entityByTag(schema, entity.typeTag) : undefined;
   const decoded = useMemo(
     () => (entity && schema && schemaEntity ? decodeEntity(schema, schemaEntity, entity.fields) : null),
@@ -46,7 +46,7 @@ export function EntityDetail({ edit }: { edit: (name: string) => void }) {
       <>
         <div className="identity">
           <button className="edit-marker" aria-label="Edit type appearance" title="Edit type appearance"
-            disabled={!schemaEntity || !selectedTarget} onClick={() => edit(entity.typeName)}>
+            disabled={!schemaEntity || !ready} onClick={() => edit(entity.typeName)}>
             <Marker style={marker(entity.typeName)} tile />
           </button>
           <div className="grow truncate">
