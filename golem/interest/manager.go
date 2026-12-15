@@ -53,6 +53,7 @@ type DiffArena struct {
 
 // Reset clears the arena while retaining slice capacity.
 func (a *DiffArena) Reset() {
+	clear(a.Sessions)
 	a.Sessions = a.Sessions[:0]
 	if len(a.BySession) > 0 {
 		clear(a.BySession)

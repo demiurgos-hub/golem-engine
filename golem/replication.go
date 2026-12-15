@@ -26,7 +26,6 @@ type replicationScratch struct {
 	eventualDirty      []eventualStateChange
 	eventualPrepared   []eventualPreparedFrame
 	streamFrames       [][]byte                // reused per-session stream batch builder
-	updates            [][]byte                // reused OnUpdates callback slice
 	spaced             []registry.SpacedEntity // live entities with spaces (filtered broadcast); emptied by releaseSpaced
 }
 
@@ -38,9 +37,7 @@ func (s *replicationScratch) releaseSpaced() {
 	s.spaced = s.spaced[:0]
 }
 
-// reset clears the reused per-tick lookup maps while preserving capacity.
-func (s *replicationScratch) reset() {
-	s.eventualDirty = s.eventualDirty[:0]
+func (s *replicationScratch) init() {
 	if s.spawnData == nil {
 		s.spawnData = make(map[int64][]byte)
 		s.deltaData = make(map[int64][]byte)
@@ -52,9 +49,11 @@ func (s *replicationScratch) reset() {
 		s.wrappedPublicDelta = make(map[int64][]byte)
 		s.eventualChanges = make(map[int64]eventualStateChange)
 		s.eventualFrames = make(map[int64]eventualPreparedFrame)
-		return
 	}
+}
 
+// Drop cached frames when the pass ends, even if the next pass uses a different lane.
+func (s *replicationScratch) reset() {
 	if len(s.spawnData) > 0 {
 		clear(s.spawnData)
 	}
@@ -92,7 +91,6 @@ func (s *replicationScratch) reset() {
 type replicationTick struct {
 	slab *tickSlab
 	*replicationScratch
-	updates           [][]byte
 	ownerScopedDeltas bool
 	eventualCache     *eventualStateTickCache
 	// entityResyncs holds the pass's EntityResync requests per session; a
@@ -100,9 +98,37 @@ type replicationTick struct {
 	entityResyncs map[int64]map[int64]struct{}
 }
 
+// Leave space for the removal frames. A callback can retain this list across ticks.
+func newUpdateBatch(result registry.FlushResult) [][]byte {
+	updates := make([][]byte, 0, len(result.Spawns)+len(result.Deltas)+len(result.Removals))
+	updates = append(updates, result.Spawns...)
+	return append(updates, result.Deltas...)
+}
+
+func (s *Server) publishFilteredUpdates(result registry.FlushResult) {
+	if s.onUpdates == nil {
+		return
+	}
+	updates := newUpdateBatch(result)
+	for _, id := range result.Removals {
+		updates = append(updates, s.replicationScratch.removalData[id])
+	}
+	s.publishUpdates(updates)
+}
+
+func (s *Server) publishUpdates(updates [][]byte) {
+	if len(updates) == 0 {
+		return
+	}
+	for i, data := range updates {
+		updates[i] = data[:len(data):len(data)]
+	}
+	s.onUpdates(updates)
+}
+
 func (s *Server) prepareReplicationTick(result registry.FlushResult) (*replicationTick, error) {
 	scratch := &s.replicationScratch
-	scratch.reset()
+	scratch.init()
 
 	spawnData := scratch.spawnData
 	wrappedFull := scratch.wrappedFull
@@ -140,21 +166,11 @@ func (s *Server) prepareReplicationTick(result registry.FlushResult) (*replicati
 		s.clearEventualEntities(result.Removals)
 	}
 
-	var updates [][]byte
-	if s.onUpdates != nil {
-		updates = scratch.updates[:0]
-		updates = append(updates, result.Spawns...)
-		updates = append(updates, result.Deltas...)
-		for _, id := range result.Removals {
-			updates = append(updates, removalData[id])
-		}
-		scratch.updates = updates
-	}
 	cache := (*eventualStateTickCache)(nil)
 	if s.usesDatagramStateUpdates() {
 		cache = newEventualStateTickCache()
 	}
-	return &replicationTick{replicationScratch: scratch, updates: updates, ownerScopedDeltas: ownerScopedDeltas, eventualCache: cache}, nil
+	return &replicationTick{replicationScratch: scratch, ownerScopedDeltas: ownerScopedDeltas, eventualCache: cache}, nil
 }
 
 func (s *Server) prepareEventualFrames(tick *replicationTick, sessionIDs []int64) error {
@@ -201,6 +217,13 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 		eventualDirty        = scratch.eventualDirty[:0]
 		eventualDirectFrames = scratch.eventualPrepared[:0]
 	)
+	defer func() {
+		clear(streamFrames)
+		clear(eventualDirectFrames)
+		scratch.streamFrames = streamFrames[:0]
+		scratch.eventualDirty = eventualDirty[:0]
+		scratch.eventualPrepared = eventualDirectFrames[:0]
+	}()
 
 	for _, id := range diff.Entered {
 		if datagramCapable {
@@ -304,10 +327,6 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 		}
 		stats.add(sent)
 	}
-	clear(streamFrames)
-	scratch.streamFrames = streamFrames[:0]
-	scratch.eventualDirty = eventualDirty[:0]
-	scratch.eventualPrepared = eventualDirectFrames[:0]
 	return stats, false, nil
 }
 

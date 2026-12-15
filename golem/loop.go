@@ -891,6 +891,7 @@ func (s *Server) Transport() Transport { return s.config.Transport }
 // is active the server broadcasts automatically; use OnUpdates for extra
 // logic like logging or filtering. Interest mode invokes the callback with the
 // unique flush payloads before per-session FOI sends (does not replace sends).
+// The callback may retain its batch across ticks. Treat the payloads as read-only.
 func (s *Server) OnUpdates(fn UpdateFunc) {
 	s.onUpdates = fn
 }
@@ -2152,12 +2153,8 @@ func (s *Server) shouldFilterBroadcastLocked(sessionIDs []int64, live []Entity, 
 // no visibility or ownership filtering or known-set reconciliation is needed.
 // It updates known sets so later policy activation is transition-safe.
 func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushed int) error {
-	var (
-		updates       [][]byte
-		streamUpdates [][]byte
-	)
-	updates = append(updates, result.Spawns...)
-	updates = append(updates, result.Deltas...)
+	updates := newUpdateBatch(result)
+	var streamUpdates [][]byte
 	streamUpdates = append(streamUpdates, result.Spawns...)
 
 	for i, id := range result.Removals {
@@ -2178,7 +2175,7 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 		return nil
 	}
 	if s.onUpdates != nil {
-		s.onUpdates(updates)
+		s.publishUpdates(updates)
 	}
 	sessionIDs := s.listener.SessionIDs()
 	wrappedUpdates := make([][]byte, len(updates))
@@ -2289,6 +2286,7 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 // visibility groups, owner-scoped payloads, ownership refreshes or
 // EntityResync requests require it.
 func (s *Server) runBroadcastTickFiltered(result registry.FlushResult, deltasFlushed int, resyncs map[int64]map[int64]struct{}) error {
+	defer s.replicationScratch.reset()
 	tick, err := s.prepareReplicationTick(result)
 	if err != nil {
 		return err
@@ -2299,9 +2297,7 @@ func (s *Server) runBroadcastTickFiltered(result registry.FlushResult, deltasFlu
 	if err := s.prepareEventualFrames(tick, sessionIDs); err != nil {
 		return err
 	}
-	if s.onUpdates != nil && len(tick.updates) > 0 {
-		s.onUpdates(tick.updates)
-	}
+	s.publishFilteredUpdates(result)
 	// Read after OnUpdates, which may create, delete or move entities. Entity
 	// spaces change only on this goroutine, so plain holds for the pass. The
 	// reused buffer keeps this read allocation-free; while every entity is in
@@ -2629,14 +2625,13 @@ func (s *Server) runInterestTick() error {
 		return err
 	}
 	defer s.publishReplicationFrame(result)
+	defer s.replicationScratch.reset()
 	tick, err := s.prepareReplicationTick(result)
 	if err != nil {
 		return err
 	}
 	tick.entityResyncs = resyncs
-	if s.onUpdates != nil && len(tick.updates) > 0 {
-		s.onUpdates(tick.updates)
-	}
+	s.publishFilteredUpdates(result)
 	sessionIDs := s.listener.SessionIDs()
 	if err := s.prepareEventualFrames(tick, sessionIDs); err != nil {
 		return err
@@ -2689,6 +2684,7 @@ func (s *Server) runInterestTick() error {
 // slab and delivers single-space diffs from s.diffArena with zero steady-state
 // heap allocations on the reliable stream lane.
 func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
+	defer s.diffArena.Reset()
 	useDatagrams := s.usesDatagramStateUpdates()
 	canPoolSlab := s.onUpdates == nil && !useDatagrams
 	var slab *tickSlab
@@ -2741,6 +2737,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		slotHot, slotOwner, s.flushedMeta[:0],
 	)
 	if err != nil {
+		s.flushResult.Reset()
+		s.flushedMeta = s.flushedMeta[:0]
 		return err
 	}
 	// Registered after slab.Release() so observers run before the slab is released.
@@ -2754,7 +2752,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 
 	result := s.flushResult
 	scratch := &s.replicationScratch
-	scratch.reset()
+	scratch.init()
+	defer scratch.reset()
 
 	hasSpawns := len(result.SpawnIDs) > 0
 	if hasSpawns {
@@ -2786,18 +2785,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		}
 	}
 
-	if s.onUpdates != nil {
-		updates := scratch.updates[:0]
-		updates = append(updates, result.Spawns...)
-		updates = append(updates, result.Deltas...)
-		for _, id := range result.Removals {
-			updates = append(updates, scratch.removalData[id])
-		}
-		scratch.updates = updates
-		if len(updates) > 0 {
-			s.onUpdates(updates)
-		}
-	}
+	s.publishFilteredUpdates(result)
 
 	if useDatagrams {
 		ownerScopedDeltas := false
@@ -2815,7 +2803,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			entityResyncs:      resyncs,
 		}
 		entries := s.listener.AppendSessionEntries(s.sessionEntries[:0])
-		s.sessionEntries = entries
+		s.sessionEntries = entries[:0]
+		defer clear(entries)
 		hasWT := false
 		for i := range entries {
 			if entries[i].Transport == golemnet.TransportWebTransport {
@@ -2860,6 +2849,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				continue
 			}
 		}
+		s.recordOrphanRemovals(result)
 		s.cleanupVisibilityForRemovals(result.Removals)
 		s.storeReplicationSnapshot(total.streamBatchedFrames, total.streamWireMsgs, total.datagramBatchedFrames, total.datagramWirePayloads, deltasFlushed)
 		return nil
@@ -2935,7 +2925,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	}
 
 	entries := s.listener.AppendSessionEntries(s.sessionEntries[:0])
-	s.sessionEntries = entries
+	s.sessionEntries = entries[:0]
+	defer clear(entries)
 
 	tick := &replicationTick{replicationScratch: scratch}
 	if defaultWrap && canPoolSlab {
@@ -3036,6 +3027,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			}
 		}
 
+		clear(streamFrames)
 		streamFrames = streamFrames[:0]
 
 		if span.EnterStart < span.EnterEnd {
@@ -3156,9 +3148,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	}
 	scratch.streamFrames = streamFrames[:0]
 	slab.frames = slabFrames
-	clear(s.sessionEntries)
-	s.sessionEntries = s.sessionEntries[:0]
 
+	s.recordOrphanRemovals(result)
 	s.cleanupVisibilityForRemovals(result.Removals)
 	s.storeReplicationSnapshot(total.streamBatchedFrames, total.streamWireMsgs, total.datagramBatchedFrames, total.datagramWirePayloads, deltasFlushed)
 	return nil

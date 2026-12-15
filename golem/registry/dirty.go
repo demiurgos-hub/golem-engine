@@ -536,7 +536,8 @@ func (r *Registry) flushReportersWrappedLocked(
 
 		if populateDeltas {
 			result.DeltaIDs = append(result.DeltaIDs, h.id)
-			result.Deltas = append(result.Deltas, slab[rawStart:rawStart+rawLen])
+			end := rawStart + rawLen
+			result.Deltas = append(result.Deltas, slab[rawStart:end:end])
 		}
 		flushedCount++
 		if slot := h.interestSlot; uint(slot) < uint(slotLen) {

@@ -567,6 +567,7 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		stats          eventualStateSendStats
 	)
 	defer func() {
+		clear(streamFrames)
 		scratch.pendingChanges = pendingChanges[:0]
 		scratch.streamChanges = streamChanges[:0]
 		scratch.streamFrames = streamFrames[:0]

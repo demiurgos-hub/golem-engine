@@ -59,9 +59,12 @@ func TestWrappedFlushSlotBounds(t *testing.T) {
 			reporter.Set(uint64(i + 1))
 			var result FlushResult
 			var hot [2]SlotDeltaHot
-			_, meta, n, err := r.FlushAllWrappedInto(&result, nil, 1, false, hot[:], nil, nil)
-			if err != nil || n != 1 {
+			_, meta, n, err := r.FlushAllWrappedInto(&result, make([]byte, 0, 64), 1, true, hot[:], nil, nil)
+			if err != nil || n != 1 || len(result.Deltas) != 1 {
 				t.Fatalf("direct=%v slot=%d: count %d, %v", direct, slot, n, err)
+			}
+			if direct && len(result.Deltas[0]) != cap(result.Deltas[0]) {
+				t.Error("raw delta can overwrite the next frame")
 			}
 			if slot == 1 {
 				if hot[1].AuthLenFlags == 0 || len(meta) != 0 {

@@ -28,3 +28,12 @@ func TestInterestSlotBounds(t *testing.T) {
 		m.RemoveFOI(10)
 	}
 }
+
+func TestDiffArenaResetReleasesBorrowedSlots(t *testing.T) {
+	slots := []uint32{1, 2}
+	a := DiffArena{Sessions: []SessionDiffSpan{{StayedDirect: slots}}}
+	a.Reset()
+	if len(a.Sessions) != 0 || a.Sessions[:1][0].StayedDirect != nil || !slices.Equal(slots, []uint32{1, 2}) {
+		t.Fatal("reset must release the borrowed slice without modifying the session")
+	}
+}
