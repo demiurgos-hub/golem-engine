@@ -100,6 +100,7 @@ func interestPosition(e registry.Entity) (float64, float64) {
 // the given entity. The margin provides hysteresis: entities must exceed
 // radius+margin to exit the FOI, preventing boundary flicker.
 func (m *Manager) AssignFOI(sessionID, entityID int64, radius, margin float64) {
+	m.frame.invalidateViews()
 	if old, ok := m.fois[sessionID]; ok {
 		m.unindexAnchor(sessionID, old.EntityID)
 	}
@@ -124,6 +125,7 @@ func (m *Manager) AssignFOI(sessionID, entityID int64, radius, margin float64) {
 // caller now owns: those entities were never exited, so a caller that keeps
 // the session can remove them later.
 func (m *Manager) RemoveFOI(sessionID int64) map[int64]struct{} {
+	m.frame.invalidateViews()
 	known := m.known[sessionID]
 	if foi, ok := m.fois[sessionID]; ok {
 		m.unindexAnchor(sessionID, foi.EntityID)

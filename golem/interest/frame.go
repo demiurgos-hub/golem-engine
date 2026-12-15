@@ -3,7 +3,9 @@ package interest
 import (
 	"math"
 	"math/bits"
+	"runtime"
 	"slices"
+	"sync"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
@@ -18,8 +20,21 @@ type frameGrid struct {
 	changed     []pos
 	tick, epoch uint64
 	pad         float64
-	indexed     bool
+	views       []frameView
 }
+type frameView struct {
+	sid     int64
+	foi     *FOI
+	anchor  int
+	known   map[int64]struct{}
+	scratch *diffScratch
+}
+
+func (f *frameGrid) invalidateViews() {
+	clear(f.views)
+	f.views = f.views[:0]
+}
+
 type framePoint struct {
 	pos
 	ref  pos
@@ -69,14 +84,36 @@ func (f *frameGrid) slot(id int64) int {
 // known sets and returned diffs must be treated as read-only.
 func (m *Manager) UpdateDiffs(reg *registry.Registry, allow func(int64, int64) bool) map[int64]*Diff {
 	if len(m.fois) >= 16 && !m.spaced && len(m.sessionSpace) == 0 && !reg.SpacesInUse() && m.buildFrame(reg) {
-		for sid, foi := range m.fois {
-			m.frameDiff(sid, foi, allow)
+		views := m.frame.views
+		// Only session-local sets and scratch are writable. No user policy
+		// callbacks run on workers. Join before publishing any results.
+		if allow != nil || len(views) < 512 || runtime.GOMAXPROCS(0) < 2 {
+			m.diffViews(views, allow)
+		} else {
+			m.parallelDiffs(views)
 		}
 		return m.diffs
 	}
 	m.frame.points = m.frame.points[:0]
 	m.UpdateGrid(reg)
 	return m.ComputeDiffsFiltered(allow)
+}
+
+func (m *Manager) parallelDiffs(views []frameView) {
+	var wg sync.WaitGroup
+	count := min(4, runtime.GOMAXPROCS(0), len(views)/256)
+	for i := 1; i < count; i++ {
+		part := views[i*len(views)/count : (i+1)*len(views)/count]
+		wg.Go(func() { m.diffViews(part, nil) })
+	}
+	m.diffViews(views[:len(views)/count], nil)
+	wg.Wait()
+}
+
+func (m *Manager) diffViews(views []frameView, allow func(int64, int64) bool) {
+	for i := range views {
+		m.frameDiff(&views[i], allow)
+	}
 }
 
 func (m *Manager) buildFrame(reg *registry.Registry) bool {
@@ -92,7 +129,7 @@ func (m *Manager) buildFrame(reg *registry.Registry) bool {
 	}
 	f.tick++
 	f.changed = f.changed[:0]
-	f.indexed = false
+
 	f.pad = m.grid.cellSize / 8
 	for _, e := range m.allBuf {
 		if e.IsGlobal() {
@@ -124,12 +161,21 @@ func (m *Manager) buildFrame(reg *registry.Registry) bool {
 			f.points[i].ref = f.points[i].pos
 		}
 	}
-	for _, foi := range m.fois {
-		p := &f.points[f.ids[f.slot(foi.EntityID)]]
+	if len(f.views) == 0 {
+		for sid, foi := range m.fois {
+			f.views = append(f.views, frameView{sid: sid, foi: foi, known: m.known[sid], scratch: m.diffFor(sid)})
+		}
+	}
+	for i := range f.views {
+		view := &f.views[i]
+		foi := view.foi
+		view.anchor = f.ids[f.slot(foi.EntityID)]
+		p := &f.points[view.anchor]
 		if p.live != f.tick || !(foi.Radius >= 0 && foi.Margin >= 0) || math.IsInf(foi.Radius+foi.Margin, 0) {
 			return false
 		}
 	}
+	m.indexFrame()
 	return true
 }
 
@@ -145,7 +191,7 @@ func (m *Manager) indexFrame() {
 		bucket := f.bucket(p.cell)
 		p.next, f.cells[bucket] = f.cells[bucket], i
 	}
-	f.indexed = true
+
 }
 func (n *neighborhood) valid(f *frameGrid, foi *FOI, center pos, reach float64) bool {
 	if n.epoch != f.epoch || n.foi != foi || !(dist2(n.center, center) <= f.pad*f.pad) {
@@ -159,19 +205,21 @@ func (n *neighborhood) valid(f *frameGrid, foi *FOI, center pos, reach float64) 
 	return true
 }
 
-func (m *Manager) frameDiff(sid int64, foi *FOI, allow func(int64, int64) bool) {
+func (m *Manager) frameDiff(view *frameView, allow func(int64, int64) bool) {
 	f := &m.frame
-	center := f.points[f.ids[f.slot(foi.EntityID)]].pos
-	scratch := m.diffFor(sid)
+	sid, foi, scratch := view.sid, view.foi, view.scratch
+	center := f.points[view.anchor].pos
 	d := &scratch.diff
+	d.Space = 0
+	d.Entered = d.Entered[:0]
+	d.Exited = d.Exited[:0]
+	d.Stayed = d.Stayed[:0]
 	n := &scratch.near
-	known := m.known[sid]
+	known := view.known
 	exit := foi.Radius + foi.Margin
 	reach := math.Nextafter(exit+2*f.pad, math.Inf(1))
 	if !n.valid(f, foi, center, reach) {
-		if !f.indexed {
-			m.indexFrame()
-		}
+
 		n.epoch, n.foi, n.center = f.epoch, foi, center
 		n.candidates = n.candidates[:0]
 		for id := range known {

@@ -64,6 +64,10 @@ type Synced{{.Name}} struct {
 	// golem_dirtyHandle tells the registry about the first change since a
 	// flush (see BindDirtyHandle); nil while the registry polls this entity.
 	golem_dirtyHandle *golem.DirtyHandle
+{{- if StreamEncoder .}}
+	// A nonempty registry flush guarantees another poll, even without Mark.
+	golem_repoll bool
+{{- end}}
 {{- if .SnapshotReuse}}
 	// golem_recordEpoch advances on every ApplyState (see SnapshotRecordEpoch).
 	golem_recordEpoch uint64
@@ -136,6 +140,7 @@ func (s *Synced{{.Name}}) BindDirtyHandle(h *golem.DirtyHandle) bool {
 	defer s.mu.Unlock()
 	s.golem_dirtyHandle = h
 {{- if StreamEncoder .}}
+	s.golem_repoll = false
 	if h != nil && h.Entity() == s {
 		h.SetDeltaAppender(s.golem_appendDelta)
 	}
@@ -150,7 +155,7 @@ func (s *Synced{{.Name}}) BindDirtyHandle(h *golem.DirtyHandle) bool {
 // golem_markDirty records changed fields and tells the registry about the
 // first ones since a flush. The caller holds s.mu.
 func (s *Synced{{.Name}}) golem_markDirty(mask uint64) {
-	if s.dirty == 0 && s.golem_dirtyHandle != nil {
+	if s.dirty == 0 && {{if StreamEncoder .}}!s.golem_repoll && {{end}}s.golem_dirtyHandle != nil {
 		s.golem_dirtyHandle.Mark()
 	}
 	s.dirty |= mask
@@ -637,6 +642,9 @@ func (s *Synced{{.Name}}) golem_flushDeltaShared() *{{.Name}}Delta {
 	s.lastFlushMask = mask
 	d := s.deltaFromMaskLocked(mask)
 	s.dirty = 0
+{{- if StreamEncoder .}}
+	s.golem_repoll = false
+{{- end}}
 	return d
 }
 
@@ -699,6 +707,9 @@ func (s *Synced{{.Name}}) FlushDelta() *{{.Name}}Delta {
 	s.lastFlushMask = mask
 	d := s.deltaFromMaskLocked(mask)
 	s.dirty = 0
+{{- if StreamEncoder .}}
+	s.golem_repoll = false
+{{- end}}
 	return d
 }
 
@@ -809,6 +820,9 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 {{- end}}
 {{- end}}
 	s.dirty = 0
+{{- if StreamEncoder .}}
+	s.golem_repoll = false
+{{- end}}
 	s.lastFlushMask = 0
 {{- if .SnapshotReuse}}
 	s.golem_recordEpoch++

@@ -16,7 +16,7 @@ func goStreamEncoder(e schema.EntityData) string {
 	}
 	var b strings.Builder
 	b.WriteString("func (s *Synced" + e.Name + ") golem_appendDelta(dst []byte) ([]byte,bool) {\n")
-	b.WriteString("s.mu.Lock()\nmask:=s.dirty\ns.lastFlushMask=mask\ns.dirty=0\nif mask==0{s.mu.Unlock();return dst,false}\n")
+	b.WriteString("s.mu.Lock()\nmask:=s.dirty\ns.lastFlushMask=mask\ns.golem_repoll=mask!=0\ns.dirty=0\nif mask==0{s.mu.Unlock();return dst,false}\n")
 	fmt.Fprintf(&b, "var w pb.Writer\nw.Reset(dst)\nstart:=w.BeginMessage(%d)\n", e.UpdateTag+1)
 	for _, f := range e.WireLayout().Delta {
 		method := goWriterMethod[f.ProtoType]

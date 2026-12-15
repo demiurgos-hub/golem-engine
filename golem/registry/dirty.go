@@ -37,7 +37,9 @@ type DirtyHandle struct {
 	q           *dirtyQueue
 	entity      Entity
 	id          int64
-	// stamp is q.gen+1 while the handle is in q.pending. Guarded by q.mu.
+	// stamp is q.gen+1 while the handle is in q.pending. The slot is
+	// guarded by q.mu. Retirement clears it before the next flush.
+	slot  int
 	stamp atomic.Uint64
 	// retired turns true when the registry drops the entity. Guarded by q.mu.
 	retired bool
@@ -64,9 +66,18 @@ func (h *DirtyHandle) Mark() {
 	q.mu.Lock()
 	if stamp := q.gen.Load() + 1; !h.retired && h.stamp.Load() != stamp {
 		h.stamp.Store(stamp)
-		q.pending = append(q.pending, h)
+		h.slot = len(q.pending)
+		q.pending = append(q.pending, dirtyWork{h, h.id, h.appendDelta})
 	}
 	q.mu.Unlock()
+}
+
+// Keep the hot fields contiguous. An idle or deleted handle need not be
+// dereferenced while flushing thousands of moving entities.
+type dirtyWork struct {
+	h           *DirtyHandle
+	id          int64
+	appendDelta func([]byte) ([]byte, bool)
 }
 
 // dirtyQueue holds the handles to visit at the next flush. A flush takes the
@@ -76,13 +87,13 @@ func (h *DirtyHandle) Mark() {
 type dirtyQueue struct {
 	mu      sync.Mutex
 	gen     atomic.Uint64
-	pending []*DirtyHandle
-	spare   []*DirtyHandle // the previous batch's storage, reused
+	pending []dirtyWork
+	spare   []dirtyWork // the previous batch's storage, reused
 }
 
 // take returns the pending handles and starts a new generation. The caller
 // returns the batch with release.
-func (q *dirtyQueue) take() []*DirtyHandle {
+func (q *dirtyQueue) take() []dirtyWork {
 	q.mu.Lock()
 	batch := q.pending
 	q.pending, q.spare = q.spare[:0], nil
@@ -93,7 +104,7 @@ func (q *dirtyQueue) take() []*DirtyHandle {
 
 // release hands a taken batch back so its storage is reused, without keeping
 // its entities alive.
-func (q *dirtyQueue) release(batch []*DirtyHandle) {
+func (q *dirtyQueue) release(batch []dirtyWork) {
 	clear(batch)
 	q.mu.Lock()
 	q.spare = batch[:0]
@@ -102,13 +113,15 @@ func (q *dirtyQueue) release(batch []*DirtyHandle) {
 
 // rearm carries changed handles into the next generation in one locked
 // pass. Setters may have already queued some of them during serialization.
-func (q *dirtyQueue) rearm(changed []*DirtyHandle) {
+func (q *dirtyQueue) rearm(changed []dirtyWork) {
 	q.mu.Lock()
 	stamp := q.gen.Load() + 1
-	for _, h := range changed {
+	for _, work := range changed {
+		h := work.h
 		if h.stamp.Load() != stamp {
 			h.stamp.Store(stamp)
-			q.pending = append(q.pending, h)
+			h.slot = len(q.pending)
+			q.pending = append(q.pending, work)
 		}
 	}
 	q.mu.Unlock()
@@ -118,6 +131,9 @@ func (q *dirtyQueue) rearm(changed []*DirtyHandle) {
 func (q *dirtyQueue) retire(h *DirtyHandle) {
 	q.mu.Lock()
 	h.retired = true
+	if h.stamp.Load() == q.gen.Load()+1 {
+		q.pending[h.slot] = dirtyWork{}
+	}
 	q.mu.Unlock()
 }
 
@@ -187,41 +203,42 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 	defer r.dirty.release(batch)
 	changed := batch[:0]
 	defer func() { r.dirty.rearm(changed) }()
-	for i, h := range batch {
-		// Publication and retirement both require the registry lock.
-		if h.retired {
+	for i, work := range batch {
+		if work.h == nil {
 			continue // deleted or replaced after it was queued
 		}
-		if spawnedIDs != nil && spawnedIDs[h.id] {
-			changed = append(changed, h)
+		if spawnedIDs != nil && spawnedIDs[work.id] {
+			changed = append(changed, work)
 			continue
 		}
 		var data []byte
 		var err error
 		public := false
-		if buf != nil && h.appendDelta != nil {
+		if buf != nil && work.appendDelta != nil {
 			start := len(buf.data)
-			buf.data, public = h.appendDelta(buf.data)
+			buf.data, public = work.appendDelta(buf.data)
 			if len(buf.data) > start {
 				data = buf.data[start:len(buf.data):len(buf.data)]
 			}
 		} else {
-			data, err = h.entity.FlushUpdate()
+			data, err = work.h.entity.FlushUpdate()
 		}
 		if err != nil {
 			// Keep this entity and the ones not visited yet for the next flush.
 			for _, rest := range batch[i:] {
-				rest.Mark()
+				if rest.h != nil {
+					rest.h.Mark()
+				}
 			}
-			return flushError(h.id, h.entity, err)
+			return flushError(work.id, work.h.entity, err)
 		}
 		if data != nil {
-			result.DeltaIDs = append(result.DeltaIDs, h.id)
+			result.DeltaIDs = append(result.DeltaIDs, work.id)
 			result.Deltas = append(result.Deltas, data)
 			if buf != nil {
 				buf.Public = append(buf.Public, public)
 			}
-			changed = append(changed, h)
+			changed = append(changed, work)
 		}
 	}
 	return nil

@@ -16,4 +16,4 @@ alwaysApply: false
 
 **Snapshot incarnations:** `AppendIncarnated` returns `IncarnatedEntity` (a `SpacedEntity` plus the incarnation) for snapshot record reuse, which must tell a re-registered pointer from its previous lifetime. It is a separate type so `SpacedEntity`, copied per entity on the tick's collision path, does not grow.
 
-FlushAllInto allows synchronous stream replication to reuse temporary delta storage. Only encoders installed for the actual published entity may certify public payloads. Queue rearming must preserve setters that run during and after a flush.
+FlushAllInto allows synchronous stream replication to reuse temporary delta storage. Only encoders installed for the actual published entity may certify public payloads. Queue rearming must preserve setters that run during and after a flush. Generated encoders use the guaranteed follow-up poll after a nonempty flush to skip redundant queue marks. Bind, ApplyState and non-stream flushes reset that optimization.

@@ -2,7 +2,9 @@ package golem
 
 import (
 	"math/bits"
+	"runtime"
 	"slices"
+	"sync"
 
 	"github.com/demiurgos-hub/golem-engine/golem/interest"
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
@@ -14,6 +16,7 @@ import (
 type streamIndex struct {
 	slots  []streamSlot
 	frames [][]byte
+	shards [4]streamShard
 }
 type streamSlot struct {
 	id    int64
@@ -66,26 +69,73 @@ func (t *streamIndex) lookup(id int64) ([]byte, bool) {
 	return t.frames[i-1], true
 }
 
-// sendInterestStream handles an ordinary ordered stream pass. Lifecycle
-// changes, non-public fields and replacement spawns still go through the
-// recipient-aware path. No queued batch references the scratch slice.
+// Each shard writes only independent ordered streams. Any session needing
+// lifecycle, ownership or custom encoding stays on the tick goroutine.
+type streamShard struct {
+	frames   [][]byte
+	fallback []*Session
+	total    eventualStateSendStats
+	err      error
+}
+
+// sendInterestStream completes all enqueues before observers and heartbeats.
+// The immutable index and session diff snapshot last until the join.
 func (s *Server) sendInterestStream(tick *replicationTick, diffs map[int64]*interest.Diff) (eventualStateSendStats, error) {
+	sessions := s.listener.AppendSessions(tick.sessions[:0])
+	tick.sessions = sessions
+	defer clear(sessions)
+	t := tick.public
+	count := min(len(t.shards), runtime.GOMAXPROCS(0), max(1, len(sessions)/256))
+	if count == 1 {
+		t.shards[0].send(t, diffs, sessions)
+	} else {
+		t.scatter(diffs, sessions, count)
+	}
 	var total eventualStateSendStats
-	tick.sessions = s.listener.AppendSessions(tick.sessions[:0])
-	defer clear(tick.sessions)
-	frames := tick.streamFrames[:0]
-	defer func() { clear(frames[:cap(frames)]); tick.streamFrames = frames[:0] }()
-	for _, session := range tick.sessions {
+	for i := range count {
+		sh := &t.shards[i]
+		total.add(sh.total)
+		if sh.err != nil {
+			return total, sh.err
+		}
+		for _, session := range sh.fallback {
+			sent, _, err := s.deliverReplicationDiff(session.ID, session.TransportKind(), *diffs[session.ID], tick, nil, replicationFOI, sessionSpacePlan{})
+			if err != nil {
+				return total, err
+			}
+			total.add(sent)
+		}
+		clear(sh.fallback)
+	}
+	return total, nil
+}
+
+func (t *streamIndex) scatter(diffs map[int64]*interest.Diff, sessions []*Session, count int) {
+	var wg sync.WaitGroup
+	for i := 1; i < count; i++ {
+		part := sessions[i*len(sessions)/count : (i+1)*len(sessions)/count]
+		wg.Go(func() { t.shards[i].send(t, diffs, part) })
+	}
+	t.shards[0].send(t, diffs, sessions[:len(sessions)/count])
+	wg.Wait()
+}
+
+func (sh *streamShard) send(t *streamIndex, diffs map[int64]*interest.Diff, sessions []*Session) {
+	sh.total = eventualStateSendStats{}
+	sh.err = nil
+	sh.fallback = sh.fallback[:0]
+	frames := sh.frames[:0]
+	defer func() { clear(frames[:cap(frames)]); sh.frames = frames[:0] }()
+	for _, session := range sessions {
 		d := diffs[session.ID]
 		if d == nil {
 			continue
 		}
-		transport := session.TransportKind()
 		ordinary := len(d.Entered) == 0 && len(d.Exited) == 0
 		if ordinary {
 			frames = frames[:0]
 			for _, id := range d.Stayed {
-				data, ok := tick.public.lookup(id)
+				data, ok := t.lookup(id)
 				if !ok {
 					ordinary = false
 					break
@@ -96,23 +146,19 @@ func (s *Server) sendInterestStream(tick *replicationTick, diffs map[int64]*inte
 			}
 		}
 		if !ordinary {
-			sent, _, err := s.deliverReplicationDiff(session.ID, transport, *d, tick, nil, replicationFOI, sessionSpacePlan{})
-			if err != nil {
-				return total, err
-			}
-			total.add(sent)
+			sh.fallback = append(sh.fallback, session)
 			continue
 		}
 		if len(frames) == 0 {
 			continue
 		}
-		chunks, err := golemnet.ReliableStreamWriteChunkCount(transport, frames)
+		chunks, err := golemnet.ReliableStreamWriteChunkCount(session.TransportKind(), frames)
 		if err != nil {
-			return total, err
+			sh.err = err
+			return
 		}
 		session.SendBatch(frames)
-		total.streamBatchedFrames += len(frames)
-		total.streamWireMsgs += chunks
+		sh.total.streamBatchedFrames += len(frames)
+		sh.total.streamWireMsgs += chunks
 	}
-	return total, nil
 }
