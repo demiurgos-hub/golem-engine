@@ -25,7 +25,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
-- Retained `OnUpdates` batches now keep their original entries across ticks. Deleting another entity in the callback preserves the current removal IDs and revisions.
+- Retained `OnUpdates` batches now keep their original entries across ticks. Replacing entries in a callback no longer changes the updates sent to clients during blind broadcast. Deleting another entity in the callback preserves the current removal IDs and revisions.
 - Interest replication releases cached session and frame references after delivery, preserves removal revisions across field-of-interest changes and handles unassigned slots safely on 32-bit builds.
 - `AppendSessionExited` now extends the requested session's exits. `ReadStructEvents` preserves entries already in the destination slice.
 - If a game server disconnects, Golem Inspector keeps its last snapshot available for inspection and Resync while the hub retains the target.

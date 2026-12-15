@@ -40,6 +40,43 @@ func TestDeliverySlotBounds(t *testing.T) {
 	}
 }
 
+func TestBlindBroadcastIgnoresCallbackBatchEdits(t *testing.T) {
+	for _, lane := range []StateUpdateLane{StateUpdateLaneStream, StateUpdateLaneDatagram} {
+		t.Run(string(lane), func(t *testing.T) {
+			// WebSocket clients also use the reliable fallback on the datagram lane.
+			rig := newSpaceTestRigWith(t, false, 1, func(cfg *ServerConfig) {
+				cfg.Transport, cfg.StateUpdateLane = TransportWebTransport, lane
+			})
+			a := &interestTickEntity{id: 1, full: []byte("first")}
+			b := &interestTickEntity{id: 2, full: []byte("second")}
+			for _, e := range []*interestTickEntity{a, b} {
+				if err := rig.srv.CreateEntity(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rig.tick(t) // Reconcile the known set before testing blind delivery.
+			readSpaceTokens(t, rig.conns[0])
+
+			a.flush, b.flush = []byte("delta-a"), []byte("delta-b")
+			called := false
+			rig.srv.OnUpdates(func(batch [][]byte) {
+				called = true
+				if len(batch) != 2 {
+					t.Fatalf("callback got %q", batch)
+				}
+				batch[0] = []byte("replacement")
+				batch[1] = nil
+			})
+			rig.tick(t)
+			got := readSpaceTokens(t, rig.conns[0])
+			slices.Sort(got)
+			if !called || !slices.Equal(got, []string{"delta-a", "delta-b"}) {
+				t.Fatalf("callback called=%v, client received %q", called, got)
+			}
+		})
+	}
+}
+
 func TestDeletionDuringUpdatesKeepsRemovalSnapshot(t *testing.T) {
 	s := NewServer(ServerConfig{StateUpdateLane: StateUpdateLaneStream})
 	var serialized, observed []RemovedEntity

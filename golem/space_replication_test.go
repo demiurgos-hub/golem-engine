@@ -169,7 +169,7 @@ func newSpaceTestRigWith(t *testing.T, interestMode bool, clients int, configure
 	for _, fn := range seed {
 		fn(srv)
 	}
-	httpServer := httptest.NewServer(srv.Handler())
+	httpServer := httptest.NewServer(srv.WebSocketHandler())
 	t.Cleanup(httpServer.Close)
 	rig := &spaceTestRig{srv: srv, run: srv.runBroadcastTick, interestMode: interestMode, url: "ws" + httpServer.URL[4:]}
 	if interestMode {

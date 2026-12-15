@@ -888,10 +888,11 @@ func (s *Server) Transport() Transport { return s.config.Transport }
 
 // OnUpdates registers a callback that receives all serialized entity updates
 // (spawns, deltas, and removals) after each tick. When integrated networking
-// is active the server broadcasts automatically; use OnUpdates for extra
-// logic like logging or filtering. Interest mode invokes the callback with the
+// is active the server broadcasts automatically. Use OnUpdates for extra
+// logic like logging or counting. Interest mode invokes the callback with the
 // unique flush payloads before per-session FOI sends (does not replace sends).
-// The callback may retain its batch across ticks. Treat the payloads as read-only.
+// The callback may retain its batch across ticks. Replacing entries in the
+// batch does not change delivery. Treat the payload bytes as read-only.
 func (s *Server) OnUpdates(fn UpdateFunc) {
 	s.onUpdates = fn
 }
@@ -2174,14 +2175,15 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 		s.storeReplicationSnapshot(0, 0, 0, 0, deltasFlushed)
 		return nil
 	}
-	if s.onUpdates != nil {
-		s.publishUpdates(updates)
-	}
-	sessionIDs := s.listener.SessionIDs()
+	// Finish reading the batch before giving the callback its own list.
 	wrappedUpdates := make([][]byte, len(updates))
 	for i, update := range updates {
 		wrappedUpdates[i] = s.listener.Wrap(update)
 	}
+	if s.onUpdates != nil {
+		s.publishUpdates(updates)
+	}
+	sessionIDs := s.listener.SessionIDs()
 	if !s.usesDatagramStateUpdates() {
 		// Preserve transport-neutral frame validation even when the recipient
 		// snapshot is empty or every snapshotted session disconnects.
