@@ -17,7 +17,7 @@ type sessionSpacePlan struct {
 	// acknowledges the latest transition with SpaceAck.
 	gated bool
 	// orphanRevisions holds the entities a session knew when RemoveFOI ran
-	// and their revisions (0 = live revision), for the pass that exits them:
+	// and their first deletion revisions (0 = resolve on exit), for the pass that exits them:
 	// a transition of a session without an FOI, or the first pass after
 	// AssignFOI (takeFOIOrphansLocked).
 	orphanRevisions map[int64]uint64
@@ -252,8 +252,7 @@ func (s *Server) beginSpaceTransitionEvents(plans map[int64]sessionSpacePlan) {
 // datagram event records carry the new transition from then on. Once the
 // frames are queued the session counts as announced in the new space and the
 // events it held since its space changed are flushed behind SpaceSettled.
-// Exits of orphaned entities (plan.orphanRevisions) that are no longer
-// registered use their recorded revisions.
+// Exits of orphaned entities use their recorded deletion revisions, if any.
 func (s *Server) deliverSpaceTransition(sessionID int64, transport golemnet.Transport, diff interest.Diff, tick *replicationTick, plan sessionSpacePlan, scope replicationScope) (eventualStateSendStats, bool, error) {
 	webTransport := transport == golemnet.TransportWebTransport
 	if webTransport {
@@ -372,21 +371,13 @@ func (s *Server) queueSpaceTransition(sessionID int64, transport golemnet.Transp
 	return stats, false, nil
 }
 
-// wrappedExitWithFallback is wrappedExit for a transition's exits. The exit of
-// an entity that is no longer registered and was not removed this tick uses
-// its revision from fallback, so clients do not discard the removal as older
-// than the state they hold.
+// A frozen view keeps the first deletion of the entity that client saw.
+// Later frames cached under the same ID can belong to a replacement.
 func (s *Server) wrappedExitWithFallback(tick *replicationTick, id int64, scope replicationScope, fallback map[int64]uint64) ([]byte, error) {
 	// Zero means the old view has no recorded deletion. OnUpdates may
 	// have queued one since the flush, just as for a normal exit.
 	revision := fallback[id]
 	if revision == 0 {
-		return s.wrappedExit(tick, id, scope)
-	}
-	if _, removed := tick.wrappedRemovals[id]; removed {
-		return s.wrappedExit(tick, id, scope)
-	}
-	if _, live := s.reg.Get(id); live {
 		return s.wrappedExit(tick, id, scope)
 	}
 	reason := removalVisibilityExit

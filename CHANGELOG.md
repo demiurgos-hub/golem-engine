@@ -8,6 +8,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- `Registry.PendingRemovalRevision` returns the first queued deletion for an ID without consuming it. `Registry.ExitRevision` resolves that deletion or the current revision for a visibility exit.
 - Golem Inspector’s Workbench adds searchable type filters, one search box for types and IDs, session stars, keyboard shortcuts, camera follow and a density overlay. Customize each type’s color and symbol per project in your browser.
 - Copy an entity’s ID or JSON and download filtered summaries as CSV or JSON, or full decoded state as JSON.
 - Navigation geometry sidecars can mark terrain with the Unity a–d cell diagonal. Upgrade the Go reader before exporting this new geometry kind. Existing sidecars keep their original interpretation.
@@ -26,8 +27,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 ### Fixed
 
 - Retained `OnUpdates` batches now keep their original entries across ticks. Replacing entries in a callback no longer changes the updates sent to clients during blind broadcast. Deleting another entity in the callback preserves the current removal IDs and revisions.
-- Filtered broadcast now sends the deletion revision when `OnUpdates` removes an entity, so clients can discard its last known state.
-- Interest replication releases cached session and frame references after delivery, preserves removal revisions across field-of-interest changes and handles unassigned slots safely on 32-bit builds.
+- Filtered broadcast, field-of-interest changes and space transitions now send the deletion revision of the entity the client saw, even when `OnUpdates` reuses its ID. Callbacks receive repeated deletions in order.
+- Interest replication releases cached session and frame references after delivery and skips unassigned slots when indexing slot tables.
 - `AppendSessionExited` now extends the requested session's exits. `ReadStructEvents` preserves entries already in the destination slice.
 - If a game server disconnects, Golem Inspector keeps its last snapshot available for inspection and Resync while the hub retains the target.
 - Clear filters now works on the first click during an Inspector ID search, even when the prefix has no exact match.

@@ -15,7 +15,7 @@ import (
 type replicationScratch struct {
 	spawnData          map[int64][]byte
 	deltaData          map[int64][]byte
-	removalData        map[int64][]byte
+	removalData        [][]byte // callback payloads in flush order, including repeated IDs
 	wrappedDeltas      map[int64][]byte
 	wrappedRemovals    map[int64][]byte
 	wrappedFull        map[int64][]byte // authoritative full frames
@@ -41,7 +41,6 @@ func (s *replicationScratch) init() {
 	if s.spawnData == nil {
 		s.spawnData = make(map[int64][]byte)
 		s.deltaData = make(map[int64][]byte)
-		s.removalData = make(map[int64][]byte)
 		s.wrappedDeltas = make(map[int64][]byte)
 		s.wrappedRemovals = make(map[int64][]byte)
 		s.wrappedFull = make(map[int64][]byte)
@@ -62,6 +61,7 @@ func (s *replicationScratch) reset() {
 	}
 	if len(s.removalData) > 0 {
 		clear(s.removalData)
+		s.removalData = s.removalData[:0]
 	}
 	if len(s.wrappedDeltas) > 0 {
 		clear(s.wrappedDeltas)
@@ -109,11 +109,36 @@ func (s *Server) publishFilteredUpdates(result registry.FlushResult) {
 	if s.onUpdates == nil {
 		return
 	}
-	updates := newUpdateBatch(result)
-	for _, id := range result.Removals {
-		updates = append(updates, s.replicationScratch.removalData[id])
+	s.publishUpdates(append(newUpdateBatch(result), s.replicationScratch.removalData...))
+}
+
+// A client exiting a view knows the first incarnation removed since the
+// previous flush. OnUpdates still sees every deletion in registry order.
+func (s *Server) prepareRemovals(result *registry.FlushResult, slab *tickSlab) error {
+	scratch := &s.replicationScratch
+	for i, id := range result.Removals {
+		data, err := s.serializeRemoval(id, result.RemovalRevisions[i], removalDeleted)
+		if err != nil {
+			return err
+		}
+		if s.onUpdates != nil {
+			scratch.removalData = append(scratch.removalData, data)
+		}
+		if _, exists := scratch.wrappedRemovals[id]; exists {
+			continue
+		}
+		if slab != nil {
+			start := len(slab.buf)
+			slab.buf = appendServerMessage(slab.buf, serverMessageEntityField, data)
+			scratch.wrappedRemovals[id] = slab.buf[start:]
+		} else {
+			scratch.wrappedRemovals[id] = s.listener.Wrap(data)
+		}
 	}
-	s.publishUpdates(updates)
+	if s.usesDatagramStateUpdates() {
+		s.clearEventualEntities(result.Removals)
+	}
+	return nil
 }
 
 func (s *Server) publishUpdates(updates [][]byte) {
@@ -152,18 +177,10 @@ func (s *Server) prepareReplicationTick(result registry.FlushResult) (*replicati
 			eventualChanges[id] = s.eventualChangeForDelta(id)
 		}
 	}
-	removalData := scratch.removalData
-	wrappedRemovals := scratch.wrappedRemovals
-	for i, id := range result.Removals {
-		data, err := s.serializeRemoval(id, result.RemovalRevisions[i], removalDeleted)
-		if err != nil {
+	if len(result.Removals) > 0 {
+		if err := s.prepareRemovals(&result, nil); err != nil {
 			return nil, err
 		}
-		removalData[id] = data
-		wrappedRemovals[id] = s.listener.Wrap(data)
-	}
-	if s.usesDatagramStateUpdates() {
-		s.clearEventualEntities(result.Removals)
 	}
 
 	cache := (*eventualStateTickCache)(nil)
@@ -361,16 +378,7 @@ func (s *Server) wrappedExit(tick *replicationTick, id int64, scope replicationS
 		return data, nil
 	}
 	// Visibility exits do not advance revisions: re-entry may have the same state.
-	revision := uint64(0)
-	if e, ok := s.reg.Get(id); ok {
-		if r, ok := e.(registry.StateRevisioner); ok {
-			revision = r.StateRevision()
-		}
-	} else {
-		// OnUpdates can delete an entity after the flush but before the
-		// filtered diff. Clients would discard a revision-zero exit as stale.
-		revision, _ = s.reg.PendingRemovalRevision(id)
-	}
+	revision := s.reg.ExitRevision(id)
 	if tick.slab != nil && s.removalAppender != nil {
 		slab := tick.slab
 		start := len(slab.buf)
@@ -387,7 +395,6 @@ func (s *Server) wrappedExit(tick *replicationTick, id int64, scope replicationS
 	if err != nil {
 		return nil, err
 	}
-	tick.removalData[id] = data
 	wrapped := s.listener.Wrap(data)
 	tick.wrappedRemovals[id] = wrapped
 	return wrapped, nil

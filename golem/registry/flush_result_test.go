@@ -5,6 +5,32 @@ import (
 	"testing"
 )
 
+func TestPendingRemovalRevisionFollowsFirstDeletion(t *testing.T) {
+	for _, replacement := range []uint64{0, 40} {
+		r := NewRegistry()
+		if err := r.Add(revisionTestEntity{revision: 20}); err != nil {
+			t.Fatal(err)
+		}
+		flushAll(t, r)
+		r.DeleteEntity(1)
+		if err := r.Add(revisionTestEntity{revision: replacement}); err != nil {
+			t.Fatal(err)
+		}
+		r.DeleteEntity(1)
+		if rev, ok := r.PendingRemovalRevision(1); !ok || rev != 21 {
+			t.Errorf("replacement at %d: pending deletion = %d, %v, want 21, true", replacement, rev, ok)
+		}
+		result, err := r.FlushAll()
+		if err != nil || !slices.Equal(result.Removals, []int64{1, 1}) ||
+			!slices.Equal(result.RemovalRevisions, []uint64{21, replacement + 1}) {
+			t.Fatalf("queued deletions changed: %+v, %v", result, err)
+		}
+		if _, ok := r.PendingRemovalRevision(1); ok {
+			t.Fatal("flushed deletions still pending")
+		}
+	}
+}
+
 func TestRemovalResultSurvivesNextDeletion(t *testing.T) {
 	r := NewRegistry()
 	for _, e := range []Entity{revisionTestEntity{revision: 7}, &reportEntity{id: 2}} {

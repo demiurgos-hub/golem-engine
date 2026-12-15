@@ -291,6 +291,10 @@ func (r *Registry) DeleteEntity(id int64) {
 func (r *Registry) Get(id int64) (Entity, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	return r.getLocked(id)
+}
+
+func (r *Registry) getLocked(id int64) (Entity, bool) {
 	e, ok := r.entities[id]
 	if !ok {
 		e, ok = r.provisional[id]
@@ -307,10 +311,7 @@ func (r *Registry) OwnedEntity(entityID, expectedOwner int64) (Entity, bool) {
 		r.mu.RUnlock()
 		return nil, false
 	}
-	e, ok := r.entities[entityID]
-	if !ok {
-		e, ok = r.provisional[entityID]
-	}
+	e, ok := r.getLocked(entityID)
 	r.mu.RUnlock()
 	return e, ok
 }
@@ -600,17 +601,38 @@ func flushError(id int64, e Entity, err error) error {
 	return fmt.Errorf("flushing entity %d (%s): %w", id, e.TypeName(), err)
 }
 
-// PendingRemovalRevision returns the most recent deletion revision for id
+// PendingRemovalRevision returns the first deletion revision for id
 // queued since the last successful flush. It does not consume the removal.
 func (r *Registry) PendingRemovalRevision(id int64) (uint64, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for i := len(r.despawned) - 1; i >= 0; i-- {
-		if r.despawned[i] == id {
+	return r.pendingRemovalRevisionLocked(id)
+}
+
+func (r *Registry) pendingRemovalRevisionLocked(id int64) (uint64, bool) {
+	for i, removed := range r.despawned {
+		if removed == id {
 			return r.despawnedRevision[i], true
 		}
 	}
 	return 0, false
+}
+
+// ExitRevision resolves an exit for the entity known at the last flush.
+// Its first pending deletion takes precedence over any replacement with the
+// same ID. Otherwise the live revision is used, or zero when unavailable.
+func (r *Registry) ExitRevision(id int64) uint64 {
+	r.mu.RLock()
+	if rev, ok := r.pendingRemovalRevisionLocked(id); ok {
+		r.mu.RUnlock()
+		return rev
+	}
+	e, _ := r.getLocked(id)
+	r.mu.RUnlock()
+	if state, ok := e.(StateRevisioner); ok {
+		return state.StateRevision()
+	}
+	return 0
 }
 
 func removalRevision(e Entity) uint64 {

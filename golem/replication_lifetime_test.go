@@ -176,6 +176,116 @@ func TestCallbackDeletionDuringFOIExit(t *testing.T) {
 	}
 }
 
+func TestCallbackDeletionWithReusedID(t *testing.T) {
+	for _, mode := range []string{"filtered", "hidden-replacement", "interest", "spaced"} {
+		t.Run(mode, func(t *testing.T) {
+			interest := mode == "interest" || mode == "spaced"
+			rig := newSpaceTestRig(t, interest, 1)
+			s, sid := rig.srv, rig.ids[0]
+			s.SetRemovalSerializer(revisionRemovalToken)
+			var space SpaceID
+			if mode == "spaced" {
+				space = 3
+			}
+			anchor := &interestTickEntity{id: 1, full: []byte("anchor")}
+			if err := s.CreateEntityIn(space, anchor); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateEntityIn(space, &interestTickEntity{id: 2, full: []byte("old"), revision: 20}); err != nil {
+				t.Fatal(err)
+			}
+			if interest {
+				s.AssignFOI(sid, 1, 5, 1)
+			} else {
+				s.SetEntityVisibilityGroup(1, "party")
+				s.JoinVisibilityGroup(sid, "party")
+			}
+			rig.tick(t)
+			if got := rig.tickTokens(t, 0); !slices.Contains(got, "old") {
+				t.Fatalf("initial view = %q", got)
+			}
+			anchor.flush = []byte("trigger")
+			s.OnUpdates(func([][]byte) {
+				s.DeleteEntity(2)
+				if err := s.CreateEntityIn(space, &interestTickEntity{id: 2, full: []byte("new")}); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "hidden-replacement" {
+					s.SetEntityVisibilityGroup(2, "private")
+				} else {
+					s.DeleteEntity(2)
+				}
+			})
+			rig.tick(t)
+			anchor.flush = nil
+			got := rig.tickTokens(t, 0)
+			// Interest has already computed this pass's diff. It resolves
+			// the exit from the next flush, while broadcast resolves it now.
+			want := []string{"trigger", "removed:2@21"}
+			var updates [][]byte
+			s.OnUpdates(func(batch [][]byte) { updates = batch })
+			rig.tick(t)
+			s.OnUpdates(nil)
+			next := rig.tickTokens(t, 0)
+			if interest {
+				got = append(got, next...)
+			} else if len(next) != 0 {
+				t.Errorf("duplicate exit or leaked replacement = %q", next)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("delivered = %q, want %q", got, want)
+			}
+			wantUpdates := []string{"new", "removed:2@21", "removed:2@1"}
+			if mode == "hidden-replacement" {
+				wantUpdates = wantUpdates[:2]
+				rig.tick(t)
+				if got := rig.tickTokens(t, 0); len(got) != 0 {
+					t.Errorf("private replacement became visible: %q", got)
+				}
+			}
+			if !slices.EqualFunc(updates, wantUpdates, func(b []byte, want string) bool { return string(b) == want }) {
+				t.Errorf("next callback = %q, want %q", updates, wantUpdates)
+			}
+			assertInterestScratchCleared(t, s)
+		})
+	}
+}
+
+func TestFrozenRemovalSurvivesIDReuse(t *testing.T) {
+	for _, mode := range []string{"live", "removed-now", "removed-earlier"} {
+		t.Run(mode, func(t *testing.T) {
+			rig := newSpaceTestRig(t, true, 1)
+			s, sid := rig.srv, rig.ids[0]
+			s.SetRemovalSerializer(revisionRemovalToken)
+			if err := s.CreateEntity(&interestTickEntity{id: 1, full: []byte("old"), revision: 20}); err != nil {
+				t.Fatal(err)
+			}
+			s.AssignFOI(sid, 1, 5, 1)
+			rig.tick(t)
+			if got := rig.tickTokens(t, 0); !slices.Equal(got, []string{"old"}) {
+				t.Fatalf("initial view = %q", got)
+			}
+			s.RemoveFOI(sid)
+			s.DeleteEntity(1)
+			rig.tick(t)
+			if err := s.CreateEntity(&interestTickEntity{id: 1, full: []byte("new")}); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "live" {
+				s.DeleteEntity(1)
+			}
+			if mode == "removed-earlier" {
+				rig.tick(t)
+			}
+			s.SetSessionSpace(sid, 3)
+			rig.tick(t)
+			if got := rig.tickTokens(t, 0); !slices.Equal(got, []string{"removed:1@21", "changed:3:1", "settled:1"}) {
+				t.Fatalf("old view exit = %q", got)
+			}
+		})
+	}
+}
+
 func TestDeletionDuringUpdatesKeepsRemovalSnapshot(t *testing.T) {
 	for _, mode := range []string{"filtered", "interest", "spaced"} {
 		t.Run(mode, func(t *testing.T) {
@@ -384,6 +494,11 @@ func assertInterestScratchCleared(t *testing.T, s *Server) {
 		}
 	}
 	sc := &s.replicationScratch
+	for _, data := range sc.removalData[:cap(sc.removalData)] {
+		if data != nil {
+			t.Fatal("callback removal payload retained")
+		}
+	}
 	for _, f := range sc.streamFrames[:cap(sc.streamFrames)] {
 		if f != nil {
 			t.Fatal("stream frame retained")

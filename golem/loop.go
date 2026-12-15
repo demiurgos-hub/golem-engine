@@ -1395,8 +1395,7 @@ func (s *Server) removeFOI(sessionID int64, keepOrphans bool) {
 // keepFOIOrphansLocked remembers the entities a session knew when its FOI was
 // removed. Caller holds interestMu.
 func (s *Server) keepFOIOrphansLocked(sessionID int64, known map[int64]struct{}) {
-	// Revisions start at 0 (use the live revision); recordOrphanRemovals
-	// stores the removal revision of orphans deleted before the transition.
+	// Zero means the deletion has yet to be recorded or resolved at exit.
 	orphans := s.foiOrphanKnown[sessionID]
 	if orphans == nil {
 		orphans = make(map[int64]uint64, len(known))
@@ -1456,7 +1455,7 @@ func (s *Server) recordOrphanRemovals(result *registry.FlushResult) {
 	defer s.interestMu.Unlock()
 	for _, orphans := range s.foiOrphanKnown {
 		for i, id := range result.Removals {
-			if _, ok := orphans[id]; ok {
+			if rev, ok := orphans[id]; ok && rev == 0 {
 				orphans[id] = result.RemovalRevisions[i]
 			}
 		}
@@ -2460,6 +2459,12 @@ func (s *Server) cleanupVisibilityForRemovals(removalIDs []int64) {
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 	for _, id := range removalIDs {
+		// A replacement can already have its own visibility policy.
+		if s.visibility.EntityGroup(id) != "" {
+			if _, live := s.reg.Get(id); live {
+				continue
+			}
+		}
 		s.visibility.RemoveEntity(id)
 	}
 }
@@ -2777,24 +2782,13 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		}
 	}
 
-	hasRemovals := len(result.Removals) > 0
-	if hasRemovals {
-		for i, id := range result.Removals {
-			data, err := s.serializeRemoval(id, result.RemovalRevisions[i], removalDeleted)
-			if err != nil {
-				return err
-			}
-			scratch.removalData[id] = data
-			if defaultWrap {
-				wStart := len(slab.buf)
-				slab.buf = appendServerMessage(slab.buf, serverMessageEntityField, data)
-				scratch.wrappedRemovals[id] = slab.buf[wStart:]
-			} else {
-				scratch.wrappedRemovals[id] = s.listener.Wrap(data)
-			}
+	if len(result.Removals) > 0 {
+		var removalSlab *tickSlab
+		if defaultWrap {
+			removalSlab = slab
 		}
-		if useDatagrams {
-			s.clearEventualEntities(result.Removals)
+		if err := s.prepareRemovals(&result, removalSlab); err != nil {
+			return err
 		}
 	}
 
