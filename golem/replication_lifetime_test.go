@@ -2,6 +2,7 @@ package golem
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"net/http/httptest"
 	"slices"
@@ -303,6 +304,36 @@ func TestCallbackDeletionWithReusedID(t *testing.T) {
 				t.Errorf("next callback = %q, want %q", updates, wantUpdates)
 			}
 			assertInterestScratchCleared(t, s)
+		})
+	}
+}
+
+func TestReusedIDVisibilityCleanup(t *testing.T) {
+	for _, group := range []string{"", "old", "new"} {
+		t.Run("replacement-"+cmp.Or(group, "public"), func(t *testing.T) {
+			rig := newSpaceTestRig(t, false, 1)
+			s := rig.srv
+			if err := s.CreateEntity(&interestTickEntity{id: 1, full: []byte("original")}); err != nil {
+				t.Fatal(err)
+			}
+			s.SetEntityVisibilityGroup(1, "old")
+			rig.tick(t)
+			s.DeleteEntity(1)
+			if err := s.CreateEntity(&interestTickEntity{id: 1, full: []byte("replacement")}); err != nil {
+				t.Fatal(err)
+			}
+			if group != "" {
+				s.SetEntityVisibilityGroup(1, group)
+			}
+			rig.tick(t)
+			if got := s.visibility.EntityGroup(1); got != group {
+				t.Fatalf("group after cleanup = %q, want %q", got, group)
+			}
+			s.DeleteEntity(1)
+			rig.tick(t)
+			if s.visibility.HasGroupedEntities() || len(s.retiredGroups) != 0 {
+				t.Fatal("group survived replacement deletion")
+			}
 		})
 	}
 }

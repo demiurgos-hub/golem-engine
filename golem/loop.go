@@ -218,6 +218,7 @@ type Server struct {
 	listener             *golemnet.Listener
 	interest             *interest.Manager
 	visibility           *visibility.Manager
+	retiredGroups        map[int64]struct{}           // group assignments awaiting deletion cleanup (interestMu)
 	broadcastKnown       map[int64]map[int64]struct{} // sessionID → known entity IDs (broadcast mode)
 	ownershipRefresh     map[int64]ownershipRefresh   // entityID → coalesced ownership confidentiality transition
 	sessionSpaceExplicit map[int64]SpaceID            // SetSessionSpace spaces (non-zero; interestMu)
@@ -687,6 +688,15 @@ func (s *Server) DeleteEntity(id int64) {
 	n.detach(id)
 	if e, ok := s.reg.Get(id); ok {
 		s.unregisterCollider(e)
+		// Record the old assignment before OnRemove can reuse the ID.
+		s.interestMu.Lock()
+		if s.visibility.EntityGroup(id) != "" {
+			if s.retiredGroups == nil {
+				s.retiredGroups = make(map[int64]struct{})
+			}
+			s.retiredGroups[id] = struct{}{}
+		}
+		s.interestMu.Unlock()
 	}
 	s.reg.DeleteEntity(id)
 	ps.clearPendingDelete(id)
@@ -1327,10 +1337,12 @@ func (s *Server) LeaveVisibilityGroup(sessionID int64, group string) {
 // Public→grouped (and other) mutations after a blind/filtered decision or
 // connect-snapshot ID selection apply on the next replication pass via
 // known-set removal/full transitions; already selected/queued frames are not
-// retroactively revoked.
+// retroactively revoked. Assign a replacement's group after reusing an ID,
+// even if the group name is unchanged.
 func (s *Server) SetEntityVisibilityGroup(entityID int64, group string) {
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
+	delete(s.retiredGroups, entityID)
 	s.visibility.SetEntityGroup(entityID, group)
 }
 
@@ -2459,12 +2471,16 @@ func (s *Server) cleanupVisibilityForRemovals(removalIDs []int64) {
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 	for _, id := range removalIDs {
-		// A replacement can already have its own visibility policy.
-		if s.visibility.EntityGroup(id) != "" {
+		if s.visibility.EntityGroup(id) == "" {
+			continue
+		}
+		if _, retired := s.retiredGroups[id]; !retired {
+			// A group assigned since deletion belongs to the replacement.
 			if _, live := s.reg.Get(id); live {
 				continue
 			}
 		}
+		delete(s.retiredGroups, id)
 		s.visibility.RemoveEntity(id)
 	}
 }
