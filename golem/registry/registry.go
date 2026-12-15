@@ -38,6 +38,7 @@ type Registry struct {
 	// published entities, which FlushAll polls; it stays nil, meaning all of
 	// r.entities, until the first entity reports.
 	reporters         map[int64]*DirtyHandle
+	reporting         []*DirtyHandle // compact publication order for single-pass iteration
 	polled            map[int64]Entity
 	dirty             dirtyQueue
 	provisional       map[int64]Entity
@@ -270,6 +271,12 @@ func (r *Registry) AppendAll(dst []Entity) []Entity {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	dst = slices.Grow(dst, len(r.entities))
+	if len(r.reporting) == len(r.entities) {
+		for _, h := range r.reporting {
+			dst = append(dst, h.entity)
+		}
+		return dst
+	}
 	for _, e := range r.entities {
 		dst = append(dst, e)
 	}
@@ -319,10 +326,11 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 // FlushBuffer holds storage for a synchronous flush. Public[i] is true
 // only when the encoder certifies Deltas[i] contains no private fields.
 type FlushBuffer struct {
-	Public []bool
-	data   []byte
-	ids    []int64
-	deltas [][]byte
+	Public  []bool
+	data    []byte
+	ids     []int64
+	deltas  [][]byte
+	stripes [4]encodingStripe
 }
 
 // FlushAllInto is FlushAll with reusable delta storage. With non-nil buf,

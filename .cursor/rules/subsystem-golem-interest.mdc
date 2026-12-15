@@ -18,4 +18,4 @@ alwaysApply: false
 
 Depends on **`golem/registry`** for the `Entity` interface, `SpaceID`, `Registry.All()`, `SpacesInUse()` and `AppendSpaced()`. Does **not** import `golem`, `golem/net`, `golem/visibility`, or `golem/world`.
 
-UpdateDiffs uses the regular grid for small, global, missing-anchor or multi-space cases. In busy single-space scenes frame.go caches a conservative candidate set. Validate the displacement bound for both endpoints and test exact current distances, liveness and policy every tick. Known sets and diff storage are borrowed.
+UpdateDiffs uses the regular grid for small, global, missing-anchor or multi-space cases. In busy single-space scenes frame.go caches a conservative candidate set. Validate the displacement bound for both endpoints and test exact current distances near the boundary. Invalidate the interior prefix when either reference moves, a point is removed or policy applies. Known sets and diff storage are borrowed.

@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 )
@@ -39,6 +40,7 @@ type DirtyHandle struct {
 	id          int64
 	// stamp is q.gen+1 while the handle is in q.pending. The slot is
 	// guarded by q.mu. Retirement clears it before the next flush.
+	row   int // index in Registry.reporting while published
 	slot  int
 	stamp atomic.Uint64
 	// retired turns true when the registry drops the entity. Guarded by q.mu.
@@ -52,6 +54,8 @@ func (h *DirtyHandle) Entity() Entity { return h.entity }
 // SetDeltaAppender registers the generated encoder during BindDirtyHandle.
 // It must flush exactly like FlushUpdate, appending one update (nothing when
 // clean). True certifies that every field in that update is public.
+// Encoders on distinct entities may run concurrently under the registry
+// lock and must not invoke application callbacks or access the registry.
 func (h *DirtyHandle) SetDeltaAppender(fn func([]byte) ([]byte, bool)) { h.appendDelta = fn }
 
 // Mark queues the entity for the next FlushAll. It is safe to call from any
@@ -159,6 +163,8 @@ func (r *Registry) trackPublishedLocked(id int64, e Entity) {
 			if r.reporters == nil {
 				r.reporters = make(map[int64]*DirtyHandle)
 			}
+			h.row = len(r.reporting)
+			r.reporting = append(r.reporting, h)
 			r.reporters[id] = h
 			// A spawn is sent as a full state without FlushUpdate, so the
 			// entity may hold changes from before or during its first tick:
@@ -178,6 +184,12 @@ func (r *Registry) untrackPublishedLocked(id int64) {
 	delete(r.tickers, id)
 	delete(r.polled, id)
 	if h := r.reporters[id]; h != nil {
+		last := len(r.reporting) - 1
+		end := r.reporting[last]
+		end.row = h.row
+		r.reporting[h.row] = end
+		r.reporting[last] = nil
+		r.reporting = r.reporting[:last]
 		r.dirty.retire(h)
 		delete(r.reporters, id)
 	}
@@ -191,6 +203,7 @@ func (r *Registry) resetPublishedIndexesLocked() {
 	for _, h := range r.reporters {
 		r.dirty.retire(h)
 	}
+	r.reporting = nil
 	r.reporters = nil
 }
 
@@ -201,6 +214,10 @@ func (r *Registry) resetPublishedIndexesLocked() {
 func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int64]bool, buf *FlushBuffer) error {
 	batch := r.dirty.take()
 	defer r.dirty.release(batch)
+	if buf != nil && len(batch) >= 1024 && runtime.GOMAXPROCS(0) > 1 && allEncoded(batch) {
+		buf.encodeBatch(result, batch, spawnedIDs, &r.dirty)
+		return nil
+	}
 	changed := batch[:0]
 	defer func() { r.dirty.rearm(changed) }()
 	for i, work := range batch {
@@ -242,4 +259,68 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 		}
 	}
 	return nil
+}
+
+// A stripe owns the output of one consecutive run of generated encoders.
+// Preserve queue order when assembling the result and rearming handles.
+type encodingStripe struct {
+	data    []byte
+	ids     []int64
+	public  []bool
+	deltas  [][]byte
+	changed []dirtyWork
+}
+
+func allEncoded(batch []dirtyWork) bool {
+	for i := range batch {
+		if batch[i].h != nil && batch[i].appendDelta == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (buf *FlushBuffer) encodeBatch(result *FlushResult, batch []dirtyWork, spawned map[int64]bool, q *dirtyQueue) {
+	var wg sync.WaitGroup
+	count := min(len(buf.stripes), runtime.GOMAXPROCS(0), len(batch)/512)
+	for i := 1; i < count; i++ {
+		part := batch[i*len(batch)/count : (i+1)*len(batch)/count]
+		wg.Go(func() { buf.stripes[i].encodeRange(part, spawned) })
+	}
+	buf.stripes[0].encodeRange(batch[:len(batch)/count], spawned)
+	wg.Wait()
+	for i := range count {
+		stripe := &buf.stripes[i]
+		result.DeltaIDs = append(result.DeltaIDs, stripe.ids...)
+		result.Deltas = append(result.Deltas, stripe.deltas...)
+		buf.Public = append(buf.Public, stripe.public...)
+		q.rearm(stripe.changed)
+		stripe.changed = nil
+	}
+}
+
+func (s *encodingStripe) encodeRange(batch []dirtyWork, spawned map[int64]bool) {
+	clear(s.deltas)
+	data, ids, deltas, public := s.data[:0], s.ids[:0], s.deltas[:0], s.public[:0]
+	changed := batch[:0]
+	for _, work := range batch {
+		if work.h == nil {
+			continue
+		}
+		if spawned != nil && spawned[work.id] {
+			changed = append(changed, work)
+			continue
+		}
+		start := len(data)
+		var shared bool
+		data, shared = work.appendDelta(data)
+		if len(data) == start {
+			continue
+		}
+		ids = append(ids, work.id)
+		deltas = append(deltas, data[start:len(data):len(data)])
+		public = append(public, shared)
+		changed = append(changed, work)
+	}
+	s.data, s.ids, s.deltas, s.public, s.changed = data, ids, deltas, public, changed
 }

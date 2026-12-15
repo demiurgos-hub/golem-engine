@@ -12,11 +12,12 @@ import (
 
 // Nearby entities usually move only a small fraction of a cell in a tick.
 // Reuse a conservative neighbor list while BOTH endpoints remain within
-// pad of their reference positions. Test the actual distance every tick.
+// pad of their reference positions. Check exact distances at the boundary.
 // Teleports, spawns and deletions do not have to wait for the next rebuild.
 type frameGrid struct {
 	points      []framePoint // stable indices until the epoch changes, zero is empty
 	cells, ids  []int
+	rows        []int // last point index at each registry offset, checked against the live ID
 	changed     []pos
 	tick, epoch uint64
 	pad         float64
@@ -50,6 +51,7 @@ type neighborhood struct {
 	foi        *FOI
 	center     pos
 	candidates []neighbor
+	stable     int // prefix of Stayed guaranteed inside the exit radius
 }
 
 type neighbor struct {
@@ -68,6 +70,7 @@ func (f *frameGrid) reset(n int) {
 	f.cells = slices.Grow(f.cells[:0], size)[:size]
 	f.ids = slices.Grow(f.ids[:0], size)[:size]
 	clear(f.ids)
+	clear(f.rows[:cap(f.rows)])
 	f.epoch++
 }
 
@@ -137,22 +140,30 @@ func (m *Manager) buildFrame(reg *registry.Registry) bool {
 	f.changed = f.changed[:0]
 
 	f.pad = m.grid.cellSize / 8
-	for _, e := range m.allBuf {
+	f.rows = slices.Grow(f.rows[:0], n)[:n]
+	for row, e := range m.allBuf {
 		if e.IsGlobal() {
 			return false
 		}
 		id := e.EntityID()
 		x, y := interestPosition(e)
 		loc := pos{x, y}
-		slot := f.slot(id)
-		i := f.ids[slot]
-		if i == 0 {
-			i = len(f.points)
-			f.ids[slot] = i
-			f.points = append(f.points, framePoint{id: id})
+		i := f.rows[row]
+		if i == 0 || f.points[i].id != id {
+			slot := f.slot(id)
+			i = f.ids[slot]
+			if i == 0 {
+				i = len(f.points)
+				f.ids[slot] = i
+				f.points = append(f.points, framePoint{id: id})
+			}
+			f.rows[row] = i
 		}
 		p := &f.points[i]
 		if p.live == 0 || p.live+1 != f.tick || !(dist2(loc, p.ref) <= f.pad*f.pad) {
+			if p.live != 0 && p.live+1 == f.tick {
+				f.changed = append(f.changed, p.ref)
+			}
 			p.ref = loc
 			f.changed = append(f.changed, loc)
 		}
@@ -191,6 +202,9 @@ func (m *Manager) indexFrame() {
 	for i := 1; i < len(f.points); i++ {
 		p := &f.points[i]
 		if p.live != f.tick {
+			if p.live != 0 && p.live+1 == f.tick {
+				f.changed = append(f.changed, p.ref)
+			}
 			continue
 		}
 		p.cell = m.grid.toCell(p.ref.x, p.ref.y)
@@ -224,8 +238,9 @@ func (m *Manager) frameDiff(view *frameView, allow func(int64, int64) bool) {
 	known := view.known
 	exit := foi.Radius + foi.Margin
 	reach := math.Nextafter(exit+2*f.pad, math.Inf(1))
-	if !n.valid(f, foi, center, reach) {
-
+	if (allow != nil && n.stable > 0) || !n.valid(f, foi, center, reach) {
+		inner := exit - 2*f.pad
+		outer := math.Nextafter(foi.Radius+2*f.pad, math.Inf(1))
 		n.epoch, n.foi, n.center = f.epoch, foi, center
 		n.candidates = n.candidates[:0]
 		for id := range known {
@@ -246,10 +261,23 @@ func (m *Manager) frameDiff(view *frameView, allow func(int64, int64) bool) {
 						continue
 					}
 					_, seen := known[p.id]
+					refDist := dist2(p.ref, center)
+					if seen && allow == nil && inner > 0 && refDist < inner*inner {
+						d.Stayed = append(d.Stayed, p.id)
+						continue
+					}
+					if !seen && refDist > outer*outer {
+						continue
+					}
 					n.candidates = append(n.candidates, neighbor{i, seen})
 				}
 			}
 		}
+		n.stable = len(d.Stayed)
+	} else {
+		// A change of reference, removal, or policy invalidates this prefix
+		// before either endpoint can cross its conservative distance bound.
+		d.Stayed = d.Stayed[:n.stable]
 	}
 	enter2, exit2 := foi.Radius*foi.Radius, exit*exit
 	for i := range n.candidates {

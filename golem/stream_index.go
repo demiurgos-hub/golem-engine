@@ -89,13 +89,36 @@ func (s *Server) sendInterestStream(tick *replicationTick, diffs map[int64]*inte
 	tick.sessions = sessions
 	defer clear(sessions)
 	t := tick.public
+	var total eventualStateSendStats
 	count := min(len(t.shards), runtime.GOMAXPROCS(0), max(1, len(sessions)/256))
 	if count == 1 {
-		t.shards[0].send(t, diffs, sessions)
+		t.shards[0].send(t, diffs, sessions, false)
 	} else {
-		t.scatter(diffs, sessions, count)
+		// Handle lifecycle decisions on the tick while the independent
+		// sessions enqueue their deltas. A session belongs to one path only.
+		var wg sync.WaitGroup
+		for i := range count {
+			part := sessions[i*len(sessions)/count : (i+1)*len(sessions)/count]
+			wg.Go(func() { t.shards[i].send(t, diffs, part, true) })
+		}
+		var lifecycleErr error
+		for _, session := range sessions {
+			d := diffs[session.ID]
+			if d == nil || (len(d.Entered) == 0 && len(d.Exited) == 0) {
+				continue
+			}
+			sent, _, err := s.deliverReplicationDiff(session.ID, session.TransportKind(), *d, tick, nil, replicationFOI, sessionSpacePlan{})
+			if err != nil {
+				lifecycleErr = err
+				break
+			}
+			total.add(sent)
+		}
+		wg.Wait()
+		if lifecycleErr != nil {
+			return total, lifecycleErr
+		}
 	}
-	var total eventualStateSendStats
 	for i := range count {
 		sh := &t.shards[i]
 		total.add(sh.total)
@@ -114,17 +137,7 @@ func (s *Server) sendInterestStream(tick *replicationTick, diffs map[int64]*inte
 	return total, nil
 }
 
-func (t *streamIndex) scatter(diffs map[int64]*interest.Diff, sessions []*Session, count int) {
-	var wg sync.WaitGroup
-	for i := 1; i < count; i++ {
-		part := sessions[i*len(sessions)/count : (i+1)*len(sessions)/count]
-		wg.Go(func() { t.shards[i].send(t, diffs, part) })
-	}
-	t.shards[0].send(t, diffs, sessions[:len(sessions)/count])
-	wg.Wait()
-}
-
-func (sh *streamShard) send(t *streamIndex, diffs map[int64]*interest.Diff, sessions []*Session) {
+func (sh *streamShard) send(t *streamIndex, diffs map[int64]*interest.Diff, sessions []*Session, skipLifecycle bool) {
 	sh.total = eventualStateSendStats{}
 	sh.err = nil
 	sh.fallback = sh.fallback[:0]
@@ -136,6 +149,9 @@ func (sh *streamShard) send(t *streamIndex, diffs map[int64]*interest.Diff, sess
 			continue
 		}
 		ordinary := len(d.Entered) == 0 && len(d.Exited) == 0
+		if !ordinary && skipLifecycle {
+			continue
+		}
 		if ordinary {
 			frames = frames[:0]
 			for _, id := range d.Stayed {
