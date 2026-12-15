@@ -22,19 +22,21 @@ type sessionCloseState struct {
 
 // Session represents a single connected client on the active integrated transport.
 type Session struct {
-	ID         int64
+	// Hot producer-side stream delivery fields packed into the first 64-byte
+	// cache line so per-tick pushSlab + signalWake incur one cache-line miss.
+	ID      int64
+	wake    chan struct{}
+	streamQ streamQueue
+
 	Data       any    // game-specific state; set from OnUpgrade return value before OnConnect fires
 	RemoteAddr string // client address from the upgrade request; set before OnConnect
 	// Transport reports the physical transport selected before OnConnect.
 	// Changing it does not alter runtime routing or transport capabilities.
 	Transport Transport
 
-	// Hot producer-side stream delivery fields grouped together to minimize
-	// cache-line touches during per-tick replication delivery.
 	closeState atomic.Pointer[sessionCloseState]
 	tickStamps *listenerTickStamps
-	wake       chan struct{}
-	streamQ    streamQueue
+	streamPump streamPumpScratch
 
 	actualTransport Transport
 	reliable        reliableMessageChannel
@@ -291,16 +293,16 @@ func (s *Session) writeOne(ctx context.Context, now time.Time, budget *datagramD
 			return true, s.writeProtocolDatagram(ctx, packet)
 		}
 	}
-	if frames, owner, ok := s.streamQ.popForPump(); ok {
+	if frames, owner, ok := s.streamQ.popForPump(&s.streamPump); ok {
 		err := s.writeBatch(ctx, frames)
-		s.streamQ.finishPump(owner)
+		s.streamQ.finishPump(&s.streamPump, owner)
 		return true, err
 	}
 	return false, nil
 }
 
 func (s *Session) nextOutboundWake(now time.Time) (time.Time, bool) {
-	if s.streamQ.hasPending() {
+	if s.streamQ.len() > 0 {
 		return now, true
 	}
 	if len(s.unreliableSend) > 0 {

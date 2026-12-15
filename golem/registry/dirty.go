@@ -84,14 +84,21 @@ type MovedPos struct {
 	X, Y         float32
 }
 
-// SlotDelta is a compact 24-byte descriptor of one entity's flushed delta
-// inside a tick slab, indexed directly by interest manager dense slot.
-type SlotDelta struct {
+// SlotDeltaHot packs one entity's tick generation and authoritative slab frame
+// descriptor into 12 bytes so stayed-entity delivery performs a single cache
+// access per slot on the common non-owner-diff path.
+type SlotDeltaHot struct {
+	Gen          uint32
 	AuthOff      uint32
 	AuthLenFlags uint32 // low 28 bits: AuthLen; bit 30: hasOwnerDiff; bit 31: hasPub
-	PubOff       uint32
-	PubLen       uint32
-	ID           int64
+}
+
+// SlotDeltaOwner holds the cold owner-redaction fields touched only when
+// SlotDeltaHasOwnerDiff is set on the corresponding SlotDeltaHot entry.
+type SlotDeltaOwner struct {
+	ID     int64
+	PubOff uint32
+	PubLen uint32
 }
 
 const (
@@ -497,18 +504,18 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 
 // flushReportersWrappedLocked is flushReportersLocked encoding deltas directly
 // into slab with an optional protobuf ServerMessage wrapper (wrapField > 0).
-// When slotGen != nil and an entity's interestSlot is in bounds, its delta
-// descriptor is written directly into slotGen[slot]/slotDelta[slot], avoiding
-// metaOut append and secondary indexing; unbound or non-slot targets fall back
-// to metaOut. Caller holds r.mu.
+// When slotHot != nil and an entity's interestSlot is in bounds, its delta
+// descriptor is written directly into slotHot[slot] (and slotOwner[slot] only
+// when hasOwnerDiff is true), avoiding metaOut append and secondary indexing.
+// Unbound or non-slot targets fall back to metaOut. Caller holds r.mu.
 func (r *Registry) flushReportersWrappedLocked(
 	result *FlushResult,
 	spawnedIDs map[int64]bool,
 	slab []byte,
 	wrapField int,
 	populateDeltas bool,
-	slotGen []uint32,
-	slotDelta []SlotDelta,
+	slotHot []SlotDeltaHot,
+	slotOwner []SlotDeltaOwner,
 	tickGen uint32,
 	metaOut []FlushedDeltaMeta,
 ) ([]byte, []FlushedDeltaMeta, int, error) {
@@ -521,7 +528,7 @@ func (r *Registry) flushReportersWrappedLocked(
 		r.dirty.requeue = requeue[:0]
 	}()
 	flushedCount := 0
-	slotLen := len(slotGen)
+	slotLen := len(slotHot)
 	for i, h := range batch {
 		if h.retired.Load() {
 			continue
@@ -664,13 +671,17 @@ func (r *Registry) flushReportersWrappedLocked(
 			}
 			flushedCount++
 			if slot := h.interestSlot; int(slot) < slotLen {
-				slotGen[slot] = tickGen
-				slotDelta[slot] = SlotDelta{
+				slotHot[slot] = SlotDeltaHot{
+					Gen:          tickGen,
 					AuthOff:      authOff,
 					AuthLenFlags: PackSlotDeltaFlags(authLen, hasOwnerDiff, hasPub),
-					PubOff:       pubOff,
-					PubLen:       pubLen,
-					ID:           h.id,
+				}
+				if hasOwnerDiff {
+					slotOwner[slot] = SlotDeltaOwner{
+						ID:     h.id,
+						PubOff: pubOff,
+						PubLen: pubLen,
+					}
 				}
 			} else {
 				metaOut = append(metaOut, FlushedDeltaMeta{
@@ -695,13 +706,17 @@ func (r *Registry) flushReportersWrappedLocked(
 		}
 		flushedCount++
 		if slot := h.interestSlot; int(slot) < slotLen {
-			slotGen[slot] = tickGen
-			slotDelta[slot] = SlotDelta{
+			slotHot[slot] = SlotDeltaHot{
+				Gen:          tickGen,
 				AuthOff:      authOff,
 				AuthLenFlags: PackSlotDeltaFlags(authLen, hasOwnerDiff, hasPub),
-				PubOff:       pubOff,
-				PubLen:       pubLen,
-				ID:           h.id,
+			}
+			if hasOwnerDiff {
+				slotOwner[slot] = SlotDeltaOwner{
+					ID:     h.id,
+					PubOff: pubOff,
+					PubLen: pubLen,
+				}
 			}
 		} else {
 			metaOut = append(metaOut, FlushedDeltaMeta{

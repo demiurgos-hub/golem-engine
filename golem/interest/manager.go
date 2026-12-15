@@ -102,6 +102,8 @@ type knownEntry struct {
 
 const interestEventRingSize = 128
 
+const certMaxWatch = 12
+
 // interestEvent records an arrival position (spawn or teleport) for kinetic
 // bounding certificate validation. Deletes and teleport departures invalidate
 // affected sessions directly via entSlots[slot].knowers.
@@ -109,26 +111,37 @@ type interestEvent struct {
 	x, y float64
 }
 
-type sessionState struct {
-	sessionID  int64
-	anchorSlot uint32 // cached manager slot for foi.EntityID
-	foi        FOI
-	space      registry.SpaceID
-	knownBits  []uint64
-	knownList  []knownEntry
-	knownSlots []uint32 // 1:1 with knownList for fast slice copy on certificate hit
-	diff       Diff     // reused by ComputeDiffs / ComputeDiffsFiltered
+type certWatchEntry struct {
+	id    int64
+	gSlot uint32
+	known bool
+}
 
-	// Kinetic bounding certificate: guarantees Entered == ∅ and Exited == ∅
-	// while dA + (m.cumMaxDisp - certDisp0) < certMinSlack and no event in
-	// eventRing[certEventSeq..m.eventSeq) affected this session.
-	certValid    bool
-	certFOI      FOI
-	certAnchorX  float64
-	certAnchorY  float64
-	certDisp0    float64
-	certEventSeq uint64
-	certMinSlack float64
+type sessionState struct {
+	sessionID      int64
+	anchorSlot     uint32 // cached manager slot for foi.EntityID
+	anchorGridSlot uint32 // cached space-0 Grid slot for foi.EntityID
+	anchorEpoch    uint64 // m.structEpoch when anchorGridSlot was validated
+	foi            FOI
+	space          registry.SpaceID
+	knownBits      []uint64
+	knownList      []knownEntry
+	knownSlots     []uint32 // 1:1 with knownList for fast slice copy on certificate hit
+	diff           Diff     // reused by ComputeDiffs / ComputeDiffsFiltered
+
+	// Kinetic bounding certificate with boundary watch list: guarantees
+	// Entered == ∅ and Exited == ∅ while dA + (m.cumMaxDisp - certDisp0) <
+	// certOuterSlack, no event in eventRing[certEventSeq..m.eventSeq) affected
+	// this session, and no watched boundary entity crossed enterR/exitR.
+	certValid      bool
+	certWatchCount uint8
+	certFOI        FOI
+	certAnchorX    float64
+	certAnchorY    float64
+	certDisp0      float64
+	certEventSeq   uint64
+	certOuterSlack float64
+	certWatch      [certMaxWatch]certWatchEntry
 }
 
 func (ss *sessionState) hasBit(slot uint32) bool {
@@ -199,9 +212,11 @@ type Manager struct {
 	lastReg         *registry.Registry
 	lastStructVer   uint64
 	updateSeq       uint64
+	structEpoch     uint64 // bumped whenever an anchor entity is removed/replaced or grids rebuild
 	structBuf       []registry.StructEvent
 	movedPosBuf     []registry.MovedPos
 	pendingDirtyBuf []registry.PendingDirtyEntity
+	enteredSlotsBuf []knownEntry
 	cumMaxDisp      float64
 	teleportThresh2 float64
 	eventRing       [interestEventRingSize]interestEvent
@@ -228,6 +243,7 @@ func NewManager(cellSize float64) *Manager {
 		diffs:           make(map[int64]*Diff),
 		slotByID:        make(map[int64]uint32),
 		teleportThresh2: thresh * thresh,
+		structEpoch:     1,
 		eventSeq:        1,
 		fullInvalidSeq:  1,
 	}
@@ -354,6 +370,19 @@ func (m *Manager) nextGen() uint32 {
 	return m.gen
 }
 
+// nextGen2 reserves two consecutive non-zero generation stamps (g, g+1) so
+// computeDiffsIntoFastSingleSpace encodes both "was known" and "visited in
+// scan" in m.candGen without touching per-session knownBits.
+func (m *Manager) nextGen2() uint32 {
+	g := m.gen + 1
+	if g == 0 || g+1 == 0 {
+		clear(m.candGen)
+		g = 1
+	}
+	m.gen = g + 1
+	return g
+}
+
 func (m *Manager) nextSweepGen() uint32 {
 	m.sweepGen++
 	if m.sweepGen == 0 {
@@ -372,8 +401,9 @@ func (m *Manager) AssignFOI(sessionID, entityID int64, radius, margin float64) {
 		m.unindexAnchor(sessionID, ss.foi.EntityID)
 	} else {
 		ss = &sessionState{
-			sessionID:  sessionID,
-			anchorSlot: ^uint32(0),
+			sessionID:      sessionID,
+			anchorSlot:     ^uint32(0),
+			anchorGridSlot: ^uint32(0),
 		}
 		m.sessions[sessionID] = ss
 		n := len(m.sessionList)
@@ -398,6 +428,8 @@ func (m *Manager) AssignFOI(sessionID, entityID int64, radius, margin float64) {
 		Margin:   margin,
 	}
 	ss.anchorSlot = ^uint32(0)
+	ss.anchorGridSlot = ^uint32(0)
+	ss.anchorEpoch = 0
 	ss.certValid = false
 }
 
@@ -586,6 +618,9 @@ func (m *Manager) removeSpace0Global(id int64, slot uint32) {
 
 func (m *Manager) deleteEntitySlot(slot uint32) {
 	es := &m.entSlots[slot]
+	if len(m.anchorFOIs[es.id]) > 0 {
+		m.structEpoch++
+	}
 	if es.global {
 		if es.space == 0 {
 			m.removeSpace0Global(es.id, slot)
@@ -634,6 +669,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 	m.updateSeq++
 	if m.spaced || reg.SpacesInUse() {
 		m.lastReg = nil
+		m.structEpoch++
 		m.invalidateAllCertificates()
 		m.updateGridSpaced(reg)
 		return
@@ -657,6 +693,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 					delete(m.removedGlobals, id)
 					isGlobal := e.IsGlobal()
 					if slot, exists := m.slotByID[id]; exists {
+						m.structEpoch++
 						es := &m.entSlots[slot]
 						es.entity = e
 						es.freshAtUpdate = 0
@@ -774,7 +811,6 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 				// lastGridPosXY can have moved.
 				moved, fallback := reg.AppendMovedPos(m.movedPosBuf[:0], m.pendingDirtyBuf[:0])
 				invCell := grid.invCellSize
-				denseCells := grid.denseCells
 				for i := range moved {
 					p := &moved[i]
 					x := float64(p.X)
@@ -795,13 +831,8 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 						gs.y = y
 						newCX := int32(fastFloor(x * invCell))
 						newCY := int32(fastFloor(y * invCell))
-						if gs.cx == newCX && gs.cy == newCY && gs.denseOff >= 0 {
-							e := &denseCells[gs.denseOff][gs.cellIdx]
-							e.x = x
-							e.y = y
-						} else {
-							grid.moveSlotCrossCell(gSlot, x, y, int(newCX), int(newCY))
-							denseCells = grid.denseCells
+						if gs.cx != newCX || gs.cy != newCY {
+							grid.moveSlotCrossCell(gSlot, int(newCX), int(newCY))
 						}
 					}
 				}
@@ -856,6 +887,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 				es := &slots[slot]
 				e := es.entity
 				if e.IsGlobal() != es.global {
+					m.structEpoch++
 					if e.IsGlobal() {
 						grid.removeSlot(es.gridSlot)
 						es.global = true
@@ -911,6 +943,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 		m.structBuf = events[:0]
 	}
 
+	m.structEpoch++
 	m.invalidateAllCertificates()
 	structVer := reg.StructVersion()
 	m.allBuf = reg.AppendAll(m.allBuf[:0])
@@ -1310,9 +1343,10 @@ func (m *Manager) ComputeDiffsInto(arena *DiffArena, allow func(sessionID, entit
 
 // computeDiffsIntoFastSingleSpace is the inlined zero-closure, zero-map fast
 // path for single-space servers with no visibility groups and no global entities.
-// It uses exact kinetic bounding certificates so sessions whose anchor and
-// nearby entities cannot have crossed the enter or exit boundary skip spatial
-// scanning while producing mathematically identical Entered/Stayed/Exited sets.
+// It uses exact kinetic bounding certificates with a bounded boundary watch
+// list so sessions whose anchor and nearby entities cannot have crossed the
+// enter or exit boundary skip spatial scanning while producing mathematically
+// identical Entered/Stayed/Exited sets.
 func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool) {
 	grid := m.grid
 	overflowEmpty := len(grid.overflow) == 0
@@ -1326,66 +1360,80 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 	candGen := m.candGen
 	entSlots := m.entSlots
 	gSlots := grid.slots
+	gMeta := grid.meta
 	cumDisp := m.cumMaxDisp
 	curEventSeq := m.eventSeq
 	fullInvalidSeq := m.fullInvalidSeq
+	structEpoch := m.structEpoch
+	enteredBuf := m.enteredSlotsBuf[:0]
 
 	for _, ss := range m.sessionList {
 		enterStart := int32(len(arena.Entered))
 		stayStart := int32(len(arena.StayedSlots))
 		exitStart := int32(len(arena.Exited))
 
-		anchorSlot := ss.anchorSlot
-		anchorOK := int(anchorSlot) < len(entSlots) && entSlots[anchorSlot].alive && entSlots[anchorSlot].id == ss.foi.EntityID
-		if !anchorOK {
-			anchorSlot, anchorOK = m.slotByID[ss.foi.EntityID]
-			if anchorOK {
-				ss.anchorSlot = anchorSlot
-			} else {
-				ss.anchorSlot = ^uint32(0)
-			}
-		}
-		if !anchorOK || entSlots[anchorSlot].global {
-			ss.certValid = false
-			// Missing anchor: exit dead known entities, freeze live ones.
-			for i := len(ss.knownList) - 1; i >= 0; i-- {
-				entry := ss.knownList[i]
-				if !entSlots[entry.slot].alive {
-					arena.Exited = append(arena.Exited, entry.id)
-					m.removeKnownAtIndex(ss, i)
+		var fx, fy float64
+		if ss.anchorEpoch == structEpoch && ss.anchorGridSlot != ^uint32(0) {
+			gs := &gSlots[ss.anchorGridSlot]
+			fx, fy = gs.x, gs.y
+		} else {
+			anchorSlot := ss.anchorSlot
+			anchorOK := int(anchorSlot) < len(entSlots) && entSlots[anchorSlot].alive && entSlots[anchorSlot].id == ss.foi.EntityID
+			if !anchorOK {
+				anchorSlot, anchorOK = m.slotByID[ss.foi.EntityID]
+				if anchorOK {
+					ss.anchorSlot = anchorSlot
+				} else {
+					ss.anchorSlot = ^uint32(0)
 				}
 			}
-			arena.Sessions = append(arena.Sessions, SessionDiffSpan{
-				SessionID:  ss.sessionID,
-				EnterStart: enterStart,
-				EnterEnd:   int32(len(arena.Entered)),
-				StayStart:  stayStart,
-				StayEnd:    int32(len(arena.StayedSlots)),
-				ExitStart:  exitStart,
-				ExitEnd:    int32(len(arena.Exited)),
-			})
-			continue
+			if !anchorOK || entSlots[anchorSlot].global {
+				ss.anchorGridSlot = ^uint32(0)
+				ss.anchorEpoch = 0
+				ss.certValid = false
+				// Missing anchor: exit dead known entities, freeze live ones.
+				for i := len(ss.knownList) - 1; i >= 0; i-- {
+					entry := ss.knownList[i]
+					if !entSlots[entry.slot].alive {
+						arena.Exited = append(arena.Exited, entry.id)
+						m.removeKnownAtIndex(ss, i)
+					}
+				}
+				arena.Sessions = append(arena.Sessions, SessionDiffSpan{
+					SessionID:  ss.sessionID,
+					EnterStart: enterStart,
+					EnterEnd:   int32(len(arena.Entered)),
+					StayStart:  stayStart,
+					StayEnd:    int32(len(arena.StayedSlots)),
+					ExitStart:  exitStart,
+					ExitEnd:    int32(len(arena.Exited)),
+				})
+				continue
+			}
+			gSlot := entSlots[anchorSlot].gridSlot
+			ss.anchorGridSlot = gSlot
+			ss.anchorEpoch = structEpoch
+			gs := &gSlots[gSlot]
+			fx, fy = gs.x, gs.y
 		}
 
-		gs := &gSlots[entSlots[anchorSlot].gridSlot]
-		fx, fy := gs.x, gs.y
-
-		// Kinetic certificate check: exact triangle-inequality bound.
+		// Kinetic certificate check: exact triangle-inequality bound plus
+		// explicit checks on the bounded boundary watch list.
 		if ss.certValid && ss.certFOI == ss.foi && ss.certEventSeq >= fullInvalidSeq && (curEventSeq-ss.certEventSeq) <= interestEventRingSize {
 			adx := fx - ss.certAnchorX
 			ady := fy - ss.certAnchorY
 			dA := math.Sqrt(adx*adx + ady*ady)
 			dMax := cumDisp - ss.certDisp0
 			budget := dA + dMax
-			if budget < ss.certMinSlack-1e-6 {
+			if budget < ss.certOuterSlack-1e-6 {
 				valid := true
+				allForeverSafe := true
 				if ss.certEventSeq < curEventSeq {
 					enterReach := ss.foi.Radius + budget + 1e-6
 					enterReach2 := enterReach * enterReach
-					safeR := ss.foi.Radius + ss.certMinSlack + 1e-6
+					safeR := ss.foi.Radius + ss.certOuterSlack + 1e-6
 					safeR2 := safeR * safeR
 					ax, ay := ss.certAnchorX, ss.certAnchorY
-					allForeverSafe := true
 					for seq := ss.certEventSeq; seq < curEventSeq; seq++ {
 						ev := m.eventRing[seq&(interestEventRingSize-1)]
 						edx := ev.x - fx
@@ -1410,11 +1458,40 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 							}
 						}
 					}
-					if valid && allForeverSafe {
-						ss.certEventSeq = curEventSeq
+				}
+				if valid && ss.certWatchCount > 0 {
+					enterR2 := ss.foi.Radius * ss.foi.Radius
+					exitR := ss.foi.Radius + ss.foi.Margin
+					exitR2 := exitR * exitR
+					nWatch := int(ss.certWatchCount)
+					for k := 0; k < nWatch; k++ {
+						w := &ss.certWatch[k]
+						gm := &gMeta[w.gSlot]
+						if !gm.alive || gm.id != w.id {
+							valid = false
+							break
+						}
+						wgs := &gSlots[w.gSlot]
+						wdx := wgs.x - fx
+						wdy := wgs.y - fy
+						wd2 := wdx*wdx + wdy*wdy
+						if w.known {
+							if wd2 > exitR2 {
+								valid = false
+								break
+							}
+						} else {
+							if wd2 <= enterR2 {
+								valid = false
+								break
+							}
+						}
 					}
 				}
 				if valid {
+					if ss.certEventSeq < curEventSeq && allForeverSafe {
+						ss.certEventSeq = curEventSeq
+					}
 					if needIDs {
 						arena.StayedSlots = append(arena.StayedSlots, ss.knownSlots...)
 						for _, entry := range ss.knownList {
@@ -1452,14 +1529,21 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 		exitR := enterR + margin
 		enterR2 := enterR * enterR
 		exitR2 := exitR * exitR
-		gen := m.nextGen()
+		gen := m.nextGen2()
+		visitedGen := gen + 1
 		candGen = m.candGen
+		for _, ks := range ss.knownSlots {
+			candGen[ks] = gen
+		}
 
-		minSlack := margin
-		exitTightR := exitR - minSlack
-		exitTightR2 := exitTightR * exitTightR
-		enterTightR := enterR + minSlack
-		enterTightR2 := enterTightR * enterTightR
+		watchBand := margin * 0.5
+		outerSlack := margin
+		exitOuterR := exitR - outerSlack
+		exitOuterR2 := exitOuterR * exitOuterR
+		enterOuterR := enterR + outerSlack
+		enterOuterR2 := enterOuterR * enterOuterR
+		nWatch := 0
+		enteredBuf = enteredBuf[:0]
 
 		minCX := fastFloor((fx - exitR) * invCell)
 		maxCX := fastFloor((fx + exitR) * invCell)
@@ -1479,51 +1563,55 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 			if maxCY > dMaxY {
 				maxCY = dMaxY
 			}
-			knownBits := ss.knownBits
-			bitsLen := len(knownBits)
 			for gy := minCY; gy <= maxCY; gy++ {
 				row := denseCells[(gy-dMinY)*denseW:]
 				for gx := minCX; gx <= maxCX; gx++ {
 					entries := row[gx-dMinX]
-					for i := range entries {
-						e := &entries[i]
-						dx := e.x - fx
-						dy := e.y - fy
+					for _, e := range entries {
+						egs := &gSlots[e.slot]
+						dx := egs.x - fx
+						dy := egs.y - fy
 						d2 := dx*dx + dy*dy
 						if d2 > exitR2 {
 							continue
 						}
 						ms := e.mSlot
-						candGen[ms] = gen
-						w := int(ms >> 6)
-						if w < bitsLen && (knownBits[w]&(uint64(1)<<(ms&63))) != 0 {
-							arena.StayedSlots = append(arena.StayedSlots, ms)
+						cg := candGen[ms]
+						if cg == gen {
+							candGen[ms] = visitedGen
 							if needIDs {
-								arena.Stayed = append(arena.Stayed, e.id)
+								arena.StayedSlots = append(arena.StayedSlots, ms)
+								arena.Stayed = append(arena.Stayed, gMeta[e.slot].id)
 							}
-							if d2 > exitTightR2 {
+							if d2 > exitOuterR2 {
 								s := exitR - math.Sqrt(d2)
-								if s < minSlack {
-									minSlack = s
-									exitTightR = exitR - minSlack
-									exitTightR2 = exitTightR * exitTightR
-									enterTightR = enterR + minSlack
-									enterTightR2 = enterTightR * enterTightR
+								if s < watchBand && nWatch < certMaxWatch {
+									ss.certWatch[nWatch] = certWatchEntry{id: gMeta[e.slot].id, gSlot: e.slot, known: true}
+									nWatch++
+								} else if s < outerSlack {
+									outerSlack = s
+									exitOuterR = exitR - outerSlack
+									exitOuterR2 = exitOuterR * exitOuterR
+									enterOuterR = enterR + outerSlack
+									enterOuterR2 = enterOuterR * enterOuterR
 								}
 							}
-						} else if d2 <= enterR2 {
-							arena.Entered = append(arena.Entered, e.id)
-							m.addKnown(ss, ms, e.id)
-							knownBits = ss.knownBits
-							bitsLen = len(knownBits)
-						} else if d2 < enterTightR2 {
+						} else if d2 <= enterR2 && cg != visitedGen {
+							candGen[ms] = visitedGen
+							id := gMeta[e.slot].id
+							arena.Entered = append(arena.Entered, id)
+							enteredBuf = append(enteredBuf, knownEntry{slot: ms, id: id})
+						} else if cg != visitedGen && d2 < enterOuterR2 {
 							s := math.Sqrt(d2) - enterR
-							if s < minSlack {
-								minSlack = s
-								exitTightR = exitR - minSlack
-								exitTightR2 = exitTightR * exitTightR
-								enterTightR = enterR + minSlack
-								enterTightR2 = enterTightR * enterTightR
+							if s < watchBand && nWatch < certMaxWatch {
+								ss.certWatch[nWatch] = certWatchEntry{id: gMeta[e.slot].id, gSlot: e.slot, known: false}
+								nWatch++
+							} else if s < outerSlack {
+								outerSlack = s
+								exitOuterR = exitR - outerSlack
+								exitOuterR2 = exitOuterR * exitOuterR
+								enterOuterR = enterR + outerSlack
+								enterOuterR2 = enterOuterR * enterOuterR
 							}
 						}
 					}
@@ -1538,42 +1626,51 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 					} else {
 						entries = grid.overflow[packCellKey(gx, gy)]
 					}
-					for i := range entries {
-						e := &entries[i]
-						dx := e.x - fx
-						dy := e.y - fy
+					for _, e := range entries {
+						egs := &gSlots[e.slot]
+						dx := egs.x - fx
+						dy := egs.y - fy
 						d2 := dx*dx + dy*dy
 						if d2 > exitR2 {
 							continue
 						}
 						ms := e.mSlot
-						candGen[ms] = gen
-						if ss.hasBit(ms) {
-							arena.StayedSlots = append(arena.StayedSlots, ms)
+						cg := candGen[ms]
+						if cg == gen {
+							candGen[ms] = visitedGen
 							if needIDs {
-								arena.Stayed = append(arena.Stayed, e.id)
+								arena.StayedSlots = append(arena.StayedSlots, ms)
+								arena.Stayed = append(arena.Stayed, gMeta[e.slot].id)
 							}
-							if d2 > exitTightR2 {
+							if d2 > exitOuterR2 {
 								s := exitR - math.Sqrt(d2)
-								if s < minSlack {
-									minSlack = s
-									exitTightR = exitR - minSlack
-									exitTightR2 = exitTightR * exitTightR
-									enterTightR = enterR + minSlack
-									enterTightR2 = enterTightR * enterTightR
+								if s < watchBand && nWatch < certMaxWatch {
+									ss.certWatch[nWatch] = certWatchEntry{id: gMeta[e.slot].id, gSlot: e.slot, known: true}
+									nWatch++
+								} else if s < outerSlack {
+									outerSlack = s
+									exitOuterR = exitR - outerSlack
+									exitOuterR2 = exitOuterR * exitOuterR
+									enterOuterR = enterR + outerSlack
+									enterOuterR2 = enterOuterR * enterOuterR
 								}
 							}
-						} else if d2 <= enterR2 {
-							arena.Entered = append(arena.Entered, e.id)
-							m.addKnown(ss, ms, e.id)
-						} else if d2 < enterTightR2 {
+						} else if d2 <= enterR2 && cg != visitedGen {
+							candGen[ms] = visitedGen
+							id := gMeta[e.slot].id
+							arena.Entered = append(arena.Entered, id)
+							enteredBuf = append(enteredBuf, knownEntry{slot: ms, id: id})
+						} else if cg != visitedGen && d2 < enterOuterR2 {
 							s := math.Sqrt(d2) - enterR
-							if s < minSlack {
-								minSlack = s
-								exitTightR = exitR - minSlack
-								exitTightR2 = exitTightR * exitTightR
-								enterTightR = enterR + minSlack
-								enterTightR2 = enterTightR * enterTightR
+							if s < watchBand && nWatch < certMaxWatch {
+								ss.certWatch[nWatch] = certWatchEntry{id: gMeta[e.slot].id, gSlot: e.slot, known: false}
+								nWatch++
+							} else if s < outerSlack {
+								outerSlack = s
+								exitOuterR = exitR - outerSlack
+								exitOuterR2 = exitOuterR * exitOuterR
+								enterOuterR = enterR + outerSlack
+								enterOuterR2 = enterOuterR * enterOuterR
 							}
 						}
 					}
@@ -1581,32 +1678,52 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 			}
 		}
 
-		for i := len(ss.knownList) - 1; i >= 0; i-- {
-			entry := ss.knownList[i]
-			if candGen[entry.slot] != gen {
-				arena.Exited = append(arena.Exited, entry.id)
+		knownSlots := ss.knownSlots
+		for i := len(knownSlots) - 1; i >= 0; i-- {
+			if candGen[knownSlots[i]] != visitedGen {
+				arena.Exited = append(arena.Exited, ss.knownList[i].id)
 				m.removeKnownAtIndex(ss, i)
+				knownSlots = ss.knownSlots
 			}
 		}
+		stayedCount := len(ss.knownSlots)
+		for _, ne := range enteredBuf {
+			m.addKnown(ss, ne.slot, ne.id)
+		}
 
-		ss.certValid = minSlack > 1e-6
+		ss.certValid = outerSlack > 1e-6
+		ss.certWatchCount = uint8(nWatch)
 		ss.certFOI = ss.foi
 		ss.certAnchorX = fx
 		ss.certAnchorY = fy
 		ss.certDisp0 = cumDisp
 		ss.certEventSeq = curEventSeq
-		ss.certMinSlack = minSlack
+		ss.certOuterSlack = outerSlack
 
-		arena.Sessions = append(arena.Sessions, SessionDiffSpan{
-			SessionID:  ss.sessionID,
-			EnterStart: enterStart,
-			EnterEnd:   int32(len(arena.Entered)),
-			StayStart:  stayStart,
-			StayEnd:    int32(len(arena.StayedSlots)),
-			ExitStart:  exitStart,
-			ExitEnd:    int32(len(arena.Exited)),
-		})
+		if needIDs {
+			arena.Sessions = append(arena.Sessions, SessionDiffSpan{
+				SessionID:  ss.sessionID,
+				EnterStart: enterStart,
+				EnterEnd:   int32(len(arena.Entered)),
+				StayStart:  stayStart,
+				StayEnd:    int32(len(arena.StayedSlots)),
+				ExitStart:  exitStart,
+				ExitEnd:    int32(len(arena.Exited)),
+			})
+		} else {
+			arena.Sessions = append(arena.Sessions, SessionDiffSpan{
+				SessionID:    ss.sessionID,
+				EnterStart:   enterStart,
+				EnterEnd:     int32(len(arena.Entered)),
+				StayStart:    stayStart,
+				StayEnd:      stayStart,
+				ExitStart:    exitStart,
+				ExitEnd:      int32(len(arena.Exited)),
+				StayedDirect: ss.knownSlots[:stayedCount],
+			})
+		}
 	}
+	m.enteredSlotsBuf = enteredBuf[:0]
 }
 
 func (m *Manager) computeSessionDiff(
@@ -1674,28 +1791,31 @@ func (m *Manager) computeSessionDiff(
 	minCY := int(math.Floor((fy - exitR) * grid.invCellSize))
 	maxCY := int(math.Floor((fy + exitR) * grid.invCellSize))
 
+	gSlots := grid.slots
+	gMeta := grid.meta
 	scanCell := func(entries []gridCellEntry) {
-		for i := range entries {
-			e := &entries[i]
-			dx := e.x - fx
-			dy := e.y - fy
+		for _, e := range entries {
+			egs := &gSlots[e.slot]
+			dx := egs.x - fx
+			dy := egs.y - fy
 			d2 := dx*dx + dy*dy
 			if d2 > exitR2 {
 				continue
 			}
 			ms := e.mSlot
 			candGen[ms] = gen
+			id := gMeta[e.slot].id
 			if ss.hasBit(ms) {
-				if allow == nil || allow(sessionID, e.id) {
-					emitStay(ms, e.id)
+				if allow == nil || allow(sessionID, id) {
+					emitStay(ms, id)
 				} else {
-					emitExit(e.id)
+					emitExit(id)
 					m.removeKnownBySlot(ss, ms)
 				}
 			} else if d2 <= enterR2 {
-				if allow == nil || allow(sessionID, e.id) {
-					emitEnter(e.id)
-					m.addKnown(ss, ms, e.id)
+				if allow == nil || allow(sessionID, id) {
+					emitEnter(id)
+					m.addKnown(ss, ms, id)
 				}
 			}
 		}

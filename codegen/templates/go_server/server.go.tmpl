@@ -60,16 +60,21 @@ type Synced{{.Name}} struct {
 	posY     float32
 {{- if .Is3D}}
 	posZ     float32
-{{- else}}
-	// golem_posXY packs posX and posY for lock-free 2D Position() reads.
-	golem_posXY _atomic.Uint64
 {{- end}}
-{{- range .AllVars}}
-	{{.FieldName}} {{.GoType}}
-{{- end}}
+	// Flush state kept in cache line 0 alongside coordinates and tick vars.
 	dirty         uint64
 	lastFlushMask uint64
 	revision      uint64
+{{- range .TickVars}}
+	{{.FieldName}} {{.GoType}}
+{{- end}}
+{{- range .OnceVars}}
+	{{.FieldName}} {{.GoType}}
+{{- end}}
+{{- if not .Is3D}}
+	// golem_posXY packs posX and posY for lock-free 2D Position() reads.
+	golem_posXY _atomic.Uint64
+{{- end}}
 	// golem_dirtyHandle tells the registry about the first change since a
 	// flush (see BindDirtyHandle); nil while the registry polls this entity.
 	golem_dirtyHandle *golem.DirtyHandle
@@ -760,51 +765,8 @@ func (s *Synced{{.Name}}) Golem_DirectFlushSelf() any { return s }
 // Caller holds s.mu.
 func (s *Synced{{.Name}}) golem_appendDeltaLocked(_dst []byte, _mask uint64) []byte {
 {{- if HasFixedScalarDelta .}}
-	const _max = {{FixedScalarDeltaMaxBytes .}}
-	_dst = pb.Grow(_dst, _max)
-	_start := len(_dst)
-	_b := _dst[:_start+_max]
-	_ = _b[_start+_max-1]
-	_b[_start] = byte(uint(_golemEntityTag{{.Name}}Delta)<<3 | 2)
-	_p := _start + 2
-	if s.entityID != 0 {
-		_b[_p] = 0x08
-		_p = pb.PutInt64(_b, _p+1, s.entityID)
-	}
-	if _mask&{{.LowerName}}FieldPosX != 0 {
-		_b[_p] = 0x15
-		_p = pb.PutFloat32(_b, _p+1, s.posX)
-	}
-	if _mask&{{.LowerName}}FieldPosY != 0 {
-		_b[_p] = 0x1d
-		_p = pb.PutFloat32(_b, _p+1, s.posY)
-	}
-{{- if .Is3D}}
-	if _mask&{{.LowerName}}FieldPosZ != 0 {
-		_b[_p] = 0x25
-		_p = pb.PutFloat32(_b, _p+1, s.posZ)
-	}
-{{- end}}
-	if s.revision != 0 {
-		_b[_p] = 0xc0
-		_b[_p+1] = 0x3e
-		_p = pb.PutUint64(_b, _p+2, s.revision)
-	}
-{{- range .TickVars}}
-	if _mask&{{$.LowerName}}Field{{.GoName}} != 0 {
-{{- $tb := ProtoTagBytes .ProtoTag (ScalarWireType .ProtoType)}}
-{{- range $i, $bv := $tb}}
-		_b[_p{{if $i}}+{{$i}}{{end}}] = {{printf "0x%02x" $bv}}
-{{- end}}
-		_p = pb.{{GoPutMethod .ProtoType}}(_b, _p+{{len $tb}}, s.{{.FieldName}})
-	}
-{{- end}}
-	_n := _p - (_start + 2)
-	if _golemEntityTag{{.Name}}Delta < 16 && _n < 0x80 {
-		_b[_start+1] = byte(_n)
-		return _b[:_p]
-	}
-	return pb.PatchFramedHeader(_b[:_p], _start, _golemEntityTag{{.Name}}Delta)
+{{template "appendFixedScalarDelta" .}}
+	return _dst
 {{- else if HasDirectScalarDelta .}}
 	_start := len(_dst)
 	_dst = append(_dst, byte(uint(_golemEntityTag{{.Name}}Delta)<<3|2), 0)
@@ -859,7 +821,11 @@ func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte) ([]byte, uint64, 
 		s.mu.Unlock()
 		return _dst, 0, nil
 	}
+{{- if HasFixedScalarDelta .}}
+{{template "appendFixedScalarDelta" .}}
+{{- else}}
 	_dst = s.golem_appendDeltaLocked(_dst, _mask)
+{{- end}}
 	s.mu.Unlock()
 	return _dst, _mask, nil
 }
@@ -1002,4 +968,51 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 {{- range .Fields}}
 		{{.GoName}}: s.{{.FieldName}},
 {{- end}}
+	}{{end}}
+
+{{define "appendFixedScalarDelta"}}	const _max = {{FixedScalarDeltaMaxBytes .}}
+	_dst = pb.Grow(_dst, _max)
+	_start := len(_dst)
+	_b := _dst[:_start+_max]
+	_ = _b[_start+_max-1]
+	_b[_start] = byte(uint(_golemEntityTag{{.Name}}Delta)<<3 | 2)
+	_p := _start + 2
+	if s.entityID != 0 {
+		_b[_p] = 0x08
+		_p = pb.PutInt64(_b, _p+1, s.entityID)
+	}
+	if _mask&{{.LowerName}}FieldPosX != 0 {
+		_b[_p] = 0x15
+		_p = pb.PutFloat32(_b, _p+1, s.posX)
+	}
+	if _mask&{{.LowerName}}FieldPosY != 0 {
+		_b[_p] = 0x1d
+		_p = pb.PutFloat32(_b, _p+1, s.posY)
+	}
+{{- if .Is3D}}
+	if _mask&{{.LowerName}}FieldPosZ != 0 {
+		_b[_p] = 0x25
+		_p = pb.PutFloat32(_b, _p+1, s.posZ)
+	}
+{{- end}}
+	if s.revision != 0 {
+		_b[_p] = 0xc0
+		_b[_p+1] = 0x3e
+		_p = pb.PutUint64(_b, _p+2, s.revision)
+	}
+{{- range .TickVars}}
+	if _mask&{{$.LowerName}}Field{{.GoName}} != 0 {
+{{- $tb := ProtoTagBytes .ProtoTag (ScalarWireType .ProtoType)}}
+{{- range $i, $bv := $tb}}
+		_b[_p{{if $i}}+{{$i}}{{end}}] = {{printf "0x%02x" $bv}}
+{{- end}}
+		_p = pb.{{GoPutMethod .ProtoType}}(_b, _p+{{len $tb}}, s.{{.FieldName}})
+	}
+{{- end}}
+	_n := _p - (_start + 2)
+	if _golemEntityTag{{.Name}}Delta < 16 && _n < 0x80 {
+		_b[_start+1] = byte(_n)
+		_dst = _b[:_p]
+	} else {
+		_dst = pb.PatchFramedHeader(_b[:_p], _start, _golemEntityTag{{.Name}}Delta)
 	}{{end}}

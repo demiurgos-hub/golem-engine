@@ -30,12 +30,12 @@ func TestGridMembershipLifecycle(t *testing.T) {
 		checkCell := func(key cellKey, cell []gridCellEntry) {
 			for i, member := range cell {
 				count++
-				want, ok := expected[member.id]
 				s := g.slots[member.slot]
 				m := g.meta[member.slot]
+				want, ok := expected[m.id]
 				ck := cellKey{int(s.cx), int(s.cy)}
-				if !ok || !m.alive || m.id != member.id || s.x != want.x || s.y != want.y || member.x != want.x || member.y != want.y || ck != key || s.cellIdx != int32(i) || key != g.toCell(want.x, want.y) {
-					t.Fatalf("stale member %d", member.id)
+				if !ok || !m.alive || s.x != want.x || s.y != want.y || ck != key || s.cellIdx != int32(i) || key != g.toCell(want.x, want.y) {
+					t.Fatalf("stale member %d", m.id)
 				}
 			}
 		}

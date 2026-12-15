@@ -95,7 +95,7 @@ func checkGridMatches(t *testing.T, step int, m *Manager, reg *registry.Registry
 		} else {
 			cell = m.grid.overflow[packCellKey(ck.cx, ck.cy)]
 		}
-		if int(gs.cellIdx) >= len(cell) || cell[gs.cellIdx].id != id {
+		if int(gs.cellIdx) >= len(cell) || cell[gs.cellIdx].slot != slot || m.grid.meta[cell[gs.cellIdx].slot].id != id {
 			t.Fatalf("step %d: entity %d cell entry mismatch", step, id)
 		}
 	}

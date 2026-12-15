@@ -282,9 +282,9 @@ type Server struct {
 	flushResult    registry.FlushResult
 	flushedMeta    []registry.FlushedDeltaMeta
 	sessionEntries []golemnet.SessionEntry
-	deltaGen       []uint32
 	spawnGen       []uint32
-	slotDelta      []registry.SlotDelta
+	slotHot        []registry.SlotDeltaHot
+	slotOwner      []registry.SlotDeltaOwner
 	deltaTickGen   uint32
 
 	// SpaceAcks waiting for the tick: the latest acknowledged transition per
@@ -2700,26 +2700,26 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	var (
 		slotCap   int
 		tickGen   uint32
-		deltaGen  []uint32
-		slotDelta []registry.SlotDelta
+		slotHot   []registry.SlotDeltaHot
+		slotOwner []registry.SlotDeltaOwner
 	)
 	directSlots := defaultWrap && !useDatagrams
 	if directSlots {
 		slotCap = s.interest.SlotCapacity()
-		if len(s.deltaGen) < slotCap {
-			s.deltaGen = make([]uint32, slotCap)
+		if len(s.slotHot) < slotCap {
 			s.spawnGen = make([]uint32, slotCap)
-			s.slotDelta = make([]registry.SlotDelta, slotCap)
+			s.slotHot = make([]registry.SlotDeltaHot, slotCap)
+			s.slotOwner = make([]registry.SlotDeltaOwner, slotCap)
 		}
 		s.deltaTickGen++
 		if s.deltaTickGen == 0 {
-			clear(s.deltaGen)
+			clear(s.slotHot)
 			clear(s.spawnGen)
 			s.deltaTickGen = 1
 		}
 		tickGen = s.deltaTickGen
-		deltaGen = s.deltaGen
-		slotDelta = s.slotDelta
+		slotHot = s.slotHot
+		slotOwner = s.slotOwner
 	}
 
 	var (
@@ -2728,7 +2728,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	)
 	slab.buf, s.flushedMeta, deltasFlushed, err = s.reg.FlushAllWrappedInto(
 		&s.flushResult, slab.buf, wrapField, populateDeltas,
-		deltaGen, slotDelta, tickGen, s.flushedMeta[:0],
+		slotHot, slotOwner, tickGen, s.flushedMeta[:0],
 	)
 	if err != nil {
 		return err
@@ -2859,20 +2859,20 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	// tables so delivery avoids hash maps, registry locks, and redundant marshaling.
 	if !directSlots {
 		slotCap = s.interest.SlotCapacity()
-		if len(s.deltaGen) < slotCap {
-			s.deltaGen = make([]uint32, slotCap)
+		if len(s.slotHot) < slotCap {
 			s.spawnGen = make([]uint32, slotCap)
-			s.slotDelta = make([]registry.SlotDelta, slotCap)
+			s.slotHot = make([]registry.SlotDeltaHot, slotCap)
+			s.slotOwner = make([]registry.SlotDeltaOwner, slotCap)
 		}
 		s.deltaTickGen++
 		if s.deltaTickGen == 0 {
-			clear(s.deltaGen)
+			clear(s.slotHot)
 			clear(s.spawnGen)
 			s.deltaTickGen = 1
 		}
 		tickGen = s.deltaTickGen
-		deltaGen = s.deltaGen
-		slotDelta = s.slotDelta
+		slotHot = s.slotHot
+		slotOwner = s.slotOwner
 	}
 	slabBuf := slab.buf
 	if !defaultWrap {
@@ -2898,13 +2898,17 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				continue
 			}
 		}
-		deltaGen[slot] = tickGen
-		slotDelta[slot] = registry.SlotDelta{
+		slotHot[slot] = registry.SlotDeltaHot{
+			Gen:          tickGen,
 			AuthOff:      dm.AuthOff,
 			AuthLenFlags: registry.PackSlotDeltaFlags(dm.AuthLen, dm.HasOwnerDiff, dm.HasPub),
-			PubOff:       dm.PubOff,
-			PubLen:       dm.PubLen,
-			ID:           dm.ID,
+		}
+		if dm.HasOwnerDiff || !defaultWrap {
+			slotOwner[slot] = registry.SlotDeltaOwner{
+				ID:     dm.ID,
+				PubOff: dm.PubOff,
+				PubLen: dm.PubLen,
+			}
 		}
 	}
 	hasStayedSpawns := false
@@ -2983,18 +2987,21 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			fallback := false
 			if !hasStayedSpawns {
 				for _, slot := range stayedSlots {
-					if deltaGen[slot] == tickGen {
-						dm := &slotDelta[slot]
-						flags := dm.AuthLenFlags
+					sh := &slotHot[slot]
+					if sh.Gen == tickGen {
+						flags := sh.AuthLenFlags
 						var fOff, fLen uint32
 						if flags&registry.SlotDeltaHasOwnerDiff == 0 {
-							fOff, fLen = dm.AuthOff, flags&registry.SlotDeltaLenMask
-						} else if s.sessionOwnsEntity(sid, dm.ID) {
-							fOff, fLen = dm.AuthOff, flags&registry.SlotDeltaLenMask
-						} else if flags&registry.SlotDeltaHasPub != 0 {
-							fOff, fLen = dm.PubOff, dm.PubLen
+							fOff, fLen = sh.AuthOff, flags&registry.SlotDeltaLenMask
 						} else {
-							continue
+							so := &slotOwner[slot]
+							if s.sessionOwnsEntity(sid, so.ID) {
+								fOff, fLen = sh.AuthOff, flags&registry.SlotDeltaLenMask
+							} else if flags&registry.SlotDeltaHasPub != 0 {
+								fOff, fLen = so.PubOff, so.PubLen
+							} else {
+								continue
+							}
 						}
 						if fLen > 256*1024 {
 							fallback = true
@@ -3015,18 +3022,21 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 						fallback = true
 						break
 					}
-					if deltaGen[slot] == tickGen {
-						dm := &slotDelta[slot]
-						flags := dm.AuthLenFlags
+					sh := &slotHot[slot]
+					if sh.Gen == tickGen {
+						flags := sh.AuthLenFlags
 						var fOff, fLen uint32
 						if flags&registry.SlotDeltaHasOwnerDiff == 0 {
-							fOff, fLen = dm.AuthOff, flags&registry.SlotDeltaLenMask
-						} else if s.sessionOwnsEntity(sid, dm.ID) {
-							fOff, fLen = dm.AuthOff, flags&registry.SlotDeltaLenMask
-						} else if flags&registry.SlotDeltaHasPub != 0 {
-							fOff, fLen = dm.PubOff, dm.PubLen
+							fOff, fLen = sh.AuthOff, flags&registry.SlotDeltaLenMask
 						} else {
-							continue
+							so := &slotOwner[slot]
+							if s.sessionOwnsEntity(sid, so.ID) {
+								fOff, fLen = sh.AuthOff, flags&registry.SlotDeltaLenMask
+							} else if flags&registry.SlotDeltaHasPub != 0 {
+								fOff, fLen = so.PubOff, so.PubLen
+							} else {
+								continue
+							}
 						}
 						if fLen > 256*1024 {
 							fallback = true
@@ -3089,24 +3099,28 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 
 		if len(stayedSlots) > 0 {
 			for _, slot := range stayedSlots {
-				if deltaGen[slot] == tickGen {
-					dm := &slotDelta[slot]
-					flags := dm.AuthLenFlags
+				sh := &slotHot[slot]
+				if sh.Gen == tickGen {
+					flags := sh.AuthLenFlags
 					if defaultWrap {
 						if flags&registry.SlotDeltaHasOwnerDiff == 0 {
 							fLen := flags & registry.SlotDeltaLenMask
-							streamFrames = append(streamFrames, slabBuf[dm.AuthOff:dm.AuthOff+fLen])
-						} else if s.sessionOwnsEntity(sid, dm.ID) {
-							fLen := flags & registry.SlotDeltaLenMask
-							streamFrames = append(streamFrames, slabBuf[dm.AuthOff:dm.AuthOff+fLen])
-						} else if flags&registry.SlotDeltaHasPub != 0 {
-							streamFrames = append(streamFrames, slabBuf[dm.PubOff:dm.PubOff+dm.PubLen])
+							streamFrames = append(streamFrames, slabBuf[sh.AuthOff:sh.AuthOff+fLen])
+						} else {
+							so := &slotOwner[slot]
+							if s.sessionOwnsEntity(sid, so.ID) {
+								fLen := flags & registry.SlotDeltaLenMask
+								streamFrames = append(streamFrames, slabBuf[sh.AuthOff:sh.AuthOff+fLen])
+							} else if flags&registry.SlotDeltaHasPub != 0 {
+								streamFrames = append(streamFrames, slabBuf[so.PubOff:so.PubOff+so.PubLen])
+							}
 						}
 					} else {
-						if flags&registry.SlotDeltaHasOwnerDiff == 0 || s.sessionOwnsEntity(sid, dm.ID) {
-							streamFrames = append(streamFrames, scratch.wrappedDeltas[dm.ID])
+						so := &slotOwner[slot]
+						if flags&registry.SlotDeltaHasOwnerDiff == 0 || s.sessionOwnsEntity(sid, so.ID) {
+							streamFrames = append(streamFrames, scratch.wrappedDeltas[so.ID])
 						} else if flags&registry.SlotDeltaHasPub != 0 {
-							streamFrames = append(streamFrames, scratch.wrappedPublicDelta[dm.ID])
+							streamFrames = append(streamFrames, scratch.wrappedPublicDelta[so.ID])
 						}
 					}
 				}

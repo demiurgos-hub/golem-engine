@@ -499,18 +499,18 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 }
 
 // FlushAllWrappedInto is FlushAll writing into caller-reused FlushResult,
-// byte slab, and optional direct slot-indexed SlotDelta arrays. When
-// wrapField > 0, delta payloads are framed directly in the slab with a
-// protobuf ServerMessage field header. When slotGen != nil, bound entities
-// write directly to slotGen[slot]/slotDelta[slot], leaving metaOut empty in
-// steady state; unbound or non-slot targets are appended to metaOut.
+// byte slab, and optional direct slot-indexed SlotDeltaHot/SlotDeltaOwner
+// arrays. When wrapField > 0, delta payloads are framed directly in the slab
+// with a protobuf ServerMessage field header. When slotHot != nil, bound
+// entities write directly to slotHot[slot] (and slotOwner[slot] only when
+// owner-redaction applies), leaving metaOut empty in steady state.
 func (r *Registry) FlushAllWrappedInto(
 	result *FlushResult,
 	slab []byte,
 	wrapField int,
 	populateDeltas bool,
-	slotGen []uint32,
-	slotDelta []SlotDelta,
+	slotHot []SlotDeltaHot,
+	slotOwner []SlotDeltaOwner,
 	tickGen uint32,
 	metaOut []FlushedDeltaMeta,
 ) ([]byte, []FlushedDeltaMeta, int, error) {
@@ -578,7 +578,7 @@ func (r *Registry) FlushAllWrappedInto(
 	if len(r.reporters) != 0 {
 		var repCount int
 		var err error
-		slab, metaOut, repCount, err = r.flushReportersWrappedLocked(result, spawnedIDs, slab, wrapField, populateDeltas, slotGen, slotDelta, tickGen, metaOut)
+		slab, metaOut, repCount, err = r.flushReportersWrappedLocked(result, spawnedIDs, slab, wrapField, populateDeltas, slotHot, slotOwner, tickGen, metaOut)
 		flushedCount += repCount
 		if err != nil {
 			return slab, metaOut, flushedCount, err

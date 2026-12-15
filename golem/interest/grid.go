@@ -14,12 +14,10 @@ func packCellKey(cx, cy int) uint64 {
 
 const maxDenseSpan = 256
 
-// gridCellEntry stores an entity's coordinates and slot inline in its cell
-// slice so spatial queries scan contiguous memory without secondary map lookups.
+// gridCellEntry stores an entity's grid slot and manager slot (8 bytes) so
+// same-cell position updates never touch cell slices and dense cells stay tiny.
 type gridCellEntry struct {
-	id    int64
-	x, y  float64
-	slot  uint32
+	slot  uint32 // index into Grid.slots and Grid.meta
 	mSlot uint32 // manager entity slot (0 when Grid is used standalone)
 }
 
@@ -235,6 +233,12 @@ func (g *Grid) Insert(id int64, x, y float64) {
 func (g *Grid) insertWithMSlot(id int64, x, y float64, mSlot uint32) uint32 {
 	if slot, exists := g.idToSlot[id]; exists {
 		g.meta[slot].mSlot = mSlot
+		s := &g.slots[slot]
+		if s.denseOff >= 0 {
+			g.denseCells[s.denseOff][s.cellIdx].mSlot = mSlot
+		} else {
+			g.overflow[packCellKey(int(s.cx), int(s.cy))][s.cellIdx].mSlot = mSlot
+		}
 		g.moveSlot(slot, x, y)
 		return slot
 	}
@@ -248,7 +252,7 @@ func (g *Grid) insertWithMSlot(id int64, x, y float64, mSlot uint32) uint32 {
 		g.meta = append(g.meta, gridSlotMeta{})
 	}
 	ck := g.toCell(x, y)
-	cellIdx, denseOff := g.addEntryToCell(gridCellEntry{id: id, x: x, y: y, slot: slot, mSlot: mSlot}, ck)
+	cellIdx, denseOff := g.addEntryToCell(gridCellEntry{slot: slot, mSlot: mSlot}, ck)
 	g.slots[slot] = gridSlot{
 		x:        x,
 		y:        y,
@@ -308,26 +312,17 @@ func (g *Grid) moveSlot(slot uint32, x, y float64) {
 	s.y = y
 	newCX := int32(fastFloor(x * g.invCellSize))
 	newCY := int32(fastFloor(y * g.invCellSize))
-	if s.cx == newCX && s.cy == newCY && s.denseOff >= 0 {
-		e := &g.denseCells[s.denseOff][s.cellIdx]
-		e.x = x
-		e.y = y
+	if s.cx == newCX && s.cy == newCY {
 		return
 	}
-	g.moveSlotCrossCell(slot, x, y, int(newCX), int(newCY))
+	g.moveSlotCrossCell(slot, int(newCX), int(newCY))
 }
 
-func (g *Grid) moveSlotCrossCell(slot uint32, x, y float64, newCX, newCY int) {
+func (g *Grid) moveSlotCrossCell(slot uint32, newCX, newCY int) {
 	s := &g.slots[slot]
-	if int(s.cx) == newCX && int(s.cy) == newCY {
-		e := &g.overflow[packCellKey(newCX, newCY)][s.cellIdx]
-		e.x = x
-		e.y = y
-		return
-	}
 	g.removeEntryFromCell(slot, cellKey{cx: int(s.cx), cy: int(s.cy)}, s.denseOff, s.cellIdx)
 	m := &g.meta[slot]
-	s.cellIdx, s.denseOff = g.addEntryToCell(gridCellEntry{id: m.id, x: x, y: y, slot: slot, mSlot: m.mSlot}, cellKey{cx: newCX, cy: newCY})
+	s.cellIdx, s.denseOff = g.addEntryToCell(gridCellEntry{slot: slot, mSlot: m.mSlot}, cellKey{cx: newCX, cy: newCY})
 	s.cx = int32(newCX)
 	s.cy = int32(newCY)
 }
@@ -392,16 +387,18 @@ func (g *Grid) QueryInto(cx, cy, radius float64, dst []int64) []int64 {
 		}
 		w := g.denseW
 		cells := g.denseCells
+		slots := g.slots
+		meta := g.meta
 		for gy := minCY; gy <= maxCY; gy++ {
 			row := cells[(gy-dMinY)*w:]
 			for gx := minCX; gx <= maxCX; gx++ {
 				entries := row[gx-dMinX]
-				for i := range entries {
-					e := &entries[i]
-					dx := e.x - cx
-					dy := e.y - cy
+				for _, e := range entries {
+					gs := &slots[e.slot]
+					dx := gs.x - cx
+					dy := gs.y - cy
 					if dx*dx+dy*dy <= r2 {
-						result = append(result, e.id)
+						result = append(result, meta[e.slot].id)
 					}
 				}
 			}
@@ -409,6 +406,8 @@ func (g *Grid) QueryInto(cx, cy, radius float64, dst []int64) []int64 {
 		return result
 	}
 
+	slots := g.slots
+	meta := g.meta
 	for gy := minCY; gy <= maxCY; gy++ {
 		for gx := minCX; gx <= maxCX; gx++ {
 			var entries []gridCellEntry
@@ -417,12 +416,12 @@ func (g *Grid) QueryInto(cx, cy, radius float64, dst []int64) []int64 {
 			} else {
 				entries = g.overflow[packCellKey(gx, gy)]
 			}
-			for i := range entries {
-				e := &entries[i]
-				dx := e.x - cx
-				dy := e.y - cy
+			for _, e := range entries {
+				gs := &slots[e.slot]
+				dx := gs.x - cx
+				dy := gs.y - cy
 				if dx*dx+dy*dy <= r2 {
-					result = append(result, e.id)
+					result = append(result, meta[e.slot].id)
 				}
 			}
 		}

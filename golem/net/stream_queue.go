@@ -1,9 +1,6 @@
 package net
 
-import (
-	"sync"
-	"sync/atomic"
-)
+import "sync"
 
 // Releaser is implemented by refcounted buffers handed to Session stream
 // sends. Release is invoked once after the transport writes the batch or when
@@ -31,26 +28,27 @@ type streamBatch struct {
 // streamQueue is a bounded FIFO ring buffer (cap sendBufSize) that recycles
 // per-slot [][]byte headers, pointer-free SlabFrame slices, and inline
 // single-frame byte slices so steady-state replication and stream events
-// allocate zero heap memory.
+// allocate zero heap memory. Hot enqueue fields stay within 48 bytes so they
+// share one cache line with Session.wake.
 type streamQueue struct {
-	nonEmpty    atomic.Bool
-	mu          sync.Mutex
-	ring        []streamBatch
-	head        int
-	tail        int
-	count       int
-	closed      bool
-	pumpScratch streamBatch
-	pumpFrames  [][]byte // reused exclusively by writePump for SlabFrame reconstruction
+	mu     sync.Mutex
+	ring   []streamBatch
+	head   int32
+	tail   int32
+	count  int32
+	closed bool
 }
 
-func (q *streamQueue) hasPending() bool {
-	return q.nonEmpty.Load()
+// streamPumpScratch holds writePump-only scratch buffers kept off the hot
+// producer cache line.
+type streamPumpScratch struct {
+	batch  streamBatch
+	frames [][]byte // reused exclusively by writePump for SlabFrame reconstruction
 }
 
 func (q *streamQueue) len() int {
 	q.mu.Lock()
-	n := q.count
+	n := int(q.count)
 	q.mu.Unlock()
 	return n
 }
@@ -66,10 +64,10 @@ func (q *streamQueue) ensureSpaceLocked() bool {
 		return false
 	}
 	if len(q.ring) == 0 {
-		q.ring = make([]streamBatch, 8)
+		q.ring = make([]streamBatch, 2)
 		return true
 	}
-	if q.count == len(q.ring) {
+	if int(q.count) == len(q.ring) {
 		newCap := len(q.ring) * 2
 		if newCap > sendBufSize {
 			newCap = sendBufSize
@@ -103,12 +101,9 @@ func (q *streamQueue) push(frames [][]byte, prepend []byte, owner Releaser) (ok,
 	}
 	slot.frames = append(slot.frames, frames...)
 	slot.owner = owner
-	q.tail = (q.tail + 1) & (len(q.ring) - 1)
+	q.tail = (q.tail + 1) & int32(len(q.ring)-1)
 	wasEmpty = q.count == 0
 	q.count++
-	if wasEmpty {
-		q.nonEmpty.Store(true)
-	}
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
@@ -129,17 +124,16 @@ func (q *streamQueue) pushSlab(slab []byte, frames []SlabFrame, prepend []byte, 
 	slot := &q.ring[q.tail]
 	slot.slab = slab
 	slot.slabFrames = frames
-	slot.frames = slot.frames[:0]
+	if len(slot.frames) != 0 {
+		slot.frames = slot.frames[:0]
+	}
 	if prepend != nil {
 		slot.frames = append(slot.frames, prepend)
 	}
 	slot.owner = owner
-	q.tail = (q.tail + 1) & (len(q.ring) - 1)
+	q.tail = (q.tail + 1) & int32(len(q.ring)-1)
 	wasEmpty = q.count == 0
 	q.count++
-	if wasEmpty {
-		q.nonEmpty.Store(true)
-	}
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
@@ -164,62 +158,53 @@ func (q *streamQueue) pushCopy(data []byte, prepend []byte) (ok, closed, wasEmpt
 	}
 	slot.frames = append(slot.frames, slot.inline)
 	slot.owner = nil
-	q.tail = (q.tail + 1) & (len(q.ring) - 1)
+	q.tail = (q.tail + 1) & int32(len(q.ring)-1)
 	wasEmpty = q.count == 0
 	q.count++
-	if wasEmpty {
-		q.nonEmpty.Store(true)
-	}
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
 
-func (q *streamQueue) popForPump() (frames [][]byte, owner Releaser, ok bool) {
-	if !q.nonEmpty.Load() {
-		return nil, nil, false
-	}
+func (q *streamQueue) popForPump(p *streamPumpScratch) (frames [][]byte, owner Releaser, ok bool) {
 	q.mu.Lock()
 	if q.count == 0 {
 		q.mu.Unlock()
 		return nil, nil, false
 	}
-	q.ring[q.head], q.pumpScratch = q.pumpScratch, q.ring[q.head]
+	q.ring[q.head], p.batch = p.batch, q.ring[q.head]
 	q.ring[q.head].owner = nil
-	q.head = (q.head + 1) & (len(q.ring) - 1)
+	q.head = (q.head + 1) & int32(len(q.ring)-1)
 	q.count--
-	if q.count == 0 {
-		q.nonEmpty.Store(false)
-	}
-	owner = q.pumpScratch.owner
-	q.pumpScratch.owner = nil
+	owner = p.batch.owner
+	p.batch.owner = nil
 	q.mu.Unlock()
 
-	if len(q.pumpScratch.slabFrames) > 0 {
-		pf := q.pumpFrames[:0]
-		if len(q.pumpScratch.frames) > 0 {
-			pf = append(pf, q.pumpScratch.frames...)
+	if len(p.batch.slabFrames) > 0 {
+		pf := p.frames[:0]
+		if len(p.batch.frames) > 0 {
+			pf = append(pf, p.batch.frames...)
 		}
-		slab := q.pumpScratch.slab
-		for _, sf := range q.pumpScratch.slabFrames {
+		slab := p.batch.slab
+		for _, sf := range p.batch.slabFrames {
 			pf = append(pf, slab[sf.Off:sf.Off+sf.Len])
 		}
-		q.pumpFrames = pf
+		p.frames = pf
 		return pf, owner, true
 	}
-	return q.pumpScratch.frames, owner, true
+	return p.batch.frames, owner, true
 }
 
-func (q *streamQueue) finishPump(owner Releaser) {
-	if len(q.pumpFrames) > 0 {
-		clear(q.pumpFrames)
-		q.pumpFrames = q.pumpFrames[:0]
+func (q *streamQueue) finishPump(p *streamPumpScratch, owner Releaser) {
+	if len(p.frames) > 0 {
+		clear(p.frames)
+		p.frames = p.frames[:0]
 	}
-	if len(q.pumpScratch.frames) > 0 {
-		clear(q.pumpScratch.frames)
-		q.pumpScratch.frames = q.pumpScratch.frames[:0]
+	if len(p.batch.frames) > 0 {
+		clear(p.batch.frames)
+		p.batch.frames = p.batch.frames[:0]
 	}
-	q.pumpScratch.slab = nil
-	q.pumpScratch.slabFrames = nil
+	p.batch.slab = nil
+	p.batch.slabFrames = nil
 	if owner != nil {
 		owner.Release()
 	}
@@ -230,8 +215,8 @@ func (q *streamQueue) closeAndDrain() {
 	q.mu.Lock()
 	q.closed = true
 	if q.count > 0 && len(q.ring) > 0 {
-		mask := len(q.ring) - 1
-		for i := 0; i < q.count; i++ {
+		mask := int32(len(q.ring) - 1)
+		for i := int32(0); i < q.count; i++ {
 			idx := (q.head + i) & mask
 			if q.ring[idx].owner != nil {
 				owners = append(owners, q.ring[idx].owner)
@@ -245,7 +230,6 @@ func (q *streamQueue) closeAndDrain() {
 		q.head = 0
 		q.tail = 0
 		q.count = 0
-		q.nonEmpty.Store(false)
 	}
 	q.mu.Unlock()
 	for _, owner := range owners {
@@ -276,11 +260,8 @@ func (q *streamQueue) popCopy() ([][]byte, bool) {
 	slot.frames = slot.frames[:0]
 	slot.slab = nil
 	slot.slabFrames = nil
-	q.head = (q.head + 1) & (len(q.ring) - 1)
+	q.head = (q.head + 1) & int32(len(q.ring)-1)
 	q.count--
-	if q.count == 0 {
-		q.nonEmpty.Store(false)
-	}
 	q.mu.Unlock()
 	if owner != nil {
 		owner.Release()
