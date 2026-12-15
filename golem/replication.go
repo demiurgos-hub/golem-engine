@@ -25,6 +25,8 @@ type replicationScratch struct {
 	eventualFrames     map[int64]eventualPreparedFrame
 	eventualDirty      []eventualStateChange
 	eventualPrepared   []eventualPreparedFrame
+	streamFrames       [][]byte                // reused per-session stream batch builder
+	updates            [][]byte                // reused OnUpdates callback slice
 	spaced             []registry.SpacedEntity // live entities with spaces (filtered broadcast); emptied by releaseSpaced
 }
 
@@ -53,16 +55,36 @@ func (s *replicationScratch) reset() {
 		return
 	}
 
-	clear(s.spawnData)
-	clear(s.deltaData)
-	clear(s.removalData)
-	clear(s.wrappedDeltas)
-	clear(s.wrappedRemovals)
-	clear(s.wrappedFull)
-	clear(s.wrappedPublicFull)
-	clear(s.wrappedPublicDelta)
-	clear(s.eventualChanges)
-	clear(s.eventualFrames)
+	if len(s.spawnData) > 0 {
+		clear(s.spawnData)
+	}
+	if len(s.deltaData) > 0 {
+		clear(s.deltaData)
+	}
+	if len(s.removalData) > 0 {
+		clear(s.removalData)
+	}
+	if len(s.wrappedDeltas) > 0 {
+		clear(s.wrappedDeltas)
+	}
+	if len(s.wrappedRemovals) > 0 {
+		clear(s.wrappedRemovals)
+	}
+	if len(s.wrappedFull) > 0 {
+		clear(s.wrappedFull)
+	}
+	if len(s.wrappedPublicFull) > 0 {
+		clear(s.wrappedPublicFull)
+	}
+	if len(s.wrappedPublicDelta) > 0 {
+		clear(s.wrappedPublicDelta)
+	}
+	if len(s.eventualChanges) > 0 {
+		clear(s.eventualChanges)
+	}
+	if len(s.eventualFrames) > 0 {
+		clear(s.eventualFrames)
+	}
 }
 
 // replicationTick borrows scratch for one synchronous tick. Cached payload bytes
@@ -118,10 +140,14 @@ func (s *Server) prepareReplicationTick(result registry.FlushResult) (*replicati
 	}
 
 	var updates [][]byte
-	updates = append(updates, result.Spawns...)
-	updates = append(updates, result.Deltas...)
-	for _, id := range result.Removals {
-		updates = append(updates, removalData[id])
+	if s.onUpdates != nil {
+		updates = scratch.updates[:0]
+		updates = append(updates, result.Spawns...)
+		updates = append(updates, result.Deltas...)
+		for _, id := range result.Removals {
+			updates = append(updates, removalData[id])
+		}
+		scratch.updates = updates
 	}
 	cache := (*eventualStateTickCache)(nil)
 	if s.usesDatagramStateUpdates() {
@@ -170,7 +196,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 	datagramCapable := s.usesDatagramStateUpdates() && transport == golemnet.TransportWebTransport
 	sessionDatagrams := datagramCapable && !plan.gated
 	var (
-		streamFrames         [][]byte
+		streamFrames         = scratch.streamFrames[:0]
 		eventualDirty        = scratch.eventualDirty[:0]
 		eventualDirectFrames = scratch.eventualPrepared[:0]
 	)
@@ -220,13 +246,15 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 				}
 			}
 		}
-		if _, ok := spawnData[id]; ok {
-			data, ok, err := s.wrappedFullForSession(sessionID, id, spawnData, wrappedFull, wrappedPublicFull)
-			if err != nil {
-				return stats, false, err
-			}
-			if ok {
-				streamFrames = append(streamFrames, data)
+		if len(spawnData) > 0 {
+			if _, ok := spawnData[id]; ok {
+				data, ok, err := s.wrappedFullForSession(sessionID, id, spawnData, wrappedFull, wrappedPublicFull)
+				if err != nil {
+					return stats, false, err
+				}
+				if ok {
+					streamFrames = append(streamFrames, data)
+				}
 			}
 		}
 	}
@@ -275,6 +303,8 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 		}
 		stats.add(sent)
 	}
+	clear(streamFrames)
+	scratch.streamFrames = streamFrames[:0]
 	scratch.eventualDirty = eventualDirty[:0]
 	scratch.eventualPrepared = eventualDirectFrames[:0]
 	return stats, false, nil

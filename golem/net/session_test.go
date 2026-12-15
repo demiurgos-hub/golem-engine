@@ -258,7 +258,7 @@ func TestSessionRequestCloseWithReasonIsFailClosedAndNonBlocking(t *testing.T) {
 		t.Fatal("write pump shutdown was not signaled before RequestCloseWithReason returned")
 	}
 	sess.Send([]byte("after-close"))
-	if got := len(sess.streamSend); got != 0 {
+	if got := sess.streamQ.len(); got != 0 {
 		t.Fatalf("queued stream batches after close request = %d, want 0", got)
 	}
 
@@ -962,7 +962,6 @@ func TestSessionReliableDatagramCallbacks(t *testing.T) {
 		reliable:       stubReliableChannel{},
 		datagrams:      stubDatagramChannel{},
 		protocol:       newDatagramProtocolState(),
-		streamSend:     make(chan [][]byte, sendBufSize),
 		unreliableSend: make(chan []byte, sendBufSize),
 		wake:           make(chan struct{}, 1),
 		done:           make(chan struct{}),

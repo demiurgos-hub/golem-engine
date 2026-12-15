@@ -228,15 +228,19 @@ func TestComputeDiffsCompactsCandidateMarks(t *testing.T) {
 
 	mgr := NewManager(2)
 	mgr.AssignFOI(10, anchor.id, 5, 1)
-	scratch := mgr.diffFor(10)
 
-	for i := 0; i < candidateMarksCompactionMinSize+32; i++ {
-		scratch.candidateMarks[int64(1000+i)] = 1
-	}
-
-	before := len(scratch.candidateMarks)
-	if before <= candidateMarksCompactionMinSize {
-		t.Fatalf("candidate marks too small before compaction test: got %d", before)
+	// Repeated entity churn must recycle slots so candidate-mark storage stays
+	// bounded by the concurrent working set rather than total historical IDs.
+	for i := 0; i < 512; i++ {
+		id := int64(1000 + i)
+		if err := reg.Add(&testEntity{id: id, x: 4, y: 0}); err != nil {
+			t.Fatalf("Add(%d): %v", id, err)
+		}
+		mgr.UpdateGrid(reg)
+		mgr.ComputeDiffs()
+		reg.DeleteEntity(id)
+		mgr.UpdateGrid(reg)
+		mgr.ComputeDiffs()
 	}
 
 	steady := &testEntity{id: 42, x: 4, y: 0}
@@ -246,15 +250,11 @@ func TestComputeDiffsCompactsCandidateMarks(t *testing.T) {
 
 	mgr.UpdateGrid(reg)
 	diff := mgr.ComputeDiffs()[10]
-	if got, want := sortedIDs(diff.Entered), []int64{1, 42}; !reflect.DeepEqual(got, want) {
+	if got, want := sortedIDs(diff.Entered), []int64{42}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("steady entered = %v, want %v", got, want)
 	}
-	after := len(scratch.candidateMarks)
-	if after >= before {
-		t.Fatalf("candidate marks did not compact: before=%d after=%d", before, after)
-	}
-	if after > 4 {
-		t.Fatalf("candidate marks after compaction = %d, want a small working set", after)
+	if len(mgr.candGen) > 8 {
+		t.Fatalf("candidate mark storage grew unboundedly under churn: len=%d", len(mgr.candGen))
 	}
 }
 

@@ -15,7 +15,7 @@ func TestTickStampLeadsTheFirstStreamMessageOfEachTick(t *testing.T) {
 	s := newSession(1, nil, nil, nil)
 	s.tickStamps = &stamps
 	s.queueStream([][]byte{{9}})
-	if got := <-s.streamSend; len(got) != 1 || got[0][0] != 9 {
+	if got, ok := s.streamQ.popCopy(); !ok || len(got) != 1 || got[0][0] != 9 {
 		t.Fatalf("unstamped batch = %v", got)
 	}
 
@@ -29,7 +29,7 @@ func TestTickStampLeadsTheFirstStreamMessageOfEachTick(t *testing.T) {
 	wg.Wait()
 	stamped := 0
 	for i := range 32 {
-		batch := <-s.streamSend
+		batch, _ := s.streamQ.popCopy()
 		if bytes.Equal(batch[0], stamp) {
 			if i != 0 || len(batch) != 2 {
 				t.Fatalf("stamp in batch %d: %q", i, batch)
@@ -41,18 +41,18 @@ func TestTickStampLeadsTheFirstStreamMessageOfEachTick(t *testing.T) {
 		t.Fatalf("stamp queued %d times", stamped)
 	}
 	s.queueTickStamp()
-	if len(s.streamSend) != 0 {
+	if s.streamQ.len() != 0 {
 		t.Fatal("a stamped session got the stamp again")
 	}
 
 	next := []byte("tick-2")
 	stamps.Store(&tickStamp{tick: 2, frame: next})
 	s.queueTickStamp()
-	if got := <-s.streamSend; len(got) != 1 || !bytes.Equal(got[0], next) {
+	if got, ok := s.streamQ.popCopy(); !ok || len(got) != 1 || !bytes.Equal(got[0], next) {
 		t.Fatalf("heartbeat stamp = %q", got)
 	}
 	s.queueStream([][]byte{{7}})
-	if got := <-s.streamSend; len(got) != 1 || got[0][0] != 7 {
+	if got, ok := s.streamQ.popCopy(); !ok || len(got) != 1 || got[0][0] != 7 {
 		t.Fatalf("batch after the heartbeat = %q", got)
 	}
 }

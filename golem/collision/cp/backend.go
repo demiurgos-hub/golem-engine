@@ -3,6 +3,7 @@ package collisioncp
 import (
 	"math"
 	"reflect"
+	"unsafe"
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"github.com/demiurgos-hub/golem-engine/golem/collision/internal/querygeom"
@@ -12,10 +13,12 @@ import (
 // bodyEntry holds a registered entity's cp body, shape, trigger flag, and
 // whether the body is dynamic (physics-simulated) or kinematic (game-driven).
 type bodyEntry struct {
-	body    *cp.Body
-	shape   *cp.Shape
-	trigger bool
-	dynamic bool
+	body     *cp.Body
+	shape    *cp.Shape
+	trigger  bool
+	dynamic  bool
+	dirty    bool
+	gridSlot uint32
 }
 
 // CpBackend implements collision.Backend using jakecoffman/cp (Chipmunk2D port).
@@ -31,11 +34,16 @@ type bodyEntry struct {
 type CpBackend struct {
 	space   *cp.Space
 	entries map[int64]bodyEntry
-	// dirty holds shapes whose body moved (Update) or that were just
-	// registered since the space last indexed them. Chipmunk reindexes shapes
-	// only in Space.Step, so the BBQuery-based queries flush these first to
-	// find shapes where they are now rather than where the last step left them.
-	dirty map[*cp.Shape]struct{}
+	// dirtyList holds entity IDs whose shape needs ReindexShape before cp
+	// queries or Step. Using a flat list avoids per-update map writes.
+	dirtyList []int64
+	// spaceExposed turns true once Space() is called, and hasDynamic turns true
+	// when AddDynamic registers a body. While both remain false, spatial queries
+	// use the fast center-cell flat grid directly without Chipmunk BBTree
+	// reindexing or closure/BBQuery allocations.
+	spaceExposed bool
+	hasDynamic   bool
+	grid         cpGrid
 }
 
 // New creates a CpBackend with a zero-gravity space.
@@ -44,13 +52,16 @@ func New() *CpBackend {
 	return &CpBackend{
 		space:   space,
 		entries: make(map[int64]bodyEntry),
-		dirty:   make(map[*cp.Shape]struct{}),
 	}
 }
 
 // Space returns the underlying cp.Space for callers that need direct access
 // (e.g. to set gravity, damping, or add static terrain shapes).
 func (b *CpBackend) Space() *cp.Space {
+	if !b.spaceExposed {
+		b.spaceExposed = true
+		b.flushDirty()
+	}
 	return b.space
 }
 
@@ -88,15 +99,23 @@ func (b *CpBackend) AddDynamic(entityID int64, shape collision.Shape, layer, mas
 func (b *CpBackend) registerBody(entityID int64, body *cp.Body, shape collision.Shape, layer, mask uint32, trigger, dynamic bool) {
 	body.UserData = entityID
 
-	var cpShape *cp.Shape
+	var (
+		cpShape  *cp.Shape
+		gridEnt  cpGridEntry
+		isCircle bool
+	)
 	switch s := shape.(type) {
 	case collision.Circle:
 		cpShape = cp.NewCircle(body, s.R, cp.Vector{})
+		isCircle = true
+		gridEnt = cpGridEntry{id: entityID, r: s.R, layer: layer, mask: mask, isCircle: true}
 	case collision.AABB:
 		cpShape = cp.NewBox(body, s.W, s.H, 0)
+		gridEnt = cpGridEntry{id: entityID, hw: s.W / 2, hh: s.H / 2, layer: layer, mask: mask}
 	default:
 		return
 	}
+	_ = isCircle
 
 	// cp uses uint for layer/mask categories; convert from uint32.
 	cpShape.SetFilter(cp.NewShapeFilter(cp.NO_GROUP, uint(layer), uint(mask)))
@@ -105,16 +124,25 @@ func (b *CpBackend) registerBody(entityID int64, body *cp.Body, shape collision.
 	b.space.AddBody(body)
 	b.space.AddShape(cpShape)
 
-	b.entries[entityID] = bodyEntry{body: body, shape: cpShape, trigger: trigger, dynamic: dynamic}
-	b.markDirty(cpShape)
-}
-
-// markDirty records that shape must be reindexed before the next query.
-func (b *CpBackend) markDirty(shape *cp.Shape) {
-	if b.dirty == nil {
-		b.dirty = make(map[*cp.Shape]struct{})
+	pos := body.Position()
+	gridEnt.x = pos.X
+	gridEnt.y = pos.Y
+	var gridSlot uint32
+	if dynamic {
+		b.hasDynamic = true
+	} else {
+		gridSlot = b.grid.insert(gridEnt)
 	}
-	b.dirty[shape] = struct{}{}
+
+	b.entries[entityID] = bodyEntry{
+		body:     body,
+		shape:    cpShape,
+		trigger:  trigger,
+		dynamic:  dynamic,
+		dirty:    true,
+		gridSlot: gridSlot,
+	}
+	b.dirtyList = append(b.dirtyList, entityID)
 }
 
 // flushDirty reindexes every dirty shape so BBQuery sees current positions.
@@ -122,15 +150,21 @@ func (b *CpBackend) markDirty(shape *cp.Shape) {
 // another query) cannot be reindexed; the shapes stay dirty until a later
 // query or the next Step indexes them.
 func (b *CpBackend) flushDirty() {
-	if len(b.dirty) == 0 || spaceLocked(b.space) {
+	if len(b.dirtyList) == 0 || spaceLocked(b.space) {
 		return
 	}
-	for shape := range b.dirty {
-		if shape.Space() == b.space {
-			b.space.ReindexShape(shape)
+	for _, id := range b.dirtyList {
+		e, ok := b.entries[id]
+		if !ok || !e.dirty {
+			continue
+		}
+		e.dirty = false
+		b.entries[id] = e
+		if e.shape.Space() == b.space {
+			b.space.ReindexShape(e.shape)
 		}
 	}
-	clear(b.dirty)
+	b.dirtyList = b.dirtyList[:0]
 }
 
 // spaceLockedField locates cp.Space's unexported lock counter; the port
@@ -142,7 +176,16 @@ func spaceLocked(s *cp.Space) bool {
 	if !spaceLockedKnown {
 		return false
 	}
-	return reflect.ValueOf(s).Elem().FieldByIndex(spaceLockedField.Index).Int() != 0
+	switch spaceLockedField.Type.Kind() {
+	case reflect.Int:
+		return *(*int)(unsafe.Add(unsafe.Pointer(s), spaceLockedField.Offset)) != 0
+	case reflect.Int32:
+		return *(*int32)(unsafe.Add(unsafe.Pointer(s), spaceLockedField.Offset)) != 0
+	case reflect.Int64:
+		return *(*int64)(unsafe.Add(unsafe.Pointer(s), spaceLockedField.Offset)) != 0
+	default:
+		return reflect.ValueOf(s).Elem().FieldByIndex(spaceLockedField.Index).Int() != 0
+	}
 }
 
 // Remove unregisters the entity's body and shape from the space.
@@ -151,10 +194,12 @@ func (b *CpBackend) Remove(entityID int64) {
 	if !ok {
 		return
 	}
+	if !e.dynamic {
+		b.grid.remove(e.gridSlot)
+	}
 	b.space.RemoveShape(e.shape)
 	b.space.RemoveBody(e.body)
 	delete(b.entries, entityID)
-	delete(b.dirty, e.shape)
 }
 
 // Set replaces the shape, layer, mask, and trigger flag for a registered
@@ -198,7 +243,12 @@ func (b *CpBackend) Update(entityID int64, x, y float64) {
 		return
 	}
 	e.body.SetPosition(cp.Vector{X: x, Y: y})
-	b.markDirty(e.shape)
+	b.grid.move(e.gridSlot, x, y)
+	if !e.dirty {
+		e.dirty = true
+		b.entries[entityID] = e
+		b.dirtyList = append(b.dirtyList, entityID)
+	}
 }
 
 // SetVelocity sets the velocity of a registered entity's cp body. This is the
@@ -231,7 +281,13 @@ func (b *CpBackend) Step(dt float64) []collision.Contact {
 	// Advance physics; integrates dynamic bodies and resolves collision
 	// response. No-op for kinematic bodies. Step reindexes every shape.
 	b.space.Step(dt)
-	clear(b.dirty)
+	for _, id := range b.dirtyList {
+		if e, ok := b.entries[id]; ok && e.dirty {
+			e.dirty = false
+			b.entries[id] = e
+		}
+	}
+	b.dirtyList = b.dirtyList[:0]
 
 	// Seen set prevents reporting the same pair twice (ShapeQuery visits
 	// each pair from both sides).
@@ -321,6 +377,9 @@ func (b *CpBackend) ReadBack(fn func(entityID int64, x, y float64)) {
 // Uses a bounding-box broadphase via space.BBQuery followed by exact
 // narrowphase per entity; no persistent shape is registered.
 func (b *CpBackend) OverlapBox(cx, cy, hw, hh float64, layerMask uint32) []int64 {
+	if !b.spaceExposed && !b.hasDynamic {
+		return b.grid.overlapBox(cx, cy, hw, hh, layerMask)
+	}
 	b.flushDirty()
 	bb := cp.NewBBForExtents(cp.Vector{X: cx, Y: cy}, hw, hh)
 	filter := cp.NewShapeFilter(cp.NO_GROUP, cp.ALL_CATEGORIES, uint(layerMask))
@@ -347,6 +406,9 @@ func (b *CpBackend) OverlapBox(cx, cy, hw, hh float64, layerMask uint32) []int64
 // the circle centred at (cx, cy) with the given radius.
 // Only entities whose layer has at least one bit in layerMask are returned.
 func (b *CpBackend) OverlapCircle(cx, cy, radius float64, layerMask uint32) []int64 {
+	if !b.spaceExposed && !b.hasDynamic {
+		return b.grid.overlapCircle(cx, cy, radius, layerMask)
+	}
 	b.flushDirty()
 	bb := cp.NewBBForCircle(cp.Vector{X: cx, Y: cy}, radius)
 	filter := cp.NewShapeFilter(cp.NO_GROUP, cp.ALL_CATEGORIES, uint(layerMask))
@@ -429,6 +491,9 @@ func (b *CpBackend) castSegment(px, py, qx, qy, qhw, qhh float64, layerMask uint
 	segLen := math.Sqrt(dx*dx + dy*dy)
 	if segLen == 0 {
 		return nil
+	}
+	if !b.spaceExposed && !b.hasDynamic {
+		return b.grid.castSegment(px, py, qx, qy, qhw, qhh, layerMask, collectAll)
 	}
 	b.flushDirty()
 

@@ -226,10 +226,20 @@ func (s *Server) streamDeltaForSession(sessionID, entityID int64, authDelta []by
 		publicCache[entityID] = wrapped
 		return wrapped, true, nil
 	}
-	pubMask := scoped.PublicReplicationMask(deltaEnt.LastFlushMask())
+	lastMask := deltaEnt.LastFlushMask()
+	pubMask := scoped.PublicReplicationMask(lastMask)
 	if pubMask == 0 {
 		publicCache[entityID] = nil
 		return nil, false, nil
+	}
+	if pubMask == lastMask && authDelta != nil {
+		wrapped, hit := authCache[entityID]
+		if !hit {
+			wrapped = s.listener.Wrap(authDelta)
+			authCache[entityID] = wrapped
+		}
+		publicCache[entityID] = wrapped
+		return wrapped, true, nil
 	}
 	raw, err := deltaEnt.MarshalDeltaMask(pubMask)
 	if err != nil {
@@ -340,12 +350,10 @@ func int64Set(ids []int64) map[int64]struct{} {
 // sessionKnowsEntityLocked reports whether sessionID currently knows entityID.
 // Caller must hold interestMu.
 func (s *Server) sessionKnowsEntityLocked(sessionID, entityID int64) bool {
-	var known map[int64]struct{}
 	if s.interest != nil {
-		known = s.interest.Known(sessionID)
-	} else {
-		known = s.broadcastKnown[sessionID]
+		return s.interest.SessionKnows(sessionID, entityID)
 	}
+	known := s.broadcastKnown[sessionID]
 	if known == nil {
 		return false
 	}

@@ -8,6 +8,57 @@ import (
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
+func gridSnapshot(g *Grid) map[int64]pos {
+	out := make(map[int64]pos, g.count)
+	for id, slot := range g.idToSlot {
+		s := g.slots[slot]
+		out[id] = pos{s.x, s.y}
+	}
+	return out
+}
+
+func gridMemberCount(g *Grid) int {
+	members := 0
+	for _, cell := range g.denseCells {
+		members += len(cell)
+	}
+	for _, cell := range g.overflow {
+		members += len(cell)
+	}
+	return members
+}
+
+func managerTrackedSet(m *Manager) map[int64]struct{} {
+	out := make(map[int64]struct{})
+	for _, slot := range m.liveSlots {
+		es := &m.entSlots[slot]
+		if !es.global {
+			out[es.id] = struct{}{}
+		}
+	}
+	return out
+}
+
+func managerGlobalSet(m *Manager) map[int64]struct{} {
+	out := make(map[int64]struct{}, len(m.globals))
+	for id := range m.globals {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+func managerGlobalsBySpaceSet(m *Manager) map[registry.SpaceID]map[int64]struct{} {
+	out := make(map[registry.SpaceID]map[int64]struct{}, len(m.globalsBySpace))
+	for sp, set := range m.globalsBySpace {
+		s := make(map[int64]struct{}, len(set))
+		for id := range set {
+			s[id] = struct{}{}
+		}
+		out[sp] = s
+	}
+	return out
+}
+
 // checkGridMatches fails unless the manager holds exactly the registry's
 // entities: locals on the space-0 grid at their positions, globals apart,
 // and the globals deleted since the previous call in removedGlobals.
@@ -32,19 +83,28 @@ func checkGridMatches(t *testing.T, step int, m *Manager, reg *registry.Registry
 		if !ok || x != wx || y != wy {
 			t.Fatalf("step %d: entity %d on grid at (%v, %v, %v), want (%v, %v)", step, id, x, y, ok, wx, wy)
 		}
-		if _, ok := m.grid.cells[m.grid.toCell(wx, wy)][id]; !ok || m.grid.cellOf[id] != m.grid.toCell(wx, wy) {
+		slot := m.grid.idToSlot[id]
+		gs := m.grid.slots[slot]
+		ck := m.grid.toCell(wx, wy)
+		if gs.ck != ck {
 			t.Fatalf("step %d: entity %d is not in the cell of its position", step, id)
 		}
+		var cell []gridCellEntry
+		if m.grid.inDense(ck.cx, ck.cy) {
+			cell = m.grid.denseCells[m.grid.denseOffset(ck.cx, ck.cy)]
+		} else {
+			cell = m.grid.overflow[packCellKey(ck.cx, ck.cy)]
+		}
+		if int(gs.cellIdx) >= len(cell) || cell[gs.cellIdx].id != id {
+			t.Fatalf("step %d: entity %d cell entry mismatch", step, id)
+		}
 	}
-	if !reflect.DeepEqual(m.tracked, locals) || !reflect.DeepEqual(m.globals, globals) {
-		t.Fatalf("step %d: tracked %v globals %v, want %v and %v", step, m.tracked, m.globals, locals, globals)
+	if gotTracked, gotGlobals := managerTrackedSet(m), managerGlobalSet(m); !reflect.DeepEqual(gotTracked, locals) || !reflect.DeepEqual(gotGlobals, globals) {
+		t.Fatalf("step %d: tracked %v globals %v, want %v and %v", step, gotTracked, gotGlobals, locals, globals)
 	}
-	members := 0
-	for _, cell := range m.grid.cells {
-		members += len(cell)
-	}
-	if len(m.grid.positions) != len(locals) || len(m.grid.cellOf) != len(locals) || members != len(locals) {
-		t.Fatalf("step %d: grid holds %d positions, %d cells, %d members, want %d", step, len(m.grid.positions), len(m.grid.cellOf), members, len(locals))
+	members := gridMemberCount(m.grid)
+	if len(m.grid.idToSlot) != len(locals) || m.grid.Len() != len(locals) || members != len(locals) {
+		t.Fatalf("step %d: grid holds %d idToSlot, %d count, %d members, want %d", step, len(m.grid.idToSlot), m.grid.Len(), members, len(locals))
 	}
 	removed := map[int64]struct{}{}
 	for id := range prevGlobals {
@@ -159,14 +219,13 @@ func checkSpacedGridMatches(t *testing.T, step int, m *Manager, reg *registry.Re
 		name      string
 		got, want any
 	}{
-		{"tracked", m.tracked, want.tracked},
-		{"globals", m.globals, want.globals},
-		{"globalsBySpace", m.globalsBySpace, want.globalsBySpace},
+		{"tracked", managerTrackedSet(m), managerTrackedSet(want)},
+		{"globals", managerGlobalSet(m), managerGlobalSet(want)},
+		{"globalsBySpace", managerGlobalsBySpaceSet(m), managerGlobalsBySpaceSet(want)},
 		{"entitySpace", m.entitySpace, want.entitySpace},
 		{"spaced", m.spaced, want.spaced},
-		{"space-0 positions", m.grid.positions, want.grid.positions},
-		{"space-0 cellOf", m.grid.cellOf, want.grid.cellOf},
-		{"space-0 cells", m.grid.cells, want.grid.cells},
+		{"space-0 positions", gridSnapshot(m.grid), gridSnapshot(want.grid)},
+		{"space-0 members", gridMemberCount(m.grid), gridMemberCount(want.grid)},
 	} {
 		if !reflect.DeepEqual(c.got, c.want) {
 			t.Fatalf("step %d: %s = %v, want %v", step, c.name, c.got, c.want)
@@ -177,7 +236,7 @@ func checkSpacedGridMatches(t *testing.T, step int, m *Manager, reg *registry.Re
 	}
 	for space, wg := range want.grids {
 		g := m.grids[space]
-		if g == nil || !reflect.DeepEqual(g.positions, wg.positions) || !reflect.DeepEqual(g.cellOf, wg.cellOf) || !reflect.DeepEqual(g.cells, wg.cells) {
+		if g == nil || !reflect.DeepEqual(gridSnapshot(g), gridSnapshot(wg)) || gridMemberCount(g) != gridMemberCount(wg) {
 			t.Fatalf("step %d: grid of space %d does not match the registry", step, space)
 		}
 	}
@@ -205,8 +264,8 @@ func checkSpacedGridMatches(t *testing.T, step int, m *Manager, reg *registry.Re
 			t.Fatalf("step %d: live(%d) = true for an entity not registered", step, id)
 		}
 	}
-	if len(m.spacedBuf) != 0 || len(m.allBuf) != 0 || len(m.alive) != 0 {
-		t.Fatalf("step %d: UpdateGrid kept entities in its scratch (%d, %d, %d)", step, len(m.spacedBuf), len(m.allBuf), len(m.alive))
+	if len(m.spacedBuf) != 0 || len(m.allBuf) != 0 {
+		t.Fatalf("step %d: UpdateGrid kept entities in its scratch (%d, %d)", step, len(m.spacedBuf), len(m.allBuf))
 	}
 	return globals
 }

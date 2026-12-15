@@ -112,3 +112,16 @@ type Position3DWriter interface {
 type EntityIDSetter interface {
 	SetEntityID(int64)
 }
+
+// DirectFlushEntity is optionally implemented by generated Synced* entities to
+// append serialized EntityUpdate deltas directly into a caller-supplied buffer
+// without intermediate struct or slice allocations.
+//
+// Golem_DirectFlushSelf returns the concrete *Synced* receiver so the registry
+// enables direct flushing only when the registered entity IS that concrete
+// type (not an embedding wrapper that may override FlushUpdate).
+type DirectFlushEntity interface {
+	Golem_DirectFlushSelf() any
+	Golem_AppendFlushUpdate(dst []byte) (out []byte, mask uint64, err error)
+	Golem_AppendDeltaMask(dst []byte, mask uint64) (out []byte, err error)
+}

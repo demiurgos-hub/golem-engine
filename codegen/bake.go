@@ -322,11 +322,19 @@ func generateIntegration(outputRoot string, integCfg schema.IntegrationConfig, i
 
 func loadEmbeddedTemplate(path string) (*template.Template, error) {
 	funcs := template.FuncMap{
-		"FullStateProjection": goFullStateProjection,
-		"OwnedCopy":           goOwnedCopy,
-		"ElemCopy":            goElemCopy,
-		"LowerFirst":          schema.LcFirst,
-		"Quote":               func(s string) string { return fmt.Sprintf("%q", s) },
+		"FullStateProjection":  goFullStateProjection,
+		"OwnedCopy":            goOwnedCopy,
+		"ElemCopy":             goElemCopy,
+		"NeedsAtomicImport":    goNeedsAtomicImport,
+		"NeedsMathImport":      goNeedsMathImport,
+		"IsAtomicScalar32":     goIsAtomicScalar32,
+		"AtomicScalarLoad":     goAtomicScalarLoad,
+		"AtomicScalarStore":    goAtomicScalarStore,
+		"HasDirectScalarDelta": goHasDirectScalarDelta,
+		"ScalarWireType":       scalarWireType,
+		"GoAppendMethod":       goAppendMethod,
+		"LowerFirst":           schema.LcFirst,
+		"Quote":                func(s string) string { return fmt.Sprintf("%q", s) },
 		"Add": func(values ...int) int {
 			sum := 0
 			for _, v := range values {
@@ -340,6 +348,53 @@ func loadEmbeddedTemplate(path string) (*template.Template, error) {
 		return nil, fmt.Errorf("parsing template %s: %w", path, err)
 	}
 	return t, nil
+}
+
+func goIsAtomicScalar32(v schema.VarInfo) bool {
+	return !v.IsRepeated && !v.IsMap && !v.IsBytes() && !v.IsCustom && (v.GoType == "int32" || v.GoType == "uint32")
+}
+
+func goNeedsAtomicImport(e schema.EntityData) bool {
+	if !e.Is3D {
+		return true
+	}
+	for _, v := range e.TickVars {
+		if goIsAtomicScalar32(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func goNeedsMathImport(e schema.EntityData) bool {
+	return !e.Is3D
+}
+
+func goAtomicScalarLoad(v schema.VarInfo) string {
+	if v.GoType == "uint32" {
+		return "LoadUint32"
+	}
+	return "LoadInt32"
+}
+
+func goAtomicScalarStore(v schema.VarInfo) string {
+	if v.GoType == "uint32" {
+		return "StoreUint32"
+	}
+	return "StoreInt32"
+}
+
+func goHasDirectScalarDelta(e schema.EntityData) bool {
+	for _, v := range e.TickVars {
+		if v.IsRepeated || v.IsMap || v.IsCustom {
+			return false
+		}
+	}
+	return true
+}
+
+func goAppendMethod(protoType string) string {
+	return "Append" + goWriterMethod[protoType]
 }
 
 func writeTemplate(path string, t *template.Template, data any) error {

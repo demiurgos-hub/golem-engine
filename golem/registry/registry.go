@@ -2,7 +2,6 @@ package registry
 
 import (
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -23,13 +22,41 @@ type FlushResult struct {
 	Moves []SpaceMove
 }
 
+// FlushedDeltaMeta holds per-delta replication metadata captured under the
+// registry lock during FlushAllWrappedInto so replication skips redundant
+// registry lookups, re-wrapping, and identical public re-marshaling.
+type FlushedDeltaMeta struct {
+	ID           int64
+	WrappedAuth  []byte
+	WrappedPub   []byte
+	OwnerSID     int64
+	HasOwnerDiff bool
+	OwnerScoped  bool
+}
+
+// Reset clears the slices in FlushResult while retaining backing capacity.
+func (r *FlushResult) Reset() {
+	clear(r.Spawns)
+	clear(r.Deltas)
+	r.SpawnIDs = r.SpawnIDs[:0]
+	r.Spawns = r.Spawns[:0]
+	r.DeltaIDs = r.DeltaIDs[:0]
+	r.Deltas = r.Deltas[:0]
+	r.Removals = r.Removals[:0]
+	r.RemovalRevisions = r.RemovalRevisions[:0]
+	r.Moves = r.Moves[:0]
+}
+
 // Registry is a thread-safe container for all live entities in the game world.
 // It tracks spawns and removals between flushes so the server can broadcast
 // lifecycle events to connected clients. It also tracks entity ownership for
 // command authority validation.
 type Registry struct {
-	mu       sync.RWMutex
-	entities map[int64]Entity
+	mu           sync.RWMutex
+	entities     map[int64]Entity
+	published    []Entity      // dense slice of published entities for fast AppendAll
+	publishedIdx map[int64]int // entityID → index in published
+	structVer    atomic.Uint64 // incremented on every published add/delete/replace/space-move
 	// tickers holds the published entities that implement Ticker, kept with
 	// entities so TickAll visits only them.
 	tickers map[int64]Ticker
@@ -67,12 +94,13 @@ type Registry struct {
 // NewRegistry creates an empty entity registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		entities:    make(map[int64]Entity),
-		provisional: make(map[int64]Entity),
-		owners:      make(map[int64]int64),
-		spaces:      make(map[int64]SpaceID),
-		moveIndex:   make(map[int64]int),
-		incarnation: make(map[int64]uint64),
+		entities:     make(map[int64]Entity),
+		publishedIdx: make(map[int64]int),
+		provisional:  make(map[int64]Entity),
+		owners:       make(map[int64]int64),
+		spaces:       make(map[int64]SpaceID),
+		moveIndex:    make(map[int64]int),
+		incarnation:  make(map[int64]uint64),
 	}
 }
 
@@ -244,6 +272,29 @@ func (r *Registry) Get(id int64) (Entity, bool) {
 	return e, ok
 }
 
+// OwnedEntity verifies that entityID is owned by expectedOwner and returns the
+// published or provisional entity under a single read lock.
+func (r *Registry) OwnedEntity(entityID, expectedOwner int64) (Entity, bool) {
+	r.mu.RLock()
+	owner, owned := r.owners[entityID]
+	if !owned || owner != expectedOwner {
+		r.mu.RUnlock()
+		return nil, false
+	}
+	e, ok := r.entities[entityID]
+	if !ok {
+		e, ok = r.provisional[entityID]
+	}
+	r.mu.RUnlock()
+	return e, ok
+}
+
+// StructVersion returns a monotonic counter incremented on every published
+// entity insertion, deletion, replacement, or space change. Lock-free.
+func (r *Registry) StructVersion() uint64 {
+	return r.structVer.Load()
+}
+
 // Len returns the number of published entities, excluding provisional entries.
 func (r *Registry) Len() int {
 	r.mu.RLock()
@@ -256,10 +307,8 @@ func (r *Registry) Len() int {
 func (r *Registry) All() []Entity {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]Entity, 0, len(r.entities))
-	for _, e := range r.entities {
-		out = append(out, e)
-	}
+	out := make([]Entity, len(r.published))
+	copy(out, r.published)
 	return out
 }
 
@@ -268,11 +317,8 @@ func (r *Registry) All() []Entity {
 // calls to avoid allocating.
 func (r *Registry) AppendAll(dst []Entity) []Entity {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	dst = slices.Grow(dst, len(r.entities))
-	for _, e := range r.entities {
-		dst = append(dst, e)
-	}
+	dst = append(dst, r.published...)
+	r.mu.RUnlock()
 	return dst
 }
 
@@ -373,6 +419,98 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 	r.despawnedRevision = r.despawnedRevision[:0]
 
 	return result, nil
+}
+
+// FlushAllWrappedInto is FlushAll writing into caller-reused FlushResult,
+// byte slab, and FlushedDeltaMeta slices. When wrapField > 0, delta payloads
+// are framed directly in the slab with a protobuf ServerMessage field header
+// so both wrapped and unwrapped views share the same contiguous memory.
+func (r *Registry) FlushAllWrappedInto(
+	result *FlushResult,
+	slab []byte,
+	wrapField int,
+	metaOut []FlushedDeltaMeta,
+) ([]byte, []FlushedDeltaMeta, error) {
+	result.Reset()
+	metaOut = metaOut[:0]
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var spawnedIDs map[int64]bool
+	if len(r.spawned) > 0 {
+		spawnedIDs = make(map[int64]bool, len(r.spawned))
+	}
+	for _, e := range r.spawned {
+		id := e.EntityID()
+		spawnedIDs[id] = true
+		data, err := e.FullUpdate()
+		if err != nil {
+			return slab, metaOut, fmt.Errorf("spawning entity %d (%s): %w", id, e.TypeName(), err)
+		}
+		result.SpawnIDs = append(result.SpawnIDs, id)
+		result.Spawns = append(result.Spawns, data)
+	}
+
+	polled := r.entities
+	if r.polled != nil {
+		polled = r.polled
+	}
+	for _, e := range polled {
+		id := e.EntityID()
+		if spawnedIDs != nil && spawnedIDs[id] {
+			continue
+		}
+		data, err := e.FlushUpdate()
+		if err != nil {
+			return slab, metaOut, flushError(id, e, err)
+		}
+		if data != nil {
+			var wrappedAuth, wrappedPub []byte
+			var ownerSID int64
+			var hasOwnerDiff bool
+			slab, wrappedAuth, wrappedPub, ownerSID, hasOwnerDiff, err = r.preparePolledDeltaLocked(id, e, data, slab, wrapField)
+			if err != nil {
+				return slab, metaOut, flushError(id, e, err)
+			}
+			_, ownerScoped := e.(OwnerScopedEntity)
+			result.DeltaIDs = append(result.DeltaIDs, id)
+			result.Deltas = append(result.Deltas, data)
+			metaOut = append(metaOut, FlushedDeltaMeta{
+				ID:           id,
+				WrappedAuth:  wrappedAuth,
+				WrappedPub:   wrappedPub,
+				OwnerSID:     ownerSID,
+				HasOwnerDiff: hasOwnerDiff,
+				OwnerScoped:  ownerScoped,
+			})
+		}
+	}
+	if len(r.reporters) != 0 {
+		var err error
+		slab, metaOut, err = r.flushReportersWrappedLocked(result, spawnedIDs, slab, wrapField, metaOut)
+		if err != nil {
+			return slab, metaOut, err
+		}
+	}
+
+	if len(r.despawned) > 0 {
+		result.Removals = append(result.Removals, r.despawned...)
+		result.RemovalRevisions = append(result.RemovalRevisions, r.despawnedRevision...)
+	}
+	for _, m := range r.moves {
+		if m.From != m.To && (spawnedIDs == nil || !spawnedIDs[m.ID]) {
+			result.Moves = append(result.Moves, m)
+		}
+	}
+
+	r.resetMovesLocked()
+	clear(r.spawned)
+	r.spawned = r.spawned[:0]
+	r.despawned = r.despawned[:0]
+	r.despawnedRevision = r.despawnedRevision[:0]
+
+	return slab, metaOut, nil
 }
 
 func flushError(id int64, e Entity, err error) error {

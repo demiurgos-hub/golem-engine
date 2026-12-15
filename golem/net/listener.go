@@ -30,6 +30,8 @@ type Listener struct {
 
 	mu              sync.RWMutex
 	sessions        map[int64]*Session
+	sortedSessions  []SessionEntry // cached sorted snapshot updated in addSession/removeSession
+	sortedIDs       []int64        // cached sorted session IDs updated in addSession/removeSession
 	pendingSessions map[*Session]struct{}
 	// tickStamp is the frame that leads each session's first stream message
 	// of a tick (SetTickStamp); nil when stamping is off.
@@ -52,6 +54,7 @@ type Listener struct {
 	onEntityResync          func(*Session, int64)
 	onDisconnect            func(*Session)
 	messageWrapper          func([]byte) []byte      // wraps outgoing entity frames (ServerMessage tag 1)
+	defaultEntityWrapper    bool                     // true when messageWrapper is the standard WrapEntityUpdate
 	worldSnapshotFunc       func() ([][]byte, error) // returns fully-wrapped ServerMessage bytes for world data
 	entitySnapshotFunc      func(sessionID int64) ([]EntitySnapshot, error)
 	entitySnapshotComplete  func(sessionID int64, entityIDs []int64)
@@ -257,7 +260,24 @@ func (l *Listener) OnDisconnect(fn func(*Session)) { l.onDisconnect = fn }
 
 // SetMessageWrapper registers a function that wraps every outgoing entity
 // frame (broadcasts and snapshots). World frames bypass this wrapper entirely.
-func (l *Listener) SetMessageWrapper(fn func([]byte) []byte) { l.messageWrapper = fn }
+func (l *Listener) SetMessageWrapper(fn func([]byte) []byte) {
+	l.messageWrapper = fn
+	l.defaultEntityWrapper = false
+}
+
+// SetDefaultEntityWrapper registers the standard ServerMessage field-1 wrapper
+// so the runtime can use zero-copy inline slab framing while still honoring
+// any custom wrapper later installed via SetMessageWrapper.
+func (l *Listener) SetDefaultEntityWrapper(fn func([]byte) []byte) {
+	l.messageWrapper = fn
+	l.defaultEntityWrapper = true
+}
+
+// UsesDefaultEntityWrapper reports whether the active message wrapper is the
+// standard ServerMessage field-1 entity wrapper.
+func (l *Listener) UsesDefaultEntityWrapper() bool {
+	return l.defaultEntityWrapper
+}
 
 // SetWorldSnapshotFunc registers a closure that returns fully-wrapped
 // ServerMessage bytes for all world data. Called during sendSnapshot to
@@ -355,16 +375,48 @@ func (l *Listener) Send(sessionID int64, data []byte) error {
 // on the first tick after FOI assignment). World data is still sent.
 func (l *Listener) SetInterestEnabled(v bool) { l.interestEnabled = v }
 
-// SessionIDs returns a snapshot of all currently connected session IDs.
+// SessionEntry is a connected session snapshot entry ordered by Session ID.
+type SessionEntry struct {
+	ID        int64
+	Session   *Session
+	Transport Transport
+}
+
+// SessionIDs returns a snapshot of all currently connected session IDs in
+// ascending order.
 func (l *Listener) SessionIDs() []int64 {
 	l.mu.RLock()
-	defer l.mu.RUnlock()
-	ids := make([]int64, 0, len(l.sessions))
-	for id := range l.sessions {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	ids := make([]int64, len(l.sortedIDs))
+	copy(ids, l.sortedIDs)
+	l.mu.RUnlock()
 	return ids
+}
+
+// AppendSessionEntries appends connected session snapshots in ascending ID
+// order to dst and returns the extended slice. Callers may reuse dst across
+// ticks to avoid per-tick allocations and per-session lock lookups.
+func (l *Listener) AppendSessionEntries(dst []SessionEntry) []SessionEntry {
+	l.mu.RLock()
+	dst = append(dst, l.sortedSessions...)
+	l.mu.RUnlock()
+	return dst
+}
+
+// FilterConnectedSessions filters ids in-place under a single read lock,
+// keeping only session IDs that are currently connected.
+func (l *Listener) FilterConnectedSessions(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return ids
+	}
+	l.mu.RLock()
+	out := ids[:0]
+	for _, id := range ids {
+		if _, ok := l.sessions[id]; ok {
+			out = append(out, id)
+		}
+	}
+	l.mu.RUnlock()
+	return out
 }
 
 // SessionTransport returns the transport used by a connected session.
@@ -1074,14 +1126,47 @@ func (l *Listener) addSession(s *Session) bool {
 	if l.closing {
 		return false
 	}
+	_, exists := l.sessions[s.ID]
 	l.sessions[s.ID] = s
+	entry := SessionEntry{ID: s.ID, Session: s, Transport: s.TransportKind()}
+	if exists {
+		idx := sort.Search(len(l.sortedIDs), func(i int) bool { return l.sortedIDs[i] >= s.ID })
+		if idx < len(l.sortedIDs) && l.sortedIDs[idx] == s.ID {
+			l.sortedSessions[idx] = entry
+		}
+		return true
+	}
+	n := len(l.sortedIDs)
+	if n == 0 || l.sortedIDs[n-1] < s.ID {
+		l.sortedIDs = append(l.sortedIDs, s.ID)
+		l.sortedSessions = append(l.sortedSessions, entry)
+	} else {
+		idx := sort.Search(n, func(i int) bool { return l.sortedIDs[i] >= s.ID })
+		l.sortedIDs = append(l.sortedIDs, 0)
+		copy(l.sortedIDs[idx+1:], l.sortedIDs[idx:])
+		l.sortedIDs[idx] = s.ID
+		l.sortedSessions = append(l.sortedSessions, SessionEntry{})
+		copy(l.sortedSessions[idx+1:], l.sortedSessions[idx:])
+		l.sortedSessions[idx] = entry
+	}
 	return true
 }
 
 func (l *Listener) removeSession(s *Session) {
 	l.mu.Lock()
 	delete(l.pendingSessions, s)
-	delete(l.sessions, s.ID)
+	if cur, ok := l.sessions[s.ID]; ok && cur == s {
+		delete(l.sessions, s.ID)
+		idx := sort.Search(len(l.sortedIDs), func(i int) bool { return l.sortedIDs[i] >= s.ID })
+		if idx < len(l.sortedIDs) && l.sortedIDs[idx] == s.ID {
+			copy(l.sortedIDs[idx:], l.sortedIDs[idx+1:])
+			l.sortedIDs = l.sortedIDs[:len(l.sortedIDs)-1]
+			copy(l.sortedSessions[idx:], l.sortedSessions[idx+1:])
+			l.sortedSessions[len(l.sortedSessions)-1] = SessionEntry{}
+			l.sortedSessions = l.sortedSessions[:len(l.sortedSessions)-1]
+		}
+	}
+	s.beginClose("")
 	l.mu.Unlock()
 	l.outboundLogMu.Lock()
 	delete(l.trafficPrev, s.ID)

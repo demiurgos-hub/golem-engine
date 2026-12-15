@@ -200,6 +200,45 @@ func ReliableOrderedStateDatagramPayloadBudget() int {
 	return maxReliableOrderedDatagramPayloadBytes
 }
 
+// ValidateAndCountReliableStreamBatch validates each frame against the 256 KiB
+// reliable cap and returns the number of transport writes the reliable stream
+// lane performs for frames in a single pass with zero allocations.
+func ValidateAndCountReliableStreamBatch(t Transport, frames [][]byte) (int, error) {
+	if len(frames) == 0 {
+		return 0, nil
+	}
+	t = normalizeTransport(t)
+	var maxChunk, hdr int
+	switch t {
+	case TransportWebSocket:
+		maxChunk = maxWebSocketPayloadBytes
+		hdr = 0
+	case TransportWebTransport:
+		maxChunk = maxReliableChunkBytes
+		hdr = reliableFrameHeaderBytes
+	default:
+		return 0, fmt.Errorf("golem/net: unknown transport %q", t)
+	}
+	chunks := 0
+	pending := 0
+	for i, frame := range frames {
+		n := len(frame)
+		if n > maxReliableMessageBytes {
+			return 0, fmt.Errorf("frame %d: golem/net: reliable message size %d exceeds max reliable message %d", i, n, maxReliableMessageBytes)
+		}
+		enc := hdr + n
+		if pending > 0 && pending+enc > maxChunk {
+			chunks++
+			pending = 0
+		}
+		pending += enc
+	}
+	if pending > 0 {
+		chunks++
+	}
+	return chunks, nil
+}
+
 // ReliableStreamWriteChunkCount returns how many separate writes the reliable
 // stream lane performs for the given pre-wrapped frames (same rules as
 // WebSocket and WebTransport reliable stream batch writers).

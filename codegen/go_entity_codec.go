@@ -22,7 +22,14 @@ func writeGoEntityMessage(b *strings.Builder, name string, fields []schema.Entit
 	w("")
 	w("// Marshal encodes the message to protobuf wire format.")
 	w("func (m *%s) Marshal() []byte {", name)
-	w("\tw := &pb.Writer{}")
+	w("\tvar _buf [64]byte")
+	w("\t_out := m.golemAppendMarshal(_buf[:0])")
+	w("\tif len(_out) == 0 { return nil }")
+	w("\treturn append([]byte(nil), _out...)")
+	w("}")
+	w("")
+	w("func (m *%s) golemAppendMarshal(dst []byte) []byte {", name)
+	w("\tw := pb.NewWriter(dst)")
 	for _, f := range fields {
 		switch {
 		case f.IsRepeated || f.IsMap:

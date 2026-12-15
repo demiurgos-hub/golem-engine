@@ -52,17 +52,29 @@ func (s *Session) stampLocked(st *tickStamp, frames [][]byte) [][]byte {
 // queueTickStamp queues the current stamp alone unless the session has it.
 func (s *Session) queueTickStamp() {
 	stamps := s.tickStamps
-	if stamps == nil {
+	if stamps == nil || s.isClosing() {
 		return
 	}
 	s.streamMu.Lock()
-	defer s.streamMu.Unlock()
 	st := stamps.Load()
 	if st == nil || st == s.lastStamp {
+		s.streamMu.Unlock()
 		return
 	}
 	s.lastStamp = st
-	enqueueOutbound(s, s.streamSend, [][]byte{st.frame}, "reliable batch")
+	var single [1][]byte
+	single[0] = st.frame
+	ok, closed, wasEmpty := s.streamQ.push(single[:], nil, nil)
+	s.streamMu.Unlock()
+	if !ok {
+		if !closed {
+			s.closeOnQueueFailure("reliable batch", sendBufSize)
+		}
+		return
+	}
+	if wasEmpty {
+		s.signalWake()
+	}
 }
 
 // listenerTickStamps is the listener's current stamp, shared by its sessions.

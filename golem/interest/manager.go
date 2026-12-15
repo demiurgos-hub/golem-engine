@@ -1,6 +1,9 @@
 package interest
 
 import (
+	"math"
+	"sort"
+
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
@@ -20,16 +23,111 @@ type Diff struct {
 	Space   registry.SpaceID // the session's space for this tick; Entered and Stayed lie inside it
 }
 
-const (
-	candidateMarksCompactionFactor  = 4
-	candidateMarksCompactionMinSize = 256
-)
+// SessionDiffSpan describes one session's slices inside a DiffArena.
+type SessionDiffSpan struct {
+	SessionID  int64
+	Space      registry.SpaceID
+	EnterStart int32
+	EnterEnd   int32
+	StayStart  int32
+	StayEnd    int32
+	ExitStart  int32
+	ExitEnd    int32
+}
 
-type diffScratch struct {
-	diff                Diff
-	queryBuf            []int64
-	candidateMarks      map[int64]uint64
-	candidateGeneration uint64
+// DiffArena holds a tick's per-session diffs in flat reused slices so callers
+// can release interestMu without per-session slice/map allocations.
+type DiffArena struct {
+	Sessions    []SessionDiffSpan
+	BySession   map[int64]int32 // sessionID -> index in Sessions
+	Entered     []int64
+	Stayed      []int64  // entity IDs (populated when NeedStayedIDs is true)
+	StayedSlots []uint32 // dense entity slots matching Manager.LookupSlot
+	Exited      []int64
+	// NeedStayedIDs instructs ComputeDiffsInto to also populate Stayed with
+	// int64 IDs (for space transitions, datagram updates, ownership refreshes,
+	// or EntityResync). Stream-only single-space ticks need only StayedSlots.
+	NeedStayedIDs bool
+}
+
+// Reset clears the arena while retaining slice capacity.
+func (a *DiffArena) Reset() {
+	a.Sessions = a.Sessions[:0]
+	if len(a.BySession) > 0 {
+		clear(a.BySession)
+	}
+	a.Entered = a.Entered[:0]
+	a.Stayed = a.Stayed[:0]
+	a.StayedSlots = a.StayedSlots[:0]
+	a.Exited = a.Exited[:0]
+}
+
+// AppendSessionExited appends extra exit IDs (such as RemoveFOI orphans) to
+// sessionID's Exited slice in the arena.
+func (a *DiffArena) AppendSessionExited(sessionID int64, extra []int64) {
+	if len(extra) == 0 {
+		return
+	}
+	idx, ok := a.BySession[sessionID]
+	if !ok {
+		return
+	}
+	span := &a.Sessions[idx]
+	// Copy existing exits + extra to the end of Exited so other spans stay intact.
+	newStart := int32(len(a.Exited))
+	a.Exited = append(a.Exited, a.Exited[span.ExitStart:span.ExitEnd]...)
+	a.Exited = append(a.Exited, extra...)
+	span.ExitStart = newStart
+	span.ExitEnd = int32(len(a.Exited))
+}
+
+type managerEntitySlot struct {
+	entity    registry.Entity
+	id        int64
+	space     registry.SpaceID
+	gridSlot  uint32
+	liveIdx   int32 // index into m.liveSlots, -1 when dead
+	global    bool
+	spatial3D bool
+	alive     bool
+	knowers   []int64 // session IDs currently knowing this entity
+}
+
+type knownEntry struct {
+	slot uint32
+	id   int64
+}
+
+type sessionState struct {
+	sessionID  int64
+	anchorSlot uint32 // cached manager slot for foi.EntityID
+	foi        FOI
+	space      registry.SpaceID
+	knownBits  []uint64
+	knownList  []knownEntry
+	diff       Diff // reused by ComputeDiffs / ComputeDiffsFiltered
+}
+
+func (ss *sessionState) hasBit(slot uint32) bool {
+	w := int(slot >> 6)
+	return w < len(ss.knownBits) && (ss.knownBits[w]&(uint64(1)<<(slot&63))) != 0
+}
+
+func (ss *sessionState) setBit(slot uint32) {
+	w := int(slot >> 6)
+	if w >= len(ss.knownBits) {
+		grow := make([]uint64, w+1)
+		copy(grow, ss.knownBits)
+		ss.knownBits = grow
+	}
+	ss.knownBits[w] |= uint64(1) << (slot & 63)
+}
+
+func (ss *sessionState) clearBit(slot uint32) {
+	w := int(slot >> 6)
+	if w < len(ss.knownBits) {
+		ss.knownBits[w] &^= uint64(1) << (slot & 63)
+	}
 }
 
 // Manager tracks per-session fields of interest, maintains one spatial hash
@@ -46,21 +144,37 @@ type diffScratch struct {
 type Manager struct {
 	grid           *Grid                                   // space 0 grid
 	grids          map[registry.SpaceID]*Grid              // grids of spaces other than 0, created on demand
-	fois           map[int64]*FOI                          // sessionID → FOI
-	anchorFOIs     map[int64]map[int64]struct{}            // anchor entity ID → sessions whose FOI it anchors
-	known          map[int64]map[int64]struct{}            // sessionID → set of currently known entity IDs
-	globals        map[int64]struct{}                      // space-0 entity IDs flagged as global
-	globalsBySpace map[registry.SpaceID]map[int64]struct{} // globals of spaces other than 0
+	sessions       map[int64]*sessionState                 // sessionID -> state
+	sessionList    []*sessionState                         // flat slice for map-free ComputeDiffs iteration
+	anchorFOIs     map[int64]map[int64]struct{}            // anchor entity ID -> sessions whose FOI it anchors
+	globals        map[int64]uint32                        // space-0 global entity ID -> manager slot
+	globalSlots    []uint32                                // space-0 global slots for fast iteration
+	globalsBySpace map[registry.SpaceID]map[int64]uint32   // globals of spaces other than 0
 	entitySpace    map[int64]registry.SpaceID              // non-zero space of each tracked entity or global
 	sessionSpace   map[int64]registry.SpaceID              // non-zero last resolved space of FOI sessions
 	spaced         bool                                    // the last UpdateGrid left entities outside space 0
 	spacedBuf      []registry.SpacedEntity                 // reused AppendSpaced scratch, emptied after each use
 	removedGlobals map[int64]struct{}                      // globals deleted since last UpdateGrid (reused)
-	tracked        map[int64]struct{}                      // entity IDs currently in a grid
-	alive          map[int64]struct{}                      // reused tick-local set of entities seen during an UpdateGrid sweep
 	allBuf         []registry.Entity                       // reused AppendAll scratch, emptied after each use
-	diffs          map[int64]*Diff                         // reused per-session diff storage; valid until next ComputeDiffs call
-	diffScratch    map[int64]*diffScratch
+	diffs          map[int64]*Diff                         // reused per-session diff map for ComputeDiffs
+
+	// Dense entity slot storage shared across grids, globals, and known bitsets.
+	entSlots        []managerEntitySlot
+	freeSlots       []uint32
+	liveSlots       []uint32         // dense slice of alive entity slots
+	slotByID        map[int64]uint32 // live entity ID -> slot
+	retiredSlotByID map[int64]uint32 // dead entity IDs still referenced by a session's knownList
+	aliveGen        []uint32         // generation stamps for deletion sweeps
+	sweepGen        uint32
+
+	// Shared candidate-mark generation array (indexed by manager slot), replacing
+	// per-session candidateMarks maps.
+	candGen []uint32
+	gen     uint32
+
+	// Fast-path UpdateGrid cache: skips AppendAll when registry structure is unchanged.
+	lastReg       *registry.Registry
+	lastStructVer uint64
 }
 
 // NewManager creates a Manager backed by spatial hash grids with the given cell size.
@@ -68,18 +182,15 @@ func NewManager(cellSize float64) *Manager {
 	return &Manager{
 		grid:           NewGrid(cellSize),
 		grids:          make(map[registry.SpaceID]*Grid),
-		fois:           make(map[int64]*FOI),
+		sessions:       make(map[int64]*sessionState),
 		anchorFOIs:     make(map[int64]map[int64]struct{}),
-		known:          make(map[int64]map[int64]struct{}),
-		globals:        make(map[int64]struct{}),
-		globalsBySpace: make(map[registry.SpaceID]map[int64]struct{}),
+		globals:        make(map[int64]uint32),
+		globalsBySpace: make(map[registry.SpaceID]map[int64]uint32),
 		entitySpace:    make(map[int64]registry.SpaceID),
 		sessionSpace:   make(map[int64]registry.SpaceID),
 		removedGlobals: make(map[int64]struct{}),
-		tracked:        make(map[int64]struct{}),
-		alive:          make(map[int64]struct{}),
 		diffs:          make(map[int64]*Diff),
-		diffScratch:    make(map[int64]*diffScratch),
+		slotByID:       make(map[int64]uint32),
 	}
 }
 
@@ -94,12 +205,124 @@ func interestPosition(e registry.Entity) (float64, float64) {
 	return float64(x), float64(y)
 }
 
+func (m *Manager) allocSlot(id int64) uint32 {
+	if m.retiredSlotByID != nil {
+		if slot, ok := m.retiredSlotByID[id]; ok {
+			delete(m.retiredSlotByID, id)
+			return slot
+		}
+	}
+	if n := len(m.freeSlots); n > 0 {
+		slot := m.freeSlots[n-1]
+		m.freeSlots = m.freeSlots[:n-1]
+		return slot
+	}
+	slot := uint32(len(m.entSlots))
+	m.entSlots = append(m.entSlots, managerEntitySlot{liveIdx: -1})
+	m.candGen = append(m.candGen, 0)
+	m.aliveGen = append(m.aliveGen, 0)
+	return slot
+}
+
+func (m *Manager) maybeFreeDeadSlot(slot uint32) {
+	es := &m.entSlots[slot]
+	if es.alive || len(es.knowers) > 0 {
+		return
+	}
+	if m.retiredSlotByID != nil {
+		delete(m.retiredSlotByID, es.id)
+	}
+	es.entity = nil
+	es.id = 0
+	es.knowers = es.knowers[:0]
+	m.freeSlots = append(m.freeSlots, slot)
+}
+
+func (m *Manager) addKnown(ss *sessionState, slot uint32, id int64) {
+	ss.setBit(slot)
+	ss.knownList = append(ss.knownList, knownEntry{slot: slot, id: id})
+	m.entSlots[slot].knowers = append(m.entSlots[slot].knowers, ss.sessionID)
+}
+
+func (m *Manager) removeKnower(slot uint32, sessionID int64) {
+	es := &m.entSlots[slot]
+	ks := es.knowers
+	for i, sid := range ks {
+		if sid == sessionID {
+			last := len(ks) - 1
+			ks[i] = ks[last]
+			es.knowers = ks[:last]
+			break
+		}
+	}
+	if !es.alive && len(es.knowers) == 0 {
+		m.maybeFreeDeadSlot(slot)
+	}
+}
+
+func (m *Manager) removeKnownBySlot(ss *sessionState, slot uint32) {
+	ss.clearBit(slot)
+	list := ss.knownList
+	for i := range list {
+		if list[i].slot == slot {
+			last := len(list) - 1
+			list[i] = list[last]
+			ss.knownList = list[:last]
+			break
+		}
+	}
+	m.removeKnower(slot, ss.sessionID)
+}
+
+func (m *Manager) removeKnownAtIndex(ss *sessionState, idx int) {
+	entry := ss.knownList[idx]
+	ss.clearBit(entry.slot)
+	last := len(ss.knownList) - 1
+	ss.knownList[idx] = ss.knownList[last]
+	ss.knownList = ss.knownList[:last]
+	m.removeKnower(entry.slot, ss.sessionID)
+}
+
+func (m *Manager) nextGen() uint32 {
+	m.gen++
+	if m.gen == 0 {
+		clear(m.candGen)
+		m.gen = 1
+	}
+	return m.gen
+}
+
+func (m *Manager) nextSweepGen() uint32 {
+	m.sweepGen++
+	if m.sweepGen == 0 {
+		clear(m.aliveGen)
+		m.sweepGen = 1
+	}
+	return m.sweepGen
+}
+
 // AssignFOI associates a session with a circular field of interest centred on
 // the given entity. The margin provides hysteresis: entities must exceed
 // radius+margin to exit the FOI, preventing boundary flicker.
 func (m *Manager) AssignFOI(sessionID, entityID int64, radius, margin float64) {
-	if old, ok := m.fois[sessionID]; ok {
-		m.unindexAnchor(sessionID, old.EntityID)
+	ss, exists := m.sessions[sessionID]
+	if exists {
+		m.unindexAnchor(sessionID, ss.foi.EntityID)
+	} else {
+		ss = &sessionState{
+			sessionID:  sessionID,
+			anchorSlot: ^uint32(0),
+		}
+		m.sessions[sessionID] = ss
+		n := len(m.sessionList)
+		if n == 0 || m.sessionList[n-1].sessionID < sessionID {
+			m.sessionList = append(m.sessionList, ss)
+		} else {
+			idx := sort.Search(n, func(i int) bool { return m.sessionList[i].sessionID >= sessionID })
+			m.sessionList = append(m.sessionList, nil)
+			copy(m.sessionList[idx+1:], m.sessionList[idx:])
+			m.sessionList[idx] = ss
+		}
 	}
 	sessions := m.anchorFOIs[entityID]
 	if sessions == nil {
@@ -107,14 +330,12 @@ func (m *Manager) AssignFOI(sessionID, entityID int64, radius, margin float64) {
 		m.anchorFOIs[entityID] = sessions
 	}
 	sessions[sessionID] = struct{}{}
-	m.fois[sessionID] = &FOI{
+	ss.foi = FOI{
 		EntityID: entityID,
 		Radius:   radius,
 		Margin:   margin,
 	}
-	if _, ok := m.known[sessionID]; !ok {
-		m.known[sessionID] = make(map[int64]struct{})
-	}
+	ss.anchorSlot = ^uint32(0)
 }
 
 // RemoveFOI removes a session's field of interest and clears its known set
@@ -122,15 +343,25 @@ func (m *Manager) AssignFOI(sessionID, entityID int64, radius, margin float64) {
 // caller now owns: those entities were never exited, so a caller that keeps
 // the session can remove them later.
 func (m *Manager) RemoveFOI(sessionID int64) map[int64]struct{} {
-	known := m.known[sessionID]
-	if foi, ok := m.fois[sessionID]; ok {
-		m.unindexAnchor(sessionID, foi.EntityID)
+	ss, ok := m.sessions[sessionID]
+	if !ok {
+		return nil
 	}
-	delete(m.fois, sessionID)
-	delete(m.known, sessionID)
+	m.unindexAnchor(sessionID, ss.foi.EntityID)
+	known := make(map[int64]struct{}, len(ss.knownList))
+	for _, entry := range ss.knownList {
+		known[entry.id] = struct{}{}
+		m.removeKnower(entry.slot, sessionID)
+	}
+	delete(m.sessions, sessionID)
 	delete(m.diffs, sessionID)
-	delete(m.diffScratch, sessionID)
 	delete(m.sessionSpace, sessionID)
+	idx := sort.Search(len(m.sessionList), func(i int) bool { return m.sessionList[i].sessionID >= sessionID })
+	if idx < len(m.sessionList) && m.sessionList[idx].sessionID == sessionID {
+		copy(m.sessionList[idx:], m.sessionList[idx+1:])
+		m.sessionList[len(m.sessionList)-1] = nil
+		m.sessionList = m.sessionList[:len(m.sessionList)-1]
+	}
 	return known
 }
 
@@ -154,17 +385,17 @@ func (m *Manager) AppendAnchoredSessions(dst []int64, entityID int64) []int64 {
 
 // HasFOI reports whether a session has an assigned field of interest.
 func (m *Manager) HasFOI(sessionID int64) bool {
-	_, ok := m.fois[sessionID]
+	_, ok := m.sessions[sessionID]
 	return ok
 }
 
 // SessionFOI returns a copy of the session's field of interest.
 func (m *Manager) SessionFOI(sessionID int64) (FOI, bool) {
-	foi, ok := m.fois[sessionID]
+	ss, ok := m.sessions[sessionID]
 	if !ok {
 		return FOI{}, false
 	}
-	return *foi, true
+	return ss.foi, true
 }
 
 // SessionSpace returns the space of a session with an FOI as of the last
@@ -178,9 +409,11 @@ func (m *Manager) SessionSpace(sessionID int64) registry.SpaceID {
 // anchor's space whenever the anchor resolves. It is a no-op for sessions
 // without an FOI.
 func (m *Manager) SetSessionSpace(sessionID int64, space registry.SpaceID) {
-	if _, ok := m.fois[sessionID]; !ok {
+	ss, ok := m.sessions[sessionID]
+	if !ok {
 		return
 	}
+	ss.space = space
 	m.setSessionSpace(sessionID, space)
 }
 
@@ -192,10 +425,132 @@ func (m *Manager) setSessionSpace(sessionID int64, space registry.SpaceID) {
 	m.sessionSpace[sessionID] = space
 }
 
-// Known returns the set of entity IDs currently known to a session.
+// Known returns a snapshot of the set of entity IDs currently known to a session.
 // Returns nil if the session has no FOI.
 func (m *Manager) Known(sessionID int64) map[int64]struct{} {
-	return m.known[sessionID]
+	ss, ok := m.sessions[sessionID]
+	if !ok {
+		return nil
+	}
+	out := make(map[int64]struct{}, len(ss.knownList))
+	for _, entry := range ss.knownList {
+		out[entry.id] = struct{}{}
+	}
+	return out
+}
+
+// SessionKnows reports whether sessionID currently has entityID in its known set.
+func (m *Manager) SessionKnows(sessionID, entityID int64) bool {
+	ss, ok := m.sessions[sessionID]
+	if !ok {
+		return false
+	}
+	if slot, ok := m.slotByID[entityID]; ok {
+		return ss.hasBit(slot)
+	}
+	if m.retiredSlotByID != nil {
+		if slot, ok := m.retiredSlotByID[entityID]; ok {
+			return ss.hasBit(slot)
+		}
+	}
+	return false
+}
+
+// AppendSessionsKnowing appends to dst the IDs of all FOI sessions that
+// currently know entityID, in no particular order, using the inverse index.
+func (m *Manager) AppendSessionsKnowing(dst []int64, entityID int64) []int64 {
+	if slot, ok := m.slotByID[entityID]; ok {
+		return append(dst, m.entSlots[slot].knowers...)
+	}
+	if m.retiredSlotByID != nil {
+		if slot, ok := m.retiredSlotByID[entityID]; ok {
+			return append(dst, m.entSlots[slot].knowers...)
+		}
+	}
+	return dst
+}
+
+// LookupSlot returns the dense manager slot currently assigned to entityID.
+// Valid across a single tick's replication pass after UpdateGrid.
+func (m *Manager) LookupSlot(entityID int64) (uint32, bool) {
+	slot, ok := m.slotByID[entityID]
+	return slot, ok
+}
+
+// SlotCapacity returns the upper bound (exclusive) on dense entity slot indices.
+func (m *Manager) SlotCapacity() int {
+	return len(m.entSlots)
+}
+
+func (m *Manager) addLiveSlot(slot uint32) {
+	es := &m.entSlots[slot]
+	es.liveIdx = int32(len(m.liveSlots))
+	m.liveSlots = append(m.liveSlots, slot)
+}
+
+func (m *Manager) removeLiveSlot(slot uint32) {
+	es := &m.entSlots[slot]
+	idx := int(es.liveIdx)
+	if idx < 0 {
+		return
+	}
+	last := len(m.liveSlots) - 1
+	if idx != last {
+		moved := m.liveSlots[last]
+		m.liveSlots[idx] = moved
+		m.entSlots[moved].liveIdx = int32(idx)
+	}
+	m.liveSlots = m.liveSlots[:last]
+	es.liveIdx = -1
+}
+
+func (m *Manager) addSpace0Global(id int64, slot uint32) {
+	m.globals[id] = slot
+	m.globalSlots = append(m.globalSlots, slot)
+}
+
+func (m *Manager) removeSpace0Global(id int64, slot uint32) {
+	delete(m.globals, id)
+	for i, s := range m.globalSlots {
+		if s == slot {
+			last := len(m.globalSlots) - 1
+			m.globalSlots[i] = m.globalSlots[last]
+			m.globalSlots = m.globalSlots[:last]
+			return
+		}
+	}
+}
+
+func (m *Manager) deleteEntitySlot(slot uint32) {
+	es := &m.entSlots[slot]
+	if es.global {
+		if es.space == 0 {
+			m.removeSpace0Global(es.id, slot)
+		} else {
+			m.removeGlobal(es.id, es.space)
+		}
+		m.removedGlobals[es.id] = struct{}{}
+	} else {
+		if g := m.gridIn(es.space); g != nil {
+			g.removeSlot(es.gridSlot)
+		}
+	}
+	if es.space != 0 {
+		delete(m.entitySpace, es.id)
+	}
+	delete(m.slotByID, es.id)
+	m.removeLiveSlot(slot)
+	es.alive = false
+	es.entity = nil
+	if len(es.knowers) == 0 {
+		es.id = 0
+		m.freeSlots = append(m.freeSlots, slot)
+	} else {
+		if m.retiredSlotByID == nil {
+			m.retiredSlotByID = make(map[int64]uint32)
+		}
+		m.retiredSlotByID[es.id] = slot
+	}
 }
 
 // UpdateGrid synchronises the spatial grids with the current registry state.
@@ -206,182 +561,266 @@ func (m *Manager) Known(sessionID int64) map[int64]struct{} {
 // entity is in space 0 it runs the single-space loop without space lookups.
 func (m *Manager) UpdateGrid(reg *registry.Registry) {
 	if m.spaced || reg.SpacesInUse() {
-		m.updateGridSpaced(reg)
-		return
-	}
-	m.allBuf = reg.AppendAll(m.allBuf[:0])
-	// Keep the capacity but not the entity pointers until the next call.
-	defer func() { clear(m.allBuf); m.allBuf = m.allBuf[:0] }()
-	if reg.SpacesInUse() {
-		// An entity left space 0 after the check; its space must not be lost.
+		m.lastReg = nil
 		m.updateGridSpaced(reg)
 		return
 	}
 
-	// Without spaces every tracked entity is on the space-0 grid, so an
-	// entity that did not move costs one grid lookup. Entities that are new
-	// to both sets are counted: when the sets then hold more than the live
-	// entities, some were deleted and a sweep finds them.
-	clear(m.removedGlobals)
-	before := len(m.tracked) + len(m.globals)
+	// Fast path: when no entity was added, deleted, replaced, or moved between
+	// spaces since the previous call, update positions directly from liveSlots
+	// with zero registry copies and zero map lookups.
+	structVer := reg.StructVersion()
+	if reg == m.lastReg && structVer == m.lastStructVer {
+		if len(m.removedGlobals) > 0 {
+			clear(m.removedGlobals)
+		}
+		grid := m.grid
+		slots := m.entSlots
+		gSlots := grid.slots
+		for _, slot := range m.liveSlots {
+			es := &slots[slot]
+			e := es.entity
+			if e.IsGlobal() != es.global {
+				goto fullSingleSpace
+			}
+			if es.global {
+				continue
+			}
+			var x, y float64
+			if es.spatial3D {
+				px, _, pz := e.(registry.Spatial3DEntity).Position3D()
+				x, y = float64(px), float64(pz)
+			} else {
+				px, py := e.Position()
+				x, y = float64(px), float64(py)
+			}
+			gs := &gSlots[es.gridSlot]
+			if gs.x != x || gs.y != y {
+				grid.moveSlot(es.gridSlot, x, y)
+			}
+		}
+		return
+	}
+
+fullSingleSpace:
+	structVer = reg.StructVersion()
+	m.allBuf = reg.AppendAll(m.allBuf[:0])
+	defer func() { clear(m.allBuf); m.allBuf = m.allBuf[:0] }()
+	if reg.SpacesInUse() {
+		m.lastReg = nil
+		m.updateGridSpaced(reg)
+		return
+	}
+
+	if len(m.removedGlobals) > 0 {
+		clear(m.removedGlobals)
+	}
+	before := len(m.liveSlots)
 	added := 0
 	for _, e := range m.allBuf {
 		id := e.EntityID()
-		if e.IsGlobal() {
-			if _, ok := m.globals[id]; ok {
+		isGlobal := e.IsGlobal()
+		if slot, ok := m.slotByID[id]; ok {
+			es := &m.entSlots[slot]
+			if es.entity != e {
+				es.entity = e
+				_, es.spatial3D = e.(registry.Spatial3DEntity)
+			}
+			if isGlobal {
+				if !es.global {
+					m.grid.removeSlot(es.gridSlot)
+					es.global = true
+					m.addSpace0Global(id, slot)
+				}
 				continue
 			}
-			if _, wasTracked := m.tracked[id]; wasTracked {
-				m.grid.Remove(id)
-				delete(m.tracked, id)
+			var x, y float64
+			if es.spatial3D {
+				px, _, pz := e.(registry.Spatial3DEntity).Position3D()
+				x, y = float64(px), float64(pz)
 			} else {
-				added++
+				px, py := e.Position()
+				x, y = float64(px), float64(py)
 			}
-			m.globals[id] = struct{}{}
+			if es.global {
+				m.removeSpace0Global(id, slot)
+				es.global = false
+				es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
+			} else {
+				gs := &m.grid.slots[es.gridSlot]
+				if gs.x != x || gs.y != y {
+					m.grid.moveSlot(es.gridSlot, x, y)
+				}
+			}
 			continue
 		}
-		x, y := interestPosition(e)
-		if px, py, ok := m.grid.Position(id); ok {
-			if px != x || py != y {
-				m.grid.Move(id, x, y)
-			}
-			continue
-		}
-		if _, wasGlobal := m.globals[id]; wasGlobal {
-			delete(m.globals, id)
+
+		// New entity.
+		added++
+		slot := m.allocSlot(id)
+		_, is3D := e.(registry.Spatial3DEntity)
+		es := &m.entSlots[slot]
+		es.entity = e
+		es.id = id
+		es.space = 0
+		es.global = isGlobal
+		es.spatial3D = is3D
+		es.alive = true
+		m.slotByID[id] = slot
+		m.addLiveSlot(slot)
+		if isGlobal {
+			m.addSpace0Global(id, slot)
 		} else {
-			added++
+			var x, y float64
+			if is3D {
+				px, _, pz := e.(registry.Spatial3DEntity).Position3D()
+				x, y = float64(px), float64(pz)
+			} else {
+				px, py := e.Position()
+				x, y = float64(px), float64(py)
+			}
+			es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
 		}
-		m.grid.Insert(id, x, y)
-		m.tracked[id] = struct{}{}
-	}
-	if before+added == len(m.allBuf) {
-		return
 	}
 
-	alive := m.alive
-	clear(alive)
-	for _, e := range m.allBuf {
-		alive[e.EntityID()] = struct{}{}
-	}
-	for id := range m.tracked {
-		if _, ok := alive[id]; !ok {
-			m.grid.Remove(id)
-			delete(m.tracked, id)
+	if before+added != len(m.allBuf) {
+		gen := m.nextSweepGen()
+		for _, e := range m.allBuf {
+			m.aliveGen[m.slotByID[e.EntityID()]] = gen
+		}
+		for i := len(m.liveSlots) - 1; i >= 0; i-- {
+			slot := m.liveSlots[i]
+			if m.aliveGen[slot] != gen {
+				m.deleteEntitySlot(slot)
+			}
 		}
 	}
-	for id := range m.globals {
-		if _, ok := alive[id]; !ok {
-			m.removedGlobals[id] = struct{}{}
-			delete(m.globals, id)
-		}
-	}
-	clear(alive)
+
+	m.lastReg = reg
+	m.lastStructVer = structVer
 }
 
-// updateGridSpaced is UpdateGrid with per-entity spaces. It reads every entity
-// with its space under one registry lock, moves entities between grids and
-// global sets when their space changes, and drops empty non-zero grids. Once
-// every entity is back in space 0 the next UpdateGrid uses the fast loop.
-//
-// Like the single-space loop it writes only for entities that moved, appeared,
-// changed space or changed global state, and sweeps for deleted entities only
-// when the counts show that one is gone.
+// updateGridSpaced is UpdateGrid with per-entity spaces.
 func (m *Manager) updateGridSpaced(reg *registry.Registry) {
 	m.spacedBuf = reg.AppendSpaced(m.spacedBuf[:0])
 
-	clear(m.removedGlobals)
-	before := len(m.tracked) + len(m.globals)
-	for _, set := range m.globalsBySpace {
-		before += len(set)
+	if len(m.removedGlobals) > 0 {
+		clear(m.removedGlobals)
 	}
+	before := len(m.liveSlots)
 	added := 0
 	for i := range m.spacedBuf {
 		e, space := m.spacedBuf[i].Entity, m.spacedBuf[i].Space
 		id := e.EntityID()
+		isGlobal := e.IsGlobal()
 
-		if e.IsGlobal() {
-			// A global is in the set of its space only, so a hit means that
-			// neither its space nor its global state changed.
-			if _, ok := m.globalsIn(space)[id]; ok {
+		if slot, ok := m.slotByID[id]; ok {
+			es := &m.entSlots[slot]
+			if es.entity != e {
+				es.entity = e
+				_, es.spatial3D = e.(registry.Spatial3DEntity)
+			}
+			if isGlobal {
+				if es.global && es.space == space {
+					continue
+				}
+				if es.global {
+					if es.space == 0 {
+						m.removeSpace0Global(id, slot)
+					} else {
+						m.removeGlobal(id, es.space)
+					}
+				} else {
+					if g := m.gridIn(es.space); g != nil {
+						g.removeSlot(es.gridSlot)
+					}
+				}
+				es.global = true
+				es.space = space
+				m.addGlobal(id, slot, space)
+				m.setEntitySpace(id, space)
 				continue
 			}
-			prev := m.entitySpace[id]
-			if _, wasTracked := m.tracked[id]; wasTracked {
-				m.removeFromGrid(id, prev)
-				delete(m.tracked, id)
-			} else if !m.removeGlobal(id, prev) {
-				added++
+
+			var x, y float64
+			if es.spatial3D {
+				px, _, pz := e.(registry.Spatial3DEntity).Position3D()
+				x, y = float64(px), float64(pz)
+			} else {
+				px, py := e.Position()
+				x, y = float64(px), float64(py)
 			}
-			m.addGlobal(id, space)
+			if !es.global && es.space == space {
+				g := m.gridIn(space)
+				gs := &g.slots[es.gridSlot]
+				if gs.x != x || gs.y != y {
+					g.moveSlot(es.gridSlot, x, y)
+				}
+				continue
+			}
+			if es.global {
+				if es.space == 0 {
+					m.removeSpace0Global(id, slot)
+				} else {
+					m.removeGlobal(id, es.space)
+				}
+			} else if g := m.gridIn(es.space); g != nil {
+				g.removeSlot(es.gridSlot)
+			}
+			es.global = false
+			es.space = space
 			m.setEntitySpace(id, space)
+			es.gridSlot = m.gridFor(space).insertWithMSlot(id, x, y, slot)
 			continue
 		}
 
-		x, y := interestPosition(e)
-		// A tracked entity is on the grid of its space only, so a hit means
-		// that neither its space nor its global state changed.
-		if g := m.gridIn(space); g != nil {
-			if px, py, ok := g.Position(id); ok {
-				if px != x || py != y {
-					g.Move(id, x, y)
-				}
-				continue
-			}
-		}
-		prev := m.entitySpace[id]
-		if _, wasTracked := m.tracked[id]; wasTracked {
-			m.removeFromGrid(id, prev)
-		} else if !m.removeGlobal(id, prev) {
-			added++
-		}
+		// New entity.
+		added++
+		slot := m.allocSlot(id)
+		_, is3D := e.(registry.Spatial3DEntity)
+		es := &m.entSlots[slot]
+		es.entity = e
+		es.id = id
+		es.space = space
+		es.global = isGlobal
+		es.spatial3D = is3D
+		es.alive = true
+		m.slotByID[id] = slot
+		m.addLiveSlot(slot)
 		m.setEntitySpace(id, space)
-		m.gridFor(space).Insert(id, x, y)
-		m.tracked[id] = struct{}{}
+		if isGlobal {
+			m.addGlobal(id, slot, space)
+		} else {
+			var x, y float64
+			if is3D {
+				px, _, pz := e.(registry.Spatial3DEntity).Position3D()
+				x, y = float64(px), float64(pz)
+			} else {
+				px, py := e.Position()
+				x, y = float64(px), float64(py)
+			}
+			es.gridSlot = m.gridFor(space).insertWithMSlot(id, x, y, slot)
+		}
 	}
 
-	// Entities new to every set were counted: when the sets then hold more
-	// than the live entities, some were deleted and a sweep finds them.
 	if before+added != len(m.spacedBuf) {
-		alive := m.alive
-		clear(alive)
+		gen := m.nextSweepGen()
 		for i := range m.spacedBuf {
-			alive[m.spacedBuf[i].Entity.EntityID()] = struct{}{}
+			m.aliveGen[m.slotByID[m.spacedBuf[i].Entity.EntityID()]] = gen
 		}
-		for id := range m.tracked {
-			if _, ok := alive[id]; !ok {
-				m.removeFromGrid(id, m.entitySpace[id])
-				delete(m.tracked, id)
-				delete(m.entitySpace, id)
+		for i := len(m.liveSlots) - 1; i >= 0; i-- {
+			slot := m.liveSlots[i]
+			if m.aliveGen[slot] != gen {
+				m.deleteEntitySlot(slot)
 			}
 		}
-		for id := range m.globals {
-			if _, ok := alive[id]; !ok {
-				m.removedGlobals[id] = struct{}{}
-				delete(m.globals, id)
-			}
-		}
-		for space, set := range m.globalsBySpace {
-			for id := range set {
-				if _, ok := alive[id]; !ok {
-					m.removedGlobals[id] = struct{}{}
-					delete(set, id)
-					delete(m.entitySpace, id)
-				}
-			}
-			if len(set) == 0 {
-				delete(m.globalsBySpace, space)
-			}
-		}
-		clear(alive)
 	}
 	for space, g := range m.grids {
-		if len(g.positions) == 0 {
+		if g.count == 0 {
 			delete(m.grids, space)
 		}
 	}
 	m.spaced = len(m.entitySpace) > 0
-	// Keep the capacity but not the entity pointers until the next call.
 	clear(m.spacedBuf)
 	m.spacedBuf = m.spacedBuf[:0]
 }
@@ -407,33 +846,26 @@ func (m *Manager) gridIn(space registry.SpaceID) *Grid {
 	return m.grids[space]
 }
 
-func (m *Manager) removeFromGrid(id int64, space registry.SpaceID) {
-	if g := m.gridIn(space); g != nil {
-		g.Remove(id)
-	}
-}
-
-func (m *Manager) addGlobal(id int64, space registry.SpaceID) {
+func (m *Manager) addGlobal(id int64, slot uint32, space registry.SpaceID) {
 	if space == 0 {
-		m.globals[id] = struct{}{}
+		m.addSpace0Global(id, slot)
 		return
 	}
 	set := m.globalsBySpace[space]
 	if set == nil {
-		set = make(map[int64]struct{})
+		set = make(map[int64]uint32)
 		m.globalsBySpace[space] = set
 	}
-	set[id] = struct{}{}
+	set[id] = slot
 }
 
-// removeGlobal removes id from the global set of space and reports whether it
-// was there.
 func (m *Manager) removeGlobal(id int64, space registry.SpaceID) bool {
 	if space == 0 {
-		if _, ok := m.globals[id]; !ok {
+		slot, ok := m.globals[id]
+		if !ok {
 			return false
 		}
-		delete(m.globals, id)
+		m.removeSpace0Global(id, slot)
 		return true
 	}
 	set := m.globalsBySpace[space]
@@ -447,8 +879,7 @@ func (m *Manager) removeGlobal(id int64, space registry.SpaceID) bool {
 	return true
 }
 
-// globalsIn returns the global set of space; nil when it has none.
-func (m *Manager) globalsIn(space registry.SpaceID) map[int64]struct{} {
+func (m *Manager) globalsIn(space registry.SpaceID) map[int64]uint32 {
 	if space == 0 {
 		return m.globals
 	}
@@ -463,256 +894,443 @@ func (m *Manager) setEntitySpace(id int64, space registry.SpaceID) {
 	m.entitySpace[id] = space
 }
 
-// live reports whether the last UpdateGrid saw entity id: after it, every
-// live entity is on a grid or global, and nothing else is.
+// live reports whether the last UpdateGrid saw entity id.
 func (m *Manager) live(id int64) bool {
-	if _, ok := m.tracked[id]; ok {
-		return true
-	}
-	if _, ok := m.globals[id]; ok {
-		return true
-	}
-	space, ok := m.entitySpace[id]
-	if !ok {
-		return false
-	}
-	_, ok = m.globalsBySpace[space][id]
+	_, ok := m.slotByID[id]
 	return ok
 }
 
 // anchorSpace resolves the space of an FOI anchor that is on a grid or global.
 func (m *Manager) anchorSpace(id int64) (registry.SpaceID, bool) {
-	if _, ok := m.tracked[id]; ok {
-		return m.entitySpace[id], true
+	slot, ok := m.slotByID[id]
+	if !ok {
+		return 0, false
 	}
-	if _, ok := m.globals[id]; ok {
-		return 0, true
-	}
-	// entitySpace holds only tracked entities and globals.
-	space, ok := m.entitySpace[id]
-	return space, ok
+	return m.entSlots[slot].space, true
 }
 
 // ComputeDiffs returns the per-session interest Diff for every session that has
 // an assigned FOI. It also updates the internal known sets. The returned Diff
 // values are reused between calls, so callers must consume them before the
 // next ComputeDiffs invocation.
-//
-// Equivalent to ComputeDiffsFiltered(nil): every spatially/global-visible
-// entity is allowed.
 func (m *Manager) ComputeDiffs() map[int64]*Diff {
 	return m.ComputeDiffsFiltered(nil)
 }
 
 // ComputeDiffsFiltered is ComputeDiffs with an optional allow predicate applied
-// before Entered/Stayed. When allow is nil, all candidates are allowed. When a
-// previously known entity becomes disallowed, it is forced into Exited even if
-// it remains inside the FOI. The same predicate applies to global entities:
-// grouped globals bypass distance but still require allow(sessionID, entityID).
-//
-// Known sets are updated to match the filtered decisions. Returned Diff values
-// are reused until the next ComputeDiffs / ComputeDiffsFiltered call.
-//
-// Each session only considers its space (Diff.Space): the space of its FOI
-// anchor when the anchor is on a grid or global, otherwise the space it last
-// resolved (see SetSessionSpace). Known entities outside that space exit, so
-// after every call a session's known set lies inside Diff.Space.
+// before Entered/Stayed.
 func (m *Manager) ComputeDiffsFiltered(allow func(sessionID, entityID int64) bool) map[int64]*Diff {
 	diffs := m.diffs
 	clear(diffs)
 	spaced := m.spaced || len(m.sessionSpace) > 0
 
-	for sessionID, foi := range m.fois {
-		knownSet := m.known[sessionID]
-		scratch := m.diffFor(sessionID)
-		diff := &scratch.diff
+	for _, ss := range m.sessionList {
+		diff := &ss.diff
+		diff.Entered = diff.Entered[:0]
+		diff.Stayed = diff.Stayed[:0]
+		diff.Exited = diff.Exited[:0]
+		diff.Space = 0
 
-		grid, globals := m.grid, m.globals
-		if spaced {
-			space := m.sessionSpace[sessionID]
-			if anchorSpace, ok := m.anchorSpace(foi.EntityID); ok {
-				space = anchorSpace
-				m.setSessionSpace(sessionID, space)
-			}
-			diff.Space = space
-			grid, globals = m.gridIn(space), m.globalsIn(space)
-		}
-
-		var (
-			foiPos pos
-			ok     bool
+		m.computeSessionDiff(ss, spaced, allow,
+			func(id int64) { diff.Entered = append(diff.Entered, id) },
+			func(_ uint32, id int64) { diff.Stayed = append(diff.Stayed, id) },
+			func(id int64) { diff.Exited = append(diff.Exited, id) },
+			&diff.Space,
 		)
-		if grid != nil {
-			foiPos, ok = grid.positions[foi.EntityID]
-		}
-		if !ok {
-			// The anchor is missing or global: no spatial diff, globals only.
-			// Live local entities of the session's space stay known (frozen).
-			m.exitStaleKnown(spaced, diff.Space, knownSet, diff)
-			m.appendGlobalsFiltered(sessionID, globals, knownSet, diff, allow)
-			diffs[sessionID] = diff
-			continue
-		}
-
-		candidates := grid.QueryInto(foiPos.x, foiPos.y, foi.Radius+foi.Margin, scratch.queryBuf)
-		scratch.queryBuf = candidates
-		candidateMarks := scratch.candidateMarks
-		candidateGeneration := scratch.nextCandidateGeneration()
-
-		enterR2 := foi.Radius * foi.Radius
-		exitR2 := (foi.Radius + foi.Margin) * (foi.Radius + foi.Margin)
-
-		for _, id := range candidates {
-			candidateMarks[id] = candidateGeneration
-			p := grid.positions[id]
-			dx := p.x - foiPos.x
-			dy := p.y - foiPos.y
-			d2 := dx*dx + dy*dy
-
-			if _, wasKnown := knownSet[id]; wasKnown {
-				if d2 <= exitR2 && entityAllowed(allow, sessionID, id) {
-					diff.Stayed = append(diff.Stayed, id)
-				} else {
-					diff.Exited = append(diff.Exited, id)
-					delete(knownSet, id)
-				}
-			} else {
-				if d2 <= enterR2 && entityAllowed(allow, sessionID, id) {
-					diff.Entered = append(diff.Entered, id)
-					knownSet[id] = struct{}{}
-				}
-			}
-		}
-
-		if scratch.shouldCompactCandidateMarks(len(candidates), len(knownSet)) {
-			scratch.compactCandidateMarks(candidates, candidateGeneration)
-			candidateMarks = scratch.candidateMarks
-		}
-
-		for id := range knownSet {
-			// Globals of this space are handled below; known globals of
-			// another space are never candidates and exit here.
-			if _, isGlobal := globals[id]; isGlobal {
-				continue
-			}
-			stamp, inCandidates := candidateMarks[id]
-			if !inCandidates || stamp != candidateGeneration {
-				diff.Exited = append(diff.Exited, id)
-				delete(knownSet, id)
-			}
-		}
-
-		m.appendGlobalsFiltered(sessionID, globals, knownSet, diff, allow)
-		diffs[sessionID] = diff
+		diffs[ss.sessionID] = diff
 	}
 
 	return diffs
 }
 
-// exitStaleKnown is the known sweep of the globals-only branch, which has no
-// spatial candidates: it exits known entities that are no longer alive
-// (including deleted globals and a deleted former anchor) and, when spaced,
-// live entities whose space is not space.
-func (m *Manager) exitStaleKnown(spaced bool, space registry.SpaceID, knownSet map[int64]struct{}, diff *Diff) {
-	for id := range knownSet {
-		if !m.live(id) || (spaced && m.entitySpace[id] != space) {
-			diff.Exited = append(diff.Exited, id)
-			delete(knownSet, id)
+// ComputeDiffsInto computes per-session diffs for every FOI session directly
+// into arena, avoiding both per-session Diff map allocation and a subsequent
+// copyInterestDiffs pass. When arena.NeedStayedIDs is false, only
+// arena.StayedSlots is populated for Stayed entities.
+func (m *Manager) ComputeDiffsInto(arena *DiffArena, allow func(sessionID, entityID int64) bool) {
+	arena.Reset()
+	spaced := m.spaced || len(m.sessionSpace) > 0
+	needIDs := arena.NeedStayedIDs
+
+	if !spaced && allow == nil && len(m.globalSlots) == 0 && len(m.removedGlobals) == 0 {
+		// Ultra-fast single-space, no-visibility-groups, no-globals path.
+		m.computeDiffsIntoFastSingleSpace(arena, needIDs)
+		return
+	}
+
+	for _, ss := range m.sessionList {
+		enterStart := int32(len(arena.Entered))
+		stayStart := int32(len(arena.StayedSlots))
+		exitStart := int32(len(arena.Exited))
+		var space registry.SpaceID
+
+		m.computeSessionDiff(ss, spaced, allow,
+			func(id int64) { arena.Entered = append(arena.Entered, id) },
+			func(slot uint32, id int64) {
+				arena.StayedSlots = append(arena.StayedSlots, slot)
+				if needIDs {
+					arena.Stayed = append(arena.Stayed, id)
+				}
+			},
+			func(id int64) { arena.Exited = append(arena.Exited, id) },
+			&space,
+		)
+
+		arena.Sessions = append(arena.Sessions, SessionDiffSpan{
+			SessionID:  ss.sessionID,
+			Space:      space,
+			EnterStart: enterStart,
+			EnterEnd:   int32(len(arena.Entered)),
+			StayStart:  stayStart,
+			StayEnd:    int32(len(arena.StayedSlots)),
+			ExitStart:  exitStart,
+			ExitEnd:    int32(len(arena.Exited)),
+		})
+	}
+}
+
+// computeDiffsIntoFastSingleSpace is the inlined zero-closure, zero-map fast
+// path for single-space servers with no visibility groups and no global entities.
+func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool) {
+	grid := m.grid
+	overflowEmpty := len(grid.overflow) == 0
+	denseW := grid.denseW
+	dMinX := grid.denseMinX
+	dMaxX := dMinX + denseW - 1
+	dMinY := grid.denseMinY
+	dMaxY := dMinY + grid.denseH - 1
+	denseCells := grid.denseCells
+	invCell := grid.invCellSize
+	candGen := m.candGen
+	entSlots := m.entSlots
+	gSlots := grid.slots
+
+	for _, ss := range m.sessionList {
+		enterStart := int32(len(arena.Entered))
+		stayStart := int32(len(arena.StayedSlots))
+		exitStart := int32(len(arena.Exited))
+
+		anchorSlot := ss.anchorSlot
+		anchorOK := int(anchorSlot) < len(entSlots) && entSlots[anchorSlot].alive && entSlots[anchorSlot].id == ss.foi.EntityID
+		if !anchorOK {
+			anchorSlot, anchorOK = m.slotByID[ss.foi.EntityID]
+			if anchorOK {
+				ss.anchorSlot = anchorSlot
+			} else {
+				ss.anchorSlot = ^uint32(0)
+			}
+		}
+		if !anchorOK || entSlots[anchorSlot].global {
+			// Missing anchor: exit dead known entities, freeze live ones.
+			for i := len(ss.knownList) - 1; i >= 0; i-- {
+				entry := ss.knownList[i]
+				if !entSlots[entry.slot].alive {
+					arena.Exited = append(arena.Exited, entry.id)
+					m.removeKnownAtIndex(ss, i)
+				}
+			}
+			arena.Sessions = append(arena.Sessions, SessionDiffSpan{
+				SessionID:  ss.sessionID,
+				EnterStart: enterStart,
+				EnterEnd:   int32(len(arena.Entered)),
+				StayStart:  stayStart,
+				StayEnd:    int32(len(arena.StayedSlots)),
+				ExitStart:  exitStart,
+				ExitEnd:    int32(len(arena.Exited)),
+			})
+			continue
+		}
+
+		gs := &gSlots[entSlots[anchorSlot].gridSlot]
+		fx, fy := gs.x, gs.y
+		exitR := ss.foi.Radius + ss.foi.Margin
+		enterR2 := ss.foi.Radius * ss.foi.Radius
+		exitR2 := exitR * exitR
+		gen := m.nextGen()
+		candGen = m.candGen
+
+		minCX := int(math.Floor((fx - exitR) * invCell))
+		maxCX := int(math.Floor((fx + exitR) * invCell))
+		minCY := int(math.Floor((fy - exitR) * invCell))
+		maxCY := int(math.Floor((fy + exitR) * invCell))
+
+		if overflowEmpty && denseW > 0 {
+			if minCX < dMinX {
+				minCX = dMinX
+			}
+			if maxCX > dMaxX {
+				maxCX = dMaxX
+			}
+			if minCY < dMinY {
+				minCY = dMinY
+			}
+			if maxCY > dMaxY {
+				maxCY = dMaxY
+			}
+			knownBits := ss.knownBits
+			bitsLen := len(knownBits)
+			for gy := minCY; gy <= maxCY; gy++ {
+				row := denseCells[(gy-dMinY)*denseW:]
+				for gx := minCX; gx <= maxCX; gx++ {
+					entries := row[gx-dMinX]
+					for i := range entries {
+						e := &entries[i]
+						dx := e.x - fx
+						dy := e.y - fy
+						d2 := dx*dx + dy*dy
+						if d2 > exitR2 {
+							continue
+						}
+						ms := e.mSlot
+						candGen[ms] = gen
+						w := int(ms >> 6)
+						if w < bitsLen && (knownBits[w]&(uint64(1)<<(ms&63))) != 0 {
+							arena.StayedSlots = append(arena.StayedSlots, ms)
+							if needIDs {
+								arena.Stayed = append(arena.Stayed, e.id)
+							}
+						} else if d2 <= enterR2 {
+							arena.Entered = append(arena.Entered, e.id)
+							m.addKnown(ss, ms, e.id)
+							knownBits = ss.knownBits
+							bitsLen = len(knownBits)
+						}
+					}
+				}
+			}
+		} else {
+			for gy := minCY; gy <= maxCY; gy++ {
+				for gx := minCX; gx <= maxCX; gx++ {
+					var entries []gridCellEntry
+					if grid.inDense(gx, gy) {
+						entries = denseCells[grid.denseOffset(gx, gy)]
+					} else {
+						entries = grid.overflow[packCellKey(gx, gy)]
+					}
+					for i := range entries {
+						e := &entries[i]
+						dx := e.x - fx
+						dy := e.y - fy
+						d2 := dx*dx + dy*dy
+						if d2 > exitR2 {
+							continue
+						}
+						ms := e.mSlot
+						candGen[ms] = gen
+						if ss.hasBit(ms) {
+							arena.StayedSlots = append(arena.StayedSlots, ms)
+							if needIDs {
+								arena.Stayed = append(arena.Stayed, e.id)
+							}
+						} else if d2 <= enterR2 {
+							arena.Entered = append(arena.Entered, e.id)
+							m.addKnown(ss, ms, e.id)
+						}
+					}
+				}
+			}
+		}
+
+		for i := len(ss.knownList) - 1; i >= 0; i-- {
+			entry := ss.knownList[i]
+			if candGen[entry.slot] != gen {
+				arena.Exited = append(arena.Exited, entry.id)
+				m.removeKnownAtIndex(ss, i)
+			}
+		}
+
+		arena.Sessions = append(arena.Sessions, SessionDiffSpan{
+			SessionID:  ss.sessionID,
+			EnterStart: enterStart,
+			EnterEnd:   int32(len(arena.Entered)),
+			StayStart:  stayStart,
+			StayEnd:    int32(len(arena.StayedSlots)),
+			ExitStart:  exitStart,
+			ExitEnd:    int32(len(arena.Exited)),
+		})
+	}
+}
+
+func (m *Manager) computeSessionDiff(
+	ss *sessionState,
+	spaced bool,
+	allow func(sessionID, entityID int64) bool,
+	emitEnter func(int64),
+	emitStay func(uint32, int64),
+	emitExit func(int64),
+	outSpace *registry.SpaceID,
+) {
+	sessionID := ss.sessionID
+	foi := ss.foi
+	grid, globals := m.grid, m.globals
+	var space registry.SpaceID
+	if spaced {
+		space = m.sessionSpace[sessionID]
+		if anchorSpace, ok := m.anchorSpace(foi.EntityID); ok {
+			space = anchorSpace
+			ss.space = space
+			m.setSessionSpace(sessionID, space)
+		}
+		*outSpace = space
+		grid, globals = m.gridIn(space), m.globalsIn(space)
+	}
+
+	var (
+		fx, fy   float64
+		anchorOK bool
+	)
+	if grid != nil {
+		if anchorSlot, ok := m.slotByID[foi.EntityID]; ok {
+			es := &m.entSlots[anchorSlot]
+			if !es.global && es.space == space {
+				gs := &grid.slots[es.gridSlot]
+				fx, fy = gs.x, gs.y
+				anchorOK = true
+			}
 		}
 	}
-}
 
-func entityAllowed(allow func(sessionID, entityID int64) bool, sessionID, entityID int64) bool {
-	if allow == nil {
-		return true
+	if !anchorOK {
+		// Anchor is missing or global: no spatial diff, globals only.
+		for i := len(ss.knownList) - 1; i >= 0; i-- {
+			entry := ss.knownList[i]
+			es := &m.entSlots[entry.slot]
+			if !es.alive || (spaced && es.space != space) {
+				emitExit(entry.id)
+				m.removeKnownAtIndex(ss, i)
+			}
+		}
+		m.appendGlobalsFiltered(ss, globals, allow, emitEnter, emitStay, emitExit)
+		return
 	}
-	return allow(sessionID, entityID)
-}
 
-// diffFor returns the reusable per-session scratch for sessionID, resetting all
-// per-tick state. Its Diff field is only valid until the next ComputeDiffs call.
-func (m *Manager) diffFor(sessionID int64) *diffScratch {
-	scratch, ok := m.diffScratch[sessionID]
-	if !ok {
-		scratch = &diffScratch{candidateMarks: make(map[int64]uint64)}
-		m.diffScratch[sessionID] = scratch
+	exitR := foi.Radius + foi.Margin
+	enterR2 := foi.Radius * foi.Radius
+	exitR2 := exitR * exitR
+	gen := m.nextGen()
+	candGen := m.candGen
+
+	minCX := int(math.Floor((fx - exitR) * grid.invCellSize))
+	maxCX := int(math.Floor((fx + exitR) * grid.invCellSize))
+	minCY := int(math.Floor((fy - exitR) * grid.invCellSize))
+	maxCY := int(math.Floor((fy + exitR) * grid.invCellSize))
+
+	scanCell := func(entries []gridCellEntry) {
+		for i := range entries {
+			e := &entries[i]
+			dx := e.x - fx
+			dy := e.y - fy
+			d2 := dx*dx + dy*dy
+			if d2 > exitR2 {
+				continue
+			}
+			ms := e.mSlot
+			candGen[ms] = gen
+			if ss.hasBit(ms) {
+				if allow == nil || allow(sessionID, e.id) {
+					emitStay(ms, e.id)
+				} else {
+					emitExit(e.id)
+					m.removeKnownBySlot(ss, ms)
+				}
+			} else if d2 <= enterR2 {
+				if allow == nil || allow(sessionID, e.id) {
+					emitEnter(e.id)
+					m.addKnown(ss, ms, e.id)
+				}
+			}
+		}
 	}
-	scratch.diff.Entered = scratch.diff.Entered[:0]
-	scratch.diff.Stayed = scratch.diff.Stayed[:0]
-	scratch.diff.Exited = scratch.diff.Exited[:0]
-	scratch.diff.Space = 0
-	scratch.queryBuf = scratch.queryBuf[:0]
-	m.diffs[sessionID] = &scratch.diff
-	return scratch
-}
 
-// nextCandidateGeneration advances the scratch generation used for candidate
-// membership stamps. uint64 wraps after roughly 29 billion years at 20 tps, so
-// no explicit overflow handling is needed.
-func (s *diffScratch) nextCandidateGeneration() uint64 {
-	s.candidateGeneration++
-	return s.candidateGeneration
-}
-
-// shouldCompactCandidateMarks reports whether the historical candidate mark map
-// has grown much larger than the current working set and should be rebuilt.
-func (s *diffScratch) shouldCompactCandidateMarks(candidateCount, knownCount int) bool {
-	activeSize := candidateCount
-	if knownCount > activeSize {
-		activeSize = knownCount
+	if len(grid.overflow) == 0 {
+		if grid.denseW > 0 {
+			dMinX, dMaxX := grid.denseMinX, grid.denseMinX+grid.denseW-1
+			dMinY, dMaxY := grid.denseMinY, grid.denseMinY+grid.denseH-1
+			if minCX < dMinX {
+				minCX = dMinX
+			}
+			if maxCX > dMaxX {
+				maxCX = dMaxX
+			}
+			if minCY < dMinY {
+				minCY = dMinY
+			}
+			if maxCY > dMaxY {
+				maxCY = dMaxY
+			}
+			for gy := minCY; gy <= maxCY; gy++ {
+				row := grid.denseCells[(gy-dMinY)*grid.denseW:]
+				for gx := minCX; gx <= maxCX; gx++ {
+					scanCell(row[gx-dMinX])
+				}
+			}
+		}
+	} else {
+		for gy := minCY; gy <= maxCY; gy++ {
+			for gx := minCX; gx <= maxCX; gx++ {
+				if grid.inDense(gx, gy) {
+					scanCell(grid.denseCells[grid.denseOffset(gx, gy)])
+				} else {
+					scanCell(grid.overflow[packCellKey(gx, gy)])
+				}
+			}
+		}
 	}
-	if activeSize < 1 {
-		activeSize = 1
+
+	for i := len(ss.knownList) - 1; i >= 0; i-- {
+		entry := ss.knownList[i]
+		if _, isGlobal := globals[entry.id]; isGlobal {
+			continue
+		}
+		if candGen[entry.slot] != gen {
+			emitExit(entry.id)
+			m.removeKnownAtIndex(ss, i)
+		}
 	}
-	return len(s.candidateMarks) > candidateMarksCompactionMinSize &&
-		len(s.candidateMarks) > activeSize*candidateMarksCompactionFactor
+
+	m.appendGlobalsFiltered(ss, globals, allow, emitEnter, emitStay, emitExit)
 }
 
-// compactCandidateMarks rebuilds the candidate mark map so long-lived sessions
-// do not retain IDs from old churn-heavy visibility sets indefinitely.
-func (s *diffScratch) compactCandidateMarks(candidates []int64, generation uint64) {
-	marks := make(map[int64]uint64, len(candidates))
-	for _, id := range candidates {
-		marks[id] = generation
-	}
-	s.candidateMarks = marks
-}
-
-// appendGlobalsFiltered adds the session space's global entities to the diff
-// subject to allow. Newly allowed globals are added to Entered; already-known
-// allowed globals go to Stayed. Known globals that are disallowed exit.
-// Globals recorded in removedGlobals (deleted since the previous UpdateGrid)
-// emit Exited once when still present in knownSet.
-func (m *Manager) appendGlobalsFiltered(sessionID int64, globals, knownSet map[int64]struct{}, diff *Diff, allow func(sessionID, entityID int64) bool) {
-	for id := range globals {
-		if !entityAllowed(allow, sessionID, id) {
-			if _, wasKnown := knownSet[id]; wasKnown {
-				diff.Exited = append(diff.Exited, id)
-				delete(knownSet, id)
+func (m *Manager) appendGlobalsFiltered(
+	ss *sessionState,
+	globals map[int64]uint32,
+	allow func(sessionID, entityID int64) bool,
+	emitEnter func(int64),
+	emitStay func(uint32, int64),
+	emitExit func(int64),
+) {
+	sessionID := ss.sessionID
+	for id, slot := range globals {
+		if allow != nil && !allow(sessionID, id) {
+			if ss.hasBit(slot) {
+				emitExit(id)
+				m.removeKnownBySlot(ss, slot)
 			}
 			continue
 		}
-		if _, wasKnown := knownSet[id]; wasKnown {
-			diff.Stayed = append(diff.Stayed, id)
+		if ss.hasBit(slot) {
+			emitStay(slot, id)
 		} else {
-			diff.Entered = append(diff.Entered, id)
-			knownSet[id] = struct{}{}
+			emitEnter(id)
+			m.addKnown(ss, slot, id)
 		}
 	}
 
-	for id := range m.removedGlobals {
-		if _, wasKnown := knownSet[id]; wasKnown {
-			diff.Exited = append(diff.Exited, id)
-			delete(knownSet, id)
+	if len(m.removedGlobals) > 0 && m.retiredSlotByID != nil {
+		for id := range m.removedGlobals {
+			if slot, ok := m.retiredSlotByID[id]; ok && ss.hasBit(slot) {
+				emitExit(id)
+				m.removeKnownBySlot(ss, slot)
+			}
 		}
 	}
 }
 
 // IsGlobal reports whether the given entity ID is flagged as global in any space.
 func (m *Manager) IsGlobal(entityID int64) bool {
-	if _, ok := m.globals[entityID]; ok {
-		return true
+	slot, ok := m.slotByID[entityID]
+	if !ok {
+		return false
 	}
-	_, ok := m.globalsBySpace[m.entitySpace[entityID]][entityID]
-	return ok
+	return m.entSlots[slot].global
 }

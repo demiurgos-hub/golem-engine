@@ -13,10 +13,14 @@ const (
 )
 
 func wrapServerMessage(field int, data []byte) []byte {
-	w := &pb.Writer{}
-	w.Tag(field, 2)
-	w.Bytes(data)
-	return w.Finish()
+	tag := uint64(field<<3 | 2)
+	n := pb.SizeUvarint(tag) + pb.SizeUvarint(uint64(len(data))) + len(data)
+	dst := make([]byte, 0, n)
+	return pb.AppendFramedMessage(dst, field, data)
+}
+
+func appendServerMessage(dst []byte, field int, data []byte) []byte {
+	return pb.AppendFramedMessage(dst, field, data)
 }
 
 // WrapEntityUpdate wraps serialized EntityUpdate bytes in a ServerMessage
