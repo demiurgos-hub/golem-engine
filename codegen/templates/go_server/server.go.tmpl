@@ -136,14 +136,16 @@ func (s *Synced{{.Name}}) BindDirtyHandle(h *golem.DirtyHandle) bool {
 	defer s.mu.Unlock()
 	s.golem_dirtyHandle = h
 {{- if StreamEncoder .}}
- if h != nil && h.Entity() == s {
-  h.SetDeltaAppender(s.golem_appendDelta)
- }
+	if h != nil && h.Entity() == s {
+		h.SetDeltaAppender(s.golem_appendDelta)
+	}
 {{- end}}
- return h != nil
+	return h != nil
 }
+{{- with StreamEncoder .}}
 
-{{StreamEncoder .}}
+{{.}}
+{{- end}}
 
 // golem_markDirty records changed fields and tells the registry about the
 // first ones since a flush. The caller holds s.mu.

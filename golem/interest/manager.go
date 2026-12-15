@@ -26,8 +26,7 @@ const (
 )
 
 type diffScratch struct {
-	previous            []int64
-	valid               bool
+	near                neighborhood
 	diff                Diff
 	queryBuf            []int64
 	candidateMarks      map[int64]uint64
@@ -528,7 +527,7 @@ func (m *Manager) ComputeDiffsFiltered(allow func(sessionID, entityID int64) boo
 	for sessionID, foi := range m.fois {
 		knownSet := m.known[sessionID]
 		scratch := m.diffFor(sessionID)
-		scratch.valid = false
+		scratch.near.foi = nil
 		diff := &scratch.diff
 
 		grid, globals := m.grid, m.globals

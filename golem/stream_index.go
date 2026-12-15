@@ -1,9 +1,10 @@
 package golem
 
 import (
-	"github.com/demiurgos-hub/golem-engine/golem/registry"
 	"math/bits"
 	"slices"
+
+	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
 // Only deltas certified public by the generated encoder enter this table.
@@ -37,7 +38,7 @@ func (t *streamIndex) build(result registry.FlushResult, public []bool, wrap fun
 		block = wrap(block, data)
 		t.frames[i] = block[start:len(block):len(block)]
 		mask := size - 1
-		slot := int(id) & mask
+		slot := int(uint64(id)^(uint64(id)>>16)^(uint64(id)>>32)) & mask
 		for t.slots[slot] != 0 {
 			slot = (slot + 1) & mask
 		}
@@ -47,7 +48,7 @@ func (t *streamIndex) build(result registry.FlushResult, public []bool, wrap fun
 
 func (t *streamIndex) lookup(id int64) []byte {
 	mask := len(t.slots) - 1
-	for slot := int(id) & mask; ; slot = (slot + 1) & mask {
+	for slot := int(uint64(id)^(uint64(id)>>16)^(uint64(id)>>32)) & mask; ; slot = (slot + 1) & mask {
 		i := t.slots[slot]
 		if i == 0 {
 			return nil

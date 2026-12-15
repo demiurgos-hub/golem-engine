@@ -103,6 +103,29 @@ func (w *Writer) Grow(n int) *Writer {
 	return w
 }
 
+// BeginMessage writes the tag and reserves the length of a nested message.
+// Pass the returned offset to EndMessage once the body has been written.
+func (w *Writer) BeginMessage(field int) int {
+	w.Tag(field, 2)
+	i := len(w.buf)
+	w.buf = append(w.buf, 0)
+	return i
+}
+
+// EndMessage fills in the length reserved by BeginMessage. Small messages
+// fit the single reserved byte and require no extra copy.
+func (w *Writer) EndMessage(i int) {
+	n := len(w.buf) - i - 1
+	if n < 128 {
+		w.buf[i] = byte(n)
+		return
+	}
+	var size [binary.MaxVarintLen64]byte
+	k := binary.PutUvarint(size[:], uint64(n))
+	w.buf = slices.Insert(w.buf, i+1, size[1:k]...)
+	w.buf[i] = size[0]
+}
+
 // Finish returns the encoded bytes.
 func (w *Writer) Finish() []byte {
 	return w.buf

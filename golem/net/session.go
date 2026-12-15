@@ -37,7 +37,7 @@ type Session struct {
 	closeTransport  func() error
 	abortTransport  func()
 	streamSend      chan [][]byte
-	streamFree      chan [][]byte
+	streamCache     *streamCache
 	// tickStamps is the listener's tick stamp (nil for sessions made without
 	// a listener). streamMu orders the stamp check with the enqueue, so a
 	// message queued concurrently cannot overtake the stamp it follows;
@@ -86,7 +86,7 @@ func newSession(id int64, reliable reliableMessageChannel, datagrams datagramCha
 		datagrams:      datagrams,
 		closeTransport: closeTransport,
 		streamSend:     make(chan [][]byte, sendBufSize),
-		streamFree:     make(chan [][]byte, 2),
+		streamCache:    new(streamCache),
 		wake:           make(chan struct{}, 1),
 		done:           make(chan struct{}),
 		closeDone:      make(chan struct{}),
@@ -299,13 +299,7 @@ func (s *Session) writeOne(ctx context.Context, now time.Time, budget *datagramD
 		err := s.writeBatch(ctx, frames)
 		// Only the writer releases descriptors. Payloads remain immutable and
 		// may be shared by other sessions. Discard unusually large batches.
-		if cap(frames) <= 1024 {
-			clear(frames)
-			select {
-			case s.streamFree <- frames[:0]:
-			default:
-			}
-		}
+		s.releaseStream(frames)
 		return true, err
 	}
 	return false, nil
@@ -675,11 +669,24 @@ func (s *Session) SendBatch(frames [][]byte) {
 		return
 	}
 	var dst [][]byte
-	select {
-	case dst = <-s.streamFree:
-	default:
+	if c := s.streamCache; c != nil && len(frames) <= len(c.frames) && c.busy.CompareAndSwap(false, true) {
+		dst = c.frames[:0]
 	}
 	s.queueStream(append(dst, frames...))
+}
+
+// One batch is normally in flight per connection. Busy writers and larger
+// batches get independent storage rather than waiting on the tick.
+type streamCache struct {
+	busy   atomic.Bool
+	frames [64][]byte
+}
+
+func (s *Session) releaseStream(frames [][]byte) {
+	if c := s.streamCache; c != nil && len(frames) > 0 && &frames[0] == &c.frames[0] {
+		clear(frames)
+		c.busy.Store(false)
+	}
 }
 
 // SendUnreliable queues a single lossy datagram for delivery when supported.
@@ -782,7 +789,11 @@ func (s *Session) queueStream(frames [][]byte) {
 	}
 	s.streamMu.Lock()
 	defer s.streamMu.Unlock()
-	enqueueOutbound(s, s.streamSend, s.stampLocked(s.tickStamps.Load(), frames), "reliable batch")
+	stamped := s.stampLocked(s.tickStamps.Load(), frames)
+	if len(stamped) != len(frames) {
+		s.releaseStream(frames)
+	}
+	enqueueOutbound(s, s.streamSend, stamped, "reliable batch")
 }
 
 func (s *Session) queueUnreliable(data []byte) {

@@ -15,6 +15,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- Go servers use less CPU and allocate less memory when tracking many areas of interest and streaming changes. Re-run `golem-bake` to enable direct encoding for scalar entity deltas. Existing generated entities continue to work and the wire format is unchanged.
 - Search Inspector entity IDs with `#` to see prefix matches as you type. Press Enter or leave the field to match the exact ID. Follow stays active while the tracked entity matches.
 - Golem Inspector now shows one space at a time. Use the space selector above the entity list for the whole Workbench. Follow switches spaces automatically when the tracked entity moves.
 - Scribe supports 100,000 definitions including imports and 64 MiB content documents. Gameplay lists still stop at 10,000 entries and schemas at 256 types.

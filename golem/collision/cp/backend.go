@@ -12,6 +12,7 @@ import (
 // bodyEntry holds a registered entity's cp body, shape, trigger flag, and
 // whether the body is dynamic (physics-simulated) or kinematic (game-driven).
 type bodyEntry struct {
+	circle  *circleItem
 	body    *cp.Body
 	shape   *cp.Shape
 	trigger bool
@@ -29,6 +30,7 @@ type bodyEntry struct {
 // SetVelocity and Space are additional methods available on the concrete
 // *CpBackend type only; they are not part of collision.Backend.
 type CpBackend struct {
+	circles circleGrid
 	space   *cp.Space
 	entries map[int64]bodyEntry
 	// dirty holds shapes whose body moved (Update) or that were just
@@ -51,6 +53,7 @@ func New() *CpBackend {
 // Space returns the underlying cp.Space for callers that need direct access
 // (e.g. to set gravity, damping, or add static terrain shapes).
 func (b *CpBackend) Space() *cp.Space {
+	b.circles.disable()
 	return b.space
 }
 
@@ -105,7 +108,15 @@ func (b *CpBackend) registerBody(entityID int64, body *cp.Body, shape collision.
 	b.space.AddBody(body)
 	b.space.AddShape(cpShape)
 
-	b.entries[entityID] = bodyEntry{body: body, shape: cpShape, trigger: trigger, dynamic: dynamic}
+	var item *circleItem
+	_, duplicate := b.entries[entityID]
+	if c, ok := shape.(collision.Circle); !ok || dynamic || duplicate {
+		b.circles.disable()
+	} else {
+		pos := body.Position()
+		item = b.circles.add(entityID, c.R, pos.X, pos.Y, cpShape.Filter)
+	}
+	b.entries[entityID] = bodyEntry{circle: item, body: body, shape: cpShape, trigger: trigger, dynamic: dynamic}
 	b.markDirty(cpShape)
 }
 
@@ -151,6 +162,7 @@ func (b *CpBackend) Remove(entityID int64) {
 	if !ok {
 		return
 	}
+	b.circles.remove(e.circle)
 	b.space.RemoveShape(e.shape)
 	b.space.RemoveBody(e.body)
 	delete(b.entries, entityID)
@@ -198,6 +210,7 @@ func (b *CpBackend) Update(entityID int64, x, y float64) {
 		return
 	}
 	e.body.SetPosition(cp.Vector{X: x, Y: y})
+	b.circles.update(e.circle, x, y)
 	b.markDirty(e.shape)
 }
 
@@ -230,6 +243,7 @@ func (b *CpBackend) SetVelocity(entityID int64, vx, vy float64) {
 func (b *CpBackend) Step(dt float64) []collision.Contact {
 	// Advance physics; integrates dynamic bodies and resolves collision
 	// response. No-op for kinematic bodies. Step reindexes every shape.
+	b.circles.disable()
 	b.space.Step(dt)
 	clear(b.dirty)
 
@@ -347,6 +361,9 @@ func (b *CpBackend) OverlapBox(cx, cy, hw, hh float64, layerMask uint32) []int64
 // the circle centred at (cx, cy) with the given radius.
 // Only entities whose layer has at least one bit in layerMask are returned.
 func (b *CpBackend) OverlapCircle(cx, cy, radius float64, layerMask uint32) []int64 {
+	if ids, ok := b.circles.overlap(cx, cy, radius, layerMask); ok {
+		return ids
+	}
 	b.flushDirty()
 	bb := cp.NewBBForCircle(cp.Vector{X: cx, Y: cy}, radius)
 	filter := cp.NewShapeFilter(cp.NO_GROUP, cp.ALL_CATEGORIES, uint(layerMask))

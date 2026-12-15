@@ -1,59 +1,72 @@
 package interest
 
 import (
+	"math"
 	"math/bits"
 	"slices"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
-// frameGrid is rebuilt in linear time for busy single-space worlds. It keeps
-// coordinates next to the cell links. The tables scale with live population,
-// never the largest entity ID or the dimensions of the map.
+// Nearby entities usually move only a small fraction of a cell in a tick.
+// Reuse a conservative neighbor list while BOTH endpoints remain within
+// pad of their reference positions. Test the actual distance every tick.
+// Teleports, spawns and deletions do not have to wait for the next rebuild.
 type frameGrid struct {
-	points []framePoint
-	cells  []int
-	ids    []int
+	points      []framePoint // stable indices until the epoch changes, zero is empty
+	cells, ids  []int
+	changed     []pos
+	tick, epoch uint64
+	pad         float64
+	indexed     bool
 }
-
 type framePoint struct {
 	pos
-	cell  cellKey
-	id    int64
-	next  int
-	mark  int64
-	state uint8
+	ref  pos
+	id   int64
+	live uint64
+	next int
+	cell cellKey
+}
+type neighborhood struct {
+	epoch      uint64
+	foi        *FOI
+	center     pos
+	candidates []neighbor
+}
+type neighbor struct {
+	index int
+	known bool
 }
 
+func dist2(a, b pos) float64 {
+	x, y := a.x-b.x, a.y-b.y
+	return x*x + y*y
+}
 func (f *frameGrid) reset(n int) {
 	size := 1 << bits.Len(uint(n)*2)
-	f.points = slices.Grow(f.points[:0], n+1)[:n+1]
+	f.points = slices.Grow(f.points[:0], n+1)[:1]
 	f.cells = slices.Grow(f.cells[:0], size)[:size]
 	f.ids = slices.Grow(f.ids[:0], size)[:size]
-	clear(f.cells)
 	clear(f.ids)
+	f.epoch++
 }
-
 func (f *frameGrid) bucket(c cellKey) int {
 	return (c.cx*73856093 ^ c.cy*19349663) & (len(f.cells) - 1)
 }
-
-func (f *frameGrid) find(id int64) *framePoint {
+func (f *frameGrid) slot(id int64) int {
 	mask := len(f.ids) - 1
-	for slot := int(id) & mask; ; slot = (slot + 1) & mask {
+	for slot := int(uint64(id)^(uint64(id)>>16)^(uint64(id)>>32)) & mask; ; slot = (slot + 1) & mask {
 		i := f.ids[slot]
-		if i == 0 {
-			return nil
-		}
-		if f.points[i].id == id {
-			return &f.points[i]
+		if i == 0 || f.points[i].id == id {
+			return slot
 		}
 	}
 }
 
 // UpdateDiffs refreshes interest and computes diffs for a server tick. As
-// with ComputeDiffsFiltered the caller must consume the result before the next
-// pass. The internal known sets must only be read by the caller.
+// with ComputeDiffsFiltered, consume the result before the next pass. The
+// known sets and returned diffs must be treated as read-only.
 func (m *Manager) UpdateDiffs(reg *registry.Registry, allow func(int64, int64) bool) map[int64]*Diff {
 	if len(m.fois) >= 16 && !m.spaced && len(m.sessionSpace) == 0 && !reg.SpacesInUse() && m.buildFrame(reg) {
 		for sid, foi := range m.fois {
@@ -61,6 +74,7 @@ func (m *Manager) UpdateDiffs(reg *registry.Registry, allow func(int64, int64) b
 		}
 		return m.diffs
 	}
+	m.frame.points = m.frame.points[:0]
 	m.UpdateGrid(reg)
 	return m.ComputeDiffsFiltered(allow)
 }
@@ -72,26 +86,73 @@ func (m *Manager) buildFrame(reg *registry.Registry) bool {
 		return false
 	}
 	f := &m.frame
-	f.reset(len(m.allBuf))
-	for j, e := range m.allBuf {
+	n := len(m.allBuf)
+	if len(f.points) == 0 || len(f.points)+n >= len(f.ids) || len(f.ids) > 8*n {
+		f.reset(n)
+	}
+	f.tick++
+	f.changed = f.changed[:0]
+	f.indexed = false
+	f.pad = m.grid.cellSize / 8
+	for _, e := range m.allBuf {
 		if e.IsGlobal() {
 			return false
 		}
 		id := e.EntityID()
 		x, y := interestPosition(e)
-		cell := m.grid.toCell(x, y)
-		b := f.bucket(cell)
-		i := j + 1
-		f.points[i] = framePoint{id: id, pos: pos{x, y}, cell: cell, next: f.cells[b]}
-		f.cells[b] = i
-		slot := int(id) & (len(f.ids) - 1)
-		for f.ids[slot] != 0 {
-			slot = (slot + 1) & (len(f.ids) - 1)
+		loc := pos{x, y}
+		slot := f.slot(id)
+		i := f.ids[slot]
+		if i == 0 {
+			i = len(f.points)
+			f.ids[slot] = i
+			f.points = append(f.points, framePoint{id: id})
 		}
-		f.ids[slot] = i
+		p := &f.points[i]
+		if p.live == 0 || p.live+1 != f.tick || !(dist2(loc, p.ref) <= f.pad*f.pad) {
+			p.ref = loc
+			f.changed = append(f.changed, loc)
+		}
+		p.pos, p.live = loc, f.tick
+	}
+	// Once enough references changed, refresh all lists together. Reset the
+	// reference positions too so similar speeds share the next interval.
+	if len(f.changed) > 12 {
+		f.epoch++
+		f.changed = f.changed[:0]
+		for i := range f.points {
+			f.points[i].ref = f.points[i].pos
+		}
 	}
 	for _, foi := range m.fois {
-		if f.find(foi.EntityID) == nil || foi.Radius < 0 || foi.Margin < 0 {
+		p := &f.points[f.ids[f.slot(foi.EntityID)]]
+		if p.live != f.tick || !(foi.Radius >= 0 && foi.Margin >= 0) || math.IsInf(foi.Radius+foi.Margin, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) indexFrame() {
+	f := &m.frame
+	clear(f.cells)
+	for i := 1; i < len(f.points); i++ {
+		p := &f.points[i]
+		if p.live != f.tick {
+			continue
+		}
+		p.cell = m.grid.toCell(p.ref.x, p.ref.y)
+		bucket := f.bucket(p.cell)
+		p.next, f.cells[bucket] = f.cells[bucket], i
+	}
+	f.indexed = true
+}
+func (n *neighborhood) valid(f *frameGrid, foi *FOI, center pos, reach float64) bool {
+	if n.epoch != f.epoch || n.foi != foi || !(dist2(n.center, center) <= f.pad*f.pad) {
+		return false
+	}
+	for _, loc := range f.changed {
+		if dist2(loc, n.center) <= reach*reach {
 			return false
 		}
 	}
@@ -100,59 +161,59 @@ func (m *Manager) buildFrame(reg *registry.Registry) bool {
 
 func (m *Manager) frameDiff(sid int64, foi *FOI, allow func(int64, int64) bool) {
 	f := &m.frame
-	center := f.find(foi.EntityID)
-	known := m.known[sid]
+	center := f.points[f.ids[f.slot(foi.EntityID)]].pos
 	scratch := m.diffFor(sid)
 	d := &scratch.diff
-	// Stamp only the previous audience. One point table serves every session.
-	prev := scratch.previous
-	if !scratch.valid {
-		prev = prev[:0]
+	n := &scratch.near
+	known := m.known[sid]
+	exit := foi.Radius + foi.Margin
+	reach := math.Nextafter(exit+2*f.pad, math.Inf(1))
+	if !n.valid(f, foi, center, reach) {
+		if !f.indexed {
+			m.indexFrame()
+		}
+		n.epoch, n.foi, n.center = f.epoch, foi, center
+		n.candidates = n.candidates[:0]
 		for id := range known {
-			prev = append(prev, id)
+			p := &f.points[f.ids[f.slot(id)]]
+			if p.live != f.tick || !(dist2(p.ref, center) <= reach*reach) {
+				d.Exited = append(d.Exited, id)
+				delete(known, id)
+			}
 		}
-	}
-	for _, id := range prev {
-		if p := f.find(id); p != nil {
-			p.mark = sid
-			p.state = 1
-		}
-	}
-	radius := foi.Radius + foi.Margin
-	enter2, exit2 := foi.Radius*foi.Radius, radius*radius
-	lo := m.grid.toCell(center.x-radius, center.y-radius)
-	hi := m.grid.toCell(center.x+radius, center.y+radius)
-	for cx := lo.cx; cx <= hi.cx; cx++ {
-		for cy := lo.cy; cy <= hi.cy; cy++ {
-			key := cellKey{cx, cy}
-			for i := f.cells[f.bucket(key)]; i != 0; i = f.points[i].next {
-				p := &f.points[i]
-				if p.cell != key {
-					continue
-				}
-				dx, dy := p.x-center.x, p.y-center.y
-				dist := dx*dx + dy*dy
-				if !(dist <= exit2) {
-					continue
-				}
-				if p.mark == sid && p.state == 1 {
-					if allow == nil || allow(sid, p.id) {
-						p.state = 2
-						d.Stayed = append(d.Stayed, p.id)
+		lo := m.grid.toCell(center.x-reach, center.y-reach)
+		hi := m.grid.toCell(center.x+reach, center.y+reach)
+		for cx := lo.cx; cx <= hi.cx; cx++ {
+			for cy := lo.cy; cy <= hi.cy; cy++ {
+				key := cellKey{cx, cy}
+				for i := f.cells[f.bucket(key)]; i != 0; i = f.points[i].next {
+					p := &f.points[i]
+					if p.cell != key || !(dist2(p.ref, center) <= reach*reach) {
+						continue
 					}
-				} else if dist <= enter2 && (allow == nil || allow(sid, p.id)) {
-					known[p.id] = struct{}{}
-					d.Entered = append(d.Entered, p.id)
+					_, seen := known[p.id]
+					n.candidates = append(n.candidates, neighbor{i, seen})
 				}
 			}
 		}
 	}
-	for _, id := range prev {
-		if p := f.find(id); p == nil || p.state != 2 {
-			delete(known, id)
-			d.Exited = append(d.Exited, id)
+	enter2, exit2 := foi.Radius*foi.Radius, exit*exit
+	for i := range n.candidates {
+		c := &n.candidates[i]
+		p := &f.points[c.index]
+		distance := dist2(p.pos, center)
+		if c.known {
+			if p.live == f.tick && distance <= exit2 && (allow == nil || allow(sid, p.id)) {
+				d.Stayed = append(d.Stayed, p.id)
+			} else {
+				c.known = false
+				d.Exited = append(d.Exited, p.id)
+				delete(known, p.id)
+			}
+		} else if p.live == f.tick && distance <= enter2 && (allow == nil || allow(sid, p.id)) {
+			c.known = true
+			known[p.id] = struct{}{}
+			d.Entered = append(d.Entered, p.id)
 		}
 	}
-	scratch.previous = append(append(prev[:0], d.Stayed...), d.Entered...)
-	scratch.valid = true
 }

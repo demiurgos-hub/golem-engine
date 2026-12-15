@@ -84,7 +84,8 @@ func legacyOutputHashes(t *testing.T, pd schema.ProtoTemplateData, dimensions in
 // default-element marker of delta lists of custom elements, the
 // ServerTick message of entities.proto, the constructor body that no var
 // name can shadow, the C# codec aliases of message types and the Go server
-// entity's BindDirtyHandle with the setters that report through it.
+// entity's BindDirtyHandle with the setters that report through it and
+// the scalar stream encoder.
 func TestOutputWithoutSingleCustomVarsUnchanged(t *testing.T) {
 	got := map[string]string{}
 	for _, dimensions := range []int{2, 3} {

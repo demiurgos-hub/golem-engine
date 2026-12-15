@@ -1,5 +1,5 @@
 ---
-description: golem/interest — spatial hash membership indexes and the per-space field-of-interest manager.
+description: golem/interest — spatial hash membership indexes, cached neighborhoods and the per-space field-of-interest manager.
 globs: golem/interest/**/*.go
 alwaysApply: false
 ---
@@ -17,3 +17,5 @@ alwaysApply: false
 **Grid membership:** private addToCell/removeFromCell helpers own cell-map creation, membership changes, and empty-cell pruning. Insert/Move/Remove own the position and cellOf indexes. Same-cell Move updates the position without rehashing. The single-space UpdateGrid inserts new entities and calls Move only when the stored position differs (a Move to the same position changes nothing); the spaced path does the same per space and reaches Insert only for an entity that is new to the grid of its space. Global policy and stale-entity cleanup remain in Manager.
 
 Depends on **`golem/registry`** for the `Entity` interface, `SpaceID`, `Registry.All()`, `SpacesInUse()` and `AppendSpaced()`. Does **not** import `golem`, `golem/net`, `golem/visibility`, or `golem/world`.
+
+UpdateDiffs uses the regular grid for small, global, missing-anchor or multi-space cases. In busy single-space scenes frame.go caches a conservative candidate set. Validate the displacement bound for both endpoints and test exact current distances, liveness and policy every tick. Known sets and diff storage are borrowed.

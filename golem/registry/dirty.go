@@ -1,6 +1,9 @@
 package registry
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // DirtyReporter is optionally implemented by entities that tell the registry
 // when they have changes to flush. FlushAll calls FlushUpdate on every other
@@ -35,7 +38,7 @@ type DirtyHandle struct {
 	entity      Entity
 	id          int64
 	// stamp is q.gen+1 while the handle is in q.pending. Guarded by q.mu.
-	stamp uint64
+	stamp atomic.Uint64
 	// retired turns true when the registry drops the entity. Guarded by q.mu.
 	retired bool
 }
@@ -55,9 +58,12 @@ func (h *DirtyHandle) SetDeltaAppender(fn func([]byte) ([]byte, bool)) { h.appen
 // queue the entity once.
 func (h *DirtyHandle) Mark() {
 	q := h.q
+	if h.stamp.Load() == q.gen.Load()+1 {
+		return
+	}
 	q.mu.Lock()
-	if stamp := q.gen + 1; !h.retired && h.stamp != stamp {
-		h.stamp = stamp
+	if stamp := q.gen.Load() + 1; !h.retired && h.stamp.Load() != stamp {
+		h.stamp.Store(stamp)
 		q.pending = append(q.pending, h)
 	}
 	q.mu.Unlock()
@@ -69,7 +75,7 @@ func (h *DirtyHandle) Mark() {
 // instead of being lost.
 type dirtyQueue struct {
 	mu      sync.Mutex
-	gen     uint64
+	gen     atomic.Uint64
 	pending []*DirtyHandle
 	spare   []*DirtyHandle // the previous batch's storage, reused
 }
@@ -80,7 +86,7 @@ func (q *dirtyQueue) take() []*DirtyHandle {
 	q.mu.Lock()
 	batch := q.pending
 	q.pending, q.spare = q.spare[:0], nil
-	q.gen++
+	q.gen.Add(1)
 	q.mu.Unlock()
 	return batch
 }
@@ -91,6 +97,20 @@ func (q *dirtyQueue) release(batch []*DirtyHandle) {
 	clear(batch)
 	q.mu.Lock()
 	q.spare = batch[:0]
+	q.mu.Unlock()
+}
+
+// rearm carries changed handles into the next generation in one locked
+// pass. Setters may have already queued some of them during serialization.
+func (q *dirtyQueue) rearm(changed []*DirtyHandle) {
+	q.mu.Lock()
+	stamp := q.gen.Load() + 1
+	for _, h := range changed {
+		if h.stamp.Load() != stamp {
+			h.stamp.Store(stamp)
+			q.pending = append(q.pending, h)
+		}
+	}
 	q.mu.Unlock()
 }
 
@@ -165,12 +185,15 @@ func (r *Registry) resetPublishedIndexesLocked() {
 func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int64]bool, buf *FlushBuffer) error {
 	batch := r.dirty.take()
 	defer r.dirty.release(batch)
+	changed := batch[:0]
+	defer func() { r.dirty.rearm(changed) }()
 	for i, h := range batch {
-		if r.reporters[h.id] != h {
+		// Publication and retirement both require the registry lock.
+		if h.retired {
 			continue // deleted or replaced after it was queued
 		}
-		if spawnedIDs[h.id] {
-			h.Mark()
+		if spawnedIDs != nil && spawnedIDs[h.id] {
+			changed = append(changed, h)
 			continue
 		}
 		var data []byte
@@ -198,7 +221,7 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 			if buf != nil {
 				buf.Public = append(buf.Public, public)
 			}
-			h.Mark()
+			changed = append(changed, h)
 		}
 	}
 	return nil

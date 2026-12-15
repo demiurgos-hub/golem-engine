@@ -16,6 +16,7 @@ import (
 const goDirtyHandleContract = `package generated
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
@@ -28,6 +29,37 @@ func dirtyHandleFlush(t *testing.T, r *registry.Registry) registry.FlushResult {
 		t.Fatal(err)
 	}
 	return res
+}
+
+type wrappedBeacon struct {
+ *SyncedBeacon
+ called bool
+}
+func (b *wrappedBeacon) FlushUpdate() ([]byte,error) {
+ b.called = true
+ return b.SyncedBeacon.FlushUpdate()
+}
+
+func TestStreamDeltaParity(t *testing.T) {
+ r := registry.NewRegistry()
+ a, ref := &SyncedBeacon{entityID: 71}, &SyncedBeacon{entityID: 71}
+ wrapper := &wrappedBeacon{SyncedBeacon: &SyncedBeacon{entityID: 72}}
+ if err := r.Add(a); err != nil {t.Fatal(err)}
+ if err := r.Add(wrapper); err != nil {t.Fatal(err)}
+ dirtyHandleFlush(t,r)
+ var buf registry.FlushBuffer
+ if _, err := r.FlushAllInto(&buf); err != nil || !wrapper.called {t.Fatal("skipped custom flush", err)}
+ for _, x := range []float32{100,0,-0.75} {
+  a.SetPosition(x, -x)
+  ref.SetPosition(x, -x)
+  got, err := r.FlushAllInto(&buf)
+  if err != nil {t.Fatal(err)}
+  want, err := ref.FlushUpdate()
+  if err != nil || len(got.Deltas)!=1 || len(buf.Public)!=1 || !buf.Public[0] || !bytes.Equal(got.Deltas[0],want) || a.LastFlushMask()!=ref.LastFlushMask() {
+   t.Fatalf("stream %x, normal %x, public %v, error %v",got.Deltas,want,buf.Public,err)
+  }
+  if clean, err := r.FlushAllInto(&buf); err!=nil || len(clean.Deltas)!=0 || a.LastFlushMask()!=0 { t.Fatal("uncleared delta",err) }
+ }
 }
 
 func TestDirtyHandleFlushesOnlyChangedEntities(t *testing.T) {

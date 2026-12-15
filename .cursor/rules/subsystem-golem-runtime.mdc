@@ -1,5 +1,5 @@
 ---
-description: golem runtime — tick loop, multi-subscriber replication observers, entity spaces, session spaces and space transitions, per-space runtimes (collision, spatial queries, 2D navigation, physics, surface navigation) and attached-entity space transfer, provisional entity setup, strict entity restoration, staged native physics safety/metrics, attachments and timed trajectories, paired versioned recovery, geometry publication, replication and networking.
+description: golem runtime — tick loop, multi-subscriber replication observers, entity spaces, session spaces and space transitions, per-space runtimes (collision, spatial queries, 2D navigation, physics, surface navigation) and attached-entity space transfer, provisional entity setup, strict entity restoration, staged native physics safety/metrics, attachments and timed trajectories, paired versioned recovery, geometry publication, public stream indexing, replication and networking.
 globs: golem/*.go
 alwaysApply: false
 ---
@@ -105,3 +105,5 @@ Each tick order: **`s.tick++`** → **`OnTickStart(tick)`** → `drainPhysics` (
 Depends on **`golem/registry`** for entity storage, **`golem/net`** for networking, **`golem/interest`** for FOI management, **`golem/visibility`** for named group policy, **`golem/world`** for world data, and **`github.com/demiurgos-hub/golem-engine/golem/collision`** (local sibling module, resolved by `go.work`) for the collision backend interface; does **not** implement `Entity` or registry internals—those stay in `golem/registry/`.
 
 **`golem/debug`** subpackage: `StartPprof(addr string) error` starts a pprof HTTP debug server on `addr` (e.g. `"127.0.0.1:6060"`). Uses a dedicated `http.ServeMux` — `http.DefaultServeMux` is not touched. All pprof handlers (`/debug/pprof/`, `/cmdline`, `/profile`, `/symbol`, `/trace`) are mounted explicitly via the named `net/http/pprof` import. Since the import lives only in `golem/debug`, production binaries that do not import it never register pprof handlers. Call from `main` behind a flag; never import in production builds.
+
+The interest pass snapshots borrowed diffs under interestMu and updates the reverse session index as known sets change. stream_index.go wraps public deltas in immutable blocks for asynchronous sends. Keep private fields on the recipient-aware path. Buffered flush bytes must never escape into network queues or user callbacks.
