@@ -25,6 +25,9 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Retained `OnUpdates` batches now keep their original entries across ticks. Deleting another entity in the callback preserves the current removal IDs and revisions.
+- Interest replication releases cached session and frame references after delivery, preserves removal revisions across field-of-interest changes and handles unassigned slots safely on 32-bit builds.
+- `AppendSessionExited` now extends the requested session's exits. `ReadStructEvents` preserves entries already in the destination slice.
 - If a game server disconnects, Golem Inspector keeps its last snapshot available for inspection and Resync while the hub retains the target.
 - Clear filters now works on the first click during an Inspector ID search, even when the prefix has no exact match.
 - Switching Inspector map planes fits the new plane and keeps the followed entity centered. Resizing the map or opening the protocol log preserves pan and zoom.

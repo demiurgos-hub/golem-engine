@@ -78,7 +78,8 @@ func checkGridMatches(t *testing.T, step int, m *Manager, reg *registry.Registry
 			continue
 		}
 		locals[id] = struct{}{}
-		wx, wy := interestPosition(e)
+		_, is3D := e.(registry.Spatial3DEntity)
+		wx, wy := interestPosition(e, is3D)
 		x, y, ok := m.grid.Position(id)
 		if !ok || x != wx || y != wy {
 			t.Fatalf("step %d: entity %d on grid at (%v, %v, %v), want (%v, %v)", step, id, x, y, ok, wx, wy)

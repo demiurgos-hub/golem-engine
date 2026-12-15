@@ -705,12 +705,7 @@ func (b *StreamWakes) SendSlabBatchPrevalidated(s *Session, slab []byte, frames 
 		return nil
 	}
 	s.streamMu.Lock()
-	st := s.tickStamps.Load()
-	var prepend []byte
-	if st != nil && st != s.lastStamp {
-		s.lastStamp = st
-		prepend = st.frame
-	}
+	prepend := s.takeStampLocked()
 	ok, closed, wasEmpty := s.streamQ.pushSlab(slab, frames, prepend, owner)
 	s.streamMu.Unlock()
 	if !ok {
@@ -850,12 +845,7 @@ func (s *Session) queueStreamWithOwner(frames [][]byte, owner Releaser) {
 		return
 	}
 	s.streamMu.Lock()
-	st := s.tickStamps.Load()
-	var prepend []byte
-	if st != nil && st != s.lastStamp {
-		s.lastStamp = st
-		prepend = st.frame
-	}
+	prepend := s.takeStampLocked()
 	ok, closed, wasEmpty := s.streamQ.push(frames, prepend, owner)
 	s.streamMu.Unlock()
 	if !ok {
@@ -890,12 +880,7 @@ func (s *Session) queueStreamCopy(data []byte) {
 		return
 	}
 	s.streamMu.Lock()
-	st := s.tickStamps.Load()
-	var prepend []byte
-	if st != nil && st != s.lastStamp {
-		s.lastStamp = st
-		prepend = st.frame
-	}
+	prepend := s.takeStampLocked()
 	ok, closed, wasEmpty := s.streamQ.pushCopy(data, prepend)
 	s.streamMu.Unlock()
 	if !ok {

@@ -61,13 +61,7 @@ func (s *tickSlab) RetainN(n int32) {
 }
 
 func (s *tickSlab) Release() {
-	if s.refs.Add(-1) == 0 {
-		if cap(s.buf) <= tickSlabMaxPoolCap && cap(s.frames) <= tickSlabMaxFramesPoolCap {
-			s.buf = s.buf[:0]
-			s.frames = s.frames[:0]
-			tickSlabPool.Put(s)
-		}
-	}
+	s.ReleaseN(1)
 }
 
 func (s *tickSlab) ReleaseN(n int32) {

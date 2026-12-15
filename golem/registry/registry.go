@@ -482,6 +482,13 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 		}
 	}
 
+	r.finishFlushLocked(&result, spawnedIDs)
+	return result, nil
+}
+
+// finishFlushLocked snapshots lifecycle changes only after every encoder
+// has succeeded. The registry may receive more deletions during callbacks.
+func (r *Registry) finishFlushLocked(result *FlushResult, spawnedIDs map[int64]bool) {
 	result.Removals = append(result.Removals, r.despawned...)
 	result.RemovalRevisions = append(result.RemovalRevisions, r.despawnedRevision...)
 	for _, m := range r.moves {
@@ -492,11 +499,10 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 	}
 
 	r.resetMovesLocked()
+	clear(r.spawned)
 	r.spawned = r.spawned[:0]
 	r.despawned = r.despawned[:0]
 	r.despawnedRevision = r.despawnedRevision[:0]
-
-	return result, nil
 }
 
 // FlushAllWrappedInto is FlushAll writing into caller-reused FlushResult,
@@ -586,22 +592,7 @@ func (r *Registry) FlushAllWrappedInto(
 		}
 	}
 
-	if len(r.despawned) > 0 {
-		result.Removals = append(result.Removals, r.despawned...)
-		result.RemovalRevisions = append(result.RemovalRevisions, r.despawnedRevision...)
-	}
-	for _, m := range r.moves {
-		if m.From != m.To && (spawnedIDs == nil || !spawnedIDs[m.ID]) {
-			result.Moves = append(result.Moves, m)
-		}
-	}
-
-	r.resetMovesLocked()
-	clear(r.spawned)
-	r.spawned = r.spawned[:0]
-	r.despawned = r.despawned[:0]
-	r.despawnedRevision = r.despawnedRevision[:0]
-
+	r.finishFlushLocked(result, spawnedIDs)
 	return slab, metaOut, flushedCount, nil
 }
 

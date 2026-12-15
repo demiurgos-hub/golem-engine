@@ -25,29 +25,32 @@ type Diff struct {
 
 // SessionDiffSpan describes one session's slices inside a DiffArena.
 type SessionDiffSpan struct {
-	SessionID    int64
-	Space        registry.SpaceID
-	EnterStart   int32
-	EnterEnd     int32
-	StayStart    int32
-	StayEnd      int32
-	ExitStart    int32
-	ExitEnd      int32
-	StayedDirect []uint32 // zero-copy view of session's knownSlots when Entered is empty
+	SessionID  int64
+	Space      registry.SpaceID
+	EnterStart int32
+	EnterEnd   int32
+	StayStart  int32
+	StayEnd    int32
+	ExitStart  int32
+	ExitEnd    int32
+	// StayedDirect borrows the stayed prefix of the session's known slots.
+	// It excludes new entries even when the session gained entities this tick.
+	// Use StayedSlots[StayStart:StayEnd] when this slice is nil.
+	StayedDirect []uint32
 }
 
 // DiffArena holds a tick's per-session diffs in flat reused slices so callers
 // can release interestMu without per-session slice/map allocations.
 type DiffArena struct {
-	Sessions    []SessionDiffSpan
-	BySession   map[int64]int32 // optional caller index, unused by ComputeDiffsInto
+	Sessions    []SessionDiffSpan // sorted by SessionID
+	BySession   map[int64]int32   // optional caller index, unused by ComputeDiffsInto
 	Entered     []int64
 	Stayed      []int64  // entity IDs (populated when NeedStayedIDs is true)
 	StayedSlots []uint32 // dense entity slots matching Manager.LookupSlot
 	Exited      []int64
 	// NeedStayedIDs instructs ComputeDiffsInto to also populate Stayed with
 	// int64 IDs (for space transitions, datagram updates, ownership refreshes,
-	// or EntityResync). Stream-only single-space ticks need only StayedSlots.
+	// or EntityResync). Otherwise read StayedDirect or StayedSlots.
 	NeedStayedIDs bool
 }
 
@@ -65,7 +68,7 @@ func (a *DiffArena) Reset() {
 }
 
 // AppendSessionExited appends extra exit IDs (such as RemoveFOI orphans) to
-// sessionID's Exited slice in the arena.
+// sessionID's Exited slice in the sorted arena. Missing sessions are ignored.
 func (a *DiffArena) AppendSessionExited(sessionID int64, extra []int64) {
 	if len(extra) == 0 {
 		return
@@ -179,6 +182,11 @@ func (ss *sessionState) clearBit(slot uint32) {
 // every entity and session stays in space 0, UpdateGrid and ComputeDiffs run
 // the single-space loops without any space bookkeeping.
 //
+// A missing or global anchor freezes local membership within the session's
+// space. Dead entities and entities that left the space still exit. Globals
+// continue to follow the visibility filter. Local filtering resumes when
+// the anchor returns to the grid.
+//
 // Not thread-safe; all methods must be called from the game tick goroutine.
 type Manager struct {
 	grid           *Grid                                 // space 0 grid
@@ -270,9 +278,9 @@ func (m *Manager) invalidateAllCertificates() {
 
 // interestPosition returns the 2D plane coordinates used for field-of-interest
 // checks. 3D entities are projected onto X/Z to match Unity-style Y-up worlds.
-func interestPosition(e registry.Entity) (float64, float64) {
-	if spatial, ok := e.(registry.Spatial3DEntity); ok {
-		x, _, z := spatial.Position3D()
+func interestPosition(e registry.Entity, is3D bool) (float64, float64) {
+	if is3D {
+		x, _, z := e.(registry.Spatial3DEntity).Position3D()
 		return float64(x), float64(z)
 	}
 	x, y := e.Position()
@@ -719,14 +727,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 							m.bindSlot(reg, slot, es)
 							m.invalidateAllCertificates()
 						} else {
-							var x, y float64
-							if es.spatial3D {
-								px, _, pz := e.(registry.Spatial3DEntity).Position3D()
-								x, y = float64(px), float64(pz)
-							} else {
-								px, py := e.Position()
-								x, y = float64(px), float64(py)
-							}
+							x, y := interestPosition(e, es.spatial3D)
 							if es.global {
 								m.removeSpace0Global(id, slot)
 								es.global = false
@@ -768,14 +769,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 						m.bindSlot(reg, slot, es)
 						m.invalidateAllCertificates()
 					} else {
-						var x, y float64
-						if is3D {
-							px, _, pz := e.(registry.Spatial3DEntity).Position3D()
-							x, y = float64(px), float64(pz)
-						} else {
-							px, py := e.Position()
-							x, y = float64(px), float64(py)
-						}
+						x, y := interestPosition(e, is3D)
 						es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
 						m.bindSlot(reg, slot, es)
 						m.pushEvent(x, y)
@@ -862,14 +856,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 					} else {
 						m.removeSpace0Global(es.id, slot)
 						es.global = false
-						var x, y float64
-						if es.spatial3D {
-							px, _, pz := e.(registry.Spatial3DEntity).Position3D()
-							x, y = float64(px), float64(pz)
-						} else {
-							px, py := e.Position()
-							x, y = float64(px), float64(py)
-						}
+						x, y := interestPosition(e, es.spatial3D)
 						es.gridSlot = grid.insertWithMSlot(es.id, x, y, slot)
 						m.bindSlot(reg, slot, es)
 						gSlots = grid.slots
@@ -880,14 +867,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 				if es.global {
 					continue
 				}
-				var x, y float64
-				if es.spatial3D {
-					px, _, pz := e.(registry.Spatial3DEntity).Position3D()
-					x, y = float64(px), float64(pz)
-				} else {
-					px, py := e.Position()
-					x, y = float64(px), float64(py)
-				}
+				x, y := interestPosition(e, es.spatial3D)
 				gs := &gSlots[es.gridSlot]
 				if gs.x != x || gs.y != y {
 					dx := x - gs.x
@@ -944,14 +924,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 				m.bindSlot(reg, slot, es)
 				continue
 			}
-			var x, y float64
-			if es.spatial3D {
-				px, _, pz := e.(registry.Spatial3DEntity).Position3D()
-				x, y = float64(px), float64(pz)
-			} else {
-				px, py := e.Position()
-				x, y = float64(px), float64(py)
-			}
+			x, y := interestPosition(e, es.spatial3D)
 			if es.global {
 				m.removeSpace0Global(id, slot)
 				es.global = false
@@ -988,14 +961,7 @@ func (m *Manager) UpdateGrid(reg *registry.Registry) {
 			m.addSpace0Global(id, slot)
 			m.bindSlot(reg, slot, es)
 		} else {
-			var x, y float64
-			if is3D {
-				px, _, pz := e.(registry.Spatial3DEntity).Position3D()
-				x, y = float64(px), float64(pz)
-			} else {
-				px, py := e.Position()
-				x, y = float64(px), float64(py)
-			}
+			x, y := interestPosition(e, is3D)
 			es.gridSlot = m.grid.insertWithMSlot(id, x, y, slot)
 			m.bindSlot(reg, slot, es)
 		}
@@ -1058,14 +1024,7 @@ func (m *Manager) updateGridSpaced(reg *registry.Registry) {
 				continue
 			}
 
-			var x, y float64
-			if es.spatial3D {
-				px, _, pz := e.(registry.Spatial3DEntity).Position3D()
-				x, y = float64(px), float64(pz)
-			} else {
-				px, py := e.Position()
-				x, y = float64(px), float64(py)
-			}
+			x, y := interestPosition(e, es.spatial3D)
 			if !es.global && es.space == space {
 				g := m.gridIn(space)
 				gs := &g.slots[es.gridSlot]
@@ -1107,14 +1066,7 @@ func (m *Manager) updateGridSpaced(reg *registry.Registry) {
 		if isGlobal {
 			m.addGlobal(id, slot, space)
 		} else {
-			var x, y float64
-			if is3D {
-				px, _, pz := e.(registry.Spatial3DEntity).Position3D()
-				x, y = float64(px), float64(pz)
-			} else {
-				px, py := e.Position()
-				x, y = float64(px), float64(py)
-			}
+			x, y := interestPosition(e, is3D)
 			es.gridSlot = m.gridFor(space).insertWithMSlot(id, x, y, slot)
 		}
 	}
@@ -1261,8 +1213,9 @@ func (m *Manager) ComputeDiffsFiltered(allow func(sessionID, entityID int64) boo
 
 // ComputeDiffsInto computes per-session diffs for every FOI session directly
 // into arena, avoiding both per-session Diff map allocation and a subsequent
-// snapshot of the diff map. When arena.NeedStayedIDs is false, only
-// arena.StayedSlots is populated for Stayed entities.
+// snapshot of the diff map. Consume borrowed StayedDirect views before the
+// next diff or change to the session's known set. Set arena.NeedStayedIDs
+// to populate both Stayed and StayedSlots for every session.
 func (m *Manager) ComputeDiffsInto(arena *DiffArena, allow func(sessionID, entityID int64) bool) {
 	arena.Reset()
 	spaced := m.spaced || len(m.sessionSpace) > 0

@@ -17,3 +17,5 @@ alwaysApply: false
 **Snapshot incarnations:** `AppendIncarnated` returns `IncarnatedEntity` (a `SpacedEntity` plus the incarnation) for snapshot record reuse, which must tell a re-registered pointer from its previous lifetime. It is a separate type so `SpacedEntity`, copied per entity on the tick's collision path, does not grow.
 
 Publish structural changes with the registry lock held. FlushAllWrappedInto accepts reusable output and cleared slot descriptors. Call the direct encoder only for a matching concrete receiver. Embedded wrappers retain FlushUpdate semantics. The direct path keeps a dirty reporter queued until a clean flush clears its flag under the entity lock. Preserve requeue on error, ownership redaction and ordinary FlushAll behavior.
+
+Both flush paths use `finishFlushLocked` after successful encoding. Copy removal IDs and revisions into result storage before resetting lifecycle state. A subsequent deletion must preserve those results. `ReadStructEvents` appends to its destination and preserves its prefix even on a gap in the bounded log.
