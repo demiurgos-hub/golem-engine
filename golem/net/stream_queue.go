@@ -18,18 +18,18 @@ type SlabFrame struct {
 }
 
 type streamBatch struct {
-	frames     [][]byte
 	slab       []byte
 	slabFrames []SlabFrame
-	inline     []byte
 	owner      Releaser
+	frames     [][]byte
+	inline     []byte
 }
 
 // streamQueue is a bounded FIFO ring buffer (cap sendBufSize) that recycles
 // per-slot [][]byte headers, pointer-free SlabFrame slices, and inline
 // single-frame byte slices so steady-state replication and stream events
-// allocate zero heap memory. Hot enqueue fields stay within 48 bytes so they
-// share one cache line with Session.wake.
+// allocate zero heap memory. The common single pending batch lives right
+// after the ring bookkeeping. Only a backlogged connection grows a ring.
 type streamQueue struct {
 	mu     sync.Mutex
 	ring   []streamBatch
@@ -37,6 +37,7 @@ type streamQueue struct {
 	tail   int32
 	count  int32
 	closed bool
+	first  [1]streamBatch
 }
 
 // streamPumpScratch holds writePump-only scratch buffers kept off the hot
@@ -64,7 +65,7 @@ func (q *streamQueue) ensureSpaceLocked() bool {
 		return false
 	}
 	if len(q.ring) == 0 {
-		q.ring = make([]streamBatch, 2)
+		q.ring = q.first[:]
 		return true
 	}
 	if int(q.count) == len(q.ring) {
@@ -75,6 +76,7 @@ func (q *streamQueue) ensureSpaceLocked() bool {
 		grown := make([]streamBatch, newCap)
 		first := copy(grown, q.ring[q.head:])
 		copy(grown[first:], q.ring[:q.head])
+		q.first[0] = streamBatch{}
 		q.ring = grown
 		q.head = 0
 		q.tail = q.count
@@ -124,9 +126,8 @@ func (q *streamQueue) pushSlab(slab []byte, frames []SlabFrame, prepend []byte, 
 	slot := &q.ring[q.tail]
 	slot.slab = slab
 	slot.slabFrames = frames
-	if len(slot.frames) != 0 {
-		slot.frames = slot.frames[:0]
-	}
+	// The pump swaps an empty descriptor list back into each consumed
+	// slot. Unstamped slab sends never need the second half of the slot.
 	if prepend != nil {
 		slot.frames = append(slot.frames, prepend)
 	}

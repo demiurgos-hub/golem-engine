@@ -200,6 +200,15 @@ func ReliableOrderedStateDatagramPayloadBudget() int {
 	return maxReliableOrderedDatagramPayloadBytes
 }
 
+// SingleChunkFrameBudget returns the maximum per-frame payload that
+// guarantees n frames fit one write on either reliable stream transport.
+func SingleChunkFrameBudget(n int) uint32 {
+	if n <= 0 || n > maxReliableChunkBytes/(1+reliableFrameHeaderBytes) {
+		return 0
+	}
+	return uint32(min(maxWebSocketPayloadBytes/n, maxReliableChunkBytes/n-reliableFrameHeaderBytes))
+}
+
 // ValidateAndCountReliableStreamBatch validates each frame against the 256 KiB
 // reliable cap and returns the number of transport writes the reliable stream
 // lane performs for frames in a single pass with zero allocations.

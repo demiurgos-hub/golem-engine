@@ -84,11 +84,9 @@ type MovedPos struct {
 	X, Y         float32
 }
 
-// SlotDeltaHot packs one entity's tick generation and authoritative slab frame
-// descriptor into 12 bytes so stayed-entity delivery performs a single cache
-// access per slot on the common non-owner-diff path.
+// SlotDeltaHot holds one frame descriptor. A zero value means no delta.
+// The caller clears the table between ticks.
 type SlotDeltaHot struct {
-	Gen          uint32
 	AuthOff      uint32
 	AuthLenFlags uint32 // low 28 bits: AuthLen; bit 30: hasOwnerDiff; bit 31: hasPub
 }
@@ -106,7 +104,7 @@ const (
 	SlotDeltaLenMask uint32 = (1 << 28) - 1
 	// SlotDeltaHasOwnerDiff marks deltas whose non-owner view differs from authoritative.
 	SlotDeltaHasOwnerDiff uint32 = 1 << 30
-	// SlotDeltaHasPub marks deltas that have a non-empty non-owner public frame.
+	// SlotDeltaHasPub marks a separate public frame on an owner-specific delta.
 	SlotDeltaHasPub uint32 = 1 << 31
 )
 
@@ -116,7 +114,7 @@ func PackSlotDeltaFlags(authLen uint32, hasOwnerDiff, hasPub bool) uint32 {
 	if hasOwnerDiff {
 		v |= SlotDeltaHasOwnerDiff
 	}
-	if hasPub {
+	if hasPub && (hasOwnerDiff || authLen == 0) {
 		v |= SlotDeltaHasPub
 	}
 	return v
@@ -516,7 +514,6 @@ func (r *Registry) flushReportersWrappedLocked(
 	populateDeltas bool,
 	slotHot []SlotDeltaHot,
 	slotOwner []SlotDeltaOwner,
-	tickGen uint32,
 	metaOut []FlushedDeltaMeta,
 ) ([]byte, []FlushedDeltaMeta, int, error) {
 	batch := r.dirty.take()
@@ -672,7 +669,6 @@ func (r *Registry) flushReportersWrappedLocked(
 			flushedCount++
 			if slot := h.interestSlot; int(slot) < slotLen {
 				slotHot[slot] = SlotDeltaHot{
-					Gen:          tickGen,
 					AuthOff:      authOff,
 					AuthLenFlags: PackSlotDeltaFlags(authLen, hasOwnerDiff, hasPub),
 				}
@@ -707,7 +703,6 @@ func (r *Registry) flushReportersWrappedLocked(
 		flushedCount++
 		if slot := h.interestSlot; int(slot) < slotLen {
 			slotHot[slot] = SlotDeltaHot{
-				Gen:          tickGen,
 				AuthOff:      authOff,
 				AuthLenFlags: PackSlotDeltaFlags(authLen, hasOwnerDiff, hasPub),
 			}

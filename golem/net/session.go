@@ -22,8 +22,7 @@ type sessionCloseState struct {
 
 // Session represents a single connected client on the active integrated transport.
 type Session struct {
-	// Hot producer-side stream delivery fields packed into the first 64-byte
-	// cache line so per-tick pushSlab + signalWake incur one cache-line miss.
+	// Keep the wake channel beside the stream queue and its inline batch.
 	ID      int64
 	wake    chan struct{}
 	streamQ streamQueue
@@ -155,12 +154,16 @@ func newWebTransportSession(id int64, session *webtransport.Session, stream *web
 // writePump drains the session's per-lane queues using ack preemption and
 // guarded bulk drains. Exits when the done channel is closed, ctx is cancelled, or a write fails.
 func (s *Session) writePump(ctx context.Context) {
+	// With no retransmission deadline we can park on a single channel.
+	// Cancellation and beginClose must wake a parked pump too.
+	stopWake := context.AfterFunc(ctx, s.signalWake)
+	defer stopWake()
 	var timer *time.Timer
 	var timerC <-chan time.Time
 	defer func() { stopTimer(timer) }()
 	defer s.closeNow()
 	for {
-		if s.isClosing() {
+		if s.isClosing() || ctx.Err() != nil {
 			return
 		}
 		if err := s.drainOutbound(ctx); err != nil {
@@ -182,7 +185,8 @@ func (s *Session) writePump(ctx context.Context) {
 			timerC = timer.C
 		} else {
 			stopTimer(timer)
-			timerC = nil
+			<-s.wake
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -1006,6 +1010,7 @@ func (s *Session) beginClose(reason string) bool {
 	if s.done != nil {
 		close(s.done)
 	}
+	s.signalWake()
 	return true
 }
 

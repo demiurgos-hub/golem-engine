@@ -178,21 +178,21 @@ func (ss *sessionState) clearBit(slot uint32) {
 //
 // Not thread-safe; all methods must be called from the game tick goroutine.
 type Manager struct {
-	grid           *Grid                                   // space 0 grid
-	grids          map[registry.SpaceID]*Grid              // grids of spaces other than 0, created on demand
-	sessions       map[int64]*sessionState                 // sessionID -> state
-	sessionList    []*sessionState                         // flat slice for map-free ComputeDiffs iteration
-	anchorFOIs     map[int64]map[int64]struct{}            // anchor entity ID -> sessions whose FOI it anchors
-	globals        map[int64]uint32                        // space-0 global entity ID -> manager slot
-	globalSlots    []uint32                                // space-0 global slots for fast iteration
-	globalsBySpace map[registry.SpaceID]map[int64]uint32   // globals of spaces other than 0
-	entitySpace    map[int64]registry.SpaceID              // non-zero space of each tracked entity or global
-	sessionSpace   map[int64]registry.SpaceID              // non-zero last resolved space of FOI sessions
-	spaced         bool                                    // the last UpdateGrid left entities outside space 0
-	spacedBuf      []registry.SpacedEntity                 // reused AppendSpaced scratch, emptied after each use
-	removedGlobals map[int64]struct{}                      // globals deleted since last UpdateGrid (reused)
-	allBuf         []registry.Entity                       // reused AppendAll scratch, emptied after each use
-	diffs          map[int64]*Diff                         // reused per-session diff map for ComputeDiffs
+	grid           *Grid                                 // space 0 grid
+	grids          map[registry.SpaceID]*Grid            // grids of spaces other than 0, created on demand
+	sessions       map[int64]*sessionState               // sessionID -> state
+	sessionList    []*sessionState                       // flat slice for map-free ComputeDiffs iteration
+	anchorFOIs     map[int64]map[int64]struct{}          // anchor entity ID -> sessions whose FOI it anchors
+	globals        map[int64]uint32                      // space-0 global entity ID -> manager slot
+	globalSlots    []uint32                              // space-0 global slots for fast iteration
+	globalsBySpace map[registry.SpaceID]map[int64]uint32 // globals of spaces other than 0
+	entitySpace    map[int64]registry.SpaceID            // non-zero space of each tracked entity or global
+	sessionSpace   map[int64]registry.SpaceID            // non-zero last resolved space of FOI sessions
+	spaced         bool                                  // the last UpdateGrid left entities outside space 0
+	spacedBuf      []registry.SpacedEntity               // reused AppendSpaced scratch, emptied after each use
+	removedGlobals map[int64]struct{}                    // globals deleted since last UpdateGrid (reused)
+	allBuf         []registry.Entity                     // reused AppendAll scratch, emptied after each use
+	diffs          map[int64]*Diff                       // reused per-session diff map for ComputeDiffs
 
 	// Dense entity slot storage shared across grids, globals, and known bitsets.
 	entSlots        []managerEntitySlot
@@ -1297,7 +1297,7 @@ func (m *Manager) ComputeDiffsFiltered(allow func(sessionID, entityID int64) boo
 
 // ComputeDiffsInto computes per-session diffs for every FOI session directly
 // into arena, avoiding both per-session Diff map allocation and a subsequent
-// copyInterestDiffs pass. When arena.NeedStayedIDs is false, only
+// snapshot of the diff map. When arena.NeedStayedIDs is false, only
 // arena.StayedSlots is populated for Stayed entities.
 func (m *Manager) ComputeDiffsInto(arena *DiffArena, allow func(sessionID, entityID int64) bool) {
 	arena.Reset()
