@@ -779,11 +779,14 @@ func (s *Session) SendEventualState(token uint64, data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
-	cp := append([]byte(nil), data...)
-	return s.sendEventualStateOwned(token, cp)
+	return s.sendEventualState(token, data, true)
 }
 
 func (s *Session) sendEventualStateOwned(token uint64, data []byte) error {
+	return s.sendEventualState(token, data, false)
+}
+
+func (s *Session) sendEventualState(token uint64, data []byte, copyPayload bool) error {
 	if s.protocol == nil {
 		return ErrReliableDatagramsNotSupported
 	}
@@ -793,7 +796,7 @@ func (s *Session) sendEventualStateOwned(token uint64, data []byte) error {
 	if err := validateEventualStateDatagramPayloadSize(data); err != nil {
 		return err
 	}
-	s.enqueueState(token, data, false, nil)
+	s.enqueueState(token, data, copyPayload, nil)
 	return nil
 }
 

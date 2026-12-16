@@ -285,6 +285,7 @@ type Server struct {
 	eventualScratch    eventualStateSendScratch
 	compactSlots       []registry.CompactSlot
 	compactCache       *eventualStateTickCache
+	datagramSlab       tickSlab
 	eventualTrackers   map[int64]*eventualStateTracker
 	nextEventualToken  uint64
 
@@ -2755,7 +2756,17 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	defaultWrap := s.listener.UsesDefaultEntityWrapper()
 	canPoolSlab := s.onUpdates == nil && (!useDatagrams || defaultWrap)
 	var slab *tickSlab
-	if canPoolSlab {
+	if canPoolSlab && useDatagrams {
+		// Datagram writers copy into their own FIFO before returning. This
+		// slab needs neither stream frame descriptors nor reference counts.
+		slab = &s.datagramSlab
+		slab.buf = slab.buf[:0]
+		defer func() {
+			if cap(slab.buf) > tickSlabMaxPoolCap {
+				slab.buf = nil
+			}
+		}()
+	} else if canPoolSlab {
 		slab = acquireTickSlab()
 		defer slab.Release()
 	} else {

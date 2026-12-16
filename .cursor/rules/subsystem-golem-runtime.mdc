@@ -1,10 +1,12 @@
 ---
-description: golem runtime — tick loop, multi-subscriber replication observers, entity spaces, session spaces and space transitions, per-space runtimes (collision, spatial queries, 2D navigation, physics, surface navigation) and attached-entity space transfer, provisional entity setup, strict entity restoration, staged native physics safety/metrics, attachments and timed trajectories, paired versioned recovery, geometry publication, replication and networking, pooled interest replication.
+description: golem runtime — tick loop, multi-subscriber replication observers, entity spaces, session spaces and space transitions, per-space runtimes (collision, spatial queries, 2D navigation, physics, surface navigation) and attached-entity space transfer, provisional entity setup, strict entity restoration, staged native physics safety/metrics, attachments and timed trajectories, paired versioned recovery, geometry publication, replication and networking, pooled stream and datagram interest replication.
 globs: golem/*.go
 alwaysApply: false
 ---
 
 # `golem` (runtime)
+
+`datagram_arena.go` handles single-space datagram delivery. Capture the WebTransport-only recipient list before a compact flush. Keep ordinary deltas for mixed transports, callbacks, custom wrappers, ownership refreshes and resyncs. Pack only complete, audience-safe records from the current slots. Fall back per recipient for loss recovery, private fields or split batches. Never let borrowed slab bytes escape the tick. The in-flight membership filter may have stale positive bits but must preserve every live change.
 
 `ServerConfig.WebTransportSocketCount` passes the requested count to the integrated WebTransport listener. `ServerConfigFromEnv` accepts non-negative `GOLEM_WT_SOCKET_COUNT` values. Zero selects the listener default of four sockets capped at GOMAXPROCS on Linux and one elsewhere. `Server.WebTransportSocketStats` forwards per-socket counters. The QUIC fork owns binding and routing, with Linux-only sharding and single-socket fallback.
 

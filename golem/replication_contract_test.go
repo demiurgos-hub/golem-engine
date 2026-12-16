@@ -222,7 +222,8 @@ func TestEventualSendCorePartialFailureAndOwnership(t *testing.T) {
 	if _, err := s.sendPreparedEventualStateFrames(sid, tracker, []eventualPreparedFrame{third}); err != nil {
 		t.Fatal(err)
 	}
-	for token, changes := range tracker.inFlight {
+	for _, flight := range tracker.inFlight {
+		token, changes := flight.token, flight.changes
 		if len(changes) != 1 || changes[0].id == 2 {
 			t.Fatalf("aliased in-flight descriptors: %d: %+v", token, changes)
 		}

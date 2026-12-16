@@ -1,10 +1,12 @@
 ---
-description: golem/net — integrated WebSocket/WebTransport routing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable queues.
+description: golem/net — integrated WebSocket/WebTransport routing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable and eventual-state queues.
 globs: golem/net/**/*.go
 alwaysApply: false
 ---
 
 # `golem/net`
+
+The protocol owns a single bounded eventual-state FIFO under `protocolMu`. Copy the first compact payload into reusable per-session storage only when the queue is empty. Later enqueues must retain independent bytes. Encode into writer scratch before unlocking, then perform network I/O outside the lock. Only tokens and send times live until feedback. Flush collected `StreamWakes` on all exits.
 
 At startup the integrated WebTransport listener resolves a zero `WebTransportSocketCount` to `min(4, runtime.GOMAXPROCS(0))` on Linux and one elsewhere. Pass explicit counts unchanged to the fork's `NewServerTransport`. The fork claims the port before sharing it across the group and owns platform fallback, shared connection routing and cleanup. Propagate bind errors through both `ListenAndServe` and `WaitReady`. Keep the transport alive through WebTransport shutdown and `WebTransportSocketStats` available until session disconnect hooks finish.
 

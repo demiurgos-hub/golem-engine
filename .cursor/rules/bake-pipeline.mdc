@@ -1,5 +1,5 @@
 ---
-description: bake pipeline — schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders.
+description: bake pipeline — schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated stream and compact datagram encoders.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -24,6 +24,8 @@ alwaysApply: false
 ---
 
 # `bake` pipeline
+
+A Go server bake generates the optional compact flush for scalar entities. Preserve the existing compact record bytes, revision and mask, including dirty zero values. Check the generated Go consumer against the canonical encoder and update the legacy output hashes only for intentional changes.
 
 The go-server target also writes `golem_host.go` (`Runtime.Host`, a thin binding to `golem/host.RunGame`) and `inspector_schema.go` (`InspectorSchema()`), built by `codegen/go_inspector.go` from the same resolved wire layout and envelope tags as the codecs, so field tags and dirty bits cannot drift from the encoders. `examples/inspector-demo` checks the baked descriptor against baked encoders.
 

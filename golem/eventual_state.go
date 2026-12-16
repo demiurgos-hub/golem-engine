@@ -19,13 +19,19 @@ const (
 	eventualInFlightFreeMaxCap = 256
 )
 
+type eventualFlight struct {
+	token   uint64
+	changes []eventualStateChange
+}
+
 type eventualStateTracker struct {
 	// Conservative membership filter. ACKs may leave stale bits. A matching
 	// clear rebuilds it while visiting the surviving in-flight changes.
 	inFlightBits [4]uint64
 	dirtySet     map[int64]eventualStateChange
 	dirtyQueue   []int64
-	inFlight     map[uint64][]eventualStateChange
+	inFlight     []eventualFlight
+	flightIndex  map[uint64]int
 	inFlightFree [][]eventualStateChange
 	// gated merges changes sent on the stream while a space transition awaits
 	// SpaceAck; releaseGated turns them into dirty state. Nil when unused.
@@ -81,9 +87,7 @@ func newEventualStateTickCache() *eventualStateTickCache {
 }
 
 func newEventualStateTracker() *eventualStateTracker {
-	return &eventualStateTracker{
-		inFlight: make(map[uint64][]eventualStateChange),
-	}
+	return &eventualStateTracker{}
 }
 
 func (t *eventualStateTracker) markDirty(ids []int64) {
@@ -171,16 +175,57 @@ func (t *eventualStateTracker) hasDirty() bool {
 	return len(t.dirtySet) != 0
 }
 
+// A healthy session typically has just a few packets awaiting feedback.
+// Index larger windows to bound the work of out-of-order ACKs on slow links.
+func (t *eventualStateTracker) flightPosition(token uint64) int {
+	if t.flightIndex != nil {
+		if i, ok := t.flightIndex[token]; ok {
+			return i
+		}
+		return -1
+	}
+	for i := range t.inFlight {
+		if t.inFlight[i].token == token {
+			return i
+		}
+	}
+	return -1
+}
+
+func (t *eventualStateTracker) takeFlight(i int) []eventualStateChange {
+	last := len(t.inFlight) - 1
+	f := t.inFlight[i]
+	t.inFlight[i] = t.inFlight[last]
+	t.inFlight[last] = eventualFlight{}
+	t.inFlight = t.inFlight[:last]
+	if t.flightIndex != nil {
+		delete(t.flightIndex, f.token)
+		if i < last {
+			t.flightIndex[t.inFlight[i].token] = i
+		}
+	}
+	return f.changes
+}
+
 func (t *eventualStateTracker) markSent(token uint64, changes []eventualStateChange) {
 	if len(changes) == 0 {
 		return
 	}
-	if existing, ok := t.inFlight[token]; ok {
-		t.releaseInFlightChanges(existing)
+	if i := t.flightPosition(token); i >= 0 {
+		t.releaseInFlightChanges(t.takeFlight(i))
 	}
 	cp := t.borrowInFlightChanges(len(changes))
 	cp = append(cp, changes...)
-	t.inFlight[token] = cp
+	if t.flightIndex == nil && len(t.inFlight) == 8 {
+		t.flightIndex = make(map[uint64]int, 16)
+		for i, f := range t.inFlight {
+			t.flightIndex[f.token] = i
+		}
+	}
+	if t.flightIndex != nil {
+		t.flightIndex[token] = len(t.inFlight)
+	}
+	t.inFlight = append(t.inFlight, eventualFlight{token: token, changes: cp})
 	for _, ch := range changes {
 		t.inFlightBits[(ch.id>>6)&3] |= 1 << (ch.id & 63)
 		if len(t.dirtySet) != 0 {
@@ -201,7 +246,9 @@ func (t *eventualStateTracker) borrowInFlightChanges(n int) []eventualStateChang
 		t.inFlightFree = t.inFlightFree[:last]
 		return buf[:0]
 	}
-	return make([]eventualStateChange, 0, n)
+	// Leave room for visibility changes between ACKs. Exact-fit slices
+	// accumulate one free buffer per successively larger batch.
+	return make([]eventualStateChange, 0, max(16, n))
 }
 
 func (t *eventualStateTracker) releaseInFlightChanges(changes []eventualStateChange) {
@@ -222,7 +269,9 @@ func (t *eventualStateTracker) clearEntity(id int64) {
 		return
 	}
 	t.inFlightBits = [4]uint64{}
-	for token, changes := range t.inFlight {
+	// takeFlight swaps in the last element, already filtered in this pass.
+	for i := len(t.inFlight) - 1; i >= 0; i-- {
+		changes := t.inFlight[i].changes
 		dst := changes[:0]
 		for _, ch := range changes {
 			if ch.id != id {
@@ -231,11 +280,10 @@ func (t *eventualStateTracker) clearEntity(id int64) {
 			}
 		}
 		if len(dst) == 0 {
-			delete(t.inFlight, token)
-			t.releaseInFlightChanges(changes)
+			t.releaseInFlightChanges(t.takeFlight(i))
 			continue
 		}
-		t.inFlight[token] = dst
+		t.inFlight[i].changes = dst
 	}
 }
 
@@ -299,11 +347,11 @@ func (t *eventualStateTracker) compactDirtyQueueNow() {
 
 func (t *eventualStateTracker) applyFeedback(feedback []golemnet.EventualStateDelivery, isLive func(int64) bool) {
 	for _, f := range feedback {
-		ids, ok := t.inFlight[f.Token]
-		if !ok {
+		i := t.flightPosition(f.Token)
+		if i < 0 {
 			continue
 		}
-		delete(t.inFlight, f.Token)
+		ids := t.takeFlight(i)
 		if f.Delivered {
 			t.releaseInFlightChanges(ids)
 			continue
@@ -323,11 +371,11 @@ func (t *eventualStateTracker) applyFeedback(feedback []golemnet.EventualStateDe
 
 func (t *eventualStateTracker) subtractNewerInFlight(lostToken uint64, ch eventualStateChange) eventualStateChange {
 	if ch.full {
-		for token, changes := range t.inFlight {
-			if token <= lostToken {
+		for _, f := range t.inFlight {
+			if f.token <= lostToken {
 				continue
 			}
-			for _, newer := range changes {
+			for _, newer := range f.changes {
 				if newer.id == ch.id && newer.full {
 					return eventualStateChange{}
 				}
@@ -337,11 +385,11 @@ func (t *eventualStateTracker) subtractNewerInFlight(lostToken uint64, ch eventu
 	}
 
 	mask := ch.mask
-	for token, changes := range t.inFlight {
-		if token <= lostToken {
+	for _, f := range t.inFlight {
+		if f.token <= lostToken {
 			continue
 		}
-		for _, newer := range changes {
+		for _, newer := range f.changes {
 			if newer.id != ch.id {
 				continue
 			}
@@ -599,9 +647,8 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		if len(pendingChanges) == 0 {
 			return false, nil
 		}
-		ownedPayload := payload
 		token := s.nextEventualStateToken()
-		if err := s.listener.SendEventualStateOwned(sessionID, token, ownedPayload); err != nil {
+		if err := s.listener.SendEventualState(sessionID, token, payload); err != nil {
 			if isDisconnectedSessionSend(err) {
 				return true, nil
 			}
@@ -611,7 +658,7 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		stats.datagramBatchedFrames += len(pendingChanges)
 		stats.datagramWirePayloads++
 		pendingChanges = pendingChanges[:0]
-		payload = make([]byte, 0, golemnet.EventualStateDatagramPayloadBudget())
+		payload = payload[:0]
 		pendingBytes = 0
 		return false, nil
 	}

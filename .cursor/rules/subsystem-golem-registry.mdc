@@ -1,10 +1,12 @@
 ---
-description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and direct replication encoding.
+description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and direct stream and compact datagram encoding.
 globs: golem/registry/**/*.go
 alwaysApply: false
 ---
 
 # `golem/registry`
+
+`FlushAllWithCompactSlots` serves datagram-only ticks. The zeroed slot table indexes reusable compact bytes for matching concrete reporters only when authoritative and public fields coincide. Preserve every DeltaID and metadata entry, including private changes whose recipients must remarshal from LastFlushMask. Compact entries have no ordinary delta bytes. Use `FlushAllWrappedInto` whenever an ordinary delta is required.
 
 `AddProvisional` reserves a positive ID and optional owner for startup/tick-owned setup. `Get` and `Owner` expose it to attachment APIs; `All`, `Len`, `TickAll`, `SnapshotAll` and `FlushAll` exclude it. Ordinary insertion rejects reserved IDs. `CommitProvisional` validates the complete batch before publishing it under one mutex and queuing full spawn states, without calling hooks. `DiscardProvisional` and deletion of a provisional entity remove identity/ownership without spawn/remove callbacks or replication output. Entity IDs must remain unchanged during setup. `ReplaceWithoutHooks` rejects replacement while provisional setup is pending.
 

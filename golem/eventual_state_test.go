@@ -43,6 +43,40 @@ func eventualFullChanges(ids ...int64) []eventualStateChange {
 	return changes
 }
 
+func TestEventualStateTrackerIndexedWindow(t *testing.T) {
+	tracker := newEventualStateTracker()
+	for token := uint64(1); token <= 80; token++ {
+		tracker.markSent(token, eventualFullChanges(int64(token)))
+	}
+	// Replace one token, then mix reordering, loss, duplicate feedback
+	// and entity removals that move other packets within the window.
+	tracker.markSent(5, eventualFullChanges(805))
+	for i := int64(2); i <= 80; i += 2 {
+		tracker.clearEntity(i)
+	}
+	for token := uint64(79); token > 0; token-- {
+		want := int64(token)
+		if token == 5 {
+			want = 805
+		}
+		i := tracker.flightPosition(token)
+		if token%2 == 0 {
+			if i != -1 {
+				t.Fatalf("removed token %d still at %d", token, i)
+			}
+			continue
+		}
+		if i < 0 || tracker.inFlight[i].changes[0].id != want {
+			t.Fatalf("wrong record at token %d", token)
+		}
+		f := golemnet.EventualStateDelivery{Token: token, Delivered: token != 5}
+		tracker.applyFeedback([]golemnet.EventualStateDelivery{f, f}, nil)
+	}
+	if len(tracker.inFlight) != 0 || len(tracker.flightIndex) != 0 || len(tracker.dirtySet) != 1 || tracker.dirtySet[805].id != 805 {
+		t.Fatalf("unexpected survivors: %+v", tracker)
+	}
+}
+
 func TestRemovedEntityFilterKeepsCollidingAndRequeuedChanges(t *testing.T) {
 	tk := newEventualStateTracker()
 	s := &Server{eventualTrackers: map[int64]*eventualStateTracker{1: tk}}
@@ -138,14 +172,14 @@ func TestEventualStateTrackerClearsAckedEntities(t *testing.T) {
 func TestEventualStateTrackerReusesAckedInFlightSlice(t *testing.T) {
 	tracker := newEventualStateTracker()
 	tracker.markSent(1, []eventualStateChange{{id: 1, mask: 0b001}, {id: 2, mask: 0b010}})
-	first := tracker.inFlight[1]
+	first := tracker.inFlight[tracker.flightPosition(1)].changes
 	tracker.applyFeedback([]golemnet.EventualStateDelivery{{Token: 1, Delivered: true}}, func(int64) bool { return true })
 	if len(tracker.inFlightFree) == 0 {
 		t.Fatal("inFlightFree len = 0, want released slice")
 	}
 
 	tracker.markSent(2, []eventualStateChange{{id: 3, mask: 0b100}})
-	second := tracker.inFlight[2]
+	second := tracker.inFlight[tracker.flightPosition(2)].changes
 	if len(second) != 1 || second[0].id != 3 {
 		t.Fatalf("reused in-flight changes = %+v, want id 3", second)
 	}
@@ -254,10 +288,10 @@ func TestEventualStateTrackerClearEntityKeepsPartialInFlightSlice(t *testing.T) 
 		{id: 2, mask: 0b010},
 		{id: 3, mask: 0b100},
 	})
-	beforeCap := cap(tracker.inFlight[10])
+	beforeCap := cap(tracker.inFlight[tracker.flightPosition(10)].changes)
 	tracker.clearEntity(2)
 
-	changes := tracker.inFlight[10]
+	changes := tracker.inFlight[tracker.flightPosition(10)].changes
 	if len(changes) != 2 {
 		t.Fatalf("in-flight len = %d, want 2", len(changes))
 	}

@@ -1,5 +1,5 @@
 ---
-description: codegen — wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, Go append encoders.
+description: codegen — wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, Go stream and compact datagram append encoders.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -9,6 +9,8 @@ alwaysApply: false
 ---
 
 # `codegen`
+
+For scalar Go entities, `Golem_AppendCompactFlush` takes the dirty mask and appends the compact record under the entity lock. A clean poll clears the matching queued handle under that same lock. Keep `MarshalCompactDeltaMask` independent of dirty state for retries. Both encoders must agree on field presence, tags, signed values and wire order.
 
 `go_inspector.go` emits go-server `inspector_schema.go` as a `wire.Schema` literal from `EntityData.ProtoWireLayout` and the resolved `EntityUpdate` envelope; bits come from the delta layout (tick vars), never from `AllVars`. The descriptor is validated at bake time and imports `<golem_import>/inspector/wire`.
 

@@ -76,9 +76,7 @@ func TestCompactArenaLifecycleAndRetry(t *testing.T) {
 	if len(tracker.inFlight) != 1 {
 		t.Fatalf("tracked %d packets", len(tracker.inFlight))
 	}
-	for token := range tracker.inFlight {
-		s.applyEventualStateFeedback(sid, []golemnet.EventualStateDelivery{{Token: token}})
-	}
+	s.applyEventualStateFeedback(sid, []golemnet.EventualStateDelivery{{Token: tracker.inFlight[0].token}})
 	e.flush = []byte("latest-value")
 	tick()
 	if data := receiveReplicationDatagram(t, peer); !bytes.Contains(data, e.flush) || tracker.hasDirty() {

@@ -911,7 +911,8 @@ func TestOwnerRevokeDuringEventualSerializationSendsPublicDatagram(t *testing.T)
 	if len(tracker.inFlight) != 1 {
 		t.Fatalf("in flight = %v", tracker.inFlight)
 	}
-	for _, changes := range tracker.inFlight {
+	for _, flight := range tracker.inFlight {
+		changes := flight.changes
 		if len(changes) != 1 || !changes[0].public || changes[0].mask != 0b01 {
 			t.Fatalf("in-flight change = %+v, want the public change", changes)
 		}
