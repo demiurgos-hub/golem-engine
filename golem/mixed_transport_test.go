@@ -38,6 +38,42 @@ func (e *mixedTransportEntity) MarshalCompactDeltaMask(uint64) ([]byte, error) {
 	return w.Finish(), nil
 }
 
+func TestWebSocketJoinAfterInterestDiffKeepsWebTransportDelta(t *testing.T) {
+	s, peer, stream, sid := replicationTestPeerWith(t, ServerConfig{CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram})
+	e := &mixedTransportEntity{id: 1, full: []byte("first")}
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	s.AssignFOI(sid, e.id, 8, 1)
+	if err := s.runInterestTick(); err != nil {
+		t.Fatal(err)
+	}
+	mustReadReliableFrame(t, stream)
+
+	e.delta, e.compact = []byte("delta"), []byte("compact-change")
+	s.interest.UpdateGrid(s.reg)
+	s.diffArena.NeedStayedIDs = false
+	s.interest.ComputeDiffsInto(&s.diffArena, nil)
+	if len(s.diffArena.Stayed) != 0 || len(s.diffArena.Sessions) != 1 {
+		t.Fatal("expected a slot-only diff")
+	}
+	// A fallback handshake can complete between the diff and delivery.
+	wsHTTP := httptest.NewServer(s.WebSocketHandler())
+	defer wsHTTP.Close()
+	ws := mustDialGameClient(t, "ws"+wsHTTP.URL[4:])
+	defer ws.CloseNow()
+	waitForSessionIDs(t, s, 2)
+	if err := s.deliverInterestArenaTick(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ReplicationStats().DatagramBatchedFrames; got != 1 {
+		t.Fatalf("WebTransport frames after WebSocket join = %d, want 1", got)
+	}
+	if data := receiveReplicationDatagram(t, peer); !bytes.Contains(data, e.compact) {
+		t.Fatalf("missing compact update: %x", data)
+	}
+}
+
 func TestRunBroadcastTickDatagramUsesStreamForWebSocketFallback(t *testing.T) {
 	addr := freeUDPAddr(t)
 	srv := NewServer(ServerConfig{

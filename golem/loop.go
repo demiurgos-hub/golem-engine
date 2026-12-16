@@ -3424,7 +3424,10 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
 	defer s.diffArena.Reset()
 	useDatagrams := s.usesDatagramStateUpdates()
-	if useDatagrams && s.onUpdates == nil && !s.listener.HasWebSocketSessions() {
+	// A WebSocket can join after the diff. If it contains only slots, stay
+	// on the compact path, which also handles late stream recipients. The
+	// ordinary path requires Stayed IDs for every existing recipient.
+	if useDatagrams && s.onUpdates == nil && (!s.diffArena.NeedStayedIDs || !s.listener.HasWebSocketSessions()) {
 		return s.deliverInterestDatagramArenaTick(ownershipPending, resyncs)
 	}
 	canPoolSlab := s.onUpdates == nil && !useDatagrams
