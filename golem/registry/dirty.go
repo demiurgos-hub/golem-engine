@@ -51,7 +51,7 @@ type DirtyHandle struct {
 const unboundInterestSlot = ^uint32(0)
 
 type compactAppender interface {
-	Golem_AppendCompactDeltaMask([]byte, uint64) []byte
+	Golem_AppendCompactFlush([]byte, *DirtyHandle) ([]byte, uint64)
 }
 
 // CompactSlot describes a compact record in the flush slab. A zero mask
@@ -402,6 +402,30 @@ func (r *Registry) flushReportersWrappedLocked(
 			mask         uint64
 			err          error
 		)
+		if slot := h.interestSlot; uint(slot) < uint(len(compact)) && h.compact != nil {
+			start := len(slab)
+			slab, mask = h.compact.Golem_AppendCompactFlush(slab, h)
+			if mask == 0 {
+				continue
+			}
+			// A recipient-dependent record must be rebuilt from the flushed
+			// mask. Never expose its authoritative bytes through the slot.
+			if ownerScoped && h.ownerScoped.PublicReplicationMask(mask) != mask {
+				slab = slab[:start]
+			} else {
+				c := CompactSlot{ID: h.id, Mask: mask, Off: uint32(start), Len: uint32(len(slab) - start), Scoped: ownerScoped}
+				if ownerScoped {
+					c.Owner = r.owners[h.id]
+				}
+				compact[slot] = c
+			}
+			result.DeltaIDs = append(result.DeltaIDs, h.id)
+			result.Deltas = append(result.Deltas, nil)
+			metaOut = append(metaOut, FlushedDeltaMeta{ID: h.id, InterestSlot: slot, OwnerScoped: ownerScoped})
+			requeue = append(requeue, h)
+			flushedCount++
+			continue
+		}
 		if h.isDirect {
 			// Leave h.inQueue == true while flushing: if dirty, we re-queue h
 			// directly without any atomic store; if clean, Golem_AppendFlushUpdate
@@ -554,17 +578,6 @@ func (r *Registry) flushReportersWrappedLocked(
 			result.DeltaIDs = append(result.DeltaIDs, h.id)
 			end := rawStart + rawLen
 			result.Deltas = append(result.Deltas, slab[rawStart:end:end])
-		}
-		// Share only records with an identical public view. A wrapper, a
-		// private field or an unbound slot keeps the ordinary delta path.
-		if slot := h.interestSlot; uint(slot) < uint(len(compact)) && !hasOwnerDiff && h.compact != nil && mask != 0 {
-			start := len(slab)
-			slab = h.compact.Golem_AppendCompactDeltaMask(slab, mask)
-			c := CompactSlot{ID: h.id, Mask: mask, Off: uint32(start), Len: uint32(len(slab) - start), Scoped: ownerScoped}
-			if ownerScoped {
-				c.Owner = r.owners[h.id]
-			}
-			compact[slot] = c
 		}
 		flushedCount++
 		if slot := h.interestSlot; uint(slot) < uint(slotLen) {

@@ -43,9 +43,6 @@ func (s *Session) OutboundSnapshot(now time.Time) SessionOutboundSnapshot {
 	if s.unreliableSend != nil {
 		out.UnreliableQueued = len(s.unreliableSend)
 	}
-	if s.eventualSend != nil {
-		out.EventualQueued = len(s.eventualSend)
-	}
 	if s.protocol == nil {
 		return out
 	}
@@ -69,6 +66,7 @@ func (s *Session) OutboundSnapshot(now time.Time) SessionOutboundSnapshot {
 	if out.PendingUnordered > 0 {
 		out.HeadAgeUnordered = now.Sub(p.pendingUnordered[0].queuedAt)
 	}
+	out.EventualQueued = p.pendingEventualLen()
 	out.EventualInFlight = len(p.inFlightEventual)
 	out.InboundPackets = p.inboundPackets
 	out.InboundAckOnly = p.inboundAckOnly

@@ -43,6 +43,24 @@ func eventualFullChanges(ids ...int64) []eventualStateChange {
 	return changes
 }
 
+func TestRemovedEntityFilterKeepsCollidingAndRequeuedChanges(t *testing.T) {
+	tk := newEventualStateTracker()
+	s := &Server{eventualTrackers: map[int64]*eventualStateTracker{1: tk}}
+	tk.markSent(1, eventualFullChanges(1, 257))
+	tk.markSent(2, eventualFullChanges(513, 2))
+	s.clearEventualEntities([]int64{257, 513})
+	tk.applyFeedback([]golemnet.EventualStateDelivery{{Token: 1}, {Token: 2}}, nil)
+	if ids := tk.dirtyIDs(); len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
+		t.Fatalf("surviving changes %v", ids)
+	}
+	tk.markGated(eventualStateChange{id: 66, mask: 1})
+	s.clearEventualEntities([]int64{1, 2, 66})
+	tk.releaseGated(nil)
+	if tk.hasDirty() {
+		t.Fatalf("cleared changes came back: %v", tk.dirtyIDs())
+	}
+}
+
 func TestEventualStateTrackerRequeuesLostEntities(t *testing.T) {
 	tracker := newEventualStateTracker()
 	tracker.markDirty([]int64{3, 1})

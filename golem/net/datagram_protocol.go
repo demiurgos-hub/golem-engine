@@ -83,10 +83,8 @@ type EventualStateDelivery struct {
 }
 
 type eventualStateDatagram struct {
-	token    uint64
-	payload  []byte
-	queuedAt time.Time
-	pooled   *statePayload
+	token   uint64
+	payload []byte
 }
 
 type pendingEventualStateDatagram struct {
@@ -113,6 +111,7 @@ type datagramProtocolState struct {
 	pendingUnordered    []*reliableDatagramMessage
 	pendingEventual     []eventualStateDatagram
 	pendingEventualHead int
+	eventualBuf         []byte // borrowed by the first pending payload until encoded
 	inFlightEventual    map[uint16]pendingEventualStateDatagram
 	eventualExpiry      time.Time
 	eventualFeedback    []EventualStateDelivery

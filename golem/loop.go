@@ -2785,6 +2785,17 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	)
 	compact := useDatagrams && canPoolSlab && len(ownershipPending) == 0 && len(resyncs) == 0
 	if compact {
+		// Keep the exact recipient snapshot through delivery. A stream
+		// recipient requires the normal delta even on a datagram server.
+		s.sessionEntries = s.listener.AppendSessionEntries(s.sessionEntries[:0])
+		for i := range s.sessionEntries {
+			if s.sessionEntries[i].Transport != golemnet.TransportWebTransport {
+				compact = false
+				break
+			}
+		}
+	}
+	if compact {
 		n := s.interest.SlotCapacity()
 		if len(s.compactSlots) < n {
 			s.compactSlots = make([]registry.CompactSlot, n)
@@ -2799,6 +2810,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		)
 	}
 	if err != nil {
+		clear(s.sessionEntries)
+		s.sessionEntries = s.sessionEntries[:0]
 		s.flushResult.Reset()
 		s.flushedMeta = s.flushedMeta[:0]
 		return err

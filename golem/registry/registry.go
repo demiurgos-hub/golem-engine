@@ -525,9 +525,11 @@ func (r *Registry) FlushAllWrappedInto(
 	return r.flushWrapped(result, slab, wrapField, populateDeltas, slotHot, slotOwner, metaOut, nil)
 }
 
-// FlushAllWithCompactSlots flushes ordinary deltas and additionally indexes
-// compact records for eligible generated entities in a caller-cleared table.
-// The returned metadata still covers every delta, including fallback records.
+// FlushAllWithCompactSlots flushes datagram-only updates into a caller-cleared
+// slot table. Eligible entities supply a compact record instead of an ordinary
+// delta (Deltas[i] is nil). For private fields the slot stays empty and the
+// caller must remarshal LastFlushMask for each audience. DeltaIDs and metadata
+// still cover every change. Use FlushAllWrappedInto for stream recipients.
 func (r *Registry) FlushAllWithCompactSlots(result *FlushResult, slab []byte, wrapField int, metaOut []FlushedDeltaMeta, compact []CompactSlot) ([]byte, []FlushedDeltaMeta, int, error) {
 	return r.flushWrapped(result, slab, wrapField, true, nil, nil, metaOut, compact)
 }

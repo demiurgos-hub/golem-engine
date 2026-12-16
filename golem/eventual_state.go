@@ -22,7 +22,7 @@ const (
 type eventualStateTracker struct {
 	// Conservative membership filter. ACKs may leave stale bits. A matching
 	// clear rebuilds it while visiting the surviving in-flight changes.
-	inFlightBits uint64
+	inFlightBits [4]uint64
 	dirtySet     map[int64]eventualStateChange
 	dirtyQueue   []int64
 	inFlight     map[uint64][]eventualStateChange
@@ -82,7 +82,6 @@ func newEventualStateTickCache() *eventualStateTickCache {
 
 func newEventualStateTracker() *eventualStateTracker {
 	return &eventualStateTracker{
-		dirtySet: make(map[int64]eventualStateChange),
 		inFlight: make(map[uint64][]eventualStateChange),
 	}
 }
@@ -123,6 +122,9 @@ func (t *eventualStateTracker) markDirtyChange(ch eventualStateChange) {
 	}
 	if len(t.dirtyQueue) != len(t.dirtySet) {
 		t.compactDirtyQueueNow()
+	}
+	if t.dirtySet == nil {
+		t.dirtySet = make(map[int64]eventualStateChange)
 	}
 	t.dirtySet[ch.id] = ch
 	t.dirtyQueue = append(t.dirtyQueue, ch.id)
@@ -180,8 +182,10 @@ func (t *eventualStateTracker) markSent(token uint64, changes []eventualStateCha
 	cp = append(cp, changes...)
 	t.inFlight[token] = cp
 	for _, ch := range changes {
-		t.inFlightBits |= 1 << (uint64(ch.id) & 63)
-		t.clearDirty(ch.id)
+		t.inFlightBits[(ch.id>>6)&3] |= 1 << (ch.id & 63)
+		if len(t.dirtySet) != 0 {
+			t.clearDirty(ch.id)
+		}
 	}
 }
 
@@ -214,15 +218,15 @@ func (t *eventualStateTracker) clearDirty(id int64) {
 func (t *eventualStateTracker) clearEntity(id int64) {
 	t.clearDirty(id)
 	delete(t.gated, id)
-	if t.inFlightBits&(1<<(uint64(id)&63)) == 0 {
+	if !t.mayHaveInFlight(id) {
 		return
 	}
-	t.inFlightBits = 0
+	t.inFlightBits = [4]uint64{}
 	for token, changes := range t.inFlight {
 		dst := changes[:0]
 		for _, ch := range changes {
 			if ch.id != id {
-				t.inFlightBits |= 1 << (uint64(ch.id) & 63)
+				t.inFlightBits[(ch.id>>6)&3] |= 1 << (ch.id & 63)
 				dst = append(dst, ch)
 			}
 		}
@@ -408,17 +412,19 @@ func (s *Server) clearEventualEntity(sessionID, entityID int64) {
 	}
 }
 
+func (t *eventualStateTracker) mayHaveInFlight(id int64) bool {
+	return t.inFlightBits[(id>>6)&3]&(1<<(id&63)) != 0
+}
+
 // clearEventualEntities drops pending eventual state for removed entities.
 func (s *Server) clearEventualEntities(entityIDs []int64) {
 	if len(entityIDs) == 0 || s.eventualTrackers == nil {
 		return
 	}
 	for _, t := range s.eventualTrackers {
-		if !t.hasDirty() && len(t.gated) == 0 && len(t.inFlight) == 0 {
-			continue
-		}
+		hasPending := t.hasDirty() || len(t.gated) > 0
 		for _, id := range entityIDs {
-			if t.inFlightBits&(1<<(uint64(id)&63)) == 0 && !t.hasDirty() && len(t.gated) == 0 {
+			if !t.mayHaveInFlight(id) && !hasPending {
 				continue
 			}
 			t.clearEntity(id)

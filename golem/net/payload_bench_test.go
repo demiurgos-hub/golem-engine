@@ -112,7 +112,7 @@ func BenchmarkNextEventualStatePacketLargeQueue(b *testing.B) {
 		b.StopTimer()
 		state := newDatagramProtocolState()
 		for token := uint64(1); token <= 128; token++ {
-			if err := state.enqueueEventualState(token, payload, now); err != nil {
+			if err := state.enqueueEventualState(token, payload); err != nil {
 				b.Fatal(err)
 			}
 		}

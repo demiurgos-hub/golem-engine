@@ -29,7 +29,7 @@ func (p *datagramProtocolState) enqueueReliable(lane datagramLane, payload []byt
 	return nil
 }
 
-func (p *datagramProtocolState) enqueueEventualState(token uint64, payload []byte, now time.Time) error {
+func (p *datagramProtocolState) enqueueEventualState(token uint64, payload []byte) error {
 	if err := validateEventualStateDatagramPayloadSize(payload); err != nil {
 		return err
 	}
@@ -37,11 +37,7 @@ func (p *datagramProtocolState) enqueueEventualState(token uint64, payload []byt
 		return fmt.Errorf("golem/net: datagram send buffer overflow for lane %d", datagramLaneEventualState)
 	}
 	p.compactPendingEventualForAppend()
-	p.pendingEventual = append(p.pendingEventual, eventualStateDatagram{
-		token:    token,
-		payload:  payload,
-		queuedAt: now,
-	})
+	p.pendingEventual = append(p.pendingEventual, eventualStateDatagram{token: token, payload: payload})
 	return nil
 }
 
@@ -120,11 +116,6 @@ func (p *datagramProtocolState) nextEventualStatePacketInto(now time.Time, dst [
 		StateToken: msg.token,
 		Payload:    msg.payload,
 	}, dst)
-	// Encoding copies the payload into the writer's packet scratch. ACK
-	// tracking only retains the token and time, never the source bytes.
-	if msg.pooled != nil {
-		statePayloadPool.Put(msg.pooled)
-	}
 	if err != nil {
 		return nil, false, err
 	}

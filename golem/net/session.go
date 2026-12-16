@@ -50,7 +50,6 @@ type Session struct {
 	lastStamp       *tickStamp
 	unreliableSend  chan []byte
 	rawStateSend    chan []byte
-	eventualSend    chan eventualStateDatagram
 	packetScratch   []byte
 
 	done      chan struct{}
@@ -94,7 +93,6 @@ func newSession(id int64, reliable reliableMessageChannel, datagrams datagramCha
 		sess.Transport = TransportWebTransport
 		sess.unreliableSend = make(chan []byte, sendBufSize)
 		sess.rawStateSend = make(chan []byte, sendBufSize)
-		sess.eventualSend = make(chan eventualStateDatagram, sendBufSize)
 		sess.protocol = newDatagramProtocolState()
 	}
 	sess.actualTransport = sess.Transport
@@ -275,9 +273,6 @@ func (s *Session) nextOutboundWake(now time.Time) (time.Time, bool) {
 	if len(s.rawStateSend) > 0 {
 		return now, true
 	}
-	if len(s.eventualSend) > 0 {
-		return now, true
-	}
 	if s.protocol == nil {
 		return time.Time{}, false
 	}
@@ -312,21 +307,7 @@ func (s *Session) nextReliablePacketForWrite(now time.Time, allowResend bool, pr
 func (s *Session) nextEventualStatePacketForWrite(now time.Time, dst []byte) ([]byte, bool, error) {
 	s.protocolMu.Lock()
 	defer s.protocolMu.Unlock()
-
-	for {
-		select {
-		case msg := <-s.eventualSend:
-			if err := s.protocol.enqueueEventualState(msg.token, msg.payload, msg.queuedAt); err != nil {
-				if msg.pooled != nil {
-					statePayloadPool.Put(msg.pooled)
-				}
-				return nil, false, err
-			}
-			s.protocol.pendingEventual[len(s.protocol.pendingEventual)-1].pooled = msg.pooled
-		default:
-			return s.protocol.nextEventualStatePacketInto(now, dst)
-		}
-	}
+	return s.protocol.nextEventualStatePacketInto(now, dst)
 }
 
 func (s *Session) tryRecvUnreliable() ([]byte, bool) {
@@ -774,10 +755,6 @@ func (s *Session) SendReliableOrdered(data []byte) error {
 	return s.queueReliable(datagramLaneReliableOrdered, data)
 }
 
-type statePayload [maxEventualStateDatagramPayloadBytes]byte
-
-var statePayloadPool = sync.Pool{New: func() any { return new(statePayload) }}
-
 // SendEventualState copies one state payload into writer-owned storage and
 // batches the wake with other replication sends. Flush b on every exit.
 func (b *StreamWakes) SendEventualState(s *Session, token uint64, data []byte) error {
@@ -793,15 +770,7 @@ func (b *StreamWakes) SendEventualState(s *Session, token uint64, data []byte) e
 	if err := validateEventualStateDatagramPayloadSize(data); err != nil {
 		return err
 	}
-	buf := statePayloadPool.Get().(*statePayload)
-	copy(buf[:], data)
-	select {
-	case s.eventualSend <- eventualStateDatagram{token: token, payload: buf[:len(data)], pooled: buf, queuedAt: time.Now()}:
-		b.add(s)
-	default:
-		statePayloadPool.Put(buf)
-		s.closeOnQueueFailure("eventual state datagram", len(s.eventualSend))
-	}
+	s.enqueueState(token, data, true, b)
 	return nil
 }
 
@@ -824,11 +793,7 @@ func (s *Session) sendEventualStateOwned(token uint64, data []byte) error {
 	if err := validateEventualStateDatagramPayloadSize(data); err != nil {
 		return err
 	}
-	s.queueEventualState(eventualStateDatagram{
-		token:    token,
-		payload:  data,
-		queuedAt: time.Now(),
-	})
+	s.enqueueState(token, data, false, nil)
 	return nil
 }
 
@@ -937,8 +902,27 @@ func (s *Session) queueRawState(data []byte) {
 	enqueueOutbound(s, s.rawStateSend, data, "raw state datagram")
 }
 
-func (s *Session) queueEventualState(msg eventualStateDatagram) {
-	enqueueOutbound(s, s.eventualSend, msg, "eventual state datagram")
+func (s *Session) enqueueState(token uint64, payload []byte, copyPayload bool, wakes *StreamWakes) {
+	s.protocolMu.Lock()
+	p := s.protocol
+	empty := p.pendingEventualLen() == 0
+	if copyPayload {
+		// Dequeue and encoding into packet scratch share this lock. The
+		// first payload can reuse the same storage on every empty queue.
+		if empty {
+			p.eventualBuf = append(p.eventualBuf[:0], payload...)
+			payload = p.eventualBuf
+		} else {
+			payload = append([]byte(nil), payload...)
+		}
+	}
+	err := p.enqueueEventualState(token, payload)
+	s.protocolMu.Unlock()
+	if err != nil {
+		s.closeOnQueueFailure("eventual state datagram", sendBufSize)
+	} else if empty {
+		wakes.add(s)
+	}
 }
 
 func laneName(lane datagramLane) string {

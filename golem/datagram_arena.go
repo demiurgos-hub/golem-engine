@@ -34,8 +34,10 @@ func (s *Server) deliverDatagramArena(result *registry.FlushResult, slab []byte,
 	}
 	defer clear(s.compactCache.frames)
 	tick := &replicationTick{replicationScratch: &s.replicationScratch, eventualCache: s.compactCache, entityResyncs: resyncs}
-	entries := s.listener.AppendSessionEntries(s.sessionEntries[:0])
-	s.sessionEntries = entries
+	if !compact {
+		s.sessionEntries = s.listener.AppendSessionEntries(s.sessionEntries[:0])
+	}
+	entries := s.sessionEntries
 	compact = compact && s.indexCompactSlots(result)
 	indexed := false
 	if !compact {

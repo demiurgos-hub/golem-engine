@@ -129,6 +129,41 @@ func TestRetainDirectUpdatesWithInterestClient(t *testing.T) {
 	}
 }
 
+func TestCompactScalarSlots(t *testing.T) {
+	r := registry.NewRegistry()
+	e := &SyncedCounter{entityID: 257}
+	if err := r.AddOwned(e, 9); err != nil { t.Fatal(err) }
+	r.SetInterestSlot(257, 0)
+	if _, err := r.FlushAll(); err != nil { t.Fatal(err) }
+	var result registry.FlushResult
+	var slots [1]registry.CompactSlot
+	var slab []byte
+	for i := 0; i < 3; i++ {
+		e.SetScore(int32(i-1))
+		e.SetPosition(-3, float32(i))
+		if i == 2 { e.SetBalance(-99) }
+		clear(slots[:])
+		buf, meta, n, err := r.FlushAllWithCompactSlots(&result, slab[:0], 1, nil, slots[:])
+		if err != nil || n != 1 || len(meta) != 1 { t.Fatalf("flush %v: %v", n, err) }
+		slab = buf
+		mask := e.LastFlushMask()
+		d := e.deltaFromMaskLocked(mask)
+		if result.DeltaIDs[0] != 257 || result.Deltas[0] != nil { t.Fatalf("unexpected datagram delta %+v",result) }
+		w := &pb.Writer{}
+		w.Int64(d.EntityId).Uint64(d.Revision).Uint64(mask)
+		d.EntityId,d.Revision = 0,0
+		want := w.Raw(d.Marshal()).Finish()
+		got := e.Golem_AppendCompactDeltaMask([]byte{77},mask)
+		if got[0] != 77 || !bytes.Equal(got[1:],want) { t.Fatalf("compact %x want %x",got,want) }
+		c := slots[0]
+		if i == 2 {
+			if c.Mask != 0 || len(slab) != 0 { t.Fatal("shared private fields") }
+		} else if c.ID!=257 || !c.Scoped || c.Owner!=9 || c.Mask!=mask || !bytes.Equal(slab[c.Off:c.Off+c.Len],want) { t.Fatalf("wrong compact slot %+v",c) }
+		_, _, n, err = r.FlushAllWithCompactSlots(&result, slab[:0], 1, nil, slots[:])
+		if err != nil || n != 0 || e.LastFlushMask() != 0 { t.Fatal("clean compact poll retained dirty state") }
+	}
+}
+
 func TestDirectWrappedScalarFlush(t *testing.T) {
 	r := registry.NewRegistry()
 	m := interest.NewManager(8)
