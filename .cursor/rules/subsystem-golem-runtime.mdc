@@ -1,10 +1,12 @@
 ---
-description: golem runtime — tick loop, multi-subscriber replication observers, entity spaces, session spaces and space transitions, per-space runtimes (collision, spatial queries, 2D navigation, physics, surface navigation) and attached-entity space transfer, provisional entity setup, strict entity restoration, staged native physics safety/metrics, attachments and timed trajectories, paired versioned recovery, geometry publication, replication and networking, pooled interest replication.
+description: golem runtime — tick loop, multi-subscriber replication observers, entity spaces, session spaces and space transitions, per-space runtimes (collision, spatial queries, 2D navigation, physics, surface navigation) and attached-entity space transfer, provisional entity setup, strict entity restoration, staged native physics safety/metrics, attachments and timed trajectories, paired versioned recovery, geometry publication, replication and networking, pooled interest replication and integrated WebTransport socket configuration.
 globs: golem/*.go
 alwaysApply: false
 ---
 
 # `golem` (runtime)
+
+`ServerConfig.WebTransportSocketCount` passes through to the integrated listener. Multiple Linux UDP sockets share the same session registry, server and tick. Socket ownership stays in `golem/net`.
 
 `ObserveReplication` registers any number of observers (atomic snapshot list, removable at any time) that run on the tick goroutine after the replication flush, before interest/visibility/owner filtering, with spawned/changed/removed IDs and `Moved` (`EntitySpaceMove{ID, From, To}`, straight from `FlushResult.Moves`). Inside the callback, flushed masks and `FullUpdate`/`MarshalDeltaMask` are tick-coherent; observers must not block or retain frame slices. It costs one atomic load with no observers. `OnUpdates` stays a single slot for game code.
 

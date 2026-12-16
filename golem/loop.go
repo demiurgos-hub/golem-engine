@@ -100,6 +100,10 @@ type ServerConfig struct {
 	// the next tick while the previous certificate keeps serving. Zero (the
 	// default) disables polling.
 	TLSReloadInterval time.Duration
+	// WebTransportSocketCount experimentally shares the integrated UDP port
+	// across up to eight sockets on Linux. Zero and one use a single socket.
+	// Use multiple sockets only with stable client addresses and ports.
+	WebTransportSocketCount int
 	// WebTransportAllowedOrigins lists exact browser origins allowed to
 	// connect, e.g. "https://game.example.com:8080". Despite its name it
 	// applies to both browser transports: the WebTransport endpoint and the
@@ -497,6 +501,7 @@ func NewServer(cfg ServerConfig) *Server {
 		TLSKeyFile:                      cfg.TLSKeyFile,
 		DevSelfSignedCert:               cfg.DevSelfSignedCert,
 		TLSReloadInterval:               cfg.TLSReloadInterval,
+		WebTransportSocketCount:         cfg.WebTransportSocketCount,
 		WebTransportAllowedOrigins:      cfg.WebTransportAllowedOrigins,
 		WebTransportAllowSameHostOrigin: cfg.WebTransportAllowSameHostOrigin,
 		StaticDir:                       cfg.StaticDir,

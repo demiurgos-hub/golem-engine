@@ -19,6 +19,10 @@ type Config struct {
 	// retried on the next tick while the previous certificate keeps serving.
 	// Zero (the default) or negative disables polling.
 	TLSReloadInterval time.Duration
+	// WebTransportSocketCount sets the integrated UDP socket count (0 or 1
+	// for a single socket). Experimental Linux counts 2–8 require stable
+	// client addresses and ports because each socket owns its QUIC state.
+	WebTransportSocketCount int
 	// WebTransportAllowedOrigins lists exact browser origins allowed to connect,
 	// e.g. "https://game.example.com:8080". Despite its name it applies to both
 	// browser transports: the WebTransport endpoint and the WebSocket endpoint

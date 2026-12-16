@@ -8,6 +8,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Experimental `WebTransportSocketCount` lets the integrated Linux listener share one UDP port across 2–8 sockets for fixed-address clients. The default stays at one socket. A change of client IP or port may break a sharded connection.
 - Golem Inspector’s Workbench adds searchable type filters, one search box for types and IDs, session stars, keyboard shortcuts, camera follow and a density overlay. Customize each type’s color and symbol per project in your browser.
 - Copy an entity’s ID or JSON and download filtered summaries as CSV or JSON, or full decoded state as JSON.
 - Navigation geometry sidecars can mark terrain with the Unity a–d cell diagonal. Upgrade the Go reader before exporting this new geometry kind. Existing sidecars keep their original interpretation.

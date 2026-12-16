@@ -1,10 +1,12 @@
 ---
-description: golem/net — integrated WebSocket/WebTransport routing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable queues.
+description: golem/net — integrated WebSocket/WebTransport routing, experimental Linux UDP socket sharing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable queues.
 globs: golem/net/**/*.go
 alwaysApply: false
 ---
 
 # `golem/net`
+
+**Integrated UDP sockets** — WebTransportSocketCount defaults to a single socket. Linux 2–8 uses SO_REUSEPORT and one quic.Transport per socket. Use only with stable client addresses and ports. Bind all sockets to the same port before readiness, share one WebTransport server, join all accept loops before closing the server, and keep sockets open through connection cleanup.
 
 **Networking:** `Listener` owns the primary integrated transport selected by `Config.Transport`: WebSocket (`/ws` by default) or WebTransport (`/wt` by default). `WebSocketHandler` is always available so a WebTransport-primary listener can mount a fallback on a caller-owned HTTP server; both handlers share session IDs, hooks, snapshots, sends, statistics, and shutdown. It manages per-client `Session`s, optional static/map file serving, and WebTransport datagrams. Imports **`golem/registry`** for entity snapshots; does **not** import `golem/` (loop/Server). The parent **`golem`** package normally creates and owns the `Listener`, but callers can mount it on custom servers.
 

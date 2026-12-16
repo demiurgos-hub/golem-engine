@@ -109,8 +109,7 @@ func NewListener(reg *registry.Registry, cfg Config) *Listener {
 }
 
 // WaitReady blocks until the listener has prepared its transport endpoint.
-// For WebTransport, readiness means the TLS certificate has been resolved and
-// any certificate hashes have been computed.
+// For WebTransport, readiness includes certificate setup and all UDP listeners.
 func (l *Listener) WaitReady(ctx context.Context) error {
 	select {
 	case <-l.readyCh:
@@ -819,37 +818,74 @@ func (l *Listener) listenAndServeWebTransport(ctx context.Context, mux *http.Ser
 	if l.config.DevSelfSignedCert && len(certificate.hashes) > 0 {
 		log.Printf("golem/net: webtransport dev self-signed certificate ready addr=%q hashes=%s", l.config.Addr, formatCertificateHashes(certificate.hashes))
 	}
-	packetConn, err := net.ListenPacket("udp", l.config.Addr)
-	if err != nil {
+	count := l.config.WebTransportSocketCount
+	if count < 0 || count > 8 {
+		err := fmt.Errorf("golem/net: WebTransportSocketCount must be between 0 and 8, got %d", count)
 		l.signalReady(err)
 		return err
 	}
-	defer packetConn.Close()
-	transport := &quic.Transport{Conn: packetConn}
-	defer transport.Close()
+	count = max(1, count)
+	var lc net.ListenConfig
+	if count > 1 {
+		lc.Control = reuseUDPPort
+	}
 	config := h3.QUICConfig.Clone()
 	config.EnableDatagrams = true
 	config.EnableStreamResetPartialDelivery = true
-	ln, err := transport.ListenEarly(h3.TLSConfig, config)
-	if err != nil {
-		l.signalReady(err)
-		return err
+	listeners := make([]*quic.EarlyListener, 0, count)
+	addr := l.config.Addr
+	for range count {
+		pc, err := lc.ListenPacket(ctx, "udp", addr)
+		if err != nil {
+			l.signalReady(err)
+			return err
+		}
+		defer pc.Close()
+		transport := &quic.Transport{Conn: pc}
+		defer transport.Close()
+		ln, err := transport.ListenEarly(h3.TLSConfig, config)
+		if err != nil {
+			l.signalReady(err)
+			return err
+		}
+		listeners = append(listeners, ln)
+		// With port zero the first bind selects the port for the whole group.
+		addr = ln.Addr().String()
 	}
 
-	// Own acceptance so shutdown cannot race webtransport.Server.Serve startup.
-	// Close active connections while the socket can still send their close frames.
+	// Join all accept loops before waiting for connections. Keep every UDP
+	// socket open until the shared server has closed the live connections.
 	var connections sync.WaitGroup
 	defer func() {
-		_ = ln.Close()
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
 		_ = server.Close()
 		connections.Wait()
 	}()
-	l.boundAddr.Store(ln.Addr().String())
+	l.boundAddr.Store(addr)
 	stopReloadPoll := l.startCertificateReloadPoll(ctx)
 	defer stopReloadPoll()
-	log.Printf("golem/net: listening transport=%q addr=%q path=%q", l.config.Transport, l.config.Addr, l.config.Path)
+	log.Printf("golem/net: listening transport=%q addr=%q path=%q udp_sockets=%d", l.config.Transport, addr, l.config.Path, count)
+	acceptCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopped := make(chan error, count)
+	for index, ln := range listeners {
+		go func() {
+			stopped <- l.acceptWebTransport(acceptCtx, ln, server, &connections, index)
+		}()
+	}
 	l.signalReady(nil)
-	for {
+	err = <-stopped
+	cancel()
+	for range count - 1 {
+		<-stopped
+	}
+	return err
+}
+
+func (l *Listener) acceptWebTransport(ctx context.Context, ln *quic.EarlyListener, server *webtransport.Server, connections *sync.WaitGroup, index int) error {
+	for accepted := 1; ; accepted++ {
 		conn, err := ln.Accept(ctx)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, quic.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
@@ -857,6 +893,9 @@ func (l *Listener) listenAndServeWebTransport(ctx context.Context, mux *http.Ser
 			}
 			log.Printf("golem/net: listener stopped transport=%q addr=%q path=%q error=%v", l.config.Transport, l.config.Addr, l.config.Path, err)
 			return err
+		}
+		if l.config.WebTransportSocketCount > 1 && (accepted == 1 || accepted%100 == 0) {
+			log.Printf("golem/net: udp_socket=%d accepted=%d", index, accepted)
 		}
 		connections.Go(func() {
 			defer conn.CloseWithError(0, "")
