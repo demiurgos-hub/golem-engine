@@ -6,7 +6,7 @@ alwaysApply: false
 
 # `golem` (runtime)
 
-`ServerConfig.WebTransportSocketCount` passes the requested count to the integrated WebTransport listener. `Server.WebTransportSocketStats` forwards per-socket counters. The QUIC fork owns binding and routing, with Linux-only sharding and single-socket fallback.
+`ServerConfig.WebTransportSocketCount` passes the requested count to the integrated WebTransport listener. `ServerConfigFromEnv` accepts non-negative `GOLEM_WT_SOCKET_COUNT` values. Zero selects the listener default of four sockets capped at GOMAXPROCS on Linux and one elsewhere. `Server.WebTransportSocketStats` forwards per-socket counters. The QUIC fork owns binding and routing, with Linux-only sharding and single-socket fallback.
 
 `ObserveReplication` registers any number of observers (atomic snapshot list, removable at any time) that run on the tick goroutine after the replication flush, before interest/visibility/owner filtering, with spawned/changed/removed IDs and `Moved` (`EntitySpaceMove{ID, From, To}`, straight from `FlushResult.Moves`). Inside the callback, flushed masks and `FullUpdate`/`MarshalDeltaMask` are tick-coherent; observers must not block or retain frame slices. It costs one atomic load with no observers. `OnUpdates` stays a single slot for game code.
 

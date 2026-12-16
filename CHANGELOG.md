@@ -8,8 +8,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
-- On Linux, `ServerConfig.WebTransportSocketCount` lets one WebTransport listener spread connections across UDP sockets on the same port. Zero keeps one socket. Other platforms fall back to one socket with a warning. `Server.WebTransportSocketStats` reports per-socket traffic and assignments.
-
+- Set `ServerConfig.WebTransportSocketCount` or pass `GOLEM_WT_SOCKET_COUNT` through `ServerConfigFromEnv` to control how many UDP sockets share the integrated WebTransport port. `Server.WebTransportSocketStats()` reports per-socket traffic and connection assignments.
 - `Registry.PendingRemovalRevision` returns the first queued deletion for an ID without consuming it. `Registry.ExitRevision` resolves that deletion or the current revision for a visibility exit.
 - Golem Inspector’s Workbench adds searchable type filters, one search box for types and IDs, session stars, keyboard shortcuts, camera follow and a density overlay. Customize each type’s color and symbol per project in your browser.
 - Copy an entity’s ID or JSON and download filtered summaries as CSV or JSON, or full decoded state as JSON.
@@ -18,6 +17,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- The integrated WebTransport listener now defaults to four UDP sockets on Linux, capped at `GOMAXPROCS`. Set the count to `1` for the previous behavior, `0` for automatic selection or any positive count to override the cap. Linux startup fails if any requested socket cannot be opened. Other platforms use one socket and warn on explicit requests for more.
 - The server and native Go client now use the Golem forks of quic-go v0.66.0 and webtransport-go v0.14.0 by default. QUIC packs multiple datagrams into one packet. To absorb bursts, the Go receiver now buffers up to 256 datagrams per QUIC connection and 256 per HTTP/3 stream. Applications need no module overrides.
 - **Breaking change for custom WebTransport servers** — use `github.com/demiurgos-hub/quic-go`, `github.com/demiurgos-hub/quic-go/http3` and `github.com/demiurgos-hub/webtransport-go` for types passed to or returned by Golem. Set `quic.Config.RequireStreamCreditRelease` to `true` before accepting connections for `ServeQUICConn`. The built-in listener and `webtransport.Server.Serve` handle this automatically.
 - Interest replication reuses visibility results, encoding buffers and queued stream batches. Rebake the Go server to enable direct encoding for generated entities. Older generated entities keep the ordinary serializer path. Wire formats and schema fingerprints are unchanged.

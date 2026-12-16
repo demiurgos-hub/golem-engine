@@ -1,6 +1,9 @@
 package net
 
-import "time"
+import (
+	"runtime"
+	"time"
+)
 
 // Config holds settings for the integrated transport listener and HTTP server.
 type Config struct {
@@ -29,6 +32,18 @@ type Config struct {
 	// the WebSocket endpoint accepts any scheme because local pages may be
 	// served over plain HTTP.
 	WebTransportAllowSameHostOrigin bool
-	// WebTransportSocketCount requests a group of UDP sockets on Linux. Zero defaults to one.
+	// WebTransportSocketCount sets the number of UDP sockets on the integrated
+	// WebTransport port. Zero selects min(4, GOMAXPROCS) on Linux and one
+	// elsewhere. Other platforms warn and use one if asked for more than one.
 	WebTransportSocketCount int
+}
+
+func (c Config) webTransportSocketCount() int {
+	if c.WebTransportSocketCount != 0 {
+		return c.WebTransportSocketCount
+	}
+	if runtime.GOOS == "linux" {
+		return min(4, runtime.GOMAXPROCS(0))
+	}
+	return 1
 }

@@ -828,10 +828,7 @@ func (l *Listener) listenAndServeWebTransport(ctx context.Context, mux *http.Ser
 	if l.config.DevSelfSignedCert && len(certificate.hashes) > 0 {
 		log.Printf("golem/net: webtransport dev self-signed certificate ready addr=%q hashes=%s", l.config.Addr, formatCertificateHashes(certificate.hashes))
 	}
-	count := l.config.WebTransportSocketCount
-	if count == 0 {
-		count = 1
-	}
+	count := l.config.webTransportSocketCount()
 	transport, err := quic.NewServerTransport(l.config.Addr, count)
 	if err != nil {
 		l.signalReady(err)

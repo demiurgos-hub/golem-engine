@@ -11,7 +11,7 @@ import (
 
 var allConfigEnvNames = []string{
 	EnvAddr, EnvTLSCertFile, EnvTLSKeyFile, EnvTLSReloadInterval,
-	EnvWebTransportAllowedOrigins, EnvTickRate,
+	EnvWebTransportAllowedOrigins, EnvWebTransportSocketCount, EnvTickRate,
 	EnvPublicURL, EnvWebSocketFallbackURL, EnvTLSPinned,
 }
 
@@ -45,6 +45,7 @@ func TestServerConfigFromEnv(t *testing.T) {
 		TLSKeyFile:                 "base.key",
 		TLSReloadInterval:          time.Minute,
 		WebTransportAllowedOrigins: []string{"https://base.example"},
+		WebTransportSocketCount:    2,
 		StaticDir:                  "static",
 	}
 	tests := []struct {
@@ -61,7 +62,7 @@ func TestServerConfigFromEnv(t *testing.T) {
 			name: "blank values leave base",
 			env: map[string]string{
 				EnvAddr: "   ", EnvTLSCertFile: "\t", EnvTLSReloadInterval: " ",
-				EnvWebTransportAllowedOrigins: " ", EnvTickRate: "  ",
+				EnvWebTransportAllowedOrigins: " ", EnvWebTransportSocketCount: " ", EnvTickRate: "  ",
 			},
 			want: func(c ServerConfig) ServerConfig { return c },
 		},
@@ -73,6 +74,7 @@ func TestServerConfigFromEnv(t *testing.T) {
 				EnvTLSKeyFile:                 "/certs/privkey.pem ",
 				EnvTLSReloadInterval:          " 30s ",
 				EnvWebTransportAllowedOrigins: " https://a.example , ,https://b.example:8443,",
+				EnvWebTransportSocketCount:    " 8 ",
 				EnvTickRate:                   " 60 ",
 			},
 			want: func(c ServerConfig) ServerConfig {
@@ -81,9 +83,27 @@ func TestServerConfigFromEnv(t *testing.T) {
 				c.TLSKeyFile = "/certs/privkey.pem"
 				c.TLSReloadInterval = 30 * time.Second
 				c.WebTransportAllowedOrigins = []string{"https://a.example", "https://b.example:8443"}
+				c.WebTransportSocketCount = 8
 				c.TickRate = 60
 				return c
 			},
+		},
+		{
+			name: "zero socket count restores automatic selection",
+			env:  map[string]string{EnvWebTransportSocketCount: "0"},
+			want: func(c ServerConfig) ServerConfig { c.WebTransportSocketCount = 0; return c },
+		},
+		{
+			name:    "negative socket count ignored",
+			env:     map[string]string{EnvWebTransportSocketCount: "-1"},
+			want:    func(c ServerConfig) ServerConfig { return c },
+			wantLog: EnvWebTransportSocketCount,
+		},
+		{
+			name:    "non-numeric socket count ignored",
+			env:     map[string]string{EnvWebTransportSocketCount: "many"},
+			want:    func(c ServerConfig) ServerConfig { return c },
+			wantLog: EnvWebTransportSocketCount,
 		},
 		{
 			name: "zero reload interval disables",

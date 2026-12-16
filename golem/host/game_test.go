@@ -32,6 +32,7 @@ func clearGameEnv(t *testing.T) {
 	for _, name := range []string{
 		EnvSnapshotDir, EnvSnapshotInterval,
 		golem.EnvPublicURL, golem.EnvWebSocketFallbackURL, golem.EnvTLSPinned,
+		golem.EnvWebTransportSocketCount,
 		inspector.EnvHubURL, inspector.EnvToken, inspector.EnvTargetID, inspector.EnvLabels, inspector.EnvRateHz,
 	} {
 		t.Setenv(name, "")

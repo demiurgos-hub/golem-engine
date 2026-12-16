@@ -112,8 +112,11 @@ type ServerConfig struct {
 	// the request host, regardless of port. WebTransport requires an HTTPS
 	// origin; the WebSocket endpoint accepts any scheme.
 	WebTransportAllowSameHostOrigin bool
-	// WebTransportSocketCount requests a shared UDP port on Linux. Zero uses one socket.
-	// Other platforms warn and use one socket when asked for more than one.
+	// WebTransportSocketCount sets how many UDP sockets share the integrated
+	// WebTransport port. Zero selects four on Linux, capped at GOMAXPROCS,
+	// and one elsewhere. Set one to disable sharing. Explicit positive counts
+	// bypass the CPU cap on Linux. Other platforms warn and use one socket
+	// when asked for more. A negative count fails WebTransport startup.
 	WebTransportSocketCount int
 	StaticDir               string          // directory of static files served over HTTP (optional)
 	MapDir                  string          // directory of map files served at /maps/ over HTTP (optional)
@@ -901,7 +904,9 @@ func (s *Server) TickStats() TickStats {
 // to call from any goroutine.
 func (s *Server) Transport() Transport { return s.config.Transport }
 
-// WebTransportSocketStats returns cumulative UDP counters for the integrated WebTransport listener.
+// WebTransportSocketStats returns cumulative UDP counters in socket bind order.
+// Its length is the actual socket count. It returns nil while the integrated
+// WebTransport listener is inactive.
 func (s *Server) WebTransportSocketStats() []quic.ServerSocketStats {
 	return s.listener.WebTransportSocketStats()
 }

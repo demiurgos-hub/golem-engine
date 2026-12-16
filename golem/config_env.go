@@ -22,6 +22,9 @@ const (
 	// EnvWebTransportAllowedOrigins replaces
 	// ServerConfig.WebTransportAllowedOrigins with a comma-separated list.
 	EnvWebTransportAllowedOrigins = "GOLEM_WT_ALLOWED_ORIGINS"
+	// EnvWebTransportSocketCount overrides ServerConfig.WebTransportSocketCount.
+	// Zero restores automatic socket selection.
+	EnvWebTransportSocketCount = "GOLEM_WT_SOCKET_COUNT"
 	// EnvTickRate overrides ServerConfig.TickRate with a positive integer.
 	EnvTickRate = "GOLEM_TICK_RATE"
 )
@@ -40,12 +43,12 @@ const (
 
 // ServerConfigFromEnv returns base with fields overridden by the GOLEM_ADDR,
 // GOLEM_TLS_CERT_FILE, GOLEM_TLS_KEY_FILE, GOLEM_TLS_RELOAD_INTERVAL,
-// GOLEM_WT_ALLOWED_ORIGINS and GOLEM_TICK_RATE environment variables. A
-// variable that is unset or blank after trimming leaves its field unchanged.
+// GOLEM_WT_ALLOWED_ORIGINS, GOLEM_WT_SOCKET_COUNT and GOLEM_TICK_RATE
+// environment variables. Unset or blank values leave fields unchanged.
 // GOLEM_WT_ALLOWED_ORIGINS is comma-separated (entries trimmed, empty entries
-// dropped) and replaces the base list. A malformed value (a duration that is
-// not valid Go syntax or is negative, or a tick rate that is not a positive
-// integer) is logged with its variable name and ignored. It never fails.
+// dropped) and replaces the base list. The socket count and reload duration
+// must be non-negative and the tick rate must be positive. Malformed values
+// are logged with the variable name and ignored. It never fails.
 func ServerConfigFromEnv(base ServerConfig) ServerConfig {
 	cfg := base
 	if v, ok := lookupEnvTrimmed(EnvAddr); ok {
@@ -70,6 +73,13 @@ func ServerConfigFromEnv(base ServerConfig) ServerConfig {
 	}
 	if v, ok := lookupEnvTrimmed(EnvWebTransportAllowedOrigins); ok {
 		cfg.WebTransportAllowedOrigins = splitEnvList(v)
+	}
+	if v, ok := lookupEnvTrimmed(EnvWebTransportSocketCount); ok {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.WebTransportSocketCount = n
+		} else {
+			logIgnoredEnv(EnvWebTransportSocketCount, v, "want a non-negative integer, or 0 for automatic selection")
+		}
 	}
 	if v, ok := lookupEnvTrimmed(EnvTickRate); ok {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
