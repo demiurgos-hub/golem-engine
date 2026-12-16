@@ -17,8 +17,8 @@ type eventualStateChange struct {
 
 type eventualInFlightEntry struct {
 	token uint64
-	start int
-	count int
+	start int32
+	count int32
 }
 
 const eventualRemovedPruneThreshold = 256
@@ -26,11 +26,13 @@ const eventualRemovedPruneThreshold = 256
 type eventualStateTracker struct {
 	// Keep the steady-state hot fields in the first 64-byte cache line:
 	// dirtySet stays nil until loss/gating occurs so hasDirty() checks a single
-	// word without chasing an empty map header.
+	// word without chasing an empty map header. inFlightInline holds the common
+	// 1..4 in-flight tokens directly beside it to avoid a second heap pointer chase.
 	dirtySet        map[int64]eventualStateChange
 	inFlight        []eventualInFlightEntry
 	inFlightHead    int
 	inFlightBuf     []eventualStateChange
+	inFlightInline  [4]eventualInFlightEntry
 	inFlightBufHead int
 
 	dirtyQueue []int64
@@ -137,10 +139,11 @@ func newEventualStateTickCache() *eventualStateTickCache {
 }
 
 func newEventualStateTracker() *eventualStateTracker {
-	return &eventualStateTracker{
-		inFlight:    make([]eventualInFlightEntry, 0, 8),
+	t := &eventualStateTracker{
 		inFlightBuf: make([]eventualStateChange, 0, 32),
 	}
+	t.inFlight = t.inFlightInline[:0]
+	return t
 }
 
 func (t *eventualStateTracker) syncDirtyRegistration() {
@@ -295,9 +298,9 @@ func (t *eventualStateTracker) markSent(token uint64, changes []eventualStateCha
 		}
 	}
 
-	start := len(t.inFlightBuf)
+	start := int32(len(t.inFlightBuf))
 	t.inFlightBuf = append(t.inFlightBuf, changes...)
-	entry := eventualInFlightEntry{token: token, start: start, count: len(changes)}
+	entry := eventualInFlightEntry{token: token, start: start, count: int32(len(changes))}
 	if len(t.inFlight) == t.inFlightHead || t.inFlight[len(t.inFlight)-1].token < token {
 		t.inFlight = append(t.inFlight, entry)
 	} else {
@@ -329,7 +332,7 @@ func (t *eventualStateTracker) compactInFlight() {
 	}
 	active := t.inFlight[t.inFlightHead:]
 	ordered := true
-	prevEnd := 0
+	prevEnd := int32(0)
 	for _, e := range active {
 		if e.start < prevEnd {
 			ordered = false
@@ -338,7 +341,7 @@ func (t *eventualStateTracker) compactInFlight() {
 		prevEnd = e.start + e.count
 	}
 	if ordered {
-		w := 0
+		w := int32(0)
 		for i, e := range active {
 			if e.start != w {
 				copy(t.inFlightBuf[w:], t.inFlightBuf[e.start:e.start+e.count])
@@ -352,13 +355,13 @@ func (t *eventualStateTracker) compactInFlight() {
 		t.inFlightBufHead = 0
 		return
 	}
-	total := 0
+	total := int32(0)
 	for _, e := range active {
 		total += e.count
 	}
 	fresh := make([]eventualStateChange, 0, total)
 	for i, e := range active {
-		start := len(fresh)
+		start := int32(len(fresh))
 		fresh = append(fresh, t.inFlightBuf[e.start:e.start+e.count]...)
 		t.inFlight[i] = eventualInFlightEntry{token: e.token, start: start, count: e.count}
 	}
@@ -411,7 +414,7 @@ func (t *eventualStateTracker) clearEntity(id int64) {
 		if len(dst) == 0 {
 			continue
 		}
-		e.count = len(dst)
+		e.count = int32(len(dst))
 		t.inFlight[w] = e
 		w++
 	}
@@ -512,7 +515,7 @@ func (t *eventualStateTracker) applySingleFeedback(f golemnet.EventualStateDeliv
 				t.inFlightHead = 0
 				t.inFlightBuf = t.inFlightBuf[:0]
 				t.inFlightBufHead = 0
-			} else if nextStart := t.inFlight[t.inFlightHead].start; nextStart > t.inFlightBufHead {
+			} else if nextStart := int(t.inFlight[t.inFlightHead].start); nextStart > t.inFlightBufHead {
 				t.inFlightBufHead = nextStart
 			}
 			return
@@ -523,7 +526,7 @@ func (t *eventualStateTracker) applySingleFeedback(f golemnet.EventualStateDeliv
 			t.inFlightHead = 0
 			t.inFlightBuf = t.inFlightBuf[:0]
 			t.inFlightBufHead = 0
-		} else if nextStart := t.inFlight[t.inFlightHead].start; nextStart > t.inFlightBufHead {
+		} else if nextStart := int(t.inFlight[t.inFlightHead].start); nextStart > t.inFlightBufHead {
 			t.inFlightBufHead = nextStart
 		}
 		return

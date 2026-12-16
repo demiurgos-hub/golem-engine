@@ -319,6 +319,7 @@ type Server struct {
 	slotCompactOwner   []registry.SlotCompactOwner
 	deltaTickGen       uint32
 	compactTickGen     uint32
+	slabFree           chan *tickSlab
 
 	// SpaceAcks waiting for the tick: the latest acknowledged transition per
 	// session, kept outside msgQueue so none is ever dropped. spaceAckQueued
@@ -2857,7 +2858,7 @@ func (s *Server) prepareCompactDeltaSlots() (int, uint32, []registry.SlotCompact
 // batched StreamWakes without per-session buffer allocations, map lookups, or
 // redundant byte copies.
 func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
-	slab := acquireTickSlab()
+	slab := s.acquireTickSlab()
 	defer slab.Release()
 
 	defaultWrap := s.listener.UsesDefaultEntityWrapper()
@@ -3429,7 +3430,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	canPoolSlab := s.onUpdates == nil && !useDatagrams
 	var slab *tickSlab
 	if canPoolSlab {
-		slab = acquireTickSlab()
+		slab = s.acquireTickSlab()
 		defer slab.Release()
 	} else {
 		slab = &tickSlab{buf: make([]byte, 0, 64*1024)}
