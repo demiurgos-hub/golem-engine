@@ -96,10 +96,15 @@ func (s *Server) publishReplicationFrame(result registry.FlushResult) {
 	}
 	frame := ReplicationFrame{Tick: s.tick, Spawned: result.SpawnIDs, Changed: result.DeltaIDs, Moved: result.Moves}
 	if len(result.Removals) > 0 {
-		frame.Removed = make([]RemovedEntity, len(result.Removals))
+		removed := s.observerRemoved[:0]
 		for i, id := range result.Removals {
-			frame.Removed[i] = RemovedEntity{ID: id, Revision: result.RemovalRevisions[i]}
+			removed = append(removed, RemovedEntity{ID: id, Revision: result.RemovalRevisions[i]})
 		}
+		s.observerRemoved = removed
+		frame.Removed = removed
+		defer func() {
+			s.observerRemoved = s.observerRemoved[:0]
+		}()
 	}
 	for _, o := range *p {
 		o.fn(frame)

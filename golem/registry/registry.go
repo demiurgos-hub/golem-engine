@@ -607,6 +607,7 @@ func (r *Registry) FlushAllCompactInto(
 	result *FlushResult,
 	slab []byte,
 	maxPayloadBytes int,
+	populateDeltaIDs bool,
 	tickGen uint32,
 	slotHot []SlotCompactHot,
 	slotOwner []SlotCompactOwner,
@@ -652,6 +653,9 @@ func (r *Registry) FlushAllCompactInto(
 			if d, ok := e.(ReplicationDeltaEntity); ok {
 				mask = d.LastFlushMask()
 			}
+			if populateDeltaIDs {
+				result.DeltaIDs = append(result.DeltaIDs, id)
+			}
 			flushedCount++
 			metaOut = append(metaOut, FlushedCompactMeta{
 				ID:           id,
@@ -664,7 +668,7 @@ func (r *Registry) FlushAllCompactInto(
 	if len(r.reporters) != 0 {
 		var repCount int
 		var err error
-		slab, metaOut, repCount, err = r.flushReportersCompactLocked(spawnedIDs, slab, maxPayloadBytes, tickGen, slotHot, slotOwner, metaOut)
+		slab, metaOut, repCount, err = r.flushReportersCompactLocked(result, spawnedIDs, slab, maxPayloadBytes, populateDeltaIDs, tickGen, slotHot, slotOwner, metaOut)
 		flushedCount += repCount
 		if err != nil {
 			return slab, metaOut, flushedCount, err

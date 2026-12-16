@@ -113,4 +113,21 @@ func TestCallbackFreeDatagramInterestArenaAllocations(t *testing.T) {
 	if s.ReplicationStats().DeltasFlushed != 1 || len(s.slotCompactHot) != 1 || s.slotCompactHot[0].Gen != s.compactTickGen {
 		t.Fatal("expected a flushed compact delta in the arena compact slot table")
 	}
+
+	// Verify zero allocations persist with an active replication observer
+	// (such as an attached Inspector agent) on the datagram arena fast path.
+	var observedChanged int
+	remove := s.ObserveReplication(func(f ReplicationFrame) {
+		observedChanged += len(f.Changed)
+	})
+	defer remove()
+	tick()
+	tick()
+	observedChanged = 0
+	if n := testing.AllocsPerRun(100, tick); n != 0 {
+		t.Fatalf("steady-state observed datagram interest tick allocated %v times", n)
+	}
+	if observedChanged != 101 { // 1 warmup + 100 measured runs inside AllocsPerRun
+		t.Fatalf("observer saw %d changed entities over AllocsPerRun(100), want 101", observedChanged)
+	}
 }

@@ -715,9 +715,11 @@ func (r *Registry) preparePolledDeltaLocked(
 // slab as 4-byte length-prefixed compact datagram records and stamps bound
 // slots in slotHot with tickGen. Caller holds r.mu.
 func (r *Registry) flushReportersCompactLocked(
+	result *FlushResult,
 	spawnedIDs map[int64]bool,
 	slab []byte,
 	maxPayloadBytes int,
+	populateDeltaIDs bool,
 	tickGen uint32,
 	slotHot []SlotCompactHot,
 	slotOwner []SlotCompactOwner,
@@ -807,6 +809,9 @@ func (r *Registry) flushReportersCompactLocked(
 				slab = slab[:start]
 				fallback = true
 			}
+			if populateDeltaIDs {
+				result.DeltaIDs = append(result.DeltaIDs, h.id)
+			}
 			flushedCount++
 			if slot := h.interestSlot; uint(slot) < uint(slotLen) {
 				slotHot[slot] = SlotCompactHot{
@@ -856,6 +861,9 @@ func (r *Registry) flushReportersCompactLocked(
 			var mask uint64
 			if d, ok := h.entity.(ReplicationDeltaEntity); ok {
 				mask = d.LastFlushMask()
+			}
+			if populateDeltaIDs {
+				result.DeltaIDs = append(result.DeltaIDs, h.id)
 			}
 			flushedCount++
 			if slot := h.interestSlot; uint(slot) < uint(slotLen) {

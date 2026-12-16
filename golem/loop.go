@@ -261,6 +261,7 @@ type Server struct {
 	onTick               TickFunc
 	onUpdates            UpdateFunc
 	replicationObservers replicationObservers
+	observerRemoved      []RemovedEntity
 	onContact            ContactFunc
 	onContact3D          Contact3DFunc
 	removalSerializer    RemovalSerializer
@@ -2721,7 +2722,7 @@ func (s *Server) runInterestTick() error {
 	if !spacesActive && !hasOrphans {
 		ownershipPending := s.snapshotOwnershipRefreshLocked()
 		needStayedIDs := len(ownershipPending) > 0 || len(resyncs) > 0
-		if s.usesDatagramStateUpdates() && (s.onUpdates != nil || s.hasReplicationObservers() || s.listener.HasWebSocketSessions()) {
+		if s.usesDatagramStateUpdates() && (s.onUpdates != nil || s.listener.HasWebSocketSessions()) {
 			needStayedIDs = true
 		}
 		s.diffArena.NeedStayedIDs = needStayedIDs
@@ -2861,6 +2862,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 
 	defaultWrap := s.listener.UsesDefaultEntityWrapper()
 	maxDatagramPayload := golemnet.EventualStateDatagramPayloadBudget()
+	hasObservers := s.hasReplicationObservers()
 	slotCap, tickGen, slotHot, slotOwner := s.prepareCompactDeltaSlots()
 
 	var (
@@ -2868,7 +2870,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		err           error
 	)
 	slab.buf, s.flushedCompactMeta, deltasFlushed, err = s.reg.FlushAllCompactInto(
-		&s.flushResult, slab.buf, maxDatagramPayload,
+		&s.flushResult, slab.buf, maxDatagramPayload, hasObservers,
 		tickGen, slotHot, slotOwner, s.flushedCompactMeta[:0],
 	)
 	if err != nil {
@@ -2880,11 +2882,15 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 	scratch := &s.replicationScratch
 	scratch.init()
 	s.eventualCache.reset()
+	// Registered after slab.Release() so observers run before the slab is released.
 	defer func() {
 		clear(s.sessionEntries)
 		s.sessionEntries = s.sessionEntries[:0]
 		scratch.reset()
 		s.eventualCache.reset()
+		if hasObservers {
+			s.publishReplicationFrame(s.flushResult)
+		}
 		s.flushResult.Reset()
 		s.flushedCompactMeta = s.flushedCompactMeta[:0]
 	}()
@@ -3417,7 +3423,7 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
 	defer s.diffArena.Reset()
 	useDatagrams := s.usesDatagramStateUpdates()
-	if useDatagrams && s.onUpdates == nil && !s.hasReplicationObservers() && !s.listener.HasWebSocketSessions() {
+	if useDatagrams && s.onUpdates == nil && !s.listener.HasWebSocketSessions() {
 		return s.deliverInterestDatagramArenaTick(ownershipPending, resyncs)
 	}
 	canPoolSlab := s.onUpdates == nil && !useDatagrams

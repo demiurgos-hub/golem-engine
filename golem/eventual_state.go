@@ -24,17 +24,16 @@ type eventualInFlightEntry struct {
 const eventualRemovedPruneThreshold = 256
 
 type eventualStateTracker struct {
-	dirtySet   map[int64]eventualStateChange
-	dirtyQueue []int64
-
-	// inFlight holds active unacknowledged datagram tokens in ascending token
-	// order; inFlightBuf stores their changes contiguously without per-token
-	// slice allocations or hash map overhead.
+	// Keep the steady-state hot fields in the first 64-byte cache line:
+	// dirtySet stays nil until loss/gating occurs so hasDirty() checks a single
+	// word without chasing an empty map header.
+	dirtySet        map[int64]eventualStateChange
 	inFlight        []eventualInFlightEntry
 	inFlightHead    int
 	inFlightBuf     []eventualStateChange
 	inFlightBufHead int
 
+	dirtyQueue []int64
 	// gated merges changes sent on the stream while a space transition awaits
 	// SpaceAck; releaseGated turns them into dirty state. Nil when unused.
 	gated map[int64]eventualStateChange
@@ -139,7 +138,6 @@ func newEventualStateTickCache() *eventualStateTickCache {
 
 func newEventualStateTracker() *eventualStateTracker {
 	return &eventualStateTracker{
-		dirtySet:    make(map[int64]eventualStateChange),
 		inFlight:    make([]eventualInFlightEntry, 0, 8),
 		inFlightBuf: make([]eventualStateChange, 0, 32),
 	}
@@ -211,6 +209,9 @@ func (t *eventualStateTracker) markDirtyChange(ch eventualStateChange) {
 		return
 	}
 	wasEmpty := len(t.dirtySet) == 0 && len(t.gated) == 0
+	if t.dirtySet == nil {
+		t.dirtySet = make(map[int64]eventualStateChange)
+	}
 	if existing, ok := t.dirtySet[ch.id]; ok {
 		t.dirtySet[ch.id] = mergeEventualChange(existing, ch)
 		return

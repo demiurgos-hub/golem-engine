@@ -178,9 +178,9 @@ func TestCompactFlushSlotBoundsAndOversizeFallback(t *testing.T) {
 		var result FlushResult
 		var hot [2]SlotCompactHot
 		gen := uint32(i + 1)
-		slab, meta, n, err := r.FlushAllCompactInto(&result, make([]byte, 0, 64), 100, gen, hot[:], nil, nil)
-		if err != nil || n != 1 {
-			t.Fatalf("slot=%d: count=%d err=%v", slot, n, err)
+		slab, meta, n, err := r.FlushAllCompactInto(&result, make([]byte, 0, 64), 100, true, gen, hot[:], nil, nil)
+		if err != nil || n != 1 || len(result.DeltaIDs) != 1 || result.DeltaIDs[0] != 1 {
+			t.Fatalf("slot=%d: count=%d deltaIDs=%v err=%v", slot, n, result.DeltaIDs, err)
 		}
 		if slot == 1 {
 			if hot[1].Gen != gen || hot[1].ID != 1 || hot[1].Mask != uint64(i+1) || len(meta) != 0 {
@@ -200,7 +200,7 @@ func TestCompactFlushSlotBoundsAndOversizeFallback(t *testing.T) {
 	reporter.Set(99)
 	var result FlushResult
 	var hot [2]SlotCompactHot
-	slab, _, n, err := r.FlushAllCompactInto(&result, make([]byte, 0, 64), 4, 50, hot[:], nil, nil)
+	slab, _, n, err := r.FlushAllCompactInto(&result, make([]byte, 0, 64), 4, false, 50, hot[:], nil, nil)
 	if err != nil || n != 1 {
 		t.Fatalf("oversize: count=%d err=%v", n, err)
 	}
