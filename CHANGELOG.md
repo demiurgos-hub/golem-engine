@@ -20,6 +20,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- WebTransport datagram replication now reuses encoding and send buffers. Regenerate Go server entities with `golem-bake` to share compact deltas across recipients. Existing clients and the wire format remain compatible.
+- Low-level listeners can use `OnBorrowedEventualStateFeedback` to process ACK and loss feedback without an extra copy. The existing `OnEventualStateFeedback` hook still provides a slice that callers may retain.
 - The integrated WebTransport listener now defaults to four UDP sockets on Linux, capped at `GOMAXPROCS`. Set the count to `1` for the previous behavior, `0` for automatic selection or any positive count to override the cap. Linux startup fails if any requested socket cannot be opened. Other platforms use one socket and warn on explicit requests for more.
 - The server and native Go client now use the Golem forks of quic-go v0.66.0 and webtransport-go v0.14.0 by default. QUIC packs multiple datagrams into one packet. To absorb bursts, the Go receiver now buffers up to 256 datagrams per QUIC connection and 256 per HTTP/3 stream. Applications need no module overrides.
 - **Breaking change for custom WebTransport servers** — use `github.com/demiurgos-hub/quic-go`, `github.com/demiurgos-hub/quic-go/http3` and `github.com/demiurgos-hub/webtransport-go` for types passed to or returned by Golem. Set `quic.Config.RequireStreamCreditRelease` to `true` before accepting connections for `ServeQUICConn`. The built-in listener and `webtransport.Server.Serve` handle this automatically.

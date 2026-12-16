@@ -288,7 +288,7 @@ type Server struct {
 	// msgPending is the undispatched rest of the batch drainMessages is
 	// dispatching, so a hook that panics does not lose it: Run's
 	// finishSessionEvents reads it first. Tick goroutine only.
-	msgPending         []pendingMsg
+	msgPending            []pendingMsg
 	replicationScratch    replicationScratch
 	eventualScratch       eventualStateSendScratch
 	eventualTrackers      map[int64]*eventualStateTracker
@@ -555,7 +555,7 @@ func NewServer(cfg ServerConfig) *Server {
 	s.listener.OnDatagram(s.enqueueDatagram)
 	s.listener.OnReliableUnordered(s.enqueueReliableUnordered)
 	s.listener.OnReliableOrdered(s.enqueueReliableOrdered)
-	s.listener.OnEventualStateFeedback(s.enqueueEventualStateFeedback)
+	s.listener.OnBorrowedEventualStateFeedback(s.enqueueEventualStateFeedback)
 	s.listener.OnSpaceAck(s.enqueueSpaceAck)
 	s.listener.OnEntityResync(s.enqueueEntityResync)
 	s.listener.OnDisconnect(s.enqueueDisconnect)

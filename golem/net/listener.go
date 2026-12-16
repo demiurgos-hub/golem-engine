@@ -240,8 +240,20 @@ func (l *Listener) OnReliableUnordered(fn func(*Session, []byte)) { l.onReliable
 func (l *Listener) OnReliableOrdered(fn func(*Session, []byte)) { l.onReliableOrdered = fn }
 
 // OnEventualStateFeedback registers a hook called when eventual state datagrams are ACKed or lost.
-// The feedback slice is borrowed for the duration of the callback and must not be retained.
+// The callback may retain its feedback slice.
 func (l *Listener) OnEventualStateFeedback(fn func(*Session, []EventualStateDelivery)) {
+	if fn == nil {
+		l.onEventualStateFeedback = nil
+		return
+	}
+	l.onEventualStateFeedback = func(s *Session, feedback []EventualStateDelivery) {
+		fn(s, append([]EventualStateDelivery(nil), feedback...))
+	}
+}
+
+// OnBorrowedEventualStateFeedback replaces the feedback hook with one that
+// consumes a borrowed slice. Copy any entries needed after the callback returns.
+func (l *Listener) OnBorrowedEventualStateFeedback(fn func(*Session, []EventualStateDelivery)) {
 	l.onEventualStateFeedback = fn
 }
 
@@ -772,13 +784,20 @@ func (l *Listener) SendEventualStateOwned(sessionID int64, token uint64, data []
 
 // SendEventualSlabOwned sends one state-aware datagram payload described by
 // slab frame offsets without copying bytes, releasing owner once the packet is
-// encoded or discarded on error/close/overflow.
+// encoded or discarded on error/close/overflow. Keep slab and frames immutable
+// until owner.Release. Each frame must lie within the supplied slab.
 func (l *Listener) SendEventualSlabOwned(sessionID int64, token uint64, slab []byte, frames []SlabFrame, owner Releaser) error {
-	total := 0
+	var total uint64
 	for _, sf := range frames {
-		total += int(sf.Len)
+		if uint64(sf.Off)+uint64(sf.Len) > uint64(len(slab)) || sf.Off+sf.Len < sf.Off {
+			if owner != nil {
+				owner.Release()
+			}
+			return fmt.Errorf("golem/net: datagram frame at %d with length %d outside slab", sf.Off, sf.Len)
+		}
+		total += uint64(sf.Len)
 	}
-	if total > maxEventualStateDatagramPayloadBytes {
+	if total > uint64(maxEventualStateDatagramPayloadBytes) {
 		if owner != nil {
 			owner.Release()
 		}

@@ -110,8 +110,38 @@ func TestEventualSlabReleaseOnCloseOverflowAndReject(t *testing.T) {
 	}
 }
 
+func TestEventualFeedbackOwnership(t *testing.T) {
+	l := NewListener(nil, Config{Transport: TransportWebTransport})
+	scratch := []EventualStateDelivery{{Token: 1}}
+	var got []EventualStateDelivery
+	hook := func(_ *Session, feedback []EventualStateDelivery) { got = feedback }
+	l.OnEventualStateFeedback(hook)
+	l.onEventualStateFeedback(nil, scratch)
+	scratch[0].Token = 2
+	if got[0].Token != 1 {
+		t.Fatal("retained feedback overwritten by the next receive")
+	}
+	l.OnBorrowedEventualStateFeedback(func(_ *Session, feedback []EventualStateDelivery) {
+		if &feedback[0] != &scratch[0] {
+			t.Fatal("borrowed hook received a copy")
+		}
+	})
+	l.onEventualStateFeedback(nil, scratch)
+	l.OnEventualStateFeedback(nil)
+	if l.onEventualStateFeedback != nil {
+		t.Fatal("feedback hook was not cleared")
+	}
+}
+
 func TestListenerSendEventualSlabOwnedReleasesOnErrors(t *testing.T) {
 	l := NewListener(nil, Config{Transport: TransportWebTransport})
+	for _, invalid := range []SlabFrame{{Off: 1, Len: 1}, {Off: ^uint32(0), Len: 2}} {
+		release := &countingReleaser{}
+		err := l.SendEventualSlabOwned(999, 1, []byte("x"), []SlabFrame{invalid}, release)
+		if err == nil || errors.Is(err, ErrSessionNotFound) || release.releases.Load() != 1 {
+			t.Fatalf("invalid frame %+v: %v, releases %d", invalid, err, release.releases.Load())
+		}
+	}
 	owner := &countingReleaser{}
 	if err := l.SendEventualSlabOwned(999, 1, []byte("x"), []SlabFrame{{Off: 0, Len: 1}}, owner); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("missing session err = %v, want ErrSessionNotFound", err)
