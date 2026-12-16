@@ -9,7 +9,7 @@ import (
 
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
-	"github.com/quic-go/webtransport-go"
+	"github.com/demiurgos-hub/webtransport-go"
 )
 
 // The raw WebTransport peers of these tests never acknowledge datagrams on

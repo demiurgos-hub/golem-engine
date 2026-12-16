@@ -17,9 +17,9 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	"github.com/quic-go/webtransport-go"
+	"github.com/demiurgos-hub/quic-go"
+	"github.com/demiurgos-hub/quic-go/http3"
+	"github.com/demiurgos-hub/webtransport-go"
 )
 
 // Listener manages client sessions and bridges the game-loop deltas to the
@@ -1298,6 +1298,7 @@ func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *h
 }
 
 // ConfigureWebTransportHTTP3Server applies the HTTP/3 settings required by golem WebTransport handlers.
+// Use the HTTP/3 server type from github.com/demiurgos-hub/quic-go/http3.
 // Without a caller-owned QUICConfig, it enables ten-second transport keepalives
 // so unchanged game state does not expire an otherwise healthy session.
 // An explicit QUICConfig is preserved, including a zero KeepAlivePeriod.
@@ -1314,8 +1315,9 @@ func ConfigureWebTransportHTTP3Server(h3 *http3.Server) *http3.Server {
 }
 
 // WebTransportServer returns the configured WebTransport server for callers
-// that mount the listener on a caller-owned HTTP/3 server. Callers still own
-// TLS configuration and server startup. Callers using ServeQUICConn directly
+// that mount the listener on a caller-owned HTTP/3 server from
+// github.com/demiurgos-hub/quic-go/http3. Callers own TLS configuration
+// and server startup. Callers using ServeQUICConn directly
 // must set EnableDatagrams, EnableStreamResetPartialDelivery and
 // RequireStreamCreditRelease to true before listening. Serve sets all three.
 func (l *Listener) WebTransportServer(h3 *http3.Server) *webtransport.Server {

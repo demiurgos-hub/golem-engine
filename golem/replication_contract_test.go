@@ -19,7 +19,7 @@ import (
 
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
-	"github.com/quic-go/webtransport-go"
+	"github.com/demiurgos-hub/webtransport-go"
 )
 
 // Keep a real transport boundary: the server's queues retain owned packet bytes

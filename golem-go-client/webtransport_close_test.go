@@ -17,7 +17,7 @@ import (
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
-	"github.com/quic-go/webtransport-go"
+	"github.com/demiurgos-hub/webtransport-go"
 )
 
 // Model the session-gone wait in older webtransport-go releases to verify

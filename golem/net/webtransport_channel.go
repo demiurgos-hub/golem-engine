@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/quic-go/webtransport-go"
+	"github.com/demiurgos-hub/webtransport-go"
 )
 
 // webTransportReliableChannel maps the transport-neutral reliable interface

@@ -14,7 +14,7 @@ import (
 	"github.com/coder/websocket"
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	"github.com/demiurgos-hub/golem-engine/golem/pb"
-	"github.com/quic-go/webtransport-go"
+	"github.com/demiurgos-hub/webtransport-go"
 )
 
 type interestTickEntity struct {

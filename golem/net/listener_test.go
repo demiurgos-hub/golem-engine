@@ -14,8 +14,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
+	"github.com/demiurgos-hub/quic-go"
+	"github.com/demiurgos-hub/quic-go/http3"
 )
 
 func TestPrepareWebTransportTLSWithDevSelfSignedCert(t *testing.T) {

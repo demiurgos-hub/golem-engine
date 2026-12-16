@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go/http3"
+	"github.com/demiurgos-hub/quic-go/http3"
 )
 
 // prepareWebTransportTLS resolves a TLS certificate and certificate hashes for WebTransport.

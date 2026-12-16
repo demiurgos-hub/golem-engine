@@ -10,6 +10,10 @@ github.com/demiurgos-hub/golem-engine/golem/nav v0.4.0 h1:e2BIOjFmVafiZGxUvHHrlB
 github.com/demiurgos-hub/golem-engine/golem/nav v0.4.0/go.mod h1:5IYkLyK2Zkjb1nCwDnobSimNpPJ7XymjIe6PgpUXdE4=
 github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.0 h1:B8RHcymKf+7feiXpDUOqDsJ6OmjN7VPtGJY3qvOHpT8=
 github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.0/go.mod h1:+w25bYi7w90c90pa53JCoSCGgNRTHtQgHdMBAEgrlPg=
+github.com/demiurgos-hub/quic-go v0.66.0-golem.1 h1:cw+aP0NlOUx55NKhYqCKTbC9QlW7XjVfxTZ0EdqYmog=
+github.com/demiurgos-hub/quic-go v0.66.0-golem.1/go.mod h1:iLgF5p7B/gjI1J9yFKzmaW6++NiwcVwM6y3m7LqhcqM=
+github.com/demiurgos-hub/webtransport-go v0.14.0-golem.1 h1:GkwLsqpzyu4v2C0DKWLDa6XIak1I1BHABwl0w+vlfUA=
+github.com/demiurgos-hub/webtransport-go v0.14.0-golem.1/go.mod h1:H76gCzJvphX8cCvwyKCnM+0JLbkEFvyncZ56xWQIvbM=
 github.com/dunglas/httpsfv v1.1.1 h1:HoSs101zIE9I23DlqlmljJ/OIi7ILwrH347pXhRZdxI=
 github.com/dunglas/httpsfv v1.1.1/go.mod h1:zID2mqw9mFsnt7YC3vYQ9/cjq30q41W+1AnDwH8TiMg=
 github.com/ebitengine/gomobile v0.0.0-20250923094054-ea854a63cce1 h1:+kz5iTT3L7uU+VhlMfTb8hHcxLO3TlaELlX8wa4XjA0=
@@ -26,10 +30,6 @@ github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4
 github.com/quic-go/go-ossfuzz-seeds v0.1.0/go.mod h1:3IOHRbJIc+L6YKMwfDtJAM9Vj9k0YY4muhuyUYk5tbk=
 github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
 github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
-github.com/quic-go/quic-go v0.66.0 h1:NCsBBGZrI2HZC6aKt4I89T5i4Crt39EYNqkh0w2Wgmg=
-github.com/quic-go/quic-go v0.66.0/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
-github.com/quic-go/webtransport-go v0.14.0 h1:Tl6ZQNnHyFvlNpa3911c3w87t8ybJXoxw/mDOPzVifY=
-github.com/quic-go/webtransport-go v0.14.0/go.mod h1:ymHbEkErwj+gxFaNf3WzjYjON3yOjTngolgMMNJ5daE=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 go.uber.org/mock v0.5.2 h1:LbtPTcP8A5k9WPXj54PPPbjcI4Y6lhyOZXn+VS7wNko=

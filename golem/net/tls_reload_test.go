@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
-	"github.com/quic-go/webtransport-go"
+	"github.com/demiurgos-hub/webtransport-go"
 )
 
 type testCertificatePair struct {

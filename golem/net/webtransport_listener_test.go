@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	"github.com/quic-go/webtransport-go"
+	"github.com/demiurgos-hub/quic-go"
+	"github.com/demiurgos-hub/quic-go/http3"
+	"github.com/demiurgos-hub/webtransport-go"
 )
 
 func decodeReliableBatchPayload(t *testing.T, payload []byte) [][]byte {

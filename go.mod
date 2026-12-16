@@ -8,9 +8,9 @@ require (
 	github.com/demiurgos-hub/golem-engine/golem/collision v0.4.0
 	github.com/demiurgos-hub/golem-engine/golem/nav v0.4.0
 	github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.0
+	github.com/demiurgos-hub/quic-go v0.66.0-golem.1
+	github.com/demiurgos-hub/webtransport-go v0.14.0-golem.1
 	github.com/hajimehoshi/ebiten/v2 v2.9.9
-	github.com/quic-go/quic-go v0.66.0
-	github.com/quic-go/webtransport-go v0.14.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 

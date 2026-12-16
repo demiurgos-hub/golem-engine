@@ -16,8 +16,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
-- WebTransport now uses quic-go v0.66.0 and webtransport-go v0.14.0. **Breaking change for custom QUIC listeners** — set `quic.Config.RequireStreamCreditRelease` to `true` before accepting connections for `ServeQUICConn`. The built-in listener and `webtransport.Server.Serve` handle this automatically.
-- QUIC can now pack multiple datagrams into one packet. Bursts of small, individually sent reliable datagrams can fill the Go receiver's queue and take longer to deliver while the sender retries.
+- The server and native Go client now use the Golem forks of quic-go v0.66.0 and webtransport-go v0.14.0 by default. QUIC packs multiple datagrams into one packet. To absorb bursts, the Go receiver now buffers up to 256 datagrams per QUIC connection and 256 per HTTP/3 stream. Applications need no module overrides.
+- **Breaking change for custom WebTransport servers** — use `github.com/demiurgos-hub/quic-go`, `github.com/demiurgos-hub/quic-go/http3` and `github.com/demiurgos-hub/webtransport-go` for types passed to or returned by Golem. Set `quic.Config.RequireStreamCreditRelease` to `true` before accepting connections for `ServeQUICConn`. The built-in listener and `webtransport.Server.Serve` handle this automatically.
 - Interest replication reuses visibility results, encoding buffers and queued stream batches. Rebake the Go server to enable direct encoding for generated entities. Older generated entities keep the ordinary serializer path. Wire formats and schema fingerprints are unchanged.
 - Kinematic circle overlap queries can defer Chipmunk body creation until the scene needs the native space.
 
