@@ -43,14 +43,13 @@ func (s *Session) OutboundSnapshot(now time.Time) SessionOutboundSnapshot {
 	if s.unreliableSend != nil {
 		out.UnreliableQueued = len(s.unreliableSend)
 	}
-	if s.eventualSend != nil {
-		out.EventualQueued = len(s.eventualSend)
-	}
+	out.EventualQueued = s.eventualQ.len()
 	if s.protocol == nil {
 		return out
 	}
 	s.protocolMu.Lock()
 	p := s.protocol
+	out.EventualQueued += p.pendingEventualLen()
 	for _, m := range p.pendingOrdered {
 		out.PendingOrdered++
 		if m.inFlight {

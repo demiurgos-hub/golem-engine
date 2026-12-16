@@ -293,10 +293,7 @@ func TestDatagramProtocolPendingEventualQueueOverflowCountsLiveItems(t *testing.
 func TestDatagramProtocolEventualStateRefreshesLossPastAckWindow(t *testing.T) {
 	state := newDatagramProtocolState()
 	now := time.UnixMilli(0)
-	state.inFlightEventual[10] = pendingEventualStateDatagram{
-		token:  55,
-		sentAt: now,
-	}
+	state.recordInFlightEventual(10, 55, now)
 
 	if _, err := state.applyPeerAcks(10+datagramPacketAckWindow+1, ackMask128{}, now.Add(time.Millisecond)); err != nil {
 		t.Fatalf("applyPeerAcks: %v", err)
@@ -334,9 +331,8 @@ func TestDatagramProtocolEventualStateExpiryDeadline(t *testing.T) {
 func TestDatagramProtocolEventualStateExpiryRecomputesAfterAck(t *testing.T) {
 	state := newDatagramProtocolState()
 	now := time.UnixMilli(0)
-	state.inFlightEventual[1] = pendingEventualStateDatagram{token: 1, sentAt: now}
-	state.inFlightEventual[2] = pendingEventualStateDatagram{token: 2, sentAt: now.Add(time.Second)}
-	state.recomputeEventualExpiry()
+	state.recordInFlightEventual(1, 1, now)
+	state.recordInFlightEventual(2, 2, now.Add(time.Second))
 
 	if want := now.Add(datagramEventualStateTTL); !state.eventualExpiry.Equal(want) {
 		t.Fatalf("initial eventualExpiry = %v, want %v", state.eventualExpiry, want)
@@ -478,10 +474,7 @@ func TestDatagramProtocolNextWakeTimeReliableTTL(t *testing.T) {
 func TestDatagramProtocolNextWakeTimeEventualStateTTL(t *testing.T) {
 	state := newDatagramProtocolState()
 	now := time.UnixMilli(1000)
-	state.inFlightEventual[1] = pendingEventualStateDatagram{
-		token:  1,
-		sentAt: now.Add(-datagramEventualStateTTL + 20*time.Millisecond),
-	}
+	state.recordInFlightEventual(1, 1, now.Add(-datagramEventualStateTTL+20*time.Millisecond))
 
 	assertNextWakeTime(t, state, now, now.Add(20*time.Millisecond))
 }

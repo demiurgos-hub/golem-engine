@@ -333,6 +333,7 @@ func loadEmbeddedTemplate(path string) (*template.Template, error) {
 		"HasDirectScalarDelta":      goHasDirectScalarDelta,
 		"HasFixedScalarDelta":       goHasFixedScalarDelta,
 		"FixedScalarDeltaMaxBytes":  goFixedScalarDeltaMaxBytes,
+		"FixedCompactDeltaMaxBytes": goFixedCompactDeltaMaxBytes,
 		"ProtoTagBytes":             goProtoTagBytes,
 		"ScalarWireType":            scalarWireType,
 		"GoAppendMethod":            goAppendMethod,
@@ -419,6 +420,28 @@ func goProtoTagBytes(field, wireType int) []byte {
 func goFixedScalarDeltaMaxBytes(e schema.EntityData) int {
 	// 20 outer framing header + 11 entityID + 5 posX + 5 posY + (5 posZ if 3D) + 12 revision.
 	total := 20 + 11 + 5 + 5 + 12
+	if e.Is3D {
+		total += 5
+	}
+	for _, v := range e.TickVars {
+		total += len(goProtoTagBytes(v.ProtoTag, scalarWireType(v.ProtoType)))
+		switch v.ProtoType {
+		case "bool":
+			total += 1
+		case "float":
+			total += 4
+		case "double":
+			total += 8
+		default:
+			total += 10
+		}
+	}
+	return total
+}
+
+func goFixedCompactDeltaMaxBytes(e schema.EntityData) int {
+	// 10 entityID + 10 revision + 10 mask + 5 posX + 5 posY + (5 posZ if 3D).
+	total := 10 + 10 + 10 + 5 + 5
 	if e.Is3D {
 		total += 5
 	}

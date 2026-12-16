@@ -142,13 +142,14 @@ func (w *sessionWriter) drain() bool {
 	s := w.session
 	s.writerState.Store(writerRunning)
 	if !s.isClosing() && w.ctx.Err() == nil {
-		if err := s.drainOutbound(w.ctx); err != nil {
+		at, ok, now, err := s.drainOutboundWithWake(w.ctx)
+		if err != nil {
 			if !s.isExpectedSessionCloseError(err) {
 				log.Printf("golem/net: session %d write pump closing reason=%s remote=%q transport=%q error=%v", s.ID, classifySessionError(err), s.RemoteAddr, s.TransportKind(), err)
 			}
 		} else {
-			if at, ok := s.nextOutboundWake(time.Now()); ok {
-				if d := time.Until(at); d <= 0 {
+			if ok {
+				if d := at.Sub(now); d <= 0 {
 					s.writerState.Store(writerReady)
 				} else if w.timer == nil {
 					w.timer = time.AfterFunc(d, s.signalWake)

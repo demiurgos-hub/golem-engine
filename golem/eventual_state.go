@@ -2,6 +2,7 @@ package golem
 
 import (
 	"fmt"
+	"sync"
 
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
@@ -14,19 +15,34 @@ type eventualStateChange struct {
 	public bool // true = serialize public/redacted payload for non-owners
 }
 
-const (
-	eventualInFlightFreeLimit  = 64
-	eventualInFlightFreeMaxCap = 256
-)
+type eventualInFlightEntry struct {
+	token uint64
+	start int
+	count int
+}
+
+const eventualRemovedPruneThreshold = 256
 
 type eventualStateTracker struct {
-	dirtySet     map[int64]eventualStateChange
-	dirtyQueue   []int64
-	inFlight     map[uint64][]eventualStateChange
-	inFlightFree [][]eventualStateChange
+	dirtySet   map[int64]eventualStateChange
+	dirtyQueue []int64
+
+	// inFlight holds active unacknowledged datagram tokens in ascending token
+	// order; inFlightBuf stores their changes contiguously without per-token
+	// slice allocations or hash map overhead.
+	inFlight        []eventualInFlightEntry
+	inFlightHead    int
+	inFlightBuf     []eventualStateChange
+	inFlightBufHead int
+
 	// gated merges changes sent on the stream while a space transition awaits
 	// SpaceAck; releaseGated turns them into dirty state. Nil when unused.
 	gated map[int64]eventualStateChange
+
+	// srv and sid register this tracker in Server.eventualDirtyTrackers only
+	// while dirtySet or gated is non-empty, keeping global removal clears O(1).
+	srv *Server
+	sid int64
 }
 
 type eventualStateFrame struct {
@@ -61,6 +77,22 @@ type eventualStateFrameKey struct {
 
 type eventualStateTickCache struct {
 	frames map[eventualStateFrameKey]eventualStateFrame
+	// compactBuf holds compact delta bytes encoded into the cache during one
+	// tick so retry/fallback paths reuse memory without per-frame allocations.
+	compactBuf []byte
+}
+
+func (c *eventualStateTickCache) reset() {
+	if c.frames == nil {
+		c.frames = make(map[eventualStateFrameKey]eventualStateFrame)
+	} else if len(c.frames) > 0 {
+		clear(c.frames)
+	}
+	if cap(c.compactBuf) > tickSlabMaxPoolCap {
+		c.compactBuf = nil
+	} else {
+		c.compactBuf = c.compactBuf[:0]
+	}
 }
 
 type eventualStateSendScratch struct {
@@ -68,7 +100,35 @@ type eventualStateSendScratch struct {
 	pendingChanges []eventualStateChange
 	streamChanges  []eventualStateChange
 	streamFrames   [][]byte
-	payload        []byte
+}
+
+// eventualPayloadBuf is a pooled datagram payload buffer implementing
+// golemnet.Releaser so fallback/broadcast/multi-space datagram sends recycle
+// buffers once writePump copies them into packetScratch.
+type eventualPayloadBuf struct {
+	buf   []byte
+	frame [1]golemnet.SlabFrame
+}
+
+var eventualPayloadPool = sync.Pool{
+	New: func() any {
+		return &eventualPayloadBuf{
+			buf: make([]byte, 0, golemnet.EventualStateDatagramPayloadBudget()),
+		}
+	},
+}
+
+func acquireEventualPayloadBuf() *eventualPayloadBuf {
+	b := eventualPayloadPool.Get().(*eventualPayloadBuf)
+	b.buf = b.buf[:0]
+	return b
+}
+
+func (b *eventualPayloadBuf) Release() {
+	if cap(b.buf) <= golemnet.EventualStateDatagramPayloadBudget()*2 {
+		b.buf = b.buf[:0]
+		eventualPayloadPool.Put(b)
+	}
 }
 
 func newEventualStateTickCache() *eventualStateTickCache {
@@ -79,9 +139,45 @@ func newEventualStateTickCache() *eventualStateTickCache {
 
 func newEventualStateTracker() *eventualStateTracker {
 	return &eventualStateTracker{
-		dirtySet: make(map[int64]eventualStateChange),
-		inFlight: make(map[uint64][]eventualStateChange),
+		dirtySet:    make(map[int64]eventualStateChange),
+		inFlight:    make([]eventualInFlightEntry, 0, 8),
+		inFlightBuf: make([]eventualStateChange, 0, 32),
 	}
+}
+
+func (t *eventualStateTracker) syncDirtyRegistration() {
+	if t.srv == nil {
+		return
+	}
+	if len(t.dirtySet) > 0 || len(t.gated) > 0 {
+		if t.srv.eventualDirtyTrackers == nil {
+			t.srv.eventualDirtyTrackers = make(map[int64]*eventualStateTracker)
+		}
+		t.srv.eventualDirtyTrackers[t.sid] = t
+	} else if t.srv.eventualDirtyTrackers != nil {
+		delete(t.srv.eventualDirtyTrackers, t.sid)
+	}
+}
+
+func (t *eventualStateTracker) inFlightCount() int {
+	return len(t.inFlight) - t.inFlightHead
+}
+
+func (t *eventualStateTracker) inFlightChangesForToken(token uint64) ([]eventualStateChange, bool) {
+	for i := t.inFlightHead; i < len(t.inFlight); i++ {
+		if t.inFlight[i].token == token {
+			e := t.inFlight[i]
+			return t.inFlightBuf[e.start : e.start+e.count], true
+		}
+	}
+	return nil, false
+}
+
+func (t *eventualStateTracker) minInFlightToken() (uint64, bool) {
+	if t.inFlightHead < len(t.inFlight) {
+		return t.inFlight[t.inFlightHead].token, true
+	}
+	return 0, false
 }
 
 func (t *eventualStateTracker) markDirty(ids []int64) {
@@ -114,6 +210,7 @@ func (t *eventualStateTracker) markDirtyChange(ch eventualStateChange) {
 	if ch.id == 0 || (!ch.full && ch.mask == 0) {
 		return
 	}
+	wasEmpty := len(t.dirtySet) == 0 && len(t.gated) == 0
 	if existing, ok := t.dirtySet[ch.id]; ok {
 		t.dirtySet[ch.id] = mergeEventualChange(existing, ch)
 		return
@@ -123,6 +220,9 @@ func (t *eventualStateTracker) markDirtyChange(ch eventualStateChange) {
 	}
 	t.dirtySet[ch.id] = ch
 	t.dirtyQueue = append(t.dirtyQueue, ch.id)
+	if wasEmpty {
+		t.syncDirtyRegistration()
+	}
 }
 
 func (t *eventualStateTracker) dirtyIDs() []int64 {
@@ -170,47 +270,137 @@ func (t *eventualStateTracker) markSent(token uint64, changes []eventualStateCha
 	if len(changes) == 0 {
 		return
 	}
-	if existing, ok := t.inFlight[token]; ok {
-		t.releaseInFlightChanges(existing)
+	if t.inFlightHead == len(t.inFlight) {
+		t.inFlight = t.inFlight[:0]
+		t.inFlightHead = 0
+		t.inFlightBuf = t.inFlightBuf[:0]
+		t.inFlightBufHead = 0
+	} else if (cap(t.inFlightBuf)-len(t.inFlightBuf) < len(changes) && t.inFlightBufHead > 0) ||
+		(len(t.inFlight) == cap(t.inFlight) && t.inFlightHead > 0) {
+		t.compactInFlight()
 	}
-	cp := t.borrowInFlightChanges(len(changes))
-	cp = append(cp, changes...)
-	t.inFlight[token] = cp
-	for _, ch := range changes {
-		t.clearDirty(ch.id)
-	}
-}
 
-func (t *eventualStateTracker) borrowInFlightChanges(n int) []eventualStateChange {
-	for i := len(t.inFlightFree) - 1; i >= 0; i-- {
-		buf := t.inFlightFree[i]
-		if cap(buf) < n {
-			continue
+	// Handle rare overwrite of an existing token (synthetic tests).
+	if len(t.inFlight) > t.inFlightHead && t.inFlight[len(t.inFlight)-1].token >= token {
+		for i := len(t.inFlight) - 1; i >= t.inFlightHead; i-- {
+			if t.inFlight[i].token == token {
+				copy(t.inFlight[i:], t.inFlight[i+1:])
+				t.inFlight = t.inFlight[:len(t.inFlight)-1]
+				break
+			}
+			if t.inFlight[i].token < token {
+				break
+			}
 		}
-		last := len(t.inFlightFree) - 1
-		t.inFlightFree[i] = t.inFlightFree[last]
-		t.inFlightFree[last] = nil
-		t.inFlightFree = t.inFlightFree[:last]
-		return buf[:0]
 	}
-	return make([]eventualStateChange, 0, n)
+
+	start := len(t.inFlightBuf)
+	t.inFlightBuf = append(t.inFlightBuf, changes...)
+	entry := eventualInFlightEntry{token: token, start: start, count: len(changes)}
+	if len(t.inFlight) == t.inFlightHead || t.inFlight[len(t.inFlight)-1].token < token {
+		t.inFlight = append(t.inFlight, entry)
+	} else {
+		idx := len(t.inFlight)
+		for idx > t.inFlightHead && t.inFlight[idx-1].token > token {
+			idx--
+		}
+		t.inFlight = append(t.inFlight, eventualInFlightEntry{})
+		copy(t.inFlight[idx+1:], t.inFlight[idx:])
+		t.inFlight[idx] = entry
+	}
+	if len(t.dirtySet) > 0 {
+		for _, ch := range changes {
+			delete(t.dirtySet, ch.id)
+		}
+		if len(t.dirtySet) == 0 {
+			t.syncDirtyRegistration()
+		}
+	}
 }
 
-func (t *eventualStateTracker) releaseInFlightChanges(changes []eventualStateChange) {
-	if cap(changes) == 0 || cap(changes) > eventualInFlightFreeMaxCap || len(t.inFlightFree) >= eventualInFlightFreeLimit {
+func (t *eventualStateTracker) compactInFlight() {
+	if t.inFlightHead == len(t.inFlight) {
+		t.inFlight = t.inFlight[:0]
+		t.inFlightHead = 0
+		t.inFlightBuf = t.inFlightBuf[:0]
+		t.inFlightBufHead = 0
 		return
 	}
-	t.inFlightFree = append(t.inFlightFree, changes[:0])
+	active := t.inFlight[t.inFlightHead:]
+	ordered := true
+	prevEnd := 0
+	for _, e := range active {
+		if e.start < prevEnd {
+			ordered = false
+			break
+		}
+		prevEnd = e.start + e.count
+	}
+	if ordered {
+		w := 0
+		for i, e := range active {
+			if e.start != w {
+				copy(t.inFlightBuf[w:], t.inFlightBuf[e.start:e.start+e.count])
+			}
+			t.inFlight[i] = eventualInFlightEntry{token: e.token, start: w, count: e.count}
+			w += e.count
+		}
+		t.inFlight = t.inFlight[:len(active)]
+		t.inFlightHead = 0
+		t.inFlightBuf = t.inFlightBuf[:w]
+		t.inFlightBufHead = 0
+		return
+	}
+	total := 0
+	for _, e := range active {
+		total += e.count
+	}
+	fresh := make([]eventualStateChange, 0, total)
+	for i, e := range active {
+		start := len(fresh)
+		fresh = append(fresh, t.inFlightBuf[e.start:e.start+e.count]...)
+		t.inFlight[i] = eventualInFlightEntry{token: e.token, start: start, count: e.count}
+	}
+	t.inFlight = t.inFlight[:len(active)]
+	t.inFlightHead = 0
+	t.inFlightBuf = fresh
+	t.inFlightBufHead = 0
 }
 
 func (t *eventualStateTracker) clearDirty(id int64) {
+	if len(t.dirtySet) == 0 {
+		return
+	}
 	delete(t.dirtySet, id)
+	if len(t.dirtySet) == 0 {
+		t.syncDirtyRegistration()
+	}
+}
+
+func (t *eventualStateTracker) clearDirtyAndGated(id int64) {
+	changed := false
+	if len(t.dirtySet) > 0 {
+		delete(t.dirtySet, id)
+		changed = true
+	}
+	if len(t.gated) > 0 {
+		delete(t.gated, id)
+		changed = true
+	}
+	if changed && len(t.dirtySet) == 0 && len(t.gated) == 0 {
+		t.syncDirtyRegistration()
+	}
 }
 
 func (t *eventualStateTracker) clearEntity(id int64) {
-	t.clearDirty(id)
-	delete(t.gated, id)
-	for token, changes := range t.inFlight {
+	t.clearDirtyAndGated(id)
+	if t.inFlightHead == len(t.inFlight) {
+		return
+	}
+	w := t.inFlightHead
+	for i := t.inFlightHead; i < len(t.inFlight); i++ {
+		e := t.inFlight[i]
+		changes := t.inFlightBuf[e.start : e.start+e.count]
 		dst := changes[:0]
 		for _, ch := range changes {
 			if ch.id != id {
@@ -218,11 +408,18 @@ func (t *eventualStateTracker) clearEntity(id int64) {
 			}
 		}
 		if len(dst) == 0 {
-			delete(t.inFlight, token)
-			t.releaseInFlightChanges(changes)
 			continue
 		}
-		t.inFlight[token] = dst
+		e.count = len(dst)
+		t.inFlight[w] = e
+		w++
+	}
+	t.inFlight = t.inFlight[:w]
+	if t.inFlightHead == len(t.inFlight) {
+		t.inFlight = t.inFlight[:0]
+		t.inFlightHead = 0
+		t.inFlightBuf = t.inFlightBuf[:0]
+		t.inFlightBufHead = 0
 	}
 }
 
@@ -232,6 +429,7 @@ func (t *eventualStateTracker) markGated(ch eventualStateChange) {
 	if ch.id == 0 || (!ch.full && ch.mask == 0) {
 		return
 	}
+	wasEmpty := len(t.dirtySet) == 0 && len(t.gated) == 0
 	if t.gated == nil {
 		t.gated = make(map[int64]eventualStateChange)
 	}
@@ -239,18 +437,26 @@ func (t *eventualStateTracker) markGated(ch eventualStateChange) {
 		ch = mergeEventualChange(existing, ch)
 	}
 	t.gated[ch.id] = ch
+	if wasEmpty {
+		t.syncDirtyRegistration()
+	}
 }
 
 // releaseGated marks every change sent on the stream while gated dirty again,
 // so the next datagrams carry those fields' current values even if they
 // overtake the stream deltas.
 func (t *eventualStateTracker) releaseGated(isLive func(int64) bool) {
+	if len(t.gated) == 0 {
+		t.gated = nil
+		return
+	}
 	for id, ch := range t.gated {
 		if isLive == nil || isLive(id) {
 			t.markDirtyChange(ch)
 		}
 	}
 	t.gated = nil
+	t.syncDirtyRegistration()
 }
 
 func (t *eventualStateTracker) clearEntities(ids []int64) {
@@ -286,35 +492,117 @@ func (t *eventualStateTracker) compactDirtyQueueNow() {
 
 func (t *eventualStateTracker) applyFeedback(feedback []golemnet.EventualStateDelivery, isLive func(int64) bool) {
 	for _, f := range feedback {
-		ids, ok := t.inFlight[f.Token]
-		if !ok {
-			continue
-		}
-		delete(t.inFlight, f.Token)
+		t.applySingleFeedback(f, nil, isLive, nil)
+	}
+}
+
+func (t *eventualStateTracker) applySingleFeedback(f golemnet.EventualStateDelivery, reg *registry.Registry, isLive func(int64) bool, removed map[int64]uint64) {
+	n := len(t.inFlight)
+	if t.inFlightHead >= n {
+		return
+	}
+	// Fast path: ACKs arrive in FIFO token order.
+	head := t.inFlight[t.inFlightHead]
+	if head.token == f.Token {
+		t.inFlightHead++
 		if f.Delivered {
-			t.releaseInFlightChanges(ids)
-			continue
+			if t.inFlightHead == n {
+				t.inFlight = t.inFlight[:0]
+				t.inFlightHead = 0
+				t.inFlightBuf = t.inFlightBuf[:0]
+				t.inFlightBufHead = 0
+			} else if nextStart := t.inFlight[t.inFlightHead].start; nextStart > t.inFlightBufHead {
+				t.inFlightBufHead = nextStart
+			}
+			return
 		}
-		t.compactDirtyQueueNow()
-		for _, ch := range ids {
-			if isLive != nil && !isLive(ch.id) {
+		t.requeueLostChanges(f.Token, t.inFlightBuf[head.start:head.start+head.count], reg, isLive, removed)
+		if t.inFlightHead == n {
+			t.inFlight = t.inFlight[:0]
+			t.inFlightHead = 0
+			t.inFlightBuf = t.inFlightBuf[:0]
+			t.inFlightBufHead = 0
+		} else if nextStart := t.inFlight[t.inFlightHead].start; nextStart > t.inFlightBufHead {
+			t.inFlightBufHead = nextStart
+		}
+		return
+	}
+
+	// Out-of-order ACK/loss: locate token in the active sorted slice.
+	idx := -1
+	activeLen := n - t.inFlightHead
+	if activeLen <= 8 {
+		for i := t.inFlightHead + 1; i < n; i++ {
+			if t.inFlight[i].token == f.Token {
+				idx = i
+				break
+			}
+			if t.inFlight[i].token > f.Token {
+				return
+			}
+		}
+	} else {
+		lo, hi := t.inFlightHead+1, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			tok := t.inFlight[mid].token
+			if tok == f.Token {
+				idx = mid
+				break
+			}
+			if tok < f.Token {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	entry := t.inFlight[idx]
+	copy(t.inFlight[idx:], t.inFlight[idx+1:])
+	t.inFlight = t.inFlight[:n-1]
+	if !f.Delivered {
+		t.requeueLostChanges(f.Token, t.inFlightBuf[entry.start:entry.start+entry.count], reg, isLive, removed)
+	}
+	if t.inFlightHead == len(t.inFlight) {
+		t.inFlight = t.inFlight[:0]
+		t.inFlightHead = 0
+		t.inFlightBuf = t.inFlightBuf[:0]
+		t.inFlightBufHead = 0
+	}
+}
+
+func (t *eventualStateTracker) requeueLostChanges(lostToken uint64, lost []eventualStateChange, reg *registry.Registry, isLive func(int64) bool, removed map[int64]uint64) {
+	t.compactDirtyQueueNow()
+	for _, ch := range lost {
+		if removed != nil {
+			if remTok, ok := removed[ch.id]; ok && lostToken <= remTok {
 				continue
 			}
-			if remaining := t.subtractNewerInFlight(f.Token, ch); remaining.id != 0 {
-				t.markDirtyChange(remaining)
-			}
 		}
-		t.releaseInFlightChanges(ids)
+		if reg != nil {
+			if _, ok := reg.Get(ch.id); !ok {
+				continue
+			}
+		} else if isLive != nil && !isLive(ch.id) {
+			continue
+		}
+		if remaining := t.subtractNewerInFlight(lostToken, ch); remaining.id != 0 {
+			t.markDirtyChange(remaining)
+		}
 	}
 }
 
 func (t *eventualStateTracker) subtractNewerInFlight(lostToken uint64, ch eventualStateChange) eventualStateChange {
 	if ch.full {
-		for token, changes := range t.inFlight {
-			if token <= lostToken {
+		for i := t.inFlightHead; i < len(t.inFlight); i++ {
+			e := t.inFlight[i]
+			if e.token <= lostToken {
 				continue
 			}
-			for _, newer := range changes {
+			for _, newer := range t.inFlightBuf[e.start : e.start+e.count] {
 				if newer.id == ch.id && newer.full {
 					return eventualStateChange{}
 				}
@@ -324,11 +612,12 @@ func (t *eventualStateTracker) subtractNewerInFlight(lostToken uint64, ch eventu
 	}
 
 	mask := ch.mask
-	for token, changes := range t.inFlight {
-		if token <= lostToken {
+	for i := t.inFlightHead; i < len(t.inFlight); i++ {
+		e := t.inFlight[i]
+		if e.token <= lostToken {
 			continue
 		}
-		for _, newer := range changes {
+		for _, newer := range t.inFlightBuf[e.start : e.start+e.count] {
 			if newer.id != ch.id {
 				continue
 			}
@@ -352,6 +641,8 @@ func (s *Server) eventualTracker(sessionID int64) *eventualStateTracker {
 	t := s.eventualTrackers[sessionID]
 	if t == nil {
 		t = newEventualStateTracker()
+		t.srv = s
+		t.sid = sessionID
 		s.eventualTrackers[sessionID] = t
 	}
 	return t
@@ -362,10 +653,9 @@ func (s *Server) applyEventualStateFeedback(sessionID int64, feedback []golemnet
 		return
 	}
 	if t := s.eventualTrackers[sessionID]; t != nil {
-		t.applyFeedback(feedback, func(id int64) bool {
-			_, ok := s.reg.Get(id)
-			return ok
-		})
+		for _, f := range feedback {
+			t.applySingleFeedback(f, s.reg, nil, s.eventualRemoved)
+		}
 	}
 }
 
@@ -399,14 +689,51 @@ func (s *Server) clearEventualEntity(sessionID, entityID int64) {
 	}
 }
 
-// clearEventualEntities drops pending eventual state for removed entities.
+// clearEventualEntities drops pending eventual state for removed entities in
+// O(len(entityIDs) + len(eventualDirtyTrackers)) time instead of scanning every
+// session's in-flight table. Lost tokens <= the recorded watermark are ignored
+// lazily when loss feedback arrives.
 func (s *Server) clearEventualEntities(entityIDs []int64) {
-	if len(entityIDs) == 0 || s.eventualTrackers == nil {
+	if len(entityIDs) == 0 || len(s.eventualTrackers) == 0 {
 		return
 	}
+	watermark := s.nextEventualToken
+	if s.eventualRemoved == nil {
+		s.eventualRemoved = make(map[int64]uint64, len(entityIDs))
+	}
+	for _, id := range entityIDs {
+		s.eventualRemoved[id] = watermark
+	}
+	if len(s.eventualDirtyTrackers) > 0 {
+		for _, t := range s.eventualDirtyTrackers {
+			for _, id := range entityIDs {
+				t.clearDirtyAndGated(id)
+			}
+		}
+	}
+	if len(s.eventualRemoved) > eventualRemovedPruneThreshold {
+		s.pruneEventualRemoved()
+	}
+}
+
+func (s *Server) pruneEventualRemoved() {
+	var minToken uint64
+	hasInFlight := false
 	for _, t := range s.eventualTrackers {
-		for _, id := range entityIDs {
-			t.clearEntity(id)
+		if tok, ok := t.minInFlightToken(); ok {
+			if !hasInFlight || tok < minToken {
+				minToken = tok
+				hasInFlight = true
+			}
+		}
+	}
+	if !hasInFlight {
+		clear(s.eventualRemoved)
+		return
+	}
+	for id, remTok := range s.eventualRemoved {
+		if remTok < minToken {
+			delete(s.eventualRemoved, id)
 		}
 	}
 }
@@ -416,9 +743,12 @@ func (c *eventualStateTickCache) frame(s *Server, ch eventualStateChange) (event
 	if f, ok := c.frames[key]; ok {
 		return f, true, nil
 	}
-	f, live, err := s.eventualFrameForChange(ch)
+	f, live, err := s.eventualFrameForChangeInto(ch, c)
 	if err != nil || !live {
 		return f, live, err
+	}
+	if c.frames == nil {
+		c.frames = make(map[eventualStateFrameKey]eventualStateFrame)
 	}
 	c.frames[key] = f
 	return f, true, nil
@@ -440,16 +770,24 @@ func (s *Server) eventualPreparedFrameForChange(ch eventualStateChange) (eventua
 // compact/stream serialization so a stale private bit left in a merged retry
 // mask cannot leak after ownership transfer.
 func (s *Server) eventualFrameForChange(ch eventualStateChange) (eventualStateFrame, bool, error) {
+	return s.eventualFrameForChangeInto(ch, nil)
+}
+
+func (s *Server) eventualFrameForChangeInto(ch eventualStateChange, cache *eventualStateTickCache) (eventualStateFrame, bool, error) {
 	e, ok := s.reg.Get(ch.id)
 	if !ok {
 		return eventualStateFrame{}, false, nil
 	}
-	f, live, err := s.eventualFrameForEntity(e, ch)
+	f, live, err := s.eventualFrameForEntityInto(e, ch, cache)
 	f.ownerScoped = entityIsOwnerScoped(e)
 	return f, live, err
 }
 
 func (s *Server) eventualFrameForEntity(e Entity, ch eventualStateChange) (eventualStateFrame, bool, error) {
+	return s.eventualFrameForEntityInto(e, ch, nil)
+}
+
+func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, cache *eventualStateTickCache) (eventualStateFrame, bool, error) {
 	if ch.full {
 		if ch.public && !entityIsOwnerScoped(e) {
 			return eventualStateFrame{}, true, fmt.Errorf("public full for eventual entity %d: missing OwnerScopedEntity", ch.id)
@@ -475,9 +813,24 @@ func (s *Server) eventualFrameForEntity(e Entity, ch eventualStateChange) (event
 		}
 	}
 
-	compact, err := s.compactDeltaForMask(ch.id, mask)
-	if err != nil {
-		return eventualStateFrame{}, true, err
+	var compact []byte
+	var err error
+	if cache != nil {
+		start := len(cache.compactBuf)
+		var hasCompact bool
+		cache.compactBuf, hasCompact, err = appendCompactDeltaForEntity(e, ch.id, mask, cache.compactBuf)
+		if err != nil {
+			return eventualStateFrame{}, true, err
+		}
+		if hasCompact {
+			end := len(cache.compactBuf)
+			compact = cache.compactBuf[start:end:end]
+		}
+	} else {
+		compact, err = compactDeltaForEntity(e, ch.id, mask)
+		if err != nil {
+			return eventualStateFrame{}, true, err
+		}
 	}
 	if compact != nil {
 		payloadLen := golemnet.CompactStateDatagramFramePayloadLen(compact)
@@ -562,7 +915,7 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		streamFrames   = scratch.streamFrames[:0]
 		streamChanges  = scratch.streamChanges[:0]
 		pendingChanges = scratch.pendingChanges[:0]
-		payload        = scratch.payload[:0]
+		payloadBuf     *eventualPayloadBuf
 		pendingBytes   int
 		stats          eventualStateSendStats
 	)
@@ -571,16 +924,20 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		scratch.pendingChanges = pendingChanges[:0]
 		scratch.streamChanges = streamChanges[:0]
 		scratch.streamFrames = streamFrames[:0]
-		scratch.payload = payload[:0]
+		if payloadBuf != nil {
+			payloadBuf.Release()
+		}
 	}()
 
 	flushPending := func() (bool, error) {
 		if len(pendingChanges) == 0 {
 			return false, nil
 		}
-		ownedPayload := payload
+		owned := payloadBuf
+		payloadBuf = nil
+		owned.frame[0] = golemnet.SlabFrame{Off: 0, Len: uint32(len(owned.buf))}
 		token := s.nextEventualStateToken()
-		if err := s.listener.SendEventualStateOwned(sessionID, token, ownedPayload); err != nil {
+		if err := s.listener.SendEventualSlabOwned(sessionID, token, owned.buf, owned.frame[:], owned); err != nil {
 			if isDisconnectedSessionSend(err) {
 				return true, nil
 			}
@@ -590,7 +947,6 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		stats.datagramBatchedFrames += len(pendingChanges)
 		stats.datagramWirePayloads++
 		pendingChanges = pendingChanges[:0]
-		payload = make([]byte, 0, golemnet.EventualStateDatagramPayloadBudget())
 		pendingBytes = 0
 		return false, nil
 	}
@@ -635,8 +991,11 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 				return stats, err
 			}
 		}
+		if payloadBuf == nil {
+			payloadBuf = acquireEventualPayloadBuf()
+		}
 		pendingChanges = append(pendingChanges, ch)
-		payload = golemnet.AppendCompactStateDatagramFrame(payload, frame.datagram)
+		payloadBuf.buf = golemnet.AppendCompactStateDatagramFrame(payloadBuf.buf, frame.datagram)
 		pendingBytes += frame.payloadLen
 	}
 	sessionGone, err := flushPending()

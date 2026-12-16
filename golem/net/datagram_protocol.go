@@ -89,8 +89,9 @@ type eventualStateDatagram struct {
 }
 
 type pendingEventualStateDatagram struct {
-	token  uint64
-	sentAt time.Time
+	packetSeq uint16
+	token     uint64
+	sentAt    time.Time
 }
 
 type sequenceWindow = netwire.SequenceWindow
@@ -112,7 +113,7 @@ type datagramProtocolState struct {
 	pendingUnordered    []*reliableDatagramMessage
 	pendingEventual     []eventualStateDatagram
 	pendingEventualHead int
-	inFlightEventual    map[uint16]pendingEventualStateDatagram
+	inFlightEventual    []pendingEventualStateDatagram
 	eventualExpiry      time.Time
 	eventualFeedback    []EventualStateDelivery
 	inboundPackets      uint64
@@ -121,9 +122,6 @@ type datagramProtocolState struct {
 
 func newDatagramProtocolState() *datagramProtocolState {
 	return &datagramProtocolState{
-		pendingOrdered:   make([]*reliableDatagramMessage, 0, sendBufSize),
-		pendingUnordered: make([]*reliableDatagramMessage, 0, sendBufSize),
-		pendingEventual:  make([]eventualStateDatagram, 0, sendBufSize),
-		inFlightEventual: make(map[uint16]pendingEventualStateDatagram),
+		inFlightEventual: make([]pendingEventualStateDatagram, 0, 8),
 	}
 }

@@ -1,0 +1,169 @@
+package net
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type countingReleaser struct {
+	releases atomic.Int32
+}
+
+func (r *countingReleaser) Release() { r.releases.Add(1) }
+
+func TestEventualSlabEncodesAndReleasesExactlyOnce(t *testing.T) {
+	reliable := &captureReliableChannel{}
+	datagrams := &captureDatagramChannel{}
+	sess := newSession(1, reliable, datagrams, reliable.Close)
+
+	slab := []byte("XXXXfirst-frameYYYYsecond-frameZZZZ")
+	frames := []SlabFrame{
+		{Off: 4, Len: 11},  // "first-frame"
+		{Off: 19, Len: 12}, // "second-frame"
+	}
+	owner := &countingReleaser{}
+	var wakes StreamWakes
+	now := time.Now()
+	if err := wakes.SendEventualSlabPrevalidated(sess, 77, slab, frames, owner, now); err != nil {
+		t.Fatalf("SendEventualSlabPrevalidated: %v", err)
+	}
+	wakes.Flush()
+	if sess.eventualQ.len() != 1 {
+		t.Fatalf("eventualQ.len() = %d, want 1", sess.eventualQ.len())
+	}
+
+	if err := sess.drainOutbound(context.Background()); err != nil {
+		t.Fatalf("drainOutbound: %v", err)
+	}
+	if got := owner.releases.Load(); got != 1 {
+		t.Fatalf("owner releases = %d, want 1", got)
+	}
+	if len(datagrams.writes) != 1 {
+		t.Fatalf("datagram writes = %d, want 1", len(datagrams.writes))
+	}
+	pkt, err := decodeDatagramPacket(datagrams.writes[0])
+	if err != nil {
+		t.Fatalf("decodeDatagramPacket: %v", err)
+	}
+	if pkt.Lane != datagramLaneEventualState || pkt.StateToken != 77 {
+		t.Fatalf("packet header = %+v", pkt)
+	}
+	if want := []byte("first-framesecond-frame"); !bytes.Equal(pkt.Payload, want) {
+		t.Fatalf("payload = %q, want %q", pkt.Payload, want)
+	}
+}
+
+func TestEventualSlabReleaseOnCloseOverflowAndReject(t *testing.T) {
+	// Unsupported session (WebSocket) releases owner immediately.
+	ws := newSession(2, &captureReliableChannel{}, nil, nil)
+	wsOwner := &countingReleaser{}
+	var wakes StreamWakes
+	if err := wakes.SendEventualSlabPrevalidated(ws, 1, []byte("a"), []SlabFrame{{Off: 0, Len: 1}}, wsOwner, time.Now()); !errors.Is(err, ErrReliableDatagramsNotSupported) {
+		t.Fatalf("ws err = %v, want ErrReliableDatagramsNotSupported", err)
+	}
+	if wsOwner.releases.Load() != 1 {
+		t.Fatalf("ws owner releases = %d, want 1", wsOwner.releases.Load())
+	}
+
+	// Empty frames releases owner immediately.
+	sess := newSession(3, &captureReliableChannel{}, &captureDatagramChannel{}, nil)
+	emptyOwner := &countingReleaser{}
+	if err := wakes.SendEventualSlabPrevalidated(sess, 2, nil, nil, emptyOwner, time.Now()); err != nil {
+		t.Fatalf("empty err = %v", err)
+	}
+	if emptyOwner.releases.Load() != 1 {
+		t.Fatalf("empty owner releases = %d, want 1", emptyOwner.releases.Load())
+	}
+
+	// Fill queue to sendBufSize, then overflow: every owner must be released once.
+	owners := make([]*countingReleaser, sendBufSize+1)
+	slab := []byte("frame")
+	frames := []SlabFrame{{Off: 0, Len: 5}}
+	now := time.Now()
+	for i := range owners {
+		owners[i] = &countingReleaser{}
+		err := wakes.SendEventualSlabPrevalidated(sess, uint64(i+1), slab, frames, owners[i], now)
+		if i < sendBufSize && err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+	}
+	wakes.Flush()
+	// Overflow triggers async closeNow(); wait for closeDone so closeAndDrain finishes.
+	sess.waitClosed()
+	for i, o := range owners {
+		if got := o.releases.Load(); got != 1 {
+			t.Fatalf("owner[%d] releases = %d, want 1", i, got)
+		}
+	}
+
+	// Subsequent send on closed session releases owner and returns ErrSessionNotFound.
+	lateOwner := &countingReleaser{}
+	if err := wakes.SendEventualSlabPrevalidated(sess, 9999, slab, frames, lateOwner, now); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("closed err = %v, want ErrSessionNotFound", err)
+	}
+	if lateOwner.releases.Load() != 1 {
+		t.Fatalf("late owner releases = %d, want 1", lateOwner.releases.Load())
+	}
+}
+
+func TestListenerSendEventualSlabOwnedReleasesOnErrors(t *testing.T) {
+	l := NewListener(nil, Config{Transport: TransportWebTransport})
+	owner := &countingReleaser{}
+	if err := l.SendEventualSlabOwned(999, 1, []byte("x"), []SlabFrame{{Off: 0, Len: 1}}, owner); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("missing session err = %v, want ErrSessionNotFound", err)
+	}
+	if owner.releases.Load() != 1 {
+		t.Fatalf("missing session releases = %d, want 1", owner.releases.Load())
+	}
+
+	oversizeOwner := &countingReleaser{}
+	big := make([]byte, maxEventualStateDatagramPayloadBytes+1)
+	if err := l.SendEventualSlabOwned(999, 1, big, []SlabFrame{{Off: 0, Len: uint32(len(big))}}, oversizeOwner); err == nil {
+		t.Fatal("expected oversize error")
+	}
+	if oversizeOwner.releases.Load() != 1 {
+		t.Fatalf("oversize releases = %d, want 1", oversizeOwner.releases.Load())
+	}
+}
+
+func TestEventualAckDoesNotWakeWriter(t *testing.T) {
+	state := newDatagramProtocolState()
+	now := time.UnixMilli(1000)
+	if err := state.enqueueEventualState(10, []byte("state"), now); err != nil {
+		t.Fatal(err)
+	}
+	pkt, ok, err := state.nextEventualStatePacket(now)
+	if err != nil || !ok {
+		t.Fatalf("nextEventualStatePacket ok=%v err=%v", ok, err)
+	}
+	sent, err := decodeDatagramPacket(pkt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, err := encodeDatagramPacket(datagramPacket{
+		Sequence: 1,
+		Flags:    datagramFlagAckOnly,
+		ACK:      datagramACK{Sequence: sent.Sequence},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wake, err := state.handleIncoming(now.Add(time.Millisecond), ack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wake {
+		t.Fatal("eventual-only ACK should not wake outbound writer")
+	}
+	if len(state.inFlightEventual) != 0 {
+		t.Fatalf("inFlightEventual len = %d, want 0", len(state.inFlightEventual))
+	}
+	fb := state.drainEventualFeedback()
+	if len(fb) != 1 || fb[0].Token != 10 || !fb[0].Delivered {
+		t.Fatalf("feedback = %+v, want delivered token 10", fb)
+	}
+}

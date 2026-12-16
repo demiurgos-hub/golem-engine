@@ -596,6 +596,14 @@ func assertInterestScratchCleared(t *testing.T, s *Server) {
 			t.Fatal("prepared datagram or stream fallback retained")
 		}
 	}
+	for _, f := range s.eventualScratch.streamFrames[:cap(s.eventualScratch.streamFrames)] {
+		if f != nil {
+			t.Fatal("eventual stream fallback frame retained")
+		}
+	}
+	if len(s.eventualCache.frames) != 0 {
+		t.Error("eventual tick cache retained")
+	}
 	if len(sc.spawnData)+len(sc.deltaData)+len(sc.removalData)+len(sc.wrappedFull)+
 		len(sc.wrappedDeltas)+len(sc.wrappedRemovals)+len(sc.wrappedPublicFull)+
 		len(sc.wrappedPublicDelta)+len(sc.eventualChanges)+len(sc.eventualFrames) != 0 {
@@ -656,12 +664,26 @@ func TestWebTransportInterestScratchLifetime(t *testing.T) {
 	if err := s.runInterestTick(); err != nil {
 		t.Fatal(err)
 	}
+	if len(s.slotCompactHot) == 0 {
+		t.Fatal("compact arena path was not exercised")
+	}
+	assertInterestScratchCleared(t, s)
+	if got := receiveReplicationDatagram(t, peer); !bytes.Contains(got, e.flush) {
+		t.Fatalf("datagram lost delta: %q", got)
+	}
+	// Also exercise the callback prepared-frame path and verify scratch cleanup.
+	s.OnUpdates(func([][]byte) {})
+	e.revision++
+	if err := s.runInterestTick(); err != nil {
+		t.Fatal(err)
+	}
+	s.OnUpdates(nil)
 	if cap(s.replicationScratch.eventualPrepared) == 0 {
 		t.Fatal("prepared frame path was not exercised")
 	}
 	assertInterestScratchCleared(t, s)
 	if got := receiveReplicationDatagram(t, peer); !bytes.Contains(got, e.flush) {
-		t.Fatalf("datagram lost delta: %q", got)
+		t.Fatalf("callback datagram lost delta: %q", got)
 	}
 	// A simultaneous oversized spawn fails the stream send after preparing
 	// the next stayed delta, before datagrams can be submitted.

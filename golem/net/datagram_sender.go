@@ -3,6 +3,8 @@ package net
 import (
 	"fmt"
 	"time"
+
+	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
 
 func (p *datagramProtocolState) enqueueReliable(lane datagramLane, payload []byte, now time.Time) error {
@@ -123,12 +125,67 @@ func (p *datagramProtocolState) nextEventualStatePacketInto(now time.Time, dst [
 	if err != nil {
 		return nil, false, err
 	}
-	p.inFlightEventual[p.lastPacketSeq()] = pendingEventualStateDatagram{
-		token:  msg.token,
-		sentAt: sentAt,
-	}
-	p.trackEventualExpiry(sentAt.Add(datagramEventualStateTTL))
+	p.recordInFlightEventual(p.lastPacketSeq(), msg.token, sentAt)
 	return packetBytes, true, nil
+}
+
+// encodeEventualItemInto encodes one queued eventual-state datagram (either a
+// standalone owned payload or zero-copy slab frames) directly into dst and
+// records it in the in-flight table.
+func (p *datagramProtocolState) encodeEventualItemInto(item eventualDatagramItem, now time.Time, dst []byte) ([]byte, error) {
+	if len(p.inFlightEventual) > datagramEventualStatePendingLimit {
+		return nil, errEventualStateDatagramStalled
+	}
+	if item.slabFrames != nil {
+		totalLen := 0
+		for _, sf := range item.slabFrames {
+			totalLen += int(sf.Len)
+		}
+		if totalLen > maxEventualStateDatagramPayloadBytes {
+			return nil, fmt.Errorf("golem/net: eventual state datagram payload size %d exceeds max %d", totalLen, maxEventualStateDatagramPayloadBytes)
+		}
+		packet, off := netwire.PrepareEventualPacket(dst, p.nextPacketSeq, p.recvPackets.Snapshot(), item.token, totalLen)
+		slab := item.slab
+		for _, sf := range item.slabFrames {
+			off += copy(packet[off:], slab[sf.Off:sf.Off+sf.Len])
+		}
+		p.nextPacketSeq++
+		p.ackDirty = false
+		p.ackDueAt = time.Time{}
+		p.recordInFlightEventual(p.lastPacketSeq(), item.token, now)
+		return packet, nil
+	}
+	packetBytes, err := p.newPacketInto(datagramPacket{
+		Lane:       datagramLaneEventualState,
+		StateToken: item.token,
+		Payload:    item.payload,
+	}, dst)
+	if err != nil {
+		return nil, err
+	}
+	p.recordInFlightEventual(p.lastPacketSeq(), item.token, now)
+	return packetBytes, nil
+}
+
+// recordInFlightEventual appends (or updates) one unacknowledged eventual-state packet.
+func (p *datagramProtocolState) recordInFlightEventual(packetSeq uint16, token uint64, sentAt time.Time) {
+	for i := len(p.inFlightEventual) - 1; i >= 0; i-- {
+		if p.inFlightEventual[i].packetSeq == packetSeq {
+			p.inFlightEventual[i] = pendingEventualStateDatagram{
+				packetSeq: packetSeq,
+				token:     token,
+				sentAt:    sentAt,
+			}
+			p.recomputeEventualExpiry()
+			return
+		}
+	}
+	p.inFlightEventual = append(p.inFlightEventual, pendingEventualStateDatagram{
+		packetSeq: packetSeq,
+		token:     token,
+		sentAt:    sentAt,
+	})
+	p.trackEventualExpiry(sentAt.Add(datagramEventualStateTTL))
 }
 
 func (p *datagramProtocolState) nextWakeTime(now time.Time) (time.Time, bool) {
@@ -302,26 +359,42 @@ func (p *datagramProtocolState) newPacketInto(packet datagramPacket, dst []byte)
 func (p *datagramProtocolState) applyPeerAcks(ackSeq uint16, ackMask ackMask128, now time.Time) (bool, error) {
 	changedOrdered, errOrdered := pruneReliableQueue(&p.pendingOrdered, ackSeq, ackMask, now)
 	changedUnordered, errUnordered := pruneReliableQueue(&p.pendingUnordered, ackSeq, ackMask, now)
-	changedEventual, errEventual := p.pruneEventualState(ackSeq, ackMask, now)
+	_, errEventual := p.pruneEventualState(ackSeq, ackMask, now)
+	// Eventual-state ACKs never schedule transport-side resends (the tick loop
+	// drives eventual retries from drained feedback), so avoid waking the writer
+	// for eventual-only ACKs.
+	wake := changedOrdered || changedUnordered
 	if errOrdered != nil {
-		return changedOrdered || changedUnordered || changedEventual, errOrdered
+		return wake, errOrdered
 	}
 	if errUnordered != nil {
-		return changedOrdered || changedUnordered || changedEventual, errUnordered
+		return wake, errUnordered
 	}
 	if errEventual != nil {
-		return changedOrdered || changedUnordered || changedEventual, errEventual
+		return wake, errEventual
 	}
-	return changedOrdered || changedUnordered || changedEventual, nil
+	return wake, nil
 }
 
 func (p *datagramProtocolState) drainEventualFeedback() []EventualStateDelivery {
 	if len(p.eventualFeedback) == 0 {
 		return nil
 	}
-	out := p.eventualFeedback
-	p.eventualFeedback = nil
+	out := append([]EventualStateDelivery(nil), p.eventualFeedback...)
+	p.eventualFeedback = p.eventualFeedback[:0]
 	return out
+}
+
+func (p *datagramProtocolState) drainEventualFeedbackInto(dst []EventualStateDelivery) []EventualStateDelivery {
+	if len(p.eventualFeedback) == 0 {
+		return dst[:0]
+	}
+	dst = append(dst[:0], p.eventualFeedback...)
+	p.eventualFeedback = p.eventualFeedback[:0]
+	if cap(p.eventualFeedback) > 256 {
+		p.eventualFeedback = nil
+	}
+	return dst
 }
 
 func (p *datagramProtocolState) pruneEventualState(ackSeq uint16, ackMask ackMask128, now time.Time) (bool, error) {
@@ -329,23 +402,30 @@ func (p *datagramProtocolState) pruneEventualState(ackSeq uint16, ackMask ackMas
 		return false, nil
 	}
 	changed := false
-	for packetSeq, pending := range p.inFlightEventual {
+	var earliest time.Time
+	dst := p.inFlightEventual[:0]
+	for _, pending := range p.inFlightEventual {
 		if now.Sub(pending.sentAt) > datagramEventualStateTTL {
 			return changed, errEventualStateDatagramStalled
 		}
-		switch packetAckState(packetSeq, ackSeq, ackMask) {
+		switch packetAckState(pending.packetSeq, ackSeq, ackMask) {
 		case packetAckDelivered:
 			p.eventualFeedback = append(p.eventualFeedback, EventualStateDelivery{Token: pending.token, Delivered: true})
-			delete(p.inFlightEventual, packetSeq)
 			changed = true
 		case packetAckLost:
 			p.eventualFeedback = append(p.eventualFeedback, EventualStateDelivery{Token: pending.token, Delivered: false})
-			delete(p.inFlightEventual, packetSeq)
 			changed = true
+		default:
+			dst = append(dst, pending)
+			candidate := pending.sentAt.Add(datagramEventualStateTTL)
+			if earliest.IsZero() || candidate.Before(earliest) {
+				earliest = candidate
+			}
 		}
 	}
+	p.inFlightEventual = dst
 	if changed {
-		p.recomputeEventualExpiry()
+		p.eventualExpiry = earliest
 	}
 	return changed, nil
 }

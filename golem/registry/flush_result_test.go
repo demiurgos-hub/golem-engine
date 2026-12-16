@@ -141,3 +141,70 @@ func TestReadStructEventsAppends(t *testing.T) {
 		}
 	}
 }
+
+type directCompactSlotReporter struct {
+	*reportEntity
+	compact []byte
+}
+
+func (e *directCompactSlotReporter) Golem_DirectFlushSelf() any { return e }
+func (e *directCompactSlotReporter) Golem_AppendCompactFlushUpdate(dst []byte, h *DirtyHandle) ([]byte, uint64, error) {
+	data, err := e.FlushUpdate()
+	if len(data) == 0 {
+		h.ClearQueued()
+		return dst, 0, err
+	}
+	payload := e.compact
+	if payload == nil {
+		payload = data
+	}
+	return append(dst, payload...), e.lastMask, err
+}
+func (e *directCompactSlotReporter) Golem_AppendCompactDeltaMask(dst []byte, mask uint64) ([]byte, error) {
+	return append(dst, e.compact...), nil
+}
+
+func TestCompactFlushSlotBoundsAndOversizeFallback(t *testing.T) {
+	r := NewRegistry()
+	reporter := &reportEntity{id: 1, accept: true}
+	entity := &directCompactSlotReporter{reportEntity: reporter, compact: []byte("compact")}
+	if err := r.Add(entity); err != nil {
+		t.Fatal(err)
+	}
+	flushAll(t, r)
+	for i, slot := range []uint32{1, 2, 1 << 31, unboundInterestSlot} {
+		r.SetInterestSlot(1, slot)
+		reporter.Set(uint64(i + 1))
+		var result FlushResult
+		var hot [2]SlotCompactHot
+		gen := uint32(i + 1)
+		slab, meta, n, err := r.FlushAllCompactInto(&result, make([]byte, 0, 64), 100, gen, hot[:], nil, nil)
+		if err != nil || n != 1 {
+			t.Fatalf("slot=%d: count=%d err=%v", slot, n, err)
+		}
+		if slot == 1 {
+			if hot[1].Gen != gen || hot[1].ID != 1 || hot[1].Mask != uint64(i+1) || len(meta) != 0 {
+				t.Fatalf("slot=1: hot=%+v meta=%+v", hot[1], meta)
+			}
+			fLen := hot[1].AuthLenFlags & SlotDeltaLenMask
+			if got := slab[hot[1].AuthOff+4 : hot[1].AuthOff+fLen]; string(got) != "compact" {
+				t.Fatalf("slab compact payload = %q, want compact", got)
+			}
+		} else if hot[0].Gen != 0 || hot[1].Gen != 0 || len(meta) != 1 || meta[0].ID != 1 || meta[0].InterestSlot != slot {
+			t.Fatalf("slot=%d: expected meta fallback, got hot=%+v meta=%+v", slot, hot, meta)
+		}
+	}
+
+	// Oversized compact payload flags SlotCompactFallback without leaving bytes in slab.
+	r.SetInterestSlot(1, 1)
+	reporter.Set(99)
+	var result FlushResult
+	var hot [2]SlotCompactHot
+	slab, _, n, err := r.FlushAllCompactInto(&result, make([]byte, 0, 64), 4, 50, hot[:], nil, nil)
+	if err != nil || n != 1 {
+		t.Fatalf("oversize: count=%d err=%v", n, err)
+	}
+	if hot[1].Gen != 50 || hot[1].AuthLenFlags&SlotCompactFallback == 0 || len(slab) != 0 {
+		t.Fatalf("oversize: hot=%+v slabLen=%d", hot[1], len(slab))
+	}
+}

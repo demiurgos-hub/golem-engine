@@ -131,6 +131,24 @@ func EncodePacketInto(dst []byte, p Packet) ([]byte, error) {
 	return dst, nil
 }
 
+// PrepareEventualPacket reserves EventualStateOverhead + payloadLen bytes in
+// dst, writes the packet header, eventual-state lane, and state token, and
+// returns the sized slice plus the payload start offset (EventualStateOverhead).
+func PrepareEventualPacket(dst []byte, seq uint16, ack ACK, token uint64, payloadLen int) ([]byte, int) {
+	n := EventualStateOverhead + payloadLen
+	if cap(dst) < n {
+		dst = make([]byte, n)
+	} else {
+		dst = dst[:n]
+	}
+	binary.BigEndian.PutUint16(dst[:2], seq)
+	putACK(dst[2:4+AckMaskBytes], ack)
+	dst[PacketHeaderBytes-1] = 0
+	dst[PacketHeaderBytes] = LaneEventualState
+	binary.BigEndian.PutUint64(dst[PacketHeaderBytes+1:EventualStateOverhead], token)
+	return dst, EventualStateOverhead
+}
+
 // DecodePacket parses structure only and borrows the payload from data. It
 // intentionally ignores unknown flag bits and trailing bytes on ACK-only packets.
 func DecodePacket(data []byte) (Packet, error) {

@@ -352,3 +352,33 @@ func TestACKControlAllocations(t *testing.T) {
 		t.Fatalf("scratch ACK control allocations = %v", n)
 	}
 }
+
+func TestPrepareEventualPacketMatchesEncodePacketInto(t *testing.T) {
+	ack := ACK{Sequence: 42, Mask: AckMask{0x12345678, 0x9abcdef0, 0x0fedcba9, 0x87654321}}
+	payload := []byte("compact-state-payload")
+	want, err := EncodePacketInto(nil, Packet{
+		Sequence:   99,
+		ACK:        ack,
+		Lane:       LaneEventualState,
+		StateToken: 0x0102030405060708,
+		Payload:    payload,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, off := PrepareEventualPacket(nil, 99, ack, 0x0102030405060708, len(payload))
+	if off != EventualStateOverhead {
+		t.Fatalf("offset = %d, want %d", off, EventualStateOverhead)
+	}
+	copy(got[off:], payload)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("PrepareEventualPacket = %x, want %x", got, want)
+	}
+	scratch := make([]byte, MaxDatagramBytes)
+	if n := testing.AllocsPerRun(100, func() {
+		buf, o := PrepareEventualPacket(scratch[:0], 99, ack, 7, len(payload))
+		copy(buf[o:], payload)
+	}); n != 0 {
+		t.Fatalf("PrepareEventualPacket scratch allocs = %v", n)
+	}
+}

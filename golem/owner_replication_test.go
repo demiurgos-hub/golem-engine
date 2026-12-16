@@ -908,10 +908,12 @@ func TestOwnerRevokeDuringEventualSerializationSendsPublicDatagram(t *testing.T)
 		t.Fatalf("datagram after a revoke during serialization = %q", got)
 	}
 	tracker := s.eventualTrackers[sid]
-	if len(tracker.inFlight) != 1 {
-		t.Fatalf("in flight = %v", tracker.inFlight)
+	if tracker.inFlightCount() != 1 {
+		t.Fatalf("in flight = %+v", tracker.inFlight)
 	}
-	for _, changes := range tracker.inFlight {
+	for i := tracker.inFlightHead; i < len(tracker.inFlight); i++ {
+		e := tracker.inFlight[i]
+		changes := tracker.inFlightBuf[e.start : e.start+e.count]
 		if len(changes) != 1 || !changes[0].public || changes[0].mask != 0b01 {
 			t.Fatalf("in-flight change = %+v, want the public change", changes)
 		}

@@ -27,6 +27,7 @@ type Session struct {
 	writer      atomic.Pointer[sessionWriter]
 	writerState atomic.Uint32
 	streamQ     streamQueue
+	eventualQ   eventualQueue
 	wake        chan struct{}
 
 	Data       any    // game-specific state; set from OnUpgrade return value before OnConnect fires
@@ -50,7 +51,6 @@ type Session struct {
 	lastStamp       *tickStamp
 	unreliableSend  chan []byte
 	rawStateSend    chan []byte
-	eventualSend    chan eventualStateDatagram
 	packetScratch   []byte
 
 	done      chan struct{}
@@ -94,7 +94,6 @@ func newSession(id int64, reliable reliableMessageChannel, datagrams datagramCha
 		sess.Transport = TransportWebTransport
 		sess.unreliableSend = make(chan []byte, sendBufSize)
 		sess.rawStateSend = make(chan []byte, sendBufSize)
-		sess.eventualSend = make(chan eventualStateDatagram, sendBufSize)
 		sess.protocol = newDatagramProtocolState()
 	}
 	sess.actualTransport = sess.Transport
@@ -185,84 +184,148 @@ func resetTimer(timer *time.Timer, d time.Duration) {
 }
 
 func (s *Session) drainOutbound(ctx context.Context) error {
+	_, _, _, err := s.drainOutboundWithWake(ctx)
+	return err
+}
+
+func (s *Session) drainOutboundWithWake(ctx context.Context) (time.Time, bool, time.Time, error) {
 	budget := newDatagramDrainBudget()
-	deadline := time.Now().Add(maxDatagramDrainDuration)
+	now := time.Now()
+	deadline := now.Add(maxDatagramDrainDuration)
 	for sends := 0; sends < maxDatagramDrainSendsPerWake; sends++ {
-		now := time.Now()
-		if now.After(deadline) {
-			return nil
+		if sends > 0 {
+			now = time.Now()
+			if now.After(deadline) {
+				wakeAt, hasWake := s.nextOutboundWake(now)
+				return wakeAt, hasWake, now, nil
+			}
 		}
-		sent, err := s.writeOne(ctx, now, &budget)
+		sent, wakeAt, hasWake, err := s.writeOneOrWake(ctx, now, &budget)
 		if err != nil {
-			return err
+			return time.Time{}, false, now, err
 		}
 		if !sent {
-			return nil
+			return wakeAt, hasWake, now, nil
 		}
 	}
-	return nil
+	now = time.Now()
+	wakeAt, hasWake := s.nextOutboundWake(now)
+	return wakeAt, hasWake, now, nil
 }
 
 func (s *Session) writeOne(ctx context.Context, now time.Time, budget *datagramDrainBudget) (bool, error) {
+	sent, _, _, err := s.writeOneOrWake(ctx, now, budget)
+	return sent, err
+}
+
+func (s *Session) writeOneOrWake(ctx context.Context, now time.Time, budget *datagramDrainBudget) (bool, time.Time, bool, error) {
 	if s.protocol != nil {
 		s.protocolMu.Lock()
-		err := s.protocol.checkOrderedGap(now)
-		if err != nil {
+		if err := s.protocol.checkOrderedGap(now); err != nil {
 			s.protocolMu.Unlock()
-			return false, err
+			return false, time.Time{}, false, err
 		}
 		if packet, ok, err := s.protocol.nextAckPacketInto(now, s.packetScratch[:0]); err != nil {
 			s.protocolMu.Unlock()
-			return false, err
+			return false, time.Time{}, false, err
 		} else if ok {
 			s.protocolMu.Unlock()
 			s.packetScratch = packet
-			return true, s.writeProtocolDatagram(ctx, packet)
+			return true, time.Time{}, false, s.writeProtocolDatagram(ctx, packet)
+		}
+		if len(s.unreliableSend) > 0 || len(s.rawStateSend) > 0 {
+			s.protocolMu.Unlock()
+			if payload, ok := s.tryRecvUnreliable(); ok {
+				return true, time.Time{}, false, s.writeUnreliable(ctx, payload)
+			}
+			if payload, ok := s.tryRecvRawState(); ok {
+				return true, time.Time{}, false, s.writeRawStateDatagram(ctx, payload)
+			}
+			s.protocolMu.Lock()
+		}
+		if len(s.protocol.inFlightEventual) > datagramEventualStatePendingLimit {
+			s.protocolMu.Unlock()
+			return false, time.Time{}, false, errEventualStateDatagramStalled
+		}
+		if s.protocol.pendingEventualLen() > 0 {
+			packet, ok, err := s.protocol.nextEventualStatePacketInto(now, s.packetScratch[:0])
+			s.protocolMu.Unlock()
+			if err != nil {
+				return false, time.Time{}, false, err
+			}
+			if ok {
+				s.packetScratch = packet
+				return true, time.Time{}, false, s.writeProtocolDatagram(ctx, packet)
+			}
+			s.protocolMu.Lock()
+		} else if item, ok := s.eventualQ.pop(); ok {
+			packet, err := s.protocol.encodeEventualItemInto(item, now, s.packetScratch[:0])
+			s.protocolMu.Unlock()
+			if item.owner != nil {
+				item.owner.Release()
+			}
+			if err != nil {
+				return false, time.Time{}, false, err
+			}
+			s.packetScratch = packet
+			return true, time.Time{}, false, s.writeProtocolDatagram(ctx, packet)
+		} else if err := s.protocol.checkEventualStateExpiry(now); err != nil {
+			s.protocolMu.Unlock()
+			return false, time.Time{}, false, err
+		}
+		if len(s.protocol.pendingOrdered) > 0 || len(s.protocol.pendingUnordered) > 0 {
+			preferFresh := budget != nil && budget.freshReliableSendReserve > 0
+			allowResend := budget == nil || budget.resendBudget > 0
+			passAllowResend := allowResend && !preferFresh
+			for {
+				packet, ok, resend, err := s.protocol.nextReliablePacketInto(datagramLaneReliableOrdered, now, passAllowResend, s.packetScratch[:0])
+				if err == nil && !ok {
+					packet, ok, resend, err = s.protocol.nextReliablePacketInto(datagramLaneReliableUnordered, now, passAllowResend, s.packetScratch[:0])
+				}
+				if err != nil {
+					s.protocolMu.Unlock()
+					return false, time.Time{}, false, err
+				}
+				if ok {
+					s.protocolMu.Unlock()
+					s.packetScratch = packet
+					if budget != nil {
+						if budget.freshReliableSendReserve > 0 {
+							budget.freshReliableSendReserve--
+						}
+						if resend && budget.resendBudget > 0 {
+							budget.resendBudget--
+						}
+					}
+					return true, time.Time{}, false, s.writeProtocolDatagram(ctx, packet)
+				}
+				if passAllowResend || !allowResend {
+					break
+				}
+				passAllowResend = true
+			}
+		}
+		if s.streamQ.len() == 0 && len(s.unreliableSend) == 0 && len(s.rawStateSend) == 0 && s.eventualQ.len() == 0 {
+			wakeAt, hasWake := s.protocol.nextWakeTime(now)
+			s.protocolMu.Unlock()
+			return false, wakeAt, hasWake, nil
 		}
 		s.protocolMu.Unlock()
-	}
-	if payload, ok := s.tryRecvUnreliable(); ok {
-		return true, s.writeUnreliable(ctx, payload)
-	}
-	if payload, ok := s.tryRecvRawState(); ok {
-		return true, s.writeRawStateDatagram(ctx, payload)
-	}
-	if s.protocol != nil {
-		packet, ok, err := s.nextEventualStatePacketForWrite(now, s.packetScratch[:0])
-		if err != nil {
-			return false, err
+	} else {
+		if payload, ok := s.tryRecvUnreliable(); ok {
+			return true, time.Time{}, false, s.writeUnreliable(ctx, payload)
 		}
-		if ok {
-			s.packetScratch = packet
-			return true, s.writeProtocolDatagram(ctx, packet)
-		}
-	}
-	if s.protocol != nil {
-		preferFresh := budget != nil && budget.freshReliableSendReserve > 0
-		allowResend := budget == nil || budget.resendBudget > 0
-		packet, ok, resend, err := s.nextReliablePacketForWrite(now, allowResend, preferFresh, s.packetScratch[:0])
-		if err != nil {
-			return false, err
-		}
-		if ok {
-			s.packetScratch = packet
-			if budget != nil {
-				if budget.freshReliableSendReserve > 0 {
-					budget.freshReliableSendReserve--
-				}
-				if resend && budget.resendBudget > 0 {
-					budget.resendBudget--
-				}
-			}
-			return true, s.writeProtocolDatagram(ctx, packet)
+		if payload, ok := s.tryRecvRawState(); ok {
+			return true, time.Time{}, false, s.writeRawStateDatagram(ctx, payload)
 		}
 	}
 	if frames, owner, ok := s.streamQ.popForPump(&s.streamPump); ok {
 		err := s.writeBatch(ctx, frames)
 		s.streamQ.finishPump(&s.streamPump, owner)
-		return true, err
+		return true, time.Time{}, false, err
 	}
-	return false, nil
+	wakeAt, hasWake := s.nextOutboundWake(now)
+	return false, wakeAt, hasWake, nil
 }
 
 func (s *Session) nextOutboundWake(now time.Time) (time.Time, bool) {
@@ -275,7 +338,7 @@ func (s *Session) nextOutboundWake(now time.Time) (time.Time, bool) {
 	if len(s.rawStateSend) > 0 {
 		return now, true
 	}
-	if len(s.eventualSend) > 0 {
+	if s.eventualQ.len() > 0 {
 		return now, true
 	}
 	if s.protocol == nil {
@@ -306,22 +369,6 @@ func (s *Session) nextReliablePacketForWrite(now time.Time, allowResend bool, pr
 			return nil, false, false, nil
 		}
 		passAllowResend = true
-	}
-}
-
-func (s *Session) nextEventualStatePacketForWrite(now time.Time, dst []byte) ([]byte, bool, error) {
-	s.protocolMu.Lock()
-	defer s.protocolMu.Unlock()
-
-	for {
-		select {
-		case msg := <-s.eventualSend:
-			if err := s.protocol.enqueueEventualState(msg.token, msg.payload, msg.queuedAt); err != nil {
-				return nil, false, err
-			}
-		default:
-			return s.protocol.nextEventualStatePacketInto(now, dst)
-		}
 	}
 }
 
@@ -429,12 +476,15 @@ func (s *Session) readPump(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var deliveriesScratch []datagramDelivery
+			var feedbackScratch []EventualStateDelivery
 			if err := s.datagrams.ReadDatagrams(ctx, func(data []byte) {
 				if s.isClosing() {
 					return
 				}
-				deliveries, wake, err := s.handleIncomingDatagram(time.Now(), data)
-				feedback := s.drainEventualStateFeedback()
+				var wake bool
+				var err error
+				deliveriesScratch, feedbackScratch, wake, err = s.handleIncomingDatagramInto(time.Now(), data, deliveriesScratch[:0], feedbackScratch[:0])
 				if wake {
 					s.signalWake()
 				}
@@ -444,12 +494,12 @@ func (s *Session) readPump(
 					cancel()
 					return
 				}
-				if len(feedback) > 0 && onEventualStateFeedback != nil {
-					onEventualStateFeedback(s, feedback)
+				if len(feedbackScratch) > 0 && onEventualStateFeedback != nil {
+					onEventualStateFeedback(s, feedbackScratch)
 				}
-				for _, delivery := range deliveries {
+				for _, delivery := range deliveriesScratch {
 					if s.isClosing() {
-						return
+						break
 					}
 					switch delivery.lane {
 					case datagramLaneUnreliable:
@@ -467,6 +517,9 @@ func (s *Session) readPump(
 					case datagramLaneEventualState:
 					}
 				}
+				if len(deliveriesScratch) > 0 {
+					clear(deliveriesScratch)
+				}
 			}); err != nil && !errors.Is(err, context.Canceled) {
 				readPumpErr = err
 				s.closeNow()
@@ -475,6 +528,7 @@ func (s *Session) readPump(
 		}()
 	}
 
+	var streamFeedbackScratch []EventualStateDelivery
 	_ = s.reliable.ReadMessages(ctx, func(data []byte) {
 		if s.isClosing() {
 			return
@@ -485,10 +539,9 @@ func (s *Session) readPump(
 			cancel()
 			return
 		}
-		var feedback []EventualStateDelivery
 		var wake bool
 		var err error
-		data, feedback, wake, err = s.handleReliableAckControlFrame(time.Now(), data)
+		data, streamFeedbackScratch, wake, err = s.handleReliableAckControlFrameInto(time.Now(), data, streamFeedbackScratch[:0])
 		if wake {
 			s.signalWake()
 		}
@@ -498,8 +551,8 @@ func (s *Session) readPump(
 			cancel()
 			return
 		}
-		if len(feedback) > 0 && onEventualStateFeedback != nil {
-			onEventualStateFeedback(s, feedback)
+		if len(streamFeedbackScratch) > 0 && onEventualStateFeedback != nil {
+			onEventualStateFeedback(s, streamFeedbackScratch)
 		}
 		if len(data) == 0 {
 			return
@@ -582,13 +635,17 @@ func (s *Session) drainEventualStateFeedback() []EventualStateDelivery {
 
 // handleReliableAckControlFrame applies ACK state piggybacked on a stream frame.
 func (s *Session) handleReliableAckControlFrame(now time.Time, data []byte) ([]byte, []EventualStateDelivery, bool, error) {
+	return s.handleReliableAckControlFrameInto(now, data, nil)
+}
+
+func (s *Session) handleReliableAckControlFrameInto(now time.Time, data []byte, feedbackDst []EventualStateDelivery) ([]byte, []EventualStateDelivery, bool, error) {
 	payload, ackSeq, ackMask, ok, err := decodeClientReliableAckControlFrame(data)
 	if err != nil || !ok || s.protocol == nil {
-		return payload, nil, false, err
+		return payload, feedbackDst[:0], false, err
 	}
 	s.protocolMu.Lock()
 	wake, err := s.protocol.applyPeerAcks(ackSeq, ackMask, now)
-	feedback := s.protocol.drainEventualFeedback()
+	feedback := s.protocol.drainEventualFeedbackInto(feedbackDst)
 	s.protocolMu.Unlock()
 	return payload, feedback, wake, err
 }
@@ -600,6 +657,18 @@ func (s *Session) handleIncomingDatagram(now time.Time, data []byte) ([]datagram
 	s.protocolMu.Lock()
 	defer s.protocolMu.Unlock()
 	return s.protocol.handleIncoming(now, data)
+}
+
+func (s *Session) handleIncomingDatagramInto(now time.Time, data []byte, deliveriesDst []datagramDelivery, feedbackDst []EventualStateDelivery) ([]datagramDelivery, []EventualStateDelivery, bool, error) {
+	if s.protocol == nil {
+		deliveriesDst = append(deliveriesDst[:0], datagramDelivery{lane: datagramLaneUnreliable, data: append([]byte(nil), data...)})
+		return deliveriesDst, feedbackDst[:0], false, nil
+	}
+	s.protocolMu.Lock()
+	deliveries, wake, err := s.protocol.handleIncomingInto(now, data, deliveriesDst)
+	feedback := s.protocol.drainEventualFeedbackInto(feedbackDst)
+	s.protocolMu.Unlock()
+	return deliveries, feedback, wake, err
 }
 
 // SupportsUnreliable reports whether the active transport exposes a datagram lane.
@@ -724,6 +793,41 @@ func (b *StreamWakes) SendSlabBatchPrevalidated(s *Session, slab []byte, frames 
 	return nil
 }
 
+// SendEventualSlabPrevalidated queues caller-owned pointer-free slab frame
+// descriptors on the eventual-state datagram lane without copying frame bytes,
+// releasing owner once the packet is encoded or discarded on close/overflow.
+// The caller guarantees total encoded bytes fit the eventual-state datagram
+// payload budget and that slab and frames remain immutable until owner.Release.
+func (b *StreamWakes) SendEventualSlabPrevalidated(s *Session, token uint64, slab []byte, frames []SlabFrame, owner Releaser, now time.Time) error {
+	if s.protocol == nil {
+		if owner != nil {
+			owner.Release()
+		}
+		return ErrReliableDatagramsNotSupported
+	}
+	if len(frames) == 0 {
+		if owner != nil {
+			owner.Release()
+		}
+		return nil
+	}
+	ok, closed, wasEmpty := s.eventualQ.pushSlab(token, slab, frames, owner, now)
+	if !ok {
+		if owner != nil {
+			owner.Release()
+		}
+		if closed {
+			return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
+		}
+		s.closeOnQueueFailure("eventual state datagram", sendBufSize)
+		return nil
+	}
+	if wasEmpty {
+		b.add(s)
+	}
+	return nil
+}
+
 // SendUnreliable queues a single lossy datagram for delivery when supported.
 func (s *Session) SendUnreliable(data []byte) error {
 	if s.datagrams == nil {
@@ -789,11 +893,45 @@ func (s *Session) sendEventualStateOwned(token uint64, data []byte) error {
 	if err := validateEventualStateDatagramPayloadSize(data); err != nil {
 		return err
 	}
-	s.queueEventualState(eventualStateDatagram{
-		token:    token,
-		payload:  data,
-		queuedAt: time.Now(),
-	})
+	ok, closed, wasEmpty := s.eventualQ.pushOwned(token, data, time.Now())
+	if !ok {
+		if !closed {
+			s.closeOnQueueFailure("eventual state datagram", sendBufSize)
+		}
+		return nil
+	}
+	if wasEmpty {
+		s.signalWake()
+	}
+	return nil
+}
+
+func (s *Session) sendEventualSlabOwned(token uint64, slab []byte, frames []SlabFrame, owner Releaser) error {
+	if s.protocol == nil {
+		if owner != nil {
+			owner.Release()
+		}
+		return ErrReliableDatagramsNotSupported
+	}
+	if len(frames) == 0 || s.isClosing() {
+		if owner != nil {
+			owner.Release()
+		}
+		return nil
+	}
+	ok, closed, wasEmpty := s.eventualQ.pushSlab(token, slab, frames, owner, time.Now())
+	if !ok {
+		if owner != nil {
+			owner.Release()
+		}
+		if !closed {
+			s.closeOnQueueFailure("eventual state datagram", sendBufSize)
+		}
+		return nil
+	}
+	if wasEmpty {
+		s.signalWake()
+	}
 	return nil
 }
 
@@ -903,7 +1041,19 @@ func (s *Session) queueRawState(data []byte) {
 }
 
 func (s *Session) queueEventualState(msg eventualStateDatagram) {
-	enqueueOutbound(s, s.eventualSend, msg, "eventual state datagram")
+	if s.isClosing() {
+		return
+	}
+	ok, closed, wasEmpty := s.eventualQ.pushOwned(msg.token, msg.payload, msg.queuedAt)
+	if !ok {
+		if !closed {
+			s.closeOnQueueFailure("eventual state datagram", sendBufSize)
+		}
+		return
+	}
+	if wasEmpty {
+		s.signalWake()
+	}
 }
 
 func laneName(lane datagramLane) string {
@@ -956,6 +1106,7 @@ func (s *Session) beginClose(reason string) bool {
 		return false
 	}
 	s.streamQ.markClosed()
+	s.eventualQ.markClosed()
 	if s.done != nil {
 		close(s.done)
 	}
@@ -988,6 +1139,7 @@ func (s *Session) requestedCloseReason() string {
 func (s *Session) shutdown() {
 	s.beginClose("")
 	s.streamQ.closeAndDrain()
+	s.eventualQ.closeAndDrain()
 }
 
 func (s *Session) closeNow() {
@@ -995,6 +1147,7 @@ func (s *Session) closeNow() {
 	s.closeOnce.Do(func() {
 		defer close(s.closeDone)
 		s.streamQ.closeAndDrain()
+		s.eventualQ.closeAndDrain()
 		if s.closeTransport != nil {
 			_ = s.closeTransport()
 		}

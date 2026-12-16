@@ -40,6 +40,7 @@ type Listener struct {
 	closing         bool
 	sessionHandlers sync.WaitGroup
 	nextID          atomic.Int64
+	wsSessions      atomic.Int32
 
 	interestEnabled         bool // when true, skip entity snapshot on connect (interest system handles it)
 	onUpgrade               func(*http.Request) (any, error)
@@ -239,6 +240,7 @@ func (l *Listener) OnReliableUnordered(fn func(*Session, []byte)) { l.onReliable
 func (l *Listener) OnReliableOrdered(fn func(*Session, []byte)) { l.onReliableOrdered = fn }
 
 // OnEventualStateFeedback registers a hook called when eventual state datagrams are ACKed or lost.
+// The feedback slice is borrowed for the duration of the callback and must not be retained.
 func (l *Listener) OnEventualStateFeedback(fn func(*Session, []EventualStateDelivery)) {
 	l.onEventualStateFeedback = fn
 }
@@ -419,6 +421,12 @@ func (l *Listener) FilterConnectedSessions(ids []int64) []int64 {
 	}
 	l.mu.RUnlock()
 	return out
+}
+
+// HasWebSocketSessions reports whether any currently connected session uses a
+// non-WebTransport (e.g. WebSocket) transport. Lock-free.
+func (l *Listener) HasWebSocketSessions() bool {
+	return l.wsSessions.Load() > 0
 }
 
 // SessionTransport returns the transport used by a connected session.
@@ -760,6 +768,31 @@ func (l *Listener) SendEventualStateOwned(sessionID int64, token uint64, data []
 		}
 		return s.sendEventualStateOwned(token, data)
 	})
+}
+
+// SendEventualSlabOwned sends one state-aware datagram payload described by
+// slab frame offsets without copying bytes, releasing owner once the packet is
+// encoded or discarded on error/close/overflow.
+func (l *Listener) SendEventualSlabOwned(sessionID int64, token uint64, slab []byte, frames []SlabFrame, owner Releaser) error {
+	total := 0
+	for _, sf := range frames {
+		total += int(sf.Len)
+	}
+	if total > maxEventualStateDatagramPayloadBytes {
+		if owner != nil {
+			owner.Release()
+		}
+		return fmt.Errorf("golem/net: eventual state datagram payload size %d exceeds max %d", total, maxEventualStateDatagramPayloadBytes)
+	}
+	handedOff := false
+	err := l.withDatagramSession(sessionID, reliableDatagrams, func(s *Session) error {
+		handedOff = true
+		return s.sendEventualSlabOwned(token, slab, frames, owner)
+	})
+	if !handedOff && owner != nil {
+		owner.Release()
+	}
+	return err
 }
 
 // ListenAndServe starts the configured integrated listener.
@@ -1141,8 +1174,14 @@ func (l *Listener) addSession(s *Session) bool {
 	if l.closing {
 		return false
 	}
-	_, exists := l.sessions[s.ID]
+	prev, exists := l.sessions[s.ID]
 	l.sessions[s.ID] = s
+	if exists && prev.TransportKind() != TransportWebTransport {
+		l.wsSessions.Add(-1)
+	}
+	if s.TransportKind() != TransportWebTransport {
+		l.wsSessions.Add(1)
+	}
 	entry := SessionEntry{ID: s.ID, Session: s, Transport: s.TransportKind()}
 	if exists {
 		idx := sort.Search(len(l.sortedIDs), func(i int) bool { return l.sortedIDs[i] >= s.ID })
@@ -1172,6 +1211,9 @@ func (l *Listener) removeSession(s *Session) {
 	delete(l.pendingSessions, s)
 	if cur, ok := l.sessions[s.ID]; ok && cur == s {
 		delete(l.sessions, s.ID)
+		if cur.TransportKind() != TransportWebTransport {
+			l.wsSessions.Add(-1)
+		}
 		idx := sort.Search(len(l.sortedIDs), func(i int) bool { return l.sortedIDs[i] >= s.ID })
 		if idx < len(l.sortedIDs) && l.sortedIDs[idx] == s.ID {
 			copy(l.sortedIDs[idx:], l.sortedIDs[idx+1:])

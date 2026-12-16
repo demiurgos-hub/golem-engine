@@ -90,10 +90,7 @@ func BenchmarkPruneEventualState(b *testing.B) {
 		state := newDatagramProtocolState()
 		state.eventualFeedback = make([]EventualStateDelivery, 0, 64)
 		for packetSeq := uint16(0); packetSeq < 64; packetSeq++ {
-			state.inFlightEventual[packetSeq] = pendingEventualStateDatagram{
-				token:  uint64(packetSeq + 1),
-				sentAt: now,
-			}
+			state.recordInFlightEventual(packetSeq, uint64(packetSeq+1), now)
 		}
 		b.StartTimer()
 		changed, err := state.pruneEventualState(63, ackMask, now)
@@ -131,12 +128,8 @@ func BenchmarkNextEventualStatePacketNoPendingManyInFlight(b *testing.B) {
 	now := time.UnixMilli(0)
 	state := newDatagramProtocolState()
 	for packetSeq := uint16(0); packetSeq < 128; packetSeq++ {
-		state.inFlightEventual[packetSeq] = pendingEventualStateDatagram{
-			token:  uint64(packetSeq + 1),
-			sentAt: now,
-		}
+		state.recordInFlightEventual(packetSeq, uint64(packetSeq+1), now)
 	}
-	state.recomputeEventualExpiry()
 
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {

@@ -1,6 +1,9 @@
 package net
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // Releaser is implemented by refcounted buffers handed to Session stream
 // sends. Release is invoked once after the transport writes the batch or when
@@ -31,13 +34,14 @@ type streamBatch struct {
 // allocate zero heap memory. The common single pending batch lives right
 // after the ring bookkeeping. Only a backlogged connection grows a ring.
 type streamQueue struct {
-	mu     sync.Mutex
-	ring   []streamBatch
-	head   int32
-	tail   int32
-	count  int32
-	closed bool
-	first  [1]streamBatch
+	mu          sync.Mutex
+	ring        []streamBatch
+	head        int32
+	tail        int32
+	count       int32
+	countAtomic atomic.Int32
+	closed      bool
+	first       [1]streamBatch
 }
 
 // streamPumpScratch holds writePump-only scratch buffers kept off the hot
@@ -48,10 +52,7 @@ type streamPumpScratch struct {
 }
 
 func (q *streamQueue) len() int {
-	q.mu.Lock()
-	n := int(q.count)
-	q.mu.Unlock()
-	return n
+	return int(q.countAtomic.Load())
 }
 
 func (q *streamQueue) markClosed() {
@@ -106,6 +107,7 @@ func (q *streamQueue) push(frames [][]byte, prepend []byte, owner Releaser) (ok,
 	q.tail = (q.tail + 1) & int32(len(q.ring)-1)
 	wasEmpty = q.count == 0
 	q.count++
+	q.countAtomic.Store(q.count)
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
@@ -135,6 +137,7 @@ func (q *streamQueue) pushSlab(slab []byte, frames []SlabFrame, prepend []byte, 
 	q.tail = (q.tail + 1) & int32(len(q.ring)-1)
 	wasEmpty = q.count == 0
 	q.count++
+	q.countAtomic.Store(q.count)
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
@@ -162,11 +165,15 @@ func (q *streamQueue) pushCopy(data []byte, prepend []byte) (ok, closed, wasEmpt
 	q.tail = (q.tail + 1) & int32(len(q.ring)-1)
 	wasEmpty = q.count == 0
 	q.count++
+	q.countAtomic.Store(q.count)
 	q.mu.Unlock()
 	return true, false, wasEmpty
 }
 
 func (q *streamQueue) popForPump(p *streamPumpScratch) (frames [][]byte, owner Releaser, ok bool) {
+	if q.countAtomic.Load() == 0 {
+		return nil, nil, false
+	}
 	q.mu.Lock()
 	if q.count == 0 {
 		q.mu.Unlock()
@@ -176,6 +183,7 @@ func (q *streamQueue) popForPump(p *streamPumpScratch) (frames [][]byte, owner R
 	q.ring[q.head].owner = nil
 	q.head = (q.head + 1) & int32(len(q.ring)-1)
 	q.count--
+	q.countAtomic.Store(q.count)
 	owner = p.batch.owner
 	p.batch.owner = nil
 	q.mu.Unlock()
@@ -231,6 +239,7 @@ func (q *streamQueue) closeAndDrain() {
 		q.head = 0
 		q.tail = 0
 		q.count = 0
+		q.countAtomic.Store(0)
 	}
 	q.mu.Unlock()
 	for _, owner := range owners {
@@ -263,6 +272,7 @@ func (q *streamQueue) popCopy() ([][]byte, bool) {
 	slot.slabFrames = nil
 	q.head = (q.head + 1) & int32(len(q.ring)-1)
 	q.count--
+	q.countAtomic.Store(q.count)
 	q.mu.Unlock()
 	if owner != nil {
 		owner.Release()
