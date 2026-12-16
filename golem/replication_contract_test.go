@@ -60,7 +60,7 @@ func replicationTestPeerWith(t testing.TB, cfg ServerConfig) (*Server, *webtrans
 	if err := s.WaitReady(readyCtx); err != nil {
 		t.Fatal(err)
 	}
-	dialer := &webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	dialer := &webtransport.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	t.Cleanup(func() { _ = dialer.Close() })
 	_, peer, err := dialer.Dial(readyCtx, "https://"+addr+"/wt", nil)
 	if err != nil {
@@ -746,7 +746,7 @@ func TestSpaceSwitchHoldsEventsSentBeforePlanning(t *testing.T) {
 	if err := s.WaitReady(readyCtx); err != nil {
 		t.Fatal(err)
 	}
-	dialer := &webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	dialer := &webtransport.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	t.Cleanup(func() { _ = dialer.Close() })
 	connect := func() eventPeer {
 		t.Helper()

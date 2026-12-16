@@ -1030,7 +1030,8 @@ func (s *Server) WebSocketHandler() http.HandlerFunc {
 
 // WebTransportServer returns the configured WebTransport server for callers
 // that mount Server.Handler on a caller-owned HTTP/3 server. Callers still
-// own TLS configuration and server startup.
+// own TLS configuration and server startup. For a custom QUIC accept loop,
+// see [golemnet.Listener.WebTransportServer] for the required QUIC settings.
 func (s *Server) WebTransportServer(h3 *http3.Server) *webtransport.Server {
 	return s.listener.WebTransportServer(h3)
 }

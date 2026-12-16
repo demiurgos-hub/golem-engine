@@ -186,7 +186,7 @@ func dialCapturingLeaf(t *testing.T, url string) (*webtransport.Session, []byte)
 	defer cancel()
 	var mu sync.Mutex
 	var leafHash []byte
-	dialer := &webtransport.Dialer{
+	dialer := &webtransport.Transport{
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true, // Test-only self-signed certificates.
 			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {

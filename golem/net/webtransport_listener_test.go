@@ -99,7 +99,7 @@ func TestListenerWebTransportGoClientMustPrimeOpenedStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	dialer := &webtransport.Dialer{
+	dialer := &webtransport.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // Test-only local self-signed certificate.
 	}
 	_, wtSession, err := dialer.Dial(ctx, transportURL, nil)
@@ -143,7 +143,7 @@ func TestListenerWebTransportPrimedClientReceivesSnapshotBeforeOnConnectSend(t *
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	dialer := &webtransport.Dialer{
+	dialer := &webtransport.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // Test-only local self-signed certificate.
 	}
 	_, wtSession, err := dialer.Dial(ctx, transportURL, nil)
@@ -214,7 +214,7 @@ func TestListenerWebTransportSendBatchDeliversFramesInOrder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	dialer := &webtransport.Dialer{
+	dialer := &webtransport.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // Test-only local self-signed certificate.
 	}
 	_, wtSession, err := dialer.Dial(ctx, transportURL, nil)
@@ -276,7 +276,7 @@ func TestListenerWebTransportSendReliableOrderedBatchDeliversFramedPayloads(t *t
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	dialer := &webtransport.Dialer{
+	dialer := &webtransport.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
 	_, wtSession, err := dialer.Dial(ctx, transportURL, nil)
@@ -348,7 +348,7 @@ func TestListenerWebTransportReliableDatagramCallbacksPreserveOrder(t *testing.T
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	dialer := &webtransport.Dialer{
+	dialer := &webtransport.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
 	_, wtSession, err := dialer.Dial(ctx, transportURL, nil)
@@ -456,7 +456,7 @@ func TestListenerWebTransportExpandedAckWindowStopsDeepOrderedResends(t *testing
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	dialer := &webtransport.Dialer{
+	dialer := &webtransport.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
 	_, wtSession, err := dialer.Dial(ctx, transportURL, nil)
@@ -501,12 +501,20 @@ func TestListenerWebTransportExpandedAckWindowStopsDeepOrderedResends(t *testing
 		}
 		return packet
 	}
-	for unique < len(messages) {
+	// Hold the first ACK until it covers packets beyond the legacy window.
+	// QUIC can pack many small datagrams into one packet. Waiting for all 64
+	// before acknowledging any can overflow the HTTP/3 receive queue on
+	// every retry, since the sender repeats the entire unacknowledged burst.
+	for {
 		rawDatagram, err := wtSession.ReceiveDatagram(ctx)
 		if err != nil {
-			t.Fatalf("ReceiveDatagram after %d unique messages: %v", unique, err)
+			t.Fatalf("waiting for an expanded ACK after %d unique messages: %v", unique, err)
 		}
 		receive(rawDatagram)
+		mask := receipts.Snapshot().Mask
+		if mask[1]|mask[2]|mask[3] != 0 {
+			break
+		}
 	}
 
 	select {
@@ -518,10 +526,6 @@ func TestListenerWebTransportExpandedAckWindowStopsDeepOrderedResends(t *testing
 		t.Fatal("OnConnect did not finish")
 	}
 
-	initialACK := receipts.Snapshot()
-	if initialACK.Mask[1]|initialACK.Mask[2]|initialACK.Mask[3] == 0 {
-		t.Fatalf("64-message burst did not exercise ACK bits beyond the legacy window: %+v", initialACK)
-	}
 	var ackSequence uint16
 	acknowledge := func() {
 		t.Helper()
@@ -540,9 +544,8 @@ func TestListenerWebTransportExpandedAckWindowStopsDeepOrderedResends(t *testing
 	}
 	acknowledge()
 
-	// Sending an ACK is not a server-processing barrier. Retries may already
-	// have newer packet IDs and be queued in QUIC; acknowledge those receipts
-	// too, then observe the actual sender queue becoming empty.
+	// Acknowledge the rest of the burst and any retries until the sender
+	// has processed the ACKs and its queue is empty.
 	var settledNextSequence uint16
 	for {
 		sess.protocolMu.Lock()
@@ -564,6 +567,9 @@ func TestListenerWebTransportExpandedAckWindowStopsDeepOrderedResends(t *testing
 			t.Fatalf("ReceiveDatagram while settling ACKs: %v", err)
 		}
 		acknowledge()
+	}
+	if unique != len(messages) {
+		t.Fatalf("sender settled after %d unique messages, want %d", unique, len(messages))
 	}
 	// A datagram already selected before settlement can arrive afterward. The
 	// protocol sequence counter distinguishes it from a newly scheduled retry.
@@ -599,7 +605,7 @@ func TestListenerWebTransportKeepsQuietSessionAlive(t *testing.T) {
 	transportURL := startTestWebTransportListener(t, listener)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	dialer := &webtransport.Dialer{
+	dialer := &webtransport.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		QUICConfig:      &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true, MaxIdleTimeout: 5 * time.Second},
 	}

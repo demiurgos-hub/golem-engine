@@ -150,7 +150,7 @@ func dialWebTransportSession(t *testing.T, transportURL string) *webtransport.Se
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	dialer := &webtransport.Dialer{
+	dialer := &webtransport.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
 	var (

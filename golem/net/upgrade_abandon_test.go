@@ -214,7 +214,7 @@ func TestUpgradeAbandonedWebSocket(t *testing.T) {
 
 func TestUpgradeAbandonedWebTransport(t *testing.T) {
 	dial := func(ctx context.Context, url string) (*webtransport.Session, error) {
-		d := &webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Test-only self-signed certificate.
+		d := &webtransport.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Test-only self-signed certificate.
 		_, s, err := d.Dial(ctx, url, nil)
 		return s, err
 	}
@@ -255,7 +255,7 @@ func TestUpgradeAbandonedWebTransport(t *testing.T) {
 		url := startTestWebTransportListener(t, l)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		d := &webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Test-only self-signed certificate.
+		d := &webtransport.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Test-only self-signed certificate.
 		resp, s, err := d.Dial(ctx, url, http.Header{"Origin": {"https://elsewhere.example"}})
 		if err == nil {
 			s.CloseWithError(0, "")
@@ -377,7 +377,7 @@ func TestWebTransportAsksTheOriginPolicyOnce(t *testing.T) {
 	url := startTestWebTransportListener(t, l)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	d := &webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Test-only self-signed certificate.
+	d := &webtransport.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Test-only self-signed certificate.
 	_, s, err := d.Dial(ctx, url, nil)
 	if err != nil {
 		t.Fatalf("Dial: %v (policy calls %d)", err, calls.Load())
@@ -424,7 +424,7 @@ func TestUpgradeAbandonedOnPanic(t *testing.T) {
 		url := startTestWebTransportListener(t, l)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		d := &webtransport.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Test-only self-signed certificate.
+		d := &webtransport.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Test-only self-signed certificate.
 		_, s, err := d.Dial(ctx, url, nil)
 		if err != nil {
 			t.Fatal(err)

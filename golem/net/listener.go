@@ -830,6 +830,7 @@ func (l *Listener) listenAndServeWebTransport(ctx context.Context, mux *http.Ser
 	config := h3.QUICConfig.Clone()
 	config.EnableDatagrams = true
 	config.EnableStreamResetPartialDelivery = true
+	config.RequireStreamCreditRelease = true
 	ln, err := transport.ListenEarly(h3.TLSConfig, config)
 	if err != nil {
 		l.signalReady(err)
@@ -1314,7 +1315,9 @@ func ConfigureWebTransportHTTP3Server(h3 *http3.Server) *http3.Server {
 
 // WebTransportServer returns the configured WebTransport server for callers
 // that mount the listener on a caller-owned HTTP/3 server. Callers still own
-// TLS configuration and server startup.
+// TLS configuration and server startup. Callers using ServeQUICConn directly
+// must set EnableDatagrams, EnableStreamResetPartialDelivery and
+// RequireStreamCreditRelease to true before listening. Serve sets all three.
 func (l *Listener) WebTransportServer(h3 *http3.Server) *webtransport.Server {
 	if l.config.Transport != TransportWebTransport {
 		return nil

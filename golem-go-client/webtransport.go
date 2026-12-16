@@ -332,7 +332,7 @@ func DialWebTransport(ctx context.Context, options ConnectOptions) (*WebTranspor
 			return nil, err
 		}
 	}
-	dialer := &webtransport.Dialer{TLSClientConfig: tlsConfig}
+	dialer := &webtransport.Transport{TLSClientConfig: tlsConfig}
 	response, session, err := dialer.Dial(ctx, options.URL, nil)
 	if err != nil {
 		if response != nil {
@@ -430,9 +430,8 @@ func (c *WebTransportChannel) shutdown(graceful bool) {
 			if graceful {
 				deadline = deadline.Add(webTransportCloseWriteTimeout)
 			}
-			// Set deadlines before waiting for an active Send. CancelRead/Write
-			// alone cannot release webtransport-go's session-gone metadata wait
-			// after both stream halves have left its session registry.
+			// Bound an active Send before taking writeMu. The close control shares
+			// this deadline, and stream.Close must never overlap a Write.
 			_ = c.stream.SetWriteDeadline(deadline)
 			c.writeMu.Lock()
 			if graceful && (c.session == nil || c.session.Context().Err() == nil) {

@@ -9,14 +9,14 @@ require (
 	github.com/demiurgos-hub/golem-engine/golem/nav v0.4.0
 	github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.0
 	github.com/hajimehoshi/ebiten/v2 v2.9.9
-	github.com/quic-go/quic-go v0.60.0
-	github.com/quic-go/webtransport-go v0.11.1
+	github.com/quic-go/quic-go v0.66.0
+	github.com/quic-go/webtransport-go v0.14.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (
 	github.com/demiurgos-hub/golem-engine/golem/geometry v0.1.0 // indirect
-	github.com/dunglas/httpsfv v1.1.0 // indirect
+	github.com/dunglas/httpsfv v1.1.1 // indirect
 	github.com/ebitengine/gomobile v0.0.0-20250923094054-ea854a63cce1 // indirect
 	github.com/ebitengine/hideconsole v1.0.0 // indirect
 	github.com/ebitengine/purego v0.9.0 // indirect

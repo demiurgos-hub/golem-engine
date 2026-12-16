@@ -20,8 +20,8 @@ import (
 	"github.com/quic-go/webtransport-go"
 )
 
-// This stream models the dependency's session-gone wait: stream cancellation
-// does not release I/O after it has left the session registry, but deadlines do.
+// Model the session-gone wait in older webtransport-go releases to verify
+// that deadlines bound shutdown even if cancellation cannot unblock I/O.
 type sessionGoneStream struct {
 	mu                                         sync.Mutex
 	readDeadline, writeDeadline                time.Time
