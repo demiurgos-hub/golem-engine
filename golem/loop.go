@@ -283,6 +283,8 @@ type Server struct {
 	msgPending         []pendingMsg
 	replicationScratch replicationScratch
 	eventualScratch    eventualStateSendScratch
+	compactSlots       []registry.CompactSlot
+	compactCache       *eventualStateTickCache
 	eventualTrackers   map[int64]*eventualStateTracker
 	nextEventualToken  uint64
 
@@ -2750,7 +2752,8 @@ func (s *Server) prepareDeltaSlots() (int, uint32, []registry.SlotDeltaHot, []re
 func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
 	defer s.diffArena.Reset()
 	useDatagrams := s.usesDatagramStateUpdates()
-	canPoolSlab := s.onUpdates == nil && !useDatagrams
+	defaultWrap := s.listener.UsesDefaultEntityWrapper()
+	canPoolSlab := s.onUpdates == nil && (!useDatagrams || defaultWrap)
 	var slab *tickSlab
 	if canPoolSlab {
 		slab = acquireTickSlab()
@@ -2759,7 +2762,6 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		slab = &tickSlab{buf: make([]byte, 0, 64*1024)}
 	}
 
-	defaultWrap := s.listener.UsesDefaultEntityWrapper()
 	wrapField := 0
 	if defaultWrap {
 		wrapField = serverMessageEntityField
@@ -2781,10 +2783,21 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		deltasFlushed int
 		err           error
 	)
-	slab.buf, s.flushedMeta, deltasFlushed, err = s.reg.FlushAllWrappedInto(
-		&s.flushResult, slab.buf, wrapField, populateDeltas,
-		slotHot, slotOwner, s.flushedMeta[:0],
-	)
+	compact := useDatagrams && canPoolSlab && len(ownershipPending) == 0 && len(resyncs) == 0
+	if compact {
+		n := s.interest.SlotCapacity()
+		if len(s.compactSlots) < n {
+			s.compactSlots = make([]registry.CompactSlot, n)
+		} else {
+			clear(s.compactSlots)
+		}
+		slab.buf, s.flushedMeta, deltasFlushed, err = s.reg.FlushAllWithCompactSlots(&s.flushResult, slab.buf, wrapField, s.flushedMeta[:0], s.compactSlots)
+	} else {
+		slab.buf, s.flushedMeta, deltasFlushed, err = s.reg.FlushAllWrappedInto(
+			&s.flushResult, slab.buf, wrapField, populateDeltas,
+			slotHot, slotOwner, s.flushedMeta[:0],
+		)
+	}
 	if err != nil {
 		s.flushResult.Reset()
 		s.flushedMeta = s.flushedMeta[:0]
@@ -2817,7 +2830,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 
 	if len(result.Removals) > 0 {
 		var removalSlab *tickSlab
-		if defaultWrap {
+		if defaultWrap && !useDatagrams {
 			removalSlab = slab
 		}
 		if err := s.prepareRemovals(&result, removalSlab); err != nil {
@@ -2828,65 +2841,9 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	s.publishFilteredUpdates(result)
 
 	if useDatagrams {
-		ownerScopedDeltas := false
-		for i, id := range result.DeltaIDs {
-			scratch.deltaData[id] = result.Deltas[i]
-			if s.flushedMeta[i].OwnerScoped {
-				ownerScopedDeltas = true
-			}
-			scratch.eventualChanges[id] = s.eventualChangeForDelta(id)
-		}
-		tick := &replicationTick{
-			replicationScratch: scratch,
-			ownerScopedDeltas:  ownerScopedDeltas,
-			eventualCache:      newEventualStateTickCache(),
-			entityResyncs:      resyncs,
-		}
-		entries := s.listener.AppendSessionEntries(s.sessionEntries[:0])
-		s.sessionEntries = entries
-		hasWT := false
-		for i := range entries {
-			if entries[i].Transport == golemnet.TransportWebTransport {
-				hasWT = true
-				break
-			}
-		}
-		if hasWT && !ownerScopedDeltas {
-			for id, ch := range tick.eventualChanges {
-				frame, err := s.eventualPreparedFrameForChange(ch)
-				if err != nil {
-					return err
-				}
-				tick.eventualFrames[id] = frame
-			}
-		}
-		var total eventualStateSendStats
-		arena := &s.diffArena
-		sessions := arena.Sessions
-		si := 0
-		for i := range entries {
-			sid := entries[i].ID
-			for si < len(sessions) && sessions[si].SessionID < sid {
-				si++
-			}
-			if si >= len(sessions) || sessions[si].SessionID != sid {
-				continue
-			}
-			span := &sessions[si]
-			si++
-			diff := interest.Diff{
-				Entered: arena.Entered[span.EnterStart:span.EnterEnd],
-				Stayed:  arena.Stayed[span.StayStart:span.StayEnd],
-				Exited:  arena.Exited[span.ExitStart:span.ExitEnd],
-			}
-			sent, disconnected, err := s.deliverReplicationDiff(sid, entries[i].Transport, diff, tick, ownershipPending, replicationFOI, sessionSpacePlan{})
-			total.add(sent)
-			if err != nil {
-				return err
-			}
-			if disconnected {
-				continue
-			}
+		total, err := s.deliverDatagramArena(&result, slab.buf, compact, ownershipPending, resyncs)
+		if err != nil {
+			return err
 		}
 		s.finishInterestPass(&result, total, deltasFlushed)
 		return nil

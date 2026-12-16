@@ -86,6 +86,7 @@ type eventualStateDatagram struct {
 	token    uint64
 	payload  []byte
 	queuedAt time.Time
+	pooled   *statePayload
 }
 
 type pendingEventualStateDatagram struct {

@@ -43,11 +43,26 @@ type DirtyHandle struct {
 	id            int64
 	q             *dirtyQueue
 	direct        DirectFlushEntity
+	compact       compactAppender
 	entity        Entity
 	ownerScoped   OwnerScopedEntity
 }
 
 const unboundInterestSlot = ^uint32(0)
+
+type compactAppender interface {
+	Golem_AppendCompactDeltaMask([]byte, uint64) []byte
+}
+
+// CompactSlot describes a compact record in the flush slab. A zero mask
+// indicates that the recipient-aware path must handle this change.
+type CompactSlot struct {
+	ID       int64
+	Mask     uint64
+	Off, Len uint32
+	Owner    int64
+	Scoped   bool
+}
 
 // SlotDeltaHot holds one frame descriptor. A zero value means no delta.
 // The caller clears the table between ticks.
@@ -210,6 +225,7 @@ func (r *Registry) trackPublishedLocked(id int64, e Entity) {
 		h := &DirtyHandle{q: &r.dirty, entity: e, id: id, interestSlot: unboundInterestSlot}
 		if df, ok := e.(DirectFlushEntity); ok && any(e) == df.Golem_DirectFlushSelf() {
 			h.direct = df
+			h.compact, _ = e.(compactAppender)
 			h.isDirect = true
 		}
 		if os, ok := e.(OwnerScopedEntity); ok {
@@ -353,6 +369,7 @@ func (r *Registry) flushReportersWrappedLocked(
 	slotHot []SlotDeltaHot,
 	slotOwner []SlotDeltaOwner,
 	metaOut []FlushedDeltaMeta,
+	compact []CompactSlot,
 ) ([]byte, []FlushedDeltaMeta, int, error) {
 	batch := r.dirty.take()
 	defer r.dirty.release(batch)
@@ -382,6 +399,7 @@ func (r *Registry) flushReportersWrappedLocked(
 			hasOwnerDiff bool
 			hasPub       bool
 			ownerScoped  = h.isOwnerScoped
+			mask         uint64
 			err          error
 		)
 		if h.isDirect {
@@ -392,7 +410,6 @@ func (r *Registry) flushReportersWrappedLocked(
 				start := len(slab)
 				slab = append(slab, byte(wrapField<<3|2), 0)
 				entStart := len(slab)
-				var mask uint64
 				slab, mask, err = h.direct.Golem_AppendFlushUpdate(slab, h)
 				if err != nil {
 					slab = slab[:start]
@@ -446,7 +463,6 @@ func (r *Registry) flushReportersWrappedLocked(
 				}
 			} else {
 				entStart := len(slab)
-				var mask uint64
 				slab, mask, err = h.direct.Golem_AppendFlushUpdate(slab, h)
 				if err != nil {
 					slab = slab[:entStart]
@@ -538,6 +554,17 @@ func (r *Registry) flushReportersWrappedLocked(
 			result.DeltaIDs = append(result.DeltaIDs, h.id)
 			end := rawStart + rawLen
 			result.Deltas = append(result.Deltas, slab[rawStart:end:end])
+		}
+		// Share only records with an identical public view. A wrapper, a
+		// private field or an unbound slot keeps the ordinary delta path.
+		if slot := h.interestSlot; uint(slot) < uint(len(compact)) && !hasOwnerDiff && h.compact != nil && mask != 0 {
+			start := len(slab)
+			slab = h.compact.Golem_AppendCompactDeltaMask(slab, mask)
+			c := CompactSlot{ID: h.id, Mask: mask, Off: uint32(start), Len: uint32(len(slab) - start), Scoped: ownerScoped}
+			if ownerScoped {
+				c.Owner = r.owners[h.id]
+			}
+			compact[slot] = c
 		}
 		flushedCount++
 		if slot := h.interestSlot; uint(slot) < uint(slotLen) {

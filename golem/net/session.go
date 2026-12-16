@@ -317,8 +317,12 @@ func (s *Session) nextEventualStatePacketForWrite(now time.Time, dst []byte) ([]
 		select {
 		case msg := <-s.eventualSend:
 			if err := s.protocol.enqueueEventualState(msg.token, msg.payload, msg.queuedAt); err != nil {
+				if msg.pooled != nil {
+					statePayloadPool.Put(msg.pooled)
+				}
 				return nil, false, err
 			}
+			s.protocol.pendingEventual[len(s.protocol.pendingEventual)-1].pooled = msg.pooled
 		default:
 			return s.protocol.nextEventualStatePacketInto(now, dst)
 		}
@@ -768,6 +772,37 @@ func (s *Session) SendReliableUnordered(data []byte) error {
 // SendReliableOrdered queues one reliable ordered datagram when supported.
 func (s *Session) SendReliableOrdered(data []byte) error {
 	return s.queueReliable(datagramLaneReliableOrdered, data)
+}
+
+type statePayload [maxEventualStateDatagramPayloadBytes]byte
+
+var statePayloadPool = sync.Pool{New: func() any { return new(statePayload) }}
+
+// SendEventualState copies one state payload into writer-owned storage and
+// batches the wake with other replication sends. Flush b on every exit.
+func (b *StreamWakes) SendEventualState(s *Session, token uint64, data []byte) error {
+	if s.protocol == nil {
+		return ErrReliableDatagramsNotSupported
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	if s.isClosing() {
+		return ErrSessionNotFound
+	}
+	if err := validateEventualStateDatagramPayloadSize(data); err != nil {
+		return err
+	}
+	buf := statePayloadPool.Get().(*statePayload)
+	copy(buf[:], data)
+	select {
+	case s.eventualSend <- eventualStateDatagram{token: token, payload: buf[:len(data)], pooled: buf, queuedAt: time.Now()}:
+		b.add(s)
+	default:
+		statePayloadPool.Put(buf)
+		s.closeOnQueueFailure("eventual state datagram", len(s.eventualSend))
+	}
+	return nil
 }
 
 // SendEventualState queues one state datagram payload that reports ACK/loss by token.

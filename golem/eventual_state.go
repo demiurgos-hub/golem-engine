@@ -20,6 +20,9 @@ const (
 )
 
 type eventualStateTracker struct {
+	// Conservative membership filter. ACKs may leave stale bits. A matching
+	// clear rebuilds it while visiting the surviving in-flight changes.
+	inFlightBits uint64
 	dirtySet     map[int64]eventualStateChange
 	dirtyQueue   []int64
 	inFlight     map[uint64][]eventualStateChange
@@ -177,6 +180,7 @@ func (t *eventualStateTracker) markSent(token uint64, changes []eventualStateCha
 	cp = append(cp, changes...)
 	t.inFlight[token] = cp
 	for _, ch := range changes {
+		t.inFlightBits |= 1 << (uint64(ch.id) & 63)
 		t.clearDirty(ch.id)
 	}
 }
@@ -210,10 +214,15 @@ func (t *eventualStateTracker) clearDirty(id int64) {
 func (t *eventualStateTracker) clearEntity(id int64) {
 	t.clearDirty(id)
 	delete(t.gated, id)
+	if t.inFlightBits&(1<<(uint64(id)&63)) == 0 {
+		return
+	}
+	t.inFlightBits = 0
 	for token, changes := range t.inFlight {
 		dst := changes[:0]
 		for _, ch := range changes {
 			if ch.id != id {
+				t.inFlightBits |= 1 << (uint64(ch.id) & 63)
 				dst = append(dst, ch)
 			}
 		}
@@ -405,7 +414,13 @@ func (s *Server) clearEventualEntities(entityIDs []int64) {
 		return
 	}
 	for _, t := range s.eventualTrackers {
+		if !t.hasDirty() && len(t.gated) == 0 && len(t.inFlight) == 0 {
+			continue
+		}
 		for _, id := range entityIDs {
+			if t.inFlightBits&(1<<(uint64(id)&63)) == 0 && !t.hasDirty() && len(t.gated) == 0 {
+				continue
+			}
 			t.clearEntity(id)
 		}
 	}

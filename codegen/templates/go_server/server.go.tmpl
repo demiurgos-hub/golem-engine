@@ -855,8 +855,42 @@ func (s *Synced{{.Name}}) MarshalDeltaMask(mask uint64) ([]byte, error) {
 	return append([]byte(nil), _out...), nil
 }
 
+{{- if HasDirectScalarDelta .}}
+
+// Golem_AppendCompactDeltaMask appends current values in compact datagram format.
+func (s *Synced{{.Name}}) Golem_AppendCompactDeltaMask(_dst []byte, _mask uint64) []byte {
+	if _mask == 0 { return _dst }
+	s.mu.Lock()
+	_dst = pb.AppendInt64(_dst, s.entityID)
+	_dst = pb.AppendUint64(_dst, s.revision)
+	_dst = pb.AppendUint64(_dst, _mask)
+	if _mask&{{.LowerName}}FieldPosX != 0 {
+		_dst = pb.AppendFloat32(pb.AppendTag(_dst, 2, 5), s.posX)
+	}
+	if _mask&{{.LowerName}}FieldPosY != 0 {
+		_dst = pb.AppendFloat32(pb.AppendTag(_dst, 3, 5), s.posY)
+	}
+{{- if .Is3D}}
+	if _mask&{{.LowerName}}FieldPosZ != 0 {
+		_dst = pb.AppendFloat32(pb.AppendTag(_dst, 4, 5), s.posZ)
+	}
+{{- end}}
+{{- range .TickVars}}
+	if _mask&{{$.LowerName}}Field{{.GoName}} != 0 {
+		_dst = pb.{{GoAppendMethod .ProtoType}}(pb.AppendTag(_dst, {{.ProtoTag}}, {{ScalarWireType .ProtoType}}), s.{{.FieldName}})
+	}
+{{- end}}
+	s.mu.Unlock()
+	return _dst
+}
+{{- end}}
+
 // MarshalCompactDeltaMask returns a compact datagram record for current values in mask.
 func (s *Synced{{.Name}}) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
+{{- if HasDirectScalarDelta .}}
+	var _buf [128]byte
+	return append([]byte(nil), s.Golem_AppendCompactDeltaMask(_buf[:0], mask)...), nil
+{{- else}}
 	s.mu.Lock()
 	d := s.deltaFromMaskLocked(mask)
 	entityID := s.entityID
@@ -873,6 +907,7 @@ func (s *Synced{{.Name}}) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
 	w.Uint64(mask)
 	w.Raw(d.Marshal())
 	return w.Finish(), nil
+{{- end}}
 }
 
 // Golem_AppendFullUpdate appends the requested view to a replication buffer.

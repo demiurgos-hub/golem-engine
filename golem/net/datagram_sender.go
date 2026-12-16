@@ -120,6 +120,11 @@ func (p *datagramProtocolState) nextEventualStatePacketInto(now time.Time, dst [
 		StateToken: msg.token,
 		Payload:    msg.payload,
 	}, dst)
+	// Encoding copies the payload into the writer's packet scratch. ACK
+	// tracking only retains the token and time, never the source bytes.
+	if msg.pooled != nil {
+		statePayloadPool.Put(msg.pooled)
+	}
 	if err != nil {
 		return nil, false, err
 	}

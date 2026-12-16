@@ -522,6 +522,17 @@ func (r *Registry) FlushAllWrappedInto(
 	slotOwner []SlotDeltaOwner,
 	metaOut []FlushedDeltaMeta,
 ) ([]byte, []FlushedDeltaMeta, int, error) {
+	return r.flushWrapped(result, slab, wrapField, populateDeltas, slotHot, slotOwner, metaOut, nil)
+}
+
+// FlushAllWithCompactSlots flushes ordinary deltas and additionally indexes
+// compact records for eligible generated entities in a caller-cleared table.
+// The returned metadata still covers every delta, including fallback records.
+func (r *Registry) FlushAllWithCompactSlots(result *FlushResult, slab []byte, wrapField int, metaOut []FlushedDeltaMeta, compact []CompactSlot) ([]byte, []FlushedDeltaMeta, int, error) {
+	return r.flushWrapped(result, slab, wrapField, true, nil, nil, metaOut, compact)
+}
+
+func (r *Registry) flushWrapped(result *FlushResult, slab []byte, wrapField int, populateDeltas bool, slotHot []SlotDeltaHot, slotOwner []SlotDeltaOwner, metaOut []FlushedDeltaMeta, compact []CompactSlot) ([]byte, []FlushedDeltaMeta, int, error) {
 	result.Reset()
 	metaOut = metaOut[:0]
 
@@ -586,7 +597,7 @@ func (r *Registry) FlushAllWrappedInto(
 	if len(r.reporters) != 0 {
 		var repCount int
 		var err error
-		slab, metaOut, repCount, err = r.flushReportersWrappedLocked(result, spawnedIDs, slab, wrapField, populateDeltas, slotHot, slotOwner, metaOut)
+		slab, metaOut, repCount, err = r.flushReportersWrappedLocked(result, spawnedIDs, slab, wrapField, populateDeltas, slotHot, slotOwner, metaOut, compact)
 		flushedCount += repCount
 		if err != nil {
 			return slab, metaOut, flushedCount, err
