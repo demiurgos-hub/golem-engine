@@ -8,7 +8,10 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
-- Set `ServerConfig.WebTransportSocketCount` to control how many UDP sockets share the integrated WebTransport port. Self-hosted servers can also use `GOLEM_WT_SOCKET_COUNT` with `ServerConfigFromEnv`. Golem Deploy reserves the `GOLEM_` prefix, so set the field in code there. `Server.WebTransportSocketStats()` reports per-socket traffic and connection assignments.
+- Set `ServerConfig.WebTransportSocketCount` to control how many UDP sockets share the integrated WebTransport port. Self-hosted servers can also use `GOLEM_WT_SOCKET_COUNT` with `ServerConfigFromEnv`. Golem Deploy reserves the `GOLEM_` prefix, so set the field in code there.
+  - On Linux, the listener claims the port before sharing it across its sockets. If another server owns the same address and port, startup fails with `address already in use`.
+  - During upgrades, avoid running earlier multi-socket development builds on the same address and port. They can still join a running server’s socket group and receive some of its traffic.
+  - `Server.WebTransportSocketStats()` reports per-socket traffic and connection assignments. Listener disconnect hooks can read these counters during shutdown.
 - `Registry.PendingRemovalRevision` returns the first queued deletion for an ID without consuming it. `Registry.ExitRevision` resolves that deletion or the current revision for a visibility exit.
 - Golem Inspector’s Workbench adds searchable type filters, one search box for types and IDs, session stars, keyboard shortcuts, camera follow and a density overlay. Customize each type’s color and symbol per project in your browser.
 - Copy an entity’s ID or JSON and download filtered summaries as CSV or JSON, or full decoded state as JSON.
@@ -30,9 +33,6 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
-- A second Linux WebTransport server now fails with an address-in-use error when another server owns the port. Older builds can still join a live port, so avoid overlapping versions on the same address during upgrades.
-- WebTransport socket counters remain available to listener disconnect hooks during shutdown.
-- The Threlte example's Go server builds with workspace mode disabled and no dependency updates.
 - Retained `OnUpdates` batches now keep their original entries across ticks. Replacing entries in a callback no longer changes the updates sent to clients during blind broadcast. Deleting another entity in the callback preserves the current removal IDs and revisions.
 - Filtered broadcast, field-of-interest changes and space transitions now send the deletion revision of the entity the client saw, even when `OnUpdates` reuses its ID. Callbacks receive repeated deletions in order.
 - Reusing an entity ID and assigning a visibility group to the replacement now keeps that group when the old deletion is processed.
