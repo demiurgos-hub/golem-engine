@@ -2,7 +2,6 @@ package registry
 
 import (
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -23,13 +22,67 @@ type FlushResult struct {
 	Moves []SpaceMove
 }
 
+// StructEventKind identifies a single-space published entity change.
+type StructEventKind uint8
+
+const (
+	// StructAdded records a newly published entity.
+	StructAdded StructEventKind = iota + 1
+	// StructRemoved records a deleted published entity.
+	StructRemoved
+)
+
+// StructEvent records one published entity addition or deletion for
+// incremental interest grid updates.
+type StructEvent struct {
+	Kind   StructEventKind
+	ID     int64
+	Entity Entity
+}
+
+const maxStructLog = 256
+
+// FlushedDeltaMeta holds pointer-free offsets into the tick slab plus
+// precomputed owner metadata so replication avoids GC write barriers and
+// redundant lookups.
+type FlushedDeltaMeta struct {
+	ID           int64
+	InterestSlot uint32
+	AuthOff      uint32
+	AuthLen      uint32
+	PubOff       uint32
+	PubLen       uint32
+	HasOwnerDiff bool
+	OwnerScoped  bool
+	HasPub       bool
+}
+
+// Reset clears the slices in FlushResult while retaining backing capacity.
+func (r *FlushResult) Reset() {
+	clear(r.Spawns)
+	clear(r.Deltas)
+	r.SpawnIDs = r.SpawnIDs[:0]
+	r.Spawns = r.Spawns[:0]
+	r.DeltaIDs = r.DeltaIDs[:0]
+	r.Deltas = r.Deltas[:0]
+	r.Removals = r.Removals[:0]
+	r.RemovalRevisions = r.RemovalRevisions[:0]
+	r.Moves = r.Moves[:0]
+}
+
 // Registry is a thread-safe container for all live entities in the game world.
 // It tracks spawns and removals between flushes so the server can broadcast
 // lifecycle events to connected clients. It also tracks entity ownership for
 // command authority validation.
 type Registry struct {
-	mu       sync.RWMutex
-	entities map[int64]Entity
+	mu             sync.RWMutex
+	entities       map[int64]Entity
+	published      []Entity      // dense slice of published entities for fast AppendAll
+	publishedIdx   map[int64]int // entityID → index in published
+	structVer      atomic.Uint64 // incremented on every published add/delete/replace/space-move
+	structLogBase  uint64        // structVer immediately before structLog[0]
+	structLog      []StructEvent // bounded incremental structural change log
+	nonDirectCount atomic.Int64  // published entities that are NOT bare DirectFlushEntity reporters
 	// tickers holds the published entities that implement Ticker, kept with
 	// entities so TickAll visits only them.
 	tickers map[int64]Ticker
@@ -67,12 +120,13 @@ type Registry struct {
 // NewRegistry creates an empty entity registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		entities:    make(map[int64]Entity),
-		provisional: make(map[int64]Entity),
-		owners:      make(map[int64]int64),
-		spaces:      make(map[int64]SpaceID),
-		moveIndex:   make(map[int64]int),
-		incarnation: make(map[int64]uint64),
+		entities:     make(map[int64]Entity),
+		publishedIdx: make(map[int64]int),
+		provisional:  make(map[int64]Entity),
+		owners:       make(map[int64]int64),
+		spaces:       make(map[int64]SpaceID),
+		moveIndex:    make(map[int64]int),
+		incarnation:  make(map[int64]uint64),
 	}
 }
 
@@ -237,11 +291,86 @@ func (r *Registry) DeleteEntity(id int64) {
 func (r *Registry) Get(id int64) (Entity, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	return r.getLocked(id)
+}
+
+func (r *Registry) getLocked(id int64) (Entity, bool) {
 	e, ok := r.entities[id]
 	if !ok {
 		e, ok = r.provisional[id]
 	}
 	return e, ok
+}
+
+// OwnedEntity verifies that entityID is owned by expectedOwner and returns the
+// published or provisional entity under a single read lock.
+func (r *Registry) OwnedEntity(entityID, expectedOwner int64) (Entity, bool) {
+	r.mu.RLock()
+	owner, owned := r.owners[entityID]
+	if !owned || owner != expectedOwner {
+		r.mu.RUnlock()
+		return nil, false
+	}
+	e, ok := r.getLocked(entityID)
+	r.mu.RUnlock()
+	return e, ok
+}
+
+// StructVersion returns a monotonic counter incremented on every published
+// entity insertion, deletion, replacement, or space change. Lock-free.
+func (r *Registry) StructVersion() uint64 {
+	return r.structVer.Load()
+}
+
+// AllDirectReporters reports whether every currently published entity is a
+// concrete generated DirectFlushEntity reporter. Lock-free.
+func (r *Registry) AllDirectReporters() bool {
+	return r.nonDirectCount.Load() == 0
+}
+
+func (r *Registry) recordStructEventLocked(ver uint64, ev StructEvent) {
+	if len(r.structLog) >= maxStructLog {
+		// Drop the oldest half so incremental consumers stay covered across normal ticks.
+		half := len(r.structLog) / 2
+		copy(r.structLog, r.structLog[half:])
+		clear(r.structLog[len(r.structLog)-half:])
+		r.structLog = r.structLog[:len(r.structLog)-half]
+		r.structLogBase += uint64(half)
+	}
+	if len(r.structLog) == 0 {
+		r.structLogBase = ver - 1
+	}
+	r.structLog = append(r.structLog, ev)
+}
+
+func (r *Registry) resetStructLogLocked(ver uint64) {
+	clear(r.structLog)
+	r.structLog = r.structLog[:0]
+	r.structLogBase = ver
+}
+
+// ReadStructEvents appends structural changes since sinceVer into dst and
+// returns the extended slice, the current structural version, and whether the
+// bounded log covered the full interval since sinceVer.
+func (r *Registry) ReadStructEvents(sinceVer uint64, dst []StructEvent) ([]StructEvent, uint64, bool) {
+	r.mu.RLock()
+	ver := r.structVer.Load()
+	if sinceVer == ver {
+		r.mu.RUnlock()
+		return dst, ver, true
+	}
+	if sinceVer < r.structLogBase || sinceVer > ver {
+		r.mu.RUnlock()
+		return dst, ver, false
+	}
+	start := int(sinceVer - r.structLogBase)
+	if start > len(r.structLog) {
+		r.mu.RUnlock()
+		return dst, ver, false
+	}
+	dst = append(dst, r.structLog[start:]...)
+	r.mu.RUnlock()
+	return dst, ver, true
 }
 
 // Len returns the number of published entities, excluding provisional entries.
@@ -256,10 +385,8 @@ func (r *Registry) Len() int {
 func (r *Registry) All() []Entity {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]Entity, 0, len(r.entities))
-	for _, e := range r.entities {
-		out = append(out, e)
-	}
+	out := make([]Entity, len(r.published))
+	copy(out, r.published)
 	return out
 }
 
@@ -268,11 +395,8 @@ func (r *Registry) All() []Entity {
 // calls to avoid allocating.
 func (r *Registry) AppendAll(dst []Entity) []Entity {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	dst = slices.Grow(dst, len(r.entities))
-	for _, e := range r.entities {
-		dst = append(dst, e)
-	}
+	dst = append(dst, r.published...)
+	r.mu.RUnlock()
 	return dst
 }
 
@@ -309,6 +433,7 @@ func (r *Registry) trackTickerLocked(id int64, e Entity) {
 
 // FlushAll collects all pending lifecycle events, space moves and dirty-field
 // deltas into a FlushResult, then resets the tracking state.
+// The returned removal IDs and revisions remain valid across later deletions.
 // Spawned entities get FullUpdate (skipping FlushUpdate to avoid redundancy).
 // Pre-existing entities get FlushUpdate as before, except that an entity that
 // reports its changes (see DirtyReporter) is only asked when it may have some.
@@ -358,8 +483,15 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 		}
 	}
 
-	result.Removals = r.despawned
-	result.RemovalRevisions = r.despawnedRevision
+	r.finishFlushLocked(&result, spawnedIDs)
+	return result, nil
+}
+
+// finishFlushLocked snapshots lifecycle changes only after every encoder
+// has succeeded. The registry may receive more deletions during callbacks.
+func (r *Registry) finishFlushLocked(result *FlushResult, spawnedIDs map[int64]bool) {
+	result.Removals = append(result.Removals, r.despawned...)
+	result.RemovalRevisions = append(result.RemovalRevisions, r.despawnedRevision...)
 	for _, m := range r.moves {
 		// A spawn already carries the final space; deletions leave tombstones.
 		if m.From != m.To && !spawnedIDs[m.ID] {
@@ -368,15 +500,139 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 	}
 
 	r.resetMovesLocked()
+	clear(r.spawned)
 	r.spawned = r.spawned[:0]
 	r.despawned = r.despawned[:0]
 	r.despawnedRevision = r.despawnedRevision[:0]
+}
 
-	return result, nil
+// FlushAllWrappedInto is FlushAll writing into caller-reused FlushResult,
+// byte slab, and optional direct slot-indexed SlotDeltaHot/SlotDeltaOwner
+// arrays. When wrapField > 0, delta payloads are framed directly in the slab
+// with a protobuf ServerMessage field header. When slotHot != nil, bound
+// entities write directly to slotHot[slot] (and slotOwner[slot] only when
+// owner-redaction applies), leaving metaOut empty in steady state. The
+// caller must provide a zeroed slotHot slice for each tick.
+func (r *Registry) FlushAllWrappedInto(
+	result *FlushResult,
+	slab []byte,
+	wrapField int,
+	populateDeltas bool,
+	slotHot []SlotDeltaHot,
+	slotOwner []SlotDeltaOwner,
+	metaOut []FlushedDeltaMeta,
+) ([]byte, []FlushedDeltaMeta, int, error) {
+	result.Reset()
+	metaOut = metaOut[:0]
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var spawnedIDs map[int64]bool
+	if len(r.spawned) > 0 {
+		spawnedIDs = make(map[int64]bool, len(r.spawned))
+	}
+	for _, e := range r.spawned {
+		id := e.EntityID()
+		spawnedIDs[id] = true
+		data, err := e.FullUpdate()
+		if err != nil {
+			return slab, metaOut, 0, fmt.Errorf("spawning entity %d (%s): %w", id, e.TypeName(), err)
+		}
+		result.SpawnIDs = append(result.SpawnIDs, id)
+		result.Spawns = append(result.Spawns, data)
+	}
+
+	flushedCount := 0
+	polled := r.entities
+	if r.polled != nil {
+		polled = r.polled
+	}
+	for _, e := range polled {
+		id := e.EntityID()
+		if spawnedIDs != nil && spawnedIDs[id] {
+			continue
+		}
+		data, err := e.FlushUpdate()
+		if err != nil {
+			return slab, metaOut, flushedCount, flushError(id, e, err)
+		}
+		if data != nil {
+			var authOff, authLen, pubOff, pubLen uint32
+			var hasOwnerDiff, hasPub bool
+			slab, authOff, authLen, pubOff, pubLen, hasOwnerDiff, hasPub, err = r.preparePolledDeltaLocked(id, e, data, slab, wrapField)
+			if err != nil {
+				return slab, metaOut, flushedCount, flushError(id, e, err)
+			}
+			_, ownerScoped := e.(OwnerScopedEntity)
+			if populateDeltas {
+				result.DeltaIDs = append(result.DeltaIDs, id)
+				result.Deltas = append(result.Deltas, data)
+			}
+			flushedCount++
+			metaOut = append(metaOut, FlushedDeltaMeta{
+				ID:           id,
+				InterestSlot: unboundInterestSlot,
+				AuthOff:      authOff,
+				AuthLen:      authLen,
+				PubOff:       pubOff,
+				PubLen:       pubLen,
+				HasOwnerDiff: hasOwnerDiff,
+				OwnerScoped:  ownerScoped,
+				HasPub:       hasPub,
+			})
+		}
+	}
+	if len(r.reporters) != 0 {
+		var repCount int
+		var err error
+		slab, metaOut, repCount, err = r.flushReportersWrappedLocked(result, spawnedIDs, slab, wrapField, populateDeltas, slotHot, slotOwner, metaOut)
+		flushedCount += repCount
+		if err != nil {
+			return slab, metaOut, flushedCount, err
+		}
+	}
+
+	r.finishFlushLocked(result, spawnedIDs)
+	return slab, metaOut, flushedCount, nil
 }
 
 func flushError(id int64, e Entity, err error) error {
 	return fmt.Errorf("flushing entity %d (%s): %w", id, e.TypeName(), err)
+}
+
+// PendingRemovalRevision returns the first deletion revision for id
+// queued since the last successful flush. It does not consume the removal.
+func (r *Registry) PendingRemovalRevision(id int64) (uint64, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.pendingRemovalRevisionLocked(id)
+}
+
+func (r *Registry) pendingRemovalRevisionLocked(id int64) (uint64, bool) {
+	for i, removed := range r.despawned {
+		if removed == id {
+			return r.despawnedRevision[i], true
+		}
+	}
+	return 0, false
+}
+
+// ExitRevision resolves an exit for the entity known at the last flush.
+// Its first pending deletion takes precedence over any replacement with the
+// same ID. Otherwise the live revision is used, or zero when unavailable.
+func (r *Registry) ExitRevision(id int64) uint64 {
+	r.mu.RLock()
+	if rev, ok := r.pendingRemovalRevisionLocked(id); ok {
+		r.mu.RUnlock()
+		return rev
+	}
+	e, _ := r.getLocked(id)
+	r.mu.RUnlock()
+	if state, ok := e.(StateRevisioner); ok {
+		return state.StateRevision()
+	}
+	return 0
 }
 
 func removalRevision(e Entity) uint64 {

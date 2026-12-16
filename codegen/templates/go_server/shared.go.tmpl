@@ -6,9 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+{{- if .Events}}
+	_sync "sync"
+{{- end}}
 	"time"
 
 	"{{.GolemImport}}"
+	_pb "{{.GolemImport}}/pb"
 	"{{.GolemImport}}/snapshot"
 )
 
@@ -44,7 +48,7 @@ func NewServer(cfg golem.ServerConfig) (*golem.Server, *Runtime) {
 
 // NewRuntime attaches generated serializers and helpers to srv.
 func NewRuntime(srv *golem.Server) *Runtime {
-	srv.SetRemovalSerializer(MarshalEntityRemoved)
+	srv.SetRemovalAppender(appendEntityRemoved)
 	rt := &Runtime{Server: srv}
 {{- if .Commands}}
 	rt.Commands = NewCommandRouter(srv)
@@ -282,6 +286,13 @@ func Register{{.Name}}Wrapper(fn func(*Synced{{.Name}}) golem.Entity) {
 {{- end}}
 {{- end}}
 
+func appendEntityRemoved(dst []byte, entityID int64, revision uint64) []byte {
+	start := len(dst)
+	msg := EntityRemoved{EntityId: entityID, Revision: revision}
+	dst = msg.golemAppendMarshal(append(dst, 0, 0))
+	return _pb.PatchFramedHeader(dst, start, _golemEntityTagEntityRemoved)
+}
+
 // MarshalEntityRemoved returns a serialized EntityUpdate containing an EntityRemoved payload.
 func MarshalEntityRemoved(entityID int64, revision uint64) ([]byte, error) {
 	msg := &EntityUpdate{
@@ -376,11 +387,7 @@ func (r *CommandRouter) Dispatch(senderID int64, data []byte) error {
 {{- range .Commands}}
 	case *ClientMessage_{{.Name}}Command:
 {{- if .EntityType}}
-		owner, ok := r.srv.Owner(p.{{.Name}}Command.EntityId)
-		if !ok || owner != senderID {
-			return nil
-		}
-		raw, ok := r.srv.Get(p.{{.Name}}Command.EntityId)
+		raw, ok := r.srv.OwnedEntity(p.{{.Name}}Command.EntityId, senderID)
 		if !ok {
 			return nil
 		}
@@ -481,6 +488,13 @@ func (r *CommandRouter) BindAllHandlers(onError CommandErrorHandler) {
 {{- end}}
 {{- if .Events}}
 
+var _golemEventBufPool = _sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256)
+		return &b
+	},
+}
+
 // EventBroadcaster sends typed server events to connected clients on each
 // event's schema delivery lane, through the server event APIs so space
 // switches keep the events ordered behind their transitions.
@@ -500,18 +514,32 @@ func NewEventBroadcaster(srv *golem.Server) *EventBroadcaster {
 {{- if eq .Target "session"}}
 // Send{{.Name}} sends a {{.Name}} event to a single session.
 func (_b *EventBroadcaster) Send{{.Name}}(sessionID int64{{range .Fields}}, {{.FieldName}} {{.GoType}}{{end}}) error {
-	_evt := &{{.Name}}Event{ {{- range $i, $f := .Fields}}{{if $i}}, {{end}}{{$f.GoName}}: {{$f.FieldName}}{{end}} }
-	_se := &ServerEvent{Payload: &ServerEvent_{{.Name}}Event{ {{.Name}}Event: _evt}}
-	return _b.srv.SendServerEvent(sessionID, golem.{{.DeliveryConst}}, _se.Marshal())
+	_evt := {{.Name}}Event{ {{- range $i, $f := .Fields}}{{if $i}}, {{end}}{{$f.GoName}}: {{$f.FieldName}}{{end}} }
+	_bp := _golemEventBufPool.Get().(*[]byte)
+	_inner := _evt.golemAppendMarshal((*_bp)[:0])
+	_n := len(_inner)
+	_env := _pb.AppendFramedMessage(_inner, _golemEventTag{{.Name}}Event, _inner)
+	_data := _env[_n:]
+	_err := _b.srv.SendServerEvent(sessionID, golem.{{.DeliveryConst}}, _data)
+	*_bp = _env[:0]
+	_golemEventBufPool.Put(_bp)
+	return _err
 }
 {{- else if eq .Target "entity"}}
 // Broadcast{{.Name}} sends a {{.Name}} event for the given entity.{{if .FOIOnly}}
 // Delivered only to sessions that have the entity in their FOI.
 // Must be called from the game tick goroutine when interest management is active.{{end}}
 func (_b *EventBroadcaster) Broadcast{{.Name}}(entityID int64{{range .Fields}}, {{.FieldName}} {{.GoType}}{{end}}) error {
-	_evt := &{{.Name}}Event{EntityId: entityID{{range .Fields}}, {{.GoName}}: {{.FieldName}}{{end}}}
-	_se := &ServerEvent{Payload: &ServerEvent_{{.Name}}Event{ {{.Name}}Event: _evt}}
-	_data := _se.Marshal()
+	_evt := {{.Name}}Event{EntityId: entityID{{range .Fields}}, {{.GoName}}: {{.FieldName}}{{end}}}
+	_bp := _golemEventBufPool.Get().(*[]byte)
+	_inner := _evt.golemAppendMarshal((*_bp)[:0])
+	_n := len(_inner)
+	_env := _pb.AppendFramedMessage(_inner, _golemEventTag{{.Name}}Event, _inner)
+	_data := _env[_n:]
+	defer func() {
+		*_bp = _env[:0]
+		_golemEventBufPool.Put(_bp)
+	}()
 {{- if .FOIOnly}}
 	for _, _sid := range _b.srv.SessionsKnowing(entityID) {
 		if _err := _b.srv.SendServerEvent(_sid, golem.{{.DeliveryConst}}, _data); _err != nil {
@@ -531,9 +559,16 @@ func (_b *EventBroadcaster) Broadcast{{.Name}}(entityID int64{{range .Fields}}, 
 {{- else}}
 // Broadcast{{.Name}} sends a {{.Name}} event to all connected sessions.
 func (_b *EventBroadcaster) Broadcast{{.Name}}({{range $i, $f := .Fields}}{{if $i}}, {{end}}{{$f.FieldName}} {{$f.GoType}}{{end}}) error {
-	_evt := &{{.Name}}Event{ {{- range $i, $f := .Fields}}{{if $i}}, {{end}}{{$f.GoName}}: {{$f.FieldName}}{{end}} }
-	_se := &ServerEvent{Payload: &ServerEvent_{{.Name}}Event{ {{.Name}}Event: _evt}}
-	return _b.srv.BroadcastServerEvent(golem.{{.DeliveryConst}}, _se.Marshal())
+	_evt := {{.Name}}Event{ {{- range $i, $f := .Fields}}{{if $i}}, {{end}}{{$f.GoName}}: {{$f.FieldName}}{{end}} }
+	_bp := _golemEventBufPool.Get().(*[]byte)
+	_inner := _evt.golemAppendMarshal((*_bp)[:0])
+	_n := len(_inner)
+	_env := _pb.AppendFramedMessage(_inner, _golemEventTag{{.Name}}Event, _inner)
+	_data := _env[_n:]
+	_err := _b.srv.BroadcastServerEvent(golem.{{.DeliveryConst}}, _data)
+	*_bp = _env[:0]
+	_golemEventBufPool.Put(_bp)
+	return _err
 }
 {{- end}}
 {{end}}

@@ -133,7 +133,7 @@ func TestGenerateGoSharedTemplateIncludesRuntimeHelper(t *testing.T) {
 		"Commands *CommandRouter",
 		"Events *EventBroadcaster",
 		"func NewServer(cfg golem.ServerConfig) (*golem.Server, *Runtime) {",
-		"srv.SetRemovalSerializer(MarshalEntityRemoved)",
+		"srv.SetRemovalAppender(appendEntityRemoved)",
 		"rt.Commands = NewCommandRouter(srv)",
 		"rt.Events = NewEventBroadcaster(srv)",
 		"func (r *Runtime) SaveSnapshot(path string) <-chan error {",
@@ -223,6 +223,7 @@ func TestGenerateGoSharedTemplateMarshalEntityRemovedIncludesRevision(t *testing
 
 	for _, want := range []string{
 		"func MarshalEntityRemoved(entityID int64, revision uint64) ([]byte, error) {",
+		"return _pb.PatchFramedHeader(dst, start, _golemEntityTagEntityRemoved)",
 		"EntityRemoved: &EntityRemoved{EntityId: entityID, Revision: revision}",
 	} {
 		if !strings.Contains(content, want) {
@@ -842,10 +843,10 @@ func TestGenerateGoSharedTemplateRoutesDatagramEventDeliveries(t *testing.T) {
 	for _, want := range []string{
 		"if _err := _b.srv.SendServerEvent(_sid, golem.EventUnreliable, _data); _err != nil {",
 		"if _err := _b.srv.BroadcastServerEvent(golem.EventReliableOrdered, _data); _err != nil {",
-		"return _b.srv.SendServerEvent(sessionID, golem.EventReliableUnordered, _se.Marshal())",
-		"return _b.srv.BroadcastServerEvent(golem.EventStream, _se.Marshal())",
+		"_err := _b.srv.SendServerEvent(sessionID, golem.EventReliableUnordered, _data)",
+		"_err := _b.srv.BroadcastServerEvent(golem.EventStream, _data)",
 		"if _err := _b.srv.SendServerEvent(_sid, golem.EventStream, _data); _err != nil {",
-		"return _b.srv.SendServerEvent(sessionID, golem.EventStream, _se.Marshal())",
+		"_err := _b.srv.SendServerEvent(sessionID, golem.EventStream, _data)",
 		"if _err := _b.srv.BroadcastServerEvent(golem.EventStream, _data); _err != nil {",
 	} {
 		if !strings.Contains(content, want) {

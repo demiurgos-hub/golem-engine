@@ -134,6 +134,21 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 			writeConsumerFile(t, out, "bytes_test.go", strings.ReplaceAll(goBytesContract, "ACTOR_NEW_ARGS", actorConstructorArgs(pd.Entities[0])))
 		}
 	}
+	// Keep the fixed-scalar fixture separate from the inspector wire schema.
+	out := filepath.Join(dir, "scalar")
+	const imp = "github.com/demiurgos-hub/golem-engine/golem"
+	tag := 40
+	counter := schema.BuildEntityData(schema.SchemaFile{Entity: "Counter", Tag: &tag, Vars: map[string]schema.SchemaVarDef{
+		"score": {Type: "sint32", Tag: 1}, "balance": {Type: "int64", Tag: 16, Visibility: "owner"},
+	}}, 2, nil)
+	pd := schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: 2}}, []schema.EntityData{counter}, nil, nil, nil, nil)
+	if err := generateGoProto(out, imp, "generated", pd.Entities, nil, nil, nil, pd); err != nil {
+		t.Fatal(err)
+	}
+	counter = pd.Entities[0]
+	counter.GoPackage, counter.GolemImport = "generated", imp
+	renderConsumerTemplate(t, out, "go_server/server.go.tmpl", "counter_synced.go", counter)
+	writeConsumerFile(t, out, "scalar_test.go", goScalarFlushContract)
 	runConsumer(t, dir, "go", "mod", "tidy")
 	args := []string{"test", "-count=1", "./..."}
 	if os.Getenv("GOLEM_CONSUMER_RACE") == "1" {

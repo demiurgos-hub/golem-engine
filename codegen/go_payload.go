@@ -23,7 +23,14 @@ func writeGoPayload(b *strings.Builder, p payloadSpec) {
 	w("")
 	w("// Marshal encodes the payload to protobuf wire format.")
 	w("func (m *%s) Marshal() []byte {", structName)
-	w("\tw := &pb.Writer{}")
+	w("\tvar _buf [64]byte")
+	w("\t_out := m.golemAppendMarshal(_buf[:0])")
+	w("\tif len(_out) == 0 { return nil }")
+	w("\treturn append([]byte(nil), _out...)")
+	w("}")
+	w("")
+	w("func (m *%s) golemAppendMarshal(dst []byte) []byte {", structName)
+	w("\tw := pb.NewWriter(dst)")
 	if p.EntityID {
 		writeGoFieldEncode(b, "EntityId", "int64", 1, false)
 	}

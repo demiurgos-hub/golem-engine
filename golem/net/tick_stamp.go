@@ -37,32 +37,41 @@ func (l *Listener) StampSessions() {
 	}
 }
 
-// stampLocked returns frames led by the current stamp when the session has
-// not received it yet. Called with streamMu held.
-func (s *Session) stampLocked(st *tickStamp, frames [][]byte) [][]byte {
+// takeStampLocked selects the stamp for the next queue insertion. The caller
+// holds streamMu and has already checked that tickStamps is configured.
+func (s *Session) takeStampLocked() []byte {
+	st := s.tickStamps.Load()
 	if st == nil || st == s.lastStamp {
-		return frames
+		return nil
 	}
 	s.lastStamp = st
-	out := make([][]byte, 0, len(frames)+1)
-	out = append(out, st.frame)
-	return append(out, frames...)
+	return st.frame
 }
 
 // queueTickStamp queues the current stamp alone unless the session has it.
 func (s *Session) queueTickStamp() {
-	stamps := s.tickStamps
-	if stamps == nil {
+	if s.tickStamps == nil || s.isClosing() {
 		return
 	}
 	s.streamMu.Lock()
-	defer s.streamMu.Unlock()
-	st := stamps.Load()
-	if st == nil || st == s.lastStamp {
+	stamp := s.takeStampLocked()
+	if stamp == nil {
+		s.streamMu.Unlock()
 		return
 	}
-	s.lastStamp = st
-	enqueueOutbound(s, s.streamSend, [][]byte{st.frame}, "reliable batch")
+	var single [1][]byte
+	single[0] = stamp
+	ok, closed, wasEmpty := s.streamQ.push(single[:], nil, nil)
+	s.streamMu.Unlock()
+	if !ok {
+		if !closed {
+			s.closeOnQueueFailure("reliable batch", sendBufSize)
+		}
+		return
+	}
+	if wasEmpty {
+		s.signalWake()
+	}
 }
 
 // listenerTickStamps is the listener's current stamp, shared by its sessions.

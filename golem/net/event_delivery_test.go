@@ -30,7 +30,7 @@ func TestListenerEventDeliveryUsesLanesAndFallsBackToStream(t *testing.T) {
 		t.Fatalf("SendEvent: %v", err)
 	}
 
-	if got := len(wtSession.streamSend); got != 1 {
+	if got := wtSession.streamQ.len(); got != 1 {
 		t.Fatalf("WebTransport stream batches = %d, want only the stream delivery", got)
 	}
 	if got := len(wtSession.protocol.pendingOrdered); got != 2 {
@@ -47,11 +47,11 @@ func TestListenerEventDeliveryUsesLanesAndFallsBackToStream(t *testing.T) {
 	if got := <-wtSession.unreliableSend; !bytes.Equal(got, record) {
 		t.Fatalf("unreliable event payload = %x, want record %x", got, record)
 	}
-	if got := len(wsSession.streamSend); got != 4 {
+	if got := wsSession.streamQ.len(); got != 4 {
 		t.Fatalf("WebSocket stream batches = %d, want every delivery on the stream", got)
 	}
-	for len(wsSession.streamSend) > 0 {
-		if batch := <-wsSession.streamSend; len(batch) != 1 || !bytes.Equal(batch[0], stream) {
+	for wsSession.streamQ.len() > 0 {
+		if batch, ok := wsSession.streamQ.popCopy(); !ok || len(batch) != 1 || !bytes.Equal(batch[0], stream) {
 			t.Fatalf("WebSocket fallback = %q, want the wrapped event", batch)
 		}
 	}
@@ -69,7 +69,7 @@ func TestListenerEventDeliveryRejectsOversizedDatagramEvents(t *testing.T) {
 			t.Fatalf("BroadcastEvent(%d) error = %v, want a payload budget error", delivery, err)
 		}
 	}
-	if got := len(wsSession.streamSend); got != 0 {
+	if got := wsSession.streamQ.len(); got != 0 {
 		t.Fatalf("oversized event reached the stream fallback %d times", got)
 	}
 	if err := listener.SendEvent(9, EventStream, event, []byte("wrapped")); !errors.Is(err, ErrSessionNotFound) {
@@ -99,7 +99,7 @@ func TestListenerEventTransitionTagsDatagramRecords(t *testing.T) {
 	if err := listener.SendEvent(1, EventUnreliable, event, stream); err != nil {
 		t.Fatal(err)
 	}
-	if batch := <-wtSession.streamSend; len(batch) != 1 || !bytes.Equal(batch[0], stream) {
+	if batch, ok := wtSession.streamQ.popCopy(); !ok || len(batch) != 1 || !bytes.Equal(batch[0], stream) {
 		t.Fatalf("stream-only event = %q", batch)
 	}
 	// Clearing stream-only keeps the transition tag.
@@ -122,7 +122,7 @@ func TestListenerEventTransitionTagsDatagramRecords(t *testing.T) {
 	if err := listener.SendEvent(1, EventUnreliable, fits, stream); err != nil {
 		t.Fatal(err)
 	}
-	if batch := <-wtSession.streamSend; len(batch) != 1 || !bytes.Equal(batch[0], stream) {
+	if batch, ok := wtSession.streamQ.popCopy(); !ok || len(batch) != 1 || !bytes.Equal(batch[0], stream) {
 		t.Fatalf("oversized tagged event = %q, want the stream fallback", batch)
 	}
 	if len(wtSession.unreliableSend) != 0 {
@@ -148,13 +148,13 @@ func TestListenerHeldEventsFlushInOrderBehindConcurrentSends(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf[0] = 'x'
-	if len(wtSession.streamSend) != 0 || len(wtSession.unreliableSend) != 0 {
+	if wtSession.streamQ.len() != 0 || len(wtSession.unreliableSend) != 0 {
 		t.Fatal("held events were sent before the flush")
 	}
 	// A transition set while holding applies to the flushed datagram event.
 	listener.SetSessionEventTransition(1, 3, false)
 	listener.FlushSessionEvents(1, 99)
-	if batch := <-wtSession.streamSend; len(batch) != 2 || string(batch[0]) != "stream-a" || string(batch[1]) != "stream-b" {
+	if batch, ok := wtSession.streamQ.popCopy(); !ok || len(batch) != 2 || string(batch[0]) != "stream-a" || string(batch[1]) != "stream-b" {
 		t.Fatalf("flushed stream batch = %q", batch)
 	}
 	if got := <-wtSession.unreliableSend; !bytes.Equal(got, netwire.AppendEventRecordTransition(nil, []byte("u"), 3)) {
@@ -165,10 +165,10 @@ func TestListenerHeldEventsFlushInOrderBehindConcurrentSends(t *testing.T) {
 		t.Fatal(err)
 	}
 	listener.FlushSessionEvents(1)
-	if batch := <-wtSession.streamSend; len(batch) != 1 || string(batch[0]) != "stream-c" {
+	if batch, ok := wtSession.streamQ.popCopy(); !ok || len(batch) != 1 || string(batch[0]) != "stream-c" {
 		t.Fatalf("event after the flush = %q", batch)
 	}
-	if len(wtSession.streamSend) != 0 {
+	if wtSession.streamQ.len() != 0 {
 		t.Fatal("second flush sent something")
 	}
 
@@ -179,7 +179,7 @@ func TestListenerHeldEventsFlushInOrderBehindConcurrentSends(t *testing.T) {
 	}
 	listener.SetSessionEventsStreamOnly(1, true)
 	listener.FlushSessionEvents(1)
-	if batch := <-wtSession.streamSend; len(batch) != 1 || string(batch[0]) != "stream-o" {
+	if batch, ok := wtSession.streamQ.popCopy(); !ok || len(batch) != 1 || string(batch[0]) != "stream-o" {
 		t.Fatalf("stream-only flush = %q", batch)
 	}
 	if len(wtSession.protocol.pendingOrdered) != 0 {
@@ -212,8 +212,9 @@ func TestListenerHeldEventsConcurrentSendersKeepStreamOrder(t *testing.T) {
 	listener.FlushSessionEvents(1)
 	<-done
 	var got []byte
-	for len(sess.streamSend) > 0 {
-		for _, frame := range <-sess.streamSend {
+	for sess.streamQ.len() > 0 {
+		batch, _ := sess.streamQ.popCopy()
+		for _, frame := range batch {
 			got = append(got, frame...)
 		}
 	}

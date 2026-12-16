@@ -218,6 +218,7 @@ type Server struct {
 	listener             *golemnet.Listener
 	interest             *interest.Manager
 	visibility           *visibility.Manager
+	retiredGroups        map[int64]struct{}           // group assignments awaiting deletion cleanup (interestMu)
 	broadcastKnown       map[int64]map[int64]struct{} // sessionID → known entity IDs (broadcast mode)
 	ownershipRefresh     map[int64]ownershipRefresh   // entityID → coalesced ownership confidentiality transition
 	sessionSpaceExplicit map[int64]SpaceID            // SetSessionSpace spaces (non-zero; interestMu)
@@ -249,6 +250,7 @@ type Server struct {
 	onContact            ContactFunc
 	onContact3D          Contact3DFunc
 	removalSerializer    RemovalSerializer
+	removalAppender      func([]byte, int64, uint64) []byte
 	onConnect            func(*Session)
 	onMessage            func(*Session, []byte)
 	onDatagram           func(*Session, []byte)
@@ -276,6 +278,17 @@ type Server struct {
 	eventualScratch    eventualStateSendScratch
 	eventualTrackers   map[int64]*eventualStateTracker
 	nextEventualToken  uint64
+
+	// Reused tick-only interest replication scratch (zero allocations per tick).
+	diffArena      interest.DiffArena
+	tickDiffs      map[int64]*interest.Diff
+	flushResult    registry.FlushResult
+	flushedMeta    []registry.FlushedDeltaMeta
+	sessionEntries []golemnet.SessionEntry
+	spawnGen       []uint32
+	slotHot        []registry.SlotDeltaHot
+	slotOwner      []registry.SlotDeltaOwner
+	deltaTickGen   uint32
 
 	// SpaceAcks waiting for the tick: the latest acknowledged transition per
 	// session, kept outside msgQueue so none is ever dropped. spaceAckQueued
@@ -417,8 +430,8 @@ type Server struct {
 }
 
 // ReplicationStats is a snapshot of the most recently completed replication pass.
-// Wire message totals include every session (broadcast multiplies by client count;
-// interest sums per-send chunks).
+// Totals include all recipients. StreamWireMsgs counts reliable chunks at
+// submission. It excludes tick stamps and does not measure completed writes.
 type ReplicationStats struct {
 	LastTick              uint64
 	DeltasFlushed         int
@@ -490,7 +503,7 @@ func NewServer(cfg ServerConfig) *Server {
 		StaticDir:                       cfg.StaticDir,
 		MapDir:                          cfg.MapDir,
 	})
-	s.listener.SetMessageWrapper(WrapEntityUpdate)
+	s.listener.SetDefaultEntityWrapper(WrapEntityUpdate)
 	if s.interest != nil {
 		s.listener.SetInterestEnabled(true)
 	} else {
@@ -675,6 +688,15 @@ func (s *Server) DeleteEntity(id int64) {
 	n.detach(id)
 	if e, ok := s.reg.Get(id); ok {
 		s.unregisterCollider(e)
+		// Record the old assignment before OnRemove can reuse the ID.
+		s.interestMu.Lock()
+		if s.visibility.EntityGroup(id) != "" {
+			if s.retiredGroups == nil {
+				s.retiredGroups = make(map[int64]struct{})
+			}
+			s.retiredGroups[id] = struct{}{}
+		}
+		s.interestMu.Unlock()
 	}
 	s.reg.DeleteEntity(id)
 	ps.clearPendingDelete(id)
@@ -752,6 +774,12 @@ func (s *Server) SetOwner(entityID, sessionID int64) bool {
 
 // All returns a snapshot of every registered entity.
 func (s *Server) All() []Entity { return s.reg.All() }
+
+// OwnedEntity verifies that entityID is owned by expectedOwner and returns the
+// entity under a single registry read lock.
+func (s *Server) OwnedEntity(entityID, expectedOwner int64) (Entity, bool) {
+	return s.reg.OwnedEntity(entityID, expectedOwner)
+}
 
 // Len returns the number of registered entities.
 func (s *Server) Len() int { return s.reg.Len() }
@@ -870,9 +898,11 @@ func (s *Server) Transport() Transport { return s.config.Transport }
 
 // OnUpdates registers a callback that receives all serialized entity updates
 // (spawns, deltas, and removals) after each tick. When integrated networking
-// is active the server broadcasts automatically; use OnUpdates for extra
-// logic like logging or filtering. Interest mode invokes the callback with the
+// is active the server broadcasts automatically. Use OnUpdates for extra
+// logic like logging or counting. Interest mode invokes the callback with the
 // unique flush payloads before per-session FOI sends (does not replace sends).
+// The callback may retain its batch across ticks. Replacing entries in the
+// batch does not change delivery. Treat the payload bytes as read-only.
 func (s *Server) OnUpdates(fn UpdateFunc) {
 	s.onUpdates = fn
 }
@@ -900,9 +930,21 @@ func (s *Server) ReplicationStats() ReplicationStats {
 }
 
 // SetRemovalSerializer registers the function used to serialize EntityRemoved
-// messages. Pass the generated synced.MarshalEntityRemoved.
+// messages and clears any previous appender. Pass the generated synced.MarshalEntityRemoved.
 func (s *Server) SetRemovalSerializer(fn RemovalSerializer) {
 	s.removalSerializer = fn
+	s.removalAppender = nil
+}
+
+// SetRemovalAppender registers a generated EntityRemoved serializer that can
+// append directly to a stream batch. Passing nil clears the serializer.
+func (s *Server) SetRemovalAppender(fn func([]byte, int64, uint64) []byte) {
+	if fn == nil {
+		s.SetRemovalSerializer(nil)
+		return
+	}
+	s.removalAppender = fn
+	s.removalSerializer = func(id int64, rev uint64) ([]byte, error) { return fn(nil, id, rev), nil }
 }
 
 // SetCollisionBackend attaches space 0's collision backend to the server. When
@@ -1139,6 +1181,9 @@ func (s *Server) BroadcastEvent(data []byte) error {
 // reliable lanes (see EventDelivery). Use EventStream for events that must
 // arrive whatever space the session is in.
 func (s *Server) SendServerEvent(sessionID int64, delivery EventDelivery, event []byte) error {
+	if delivery == EventStream {
+		return s.listener.SendStreamServerEvent(sessionID, event)
+	}
 	return s.listener.SendEvent(sessionID, delivery, event, WrapServerEvent(event))
 }
 
@@ -1238,6 +1283,20 @@ func (s *Server) WaitReady(ctx context.Context) error {
 // Safe to call concurrently with AssignFOI / RemoveFOI / visibility APIs /
 // SpawnAvatar; guarded by interestMu.
 func (s *Server) SessionsKnowing(entityID int64) []int64 {
+	if s.interest != nil {
+		s.interestMu.Lock()
+		result := s.interest.AppendSessionsKnowing(nil, entityID)
+		s.interestMu.Unlock()
+		if len(result) == 0 {
+			return nil
+		}
+		result = s.listener.FilterConnectedSessions(result)
+		if len(result) == 0 {
+			return nil
+		}
+		slices.Sort(result)
+		return result
+	}
 	allSessions := s.listener.SessionIDs()
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
@@ -1278,10 +1337,12 @@ func (s *Server) LeaveVisibilityGroup(sessionID int64, group string) {
 // Public→grouped (and other) mutations after a blind/filtered decision or
 // connect-snapshot ID selection apply on the next replication pass via
 // known-set removal/full transitions; already selected/queued frames are not
-// retroactively revoked.
+// retroactively revoked. Assign a replacement's group after reusing an ID,
+// even if the group name is unchanged.
 func (s *Server) SetEntityVisibilityGroup(entityID int64, group string) {
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
+	delete(s.retiredGroups, entityID)
 	s.visibility.SetEntityGroup(entityID, group)
 }
 
@@ -1346,8 +1407,7 @@ func (s *Server) removeFOI(sessionID int64, keepOrphans bool) {
 // keepFOIOrphansLocked remembers the entities a session knew when its FOI was
 // removed. Caller holds interestMu.
 func (s *Server) keepFOIOrphansLocked(sessionID int64, known map[int64]struct{}) {
-	// Revisions start at 0 (use the live revision); recordOrphanRemovals
-	// stores the removal revision of orphans deleted before the transition.
+	// Zero means the deletion has yet to be recorded or resolved at exit.
 	orphans := s.foiOrphanKnown[sessionID]
 	if orphans == nil {
 		orphans = make(map[int64]uint64, len(known))
@@ -1399,7 +1459,7 @@ func (s *Server) takeFOIOrphansLocked(diffs map[int64]*interest.Diff) map[int64]
 // recordOrphanRemovals stores the removal revisions of entities deleted this
 // tick that sessions still hold as RemoveFOI orphans, so their later exits are
 // not discarded by clients as stale. Tick goroutine only.
-func (s *Server) recordOrphanRemovals(result registry.FlushResult) {
+func (s *Server) recordOrphanRemovals(result *registry.FlushResult) {
 	if len(result.Removals) == 0 {
 		return
 	}
@@ -1407,7 +1467,7 @@ func (s *Server) recordOrphanRemovals(result registry.FlushResult) {
 	defer s.interestMu.Unlock()
 	for _, orphans := range s.foiOrphanKnown {
 		for i, id := range result.Removals {
-			if _, ok := orphans[id]; ok {
+			if rev, ok := orphans[id]; ok && rev == 0 {
 				orphans[id] = result.RemovalRevisions[i]
 			}
 		}
@@ -2105,12 +2165,8 @@ func (s *Server) shouldFilterBroadcastLocked(sessionIDs []int64, live []Entity, 
 // no visibility or ownership filtering or known-set reconciliation is needed.
 // It updates known sets so later policy activation is transition-safe.
 func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushed int) error {
-	var (
-		updates       [][]byte
-		streamUpdates [][]byte
-	)
-	updates = append(updates, result.Spawns...)
-	updates = append(updates, result.Deltas...)
+	updates := newUpdateBatch(result)
+	var streamUpdates [][]byte
 	streamUpdates = append(streamUpdates, result.Spawns...)
 
 	for i, id := range result.Removals {
@@ -2130,14 +2186,15 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 		s.storeReplicationSnapshot(0, 0, 0, 0, deltasFlushed)
 		return nil
 	}
-	if s.onUpdates != nil {
-		s.onUpdates(updates)
-	}
-	sessionIDs := s.listener.SessionIDs()
+	// Finish reading the batch before giving the callback its own list.
 	wrappedUpdates := make([][]byte, len(updates))
 	for i, update := range updates {
 		wrappedUpdates[i] = s.listener.Wrap(update)
 	}
+	if s.onUpdates != nil {
+		s.publishUpdates(updates)
+	}
+	sessionIDs := s.listener.SessionIDs()
 	if !s.usesDatagramStateUpdates() {
 		// Preserve transport-neutral frame validation even when the recipient
 		// snapshot is empty or every snapshotted session disconnects.
@@ -2242,6 +2299,7 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 // visibility groups, owner-scoped payloads, ownership refreshes or
 // EntityResync requests require it.
 func (s *Server) runBroadcastTickFiltered(result registry.FlushResult, deltasFlushed int, resyncs map[int64]map[int64]struct{}) error {
+	defer s.replicationScratch.reset()
 	tick, err := s.prepareReplicationTick(result)
 	if err != nil {
 		return err
@@ -2252,9 +2310,7 @@ func (s *Server) runBroadcastTickFiltered(result registry.FlushResult, deltasFlu
 	if err := s.prepareEventualFrames(tick, sessionIDs); err != nil {
 		return err
 	}
-	if s.onUpdates != nil && len(tick.updates) > 0 {
-		s.onUpdates(tick.updates)
-	}
+	s.publishFilteredUpdates(result)
 	// Read after OnUpdates, which may create, delete or move entities. Entity
 	// spaces change only on this goroutine, so plain holds for the pass. The
 	// reused buffer keeps this read allocation-free; while every entity is in
@@ -2415,6 +2471,16 @@ func (s *Server) cleanupVisibilityForRemovals(removalIDs []int64) {
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 	for _, id := range removalIDs {
+		if s.visibility.EntityGroup(id) == "" {
+			continue
+		}
+		if _, retired := s.retiredGroups[id]; !retired {
+			// A group assigned since deletion belongs to the replacement.
+			if _, live := s.reg.Get(id); live {
+				continue
+			}
+		}
+		delete(s.retiredGroups, id)
 		s.visibility.RemoveEntity(id)
 	}
 }
@@ -2523,23 +2589,18 @@ func (s *Server) commitBroadcastSnapshotKnown(sessionID int64, entityIDs []int64
 	s.broadcastKnown[sessionID] = known
 }
 
-// copyInterestDiffs deep-copies ComputeDiffs output so callers can release
-// interestMu before consuming the result (manager Diff storage is reused).
-func copyInterestDiffs(in map[int64]*interest.Diff) map[int64]*interest.Diff {
-	out := make(map[int64]*interest.Diff, len(in))
-	for sid, d := range in {
-		if d == nil {
-			out[sid] = nil
-			continue
-		}
-		out[sid] = &interest.Diff{
-			Entered: append([]int64(nil), d.Entered...),
-			Stayed:  append([]int64(nil), d.Stayed...),
-			Exited:  append([]int64(nil), d.Exited...),
-			Space:   d.Space,
-		}
+// snapshotInterestDiffs preserves this pass across concurrent FOI removals.
+// The manager deletes the map entry on removal. Only the next tick can
+// rewrite a retained diff or its slices.
+func (s *Server) snapshotInterestDiffs(in map[int64]*interest.Diff) map[int64]*interest.Diff {
+	if s.tickDiffs == nil {
+		s.tickDiffs = make(map[int64]*interest.Diff, len(in))
 	}
-	return out
+	clear(s.tickDiffs)
+	for sid, d := range in {
+		s.tickDiffs[sid] = d
+	}
+	return s.tickDiffs
 }
 
 // runInterestTick performs per-session interest-filtered sends.
@@ -2549,18 +2610,32 @@ func (s *Server) runInterestTick() error {
 	// Taken before the diffs: every request names an entity the session knew
 	// no later than this pass's known-set decision.
 	resyncs := s.takeEntityResyncs()
-	// Manager diffs are reused: copy while locked, before flushing or callbacks.
+
 	s.interestMu.Lock()
 	s.interest.UpdateGrid(s.reg)
-	computed := s.interest.ComputeDiffsFiltered(s.visibility.Allows)
+	var allow func(sessionID, entityID int64) bool
+	if s.visibility.HasGroupedEntities() {
+		allow = s.visibility.Allows
+	}
+	spacesActive := s.spacesActiveLocked()
+	hasOrphans := len(s.foiOrphanKnown) > 0
+	if !spacesActive && !hasOrphans {
+		ownershipPending := s.snapshotOwnershipRefreshLocked()
+		needStayedIDs := s.usesDatagramStateUpdates() || len(ownershipPending) > 0 || len(resyncs) > 0
+		s.diffArena.NeedStayedIDs = needStayedIDs
+		s.interest.ComputeDiffsInto(&s.diffArena, allow)
+		s.interestMu.Unlock()
+		return s.deliverInterestArenaTick(ownershipPending, resyncs)
+	}
+
+	computed := s.interest.ComputeDiffsFiltered(allow)
 	// Plans are made with the known-set decisions so the announced space and
 	// the known set change together.
-	spacesActive := s.spacesActiveLocked()
 	var spacePlans map[int64]sessionSpacePlan
 	if spacesActive {
 		spacePlans = s.planInterestSpacesLocked(computed)
 	}
-	diffs := copyInterestDiffs(computed)
+	diffs := s.snapshotInterestDiffs(computed)
 	// Sessions with an FOI again exit what they kept from a removed FOI.
 	orphanRevisions := s.takeFOIOrphansLocked(diffs)
 	ownershipPending := s.snapshotOwnershipRefreshLocked()
@@ -2573,14 +2648,13 @@ func (s *Server) runInterestTick() error {
 		return err
 	}
 	defer s.publishReplicationFrame(result)
+	defer s.replicationScratch.reset()
 	tick, err := s.prepareReplicationTick(result)
 	if err != nil {
 		return err
 	}
 	tick.entityResyncs = resyncs
-	if s.onUpdates != nil && len(tick.updates) > 0 {
-		s.onUpdates(tick.updates)
-	}
+	s.publishFilteredUpdates(result)
 	sessionIDs := s.listener.SessionIDs()
 	if err := s.prepareEventualFrames(tick, sessionIDs); err != nil {
 		return err
@@ -2623,9 +2697,443 @@ func (s *Server) runInterestTick() error {
 			continue
 		}
 	}
+	s.finishInterestPass(&result, total, len(result.Deltas))
+	return nil
+}
+
+// finishInterestPass runs only after successful delivery. The stream arena
+// can flush deltas straight to slots without populating result.Deltas.
+func (s *Server) finishInterestPass(result *registry.FlushResult, total eventualStateSendStats, deltasFlushed int) {
 	s.recordOrphanRemovals(result)
 	s.cleanupVisibilityForRemovals(result.Removals)
-	s.storeReplicationSnapshot(total.streamBatchedFrames, total.streamWireMsgs, total.datagramBatchedFrames, total.datagramWirePayloads, len(result.Deltas))
+	s.storeReplicationSnapshot(total.streamBatchedFrames, total.streamWireMsgs, total.datagramBatchedFrames, total.datagramWirePayloads, deltasFlushed)
+}
+
+// prepareDeltaSlots starts a new stream pass. Default wrapping needs the
+// tables before flushing, custom wrapping fills them after building frames.
+func (s *Server) prepareDeltaSlots() (int, uint32, []registry.SlotDeltaHot, []registry.SlotDeltaOwner) {
+	slotCap := s.interest.SlotCapacity()
+	if len(s.slotHot) < slotCap {
+		s.spawnGen = make([]uint32, slotCap)
+		s.slotHot = make([]registry.SlotDeltaHot, slotCap)
+		s.slotOwner = make([]registry.SlotDeltaOwner, slotCap)
+	}
+	s.deltaTickGen++
+	if s.deltaTickGen == 0 {
+		clear(s.spawnGen)
+		s.deltaTickGen = 1
+	}
+	clear(s.slotHot)
+	return slotCap, s.deltaTickGen, s.slotHot, s.slotOwner
+}
+
+// deliverInterestArenaTick flushes dirty entities into a refcounted contiguous
+// slab and delivers single-space diffs from s.diffArena with zero steady-state
+// heap allocations on the reliable stream lane.
+func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
+	defer s.diffArena.Reset()
+	useDatagrams := s.usesDatagramStateUpdates()
+	canPoolSlab := s.onUpdates == nil && !useDatagrams
+	var slab *tickSlab
+	if canPoolSlab {
+		slab = acquireTickSlab()
+		defer slab.Release()
+	} else {
+		slab = &tickSlab{buf: make([]byte, 0, 64*1024)}
+	}
+
+	defaultWrap := s.listener.UsesDefaultEntityWrapper()
+	wrapField := 0
+	if defaultWrap {
+		wrapField = serverMessageEntityField
+	}
+	populateDeltas := s.onUpdates != nil || useDatagrams || s.hasReplicationObservers()
+
+	var (
+		slotCap   int
+		tickGen   uint32
+		slotHot   []registry.SlotDeltaHot
+		slotOwner []registry.SlotDeltaOwner
+	)
+	directSlots := defaultWrap && !useDatagrams
+	if directSlots {
+		slotCap, tickGen, slotHot, slotOwner = s.prepareDeltaSlots()
+	}
+
+	var (
+		deltasFlushed int
+		err           error
+	)
+	slab.buf, s.flushedMeta, deltasFlushed, err = s.reg.FlushAllWrappedInto(
+		&s.flushResult, slab.buf, wrapField, populateDeltas,
+		slotHot, slotOwner, s.flushedMeta[:0],
+	)
+	if err != nil {
+		s.flushResult.Reset()
+		s.flushedMeta = s.flushedMeta[:0]
+		return err
+	}
+	scratch := &s.replicationScratch
+	scratch.init()
+	// Registered after slab.Release() so observers run before the slab is released.
+	defer func() {
+		clear(s.sessionEntries)
+		s.sessionEntries = s.sessionEntries[:0]
+		scratch.reset()
+		if populateDeltas {
+			s.publishReplicationFrame(s.flushResult)
+		}
+		s.flushResult.Reset()
+		s.flushedMeta = s.flushedMeta[:0]
+	}()
+
+	result := s.flushResult
+
+	hasSpawns := len(result.SpawnIDs) > 0
+	if hasSpawns {
+		for i, id := range result.SpawnIDs {
+			data := result.Spawns[i]
+			scratch.spawnData[id] = data
+			scratch.wrappedFull[id] = s.listener.Wrap(data)
+		}
+	}
+
+	if len(result.Removals) > 0 {
+		var removalSlab *tickSlab
+		if defaultWrap {
+			removalSlab = slab
+		}
+		if err := s.prepareRemovals(&result, removalSlab); err != nil {
+			return err
+		}
+	}
+
+	s.publishFilteredUpdates(result)
+
+	if useDatagrams {
+		ownerScopedDeltas := false
+		for i, id := range result.DeltaIDs {
+			scratch.deltaData[id] = result.Deltas[i]
+			if s.flushedMeta[i].OwnerScoped {
+				ownerScopedDeltas = true
+			}
+			scratch.eventualChanges[id] = s.eventualChangeForDelta(id)
+		}
+		tick := &replicationTick{
+			replicationScratch: scratch,
+			ownerScopedDeltas:  ownerScopedDeltas,
+			eventualCache:      newEventualStateTickCache(),
+			entityResyncs:      resyncs,
+		}
+		entries := s.listener.AppendSessionEntries(s.sessionEntries[:0])
+		s.sessionEntries = entries
+		hasWT := false
+		for i := range entries {
+			if entries[i].Transport == golemnet.TransportWebTransport {
+				hasWT = true
+				break
+			}
+		}
+		if hasWT && !ownerScopedDeltas {
+			for id, ch := range tick.eventualChanges {
+				frame, err := s.eventualPreparedFrameForChange(ch)
+				if err != nil {
+					return err
+				}
+				tick.eventualFrames[id] = frame
+			}
+		}
+		var total eventualStateSendStats
+		arena := &s.diffArena
+		sessions := arena.Sessions
+		si := 0
+		for i := range entries {
+			sid := entries[i].ID
+			for si < len(sessions) && sessions[si].SessionID < sid {
+				si++
+			}
+			if si >= len(sessions) || sessions[si].SessionID != sid {
+				continue
+			}
+			span := &sessions[si]
+			si++
+			diff := interest.Diff{
+				Entered: arena.Entered[span.EnterStart:span.EnterEnd],
+				Stayed:  arena.Stayed[span.StayStart:span.StayEnd],
+				Exited:  arena.Exited[span.ExitStart:span.ExitEnd],
+			}
+			sent, disconnected, err := s.deliverReplicationDiff(sid, entries[i].Transport, diff, tick, ownershipPending, replicationFOI, sessionSpacePlan{})
+			total.add(sent)
+			if err != nil {
+				return err
+			}
+			if disconnected {
+				continue
+			}
+		}
+		s.finishInterestPass(&result, total, deltasFlushed)
+		return nil
+	}
+
+	// Stream-lane fast path: index any remaining flushed deltas into dense slot
+	// tables so delivery avoids hash maps, registry locks, and redundant marshaling.
+	if !directSlots {
+		slotCap, tickGen, slotHot, slotOwner = s.prepareDeltaSlots()
+	}
+	slabBuf := slab.buf
+	if !defaultWrap {
+		// Custom wrapper installed (tests): wrap each flushed delta once.
+		for i := range s.flushedMeta {
+			dm := &s.flushedMeta[i]
+			authWrapped := s.listener.Wrap(slabBuf[dm.AuthOff : dm.AuthOff+dm.AuthLen])
+			scratch.wrappedDeltas[dm.ID] = authWrapped
+			if dm.HasOwnerDiff && dm.HasPub {
+				scratch.wrappedPublicDelta[dm.ID] = s.listener.Wrap(slabBuf[dm.PubOff : dm.PubOff+dm.PubLen])
+			} else if !dm.HasOwnerDiff {
+				scratch.wrappedPublicDelta[dm.ID] = authWrapped
+			}
+		}
+	}
+	for i := range s.flushedMeta {
+		dm := &s.flushedMeta[i]
+		slot := dm.InterestSlot
+		if uint(slot) >= uint(slotCap) {
+			var ok bool
+			slot, ok = s.interest.LookupSlot(dm.ID)
+			if !ok {
+				continue
+			}
+		}
+		slotHot[slot] = registry.SlotDeltaHot{
+			AuthOff:      dm.AuthOff,
+			AuthLenFlags: registry.PackSlotDeltaFlags(dm.AuthLen, dm.HasOwnerDiff, dm.HasPub),
+		}
+		if dm.HasOwnerDiff || !defaultWrap {
+			slotOwner[slot] = registry.SlotDeltaOwner{
+				ID:     dm.ID,
+				PubOff: dm.PubOff,
+				PubLen: dm.PubLen,
+			}
+		}
+	}
+	hasStayedSpawns := false
+	if hasSpawns {
+		spawnGen := s.spawnGen
+		for _, id := range result.SpawnIDs {
+			if slot, ok := s.interest.LookupSlot(id); ok {
+				if !s.interest.IsFreshThisTick(slot) {
+					spawnGen[slot] = tickGen
+					hasStayedSpawns = true
+				}
+			}
+		}
+	}
+
+	entries := s.listener.AppendSessionEntries(s.sessionEntries[:0])
+	s.sessionEntries = entries
+
+	tick := &replicationTick{replicationScratch: scratch}
+	if defaultWrap && canPoolSlab {
+		tick.slab = slab
+	}
+	arena := &s.diffArena
+	sessions := arena.Sessions
+	hasOwnership := len(ownershipPending) > 0
+	var wakes golemnet.StreamWakes
+	defer wakes.Flush()
+	checkStamp := s.config.SendServerTicks
+	spawnGen := s.spawnGen
+	var total eventualStateSendStats
+	streamFrames := scratch.streamFrames[:0]
+	slabFrames := slab.frames[:0]
+	defer func() {
+		clear(streamFrames)
+		scratch.streamFrames = streamFrames[:0]
+		slab.frames = slabFrames
+	}()
+	si := 0
+
+	// Pre-retain one slab reference per session entry up front so we avoid
+	// 1,000 contended atomic Retain() calls competing with writePump Releases.
+	preRetained := int32(0)
+	retainedUsed := int32(0)
+	if canPoolSlab && len(entries) > 0 {
+		preRetained = int32(len(entries))
+		slab.RetainN(preRetained)
+		defer func() {
+			if unused := preRetained - retainedUsed; unused > 0 {
+				slab.ReleaseN(unused)
+			}
+		}()
+	}
+
+	for i := range entries {
+		entry := &entries[i]
+		sid := entry.ID
+		for si < len(sessions) && sessions[si].SessionID < sid {
+			si++
+		}
+		if si >= len(sessions) || sessions[si].SessionID != sid {
+			continue
+		}
+		span := &sessions[si]
+		si++
+
+		stayedSlots := span.StayedDirect
+		if stayedSlots == nil && span.StayStart < span.StayEnd {
+			stayedSlots = arena.StayedSlots[span.StayStart:span.StayEnd]
+		}
+
+		// Zero-copy pointer-free SlabFrame fast path for steady-state sessions
+		// with only stayed deltas.
+		if defaultWrap && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd && !hasOwnership {
+			if len(stayedSlots) == 0 {
+				continue
+			}
+			fStart := len(slabFrames)
+			// A conservative size bound proves the entire batch fits one write.
+			// The top bits redirect owner-only or mixed deltas to the general
+			// recipient-aware path, as do spawns and larger batches.
+			if maxSize := golemnet.SingleChunkFrameBudget(len(stayedSlots)); !hasStayedSpawns && maxSize > 0 {
+				if cap(slabFrames)-fStart < len(stayedSlots) {
+					slabFrames = slices.Grow(slabFrames, len(stayedSlots))
+				}
+				dst := slabFrames[fStart : fStart+len(stayedSlots)]
+				nFrames := 0
+				for _, slot := range stayedSlots {
+					sh := slotHot[slot]
+					if sh.AuthLenFlags > maxSize {
+						nFrames = -1
+						break
+					}
+					if sh.AuthLenFlags != 0 {
+						dst[nFrames] = golemnet.SlabFrame{Off: sh.AuthOff, Len: sh.AuthLenFlags}
+						nFrames++
+					}
+				}
+				if nFrames == 0 {
+					continue
+				}
+				if nFrames > 0 {
+					slabFrames = slabFrames[:fStart+nFrames]
+					var owner golemnet.Releaser
+					if canPoolSlab {
+						retainedUsed++
+						owner = slab
+					}
+					batch := slabFrames[fStart:len(slabFrames)]
+					if err := wakes.SendSlabBatchPrevalidated(entry.Session, slabBuf, batch, owner, checkStamp); err != nil {
+						if isDisconnectedSessionSend(err) {
+							continue
+						}
+						return err
+					}
+					total.streamBatchedFrames += nFrames
+					total.streamWireMsgs++
+					continue
+				}
+			}
+		}
+
+		clear(streamFrames)
+		streamFrames = streamFrames[:0]
+
+		if span.EnterStart < span.EnterEnd {
+			for _, id := range arena.Entered[span.EnterStart:span.EnterEnd] {
+				data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+				if err != nil {
+					return fmt.Errorf("full update for entity %d entering %s: %w", id, replicationFOI, err)
+				}
+				if ok {
+					streamFrames = append(streamFrames, data)
+				}
+			}
+		}
+
+		if len(stayedSlots) > 0 {
+			for _, slot := range stayedSlots {
+				sh := &slotHot[slot]
+				if sh.AuthLenFlags != 0 {
+					flags := sh.AuthLenFlags
+					if defaultWrap {
+						if flags&registry.SlotDeltaHasOwnerDiff == 0 {
+							fLen := flags & registry.SlotDeltaLenMask
+							streamFrames = append(streamFrames, slabBuf[sh.AuthOff:sh.AuthOff+fLen])
+						} else {
+							so := &slotOwner[slot]
+							if s.sessionOwnsEntity(sid, so.ID) {
+								fLen := flags & registry.SlotDeltaLenMask
+								streamFrames = append(streamFrames, slabBuf[sh.AuthOff:sh.AuthOff+fLen])
+							} else if flags&registry.SlotDeltaHasPub != 0 {
+								streamFrames = append(streamFrames, slabBuf[so.PubOff:so.PubOff+so.PubLen])
+							}
+						}
+					} else {
+						so := &slotOwner[slot]
+						if flags&registry.SlotDeltaHasOwnerDiff == 0 || s.sessionOwnsEntity(sid, so.ID) {
+							streamFrames = append(streamFrames, scratch.wrappedDeltas[so.ID])
+						} else if flags&registry.SlotDeltaHasPub != 0 {
+							streamFrames = append(streamFrames, scratch.wrappedPublicDelta[so.ID])
+						}
+					}
+				}
+				if hasStayedSpawns && spawnGen[slot] == tickGen {
+					for _, id := range result.SpawnIDs {
+						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
+							data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+							if err != nil {
+								return err
+							}
+							if ok {
+								streamFrames = append(streamFrames, data)
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+
+		if span.ExitStart < span.ExitEnd {
+			for _, id := range arena.Exited[span.ExitStart:span.ExitEnd] {
+				data, err := s.wrappedExit(tick, id, replicationFOI)
+				if err != nil {
+					return err
+				}
+				streamFrames = append(streamFrames, data)
+			}
+		}
+
+		if hasOwnership {
+			var err error
+			streamFrames, err = s.appendOwnershipRefreshFrames(sid, ownershipPending, arena.Stayed[span.StayStart:span.StayEnd], scratch.wrappedFull, scratch.wrappedPublicFull, streamFrames)
+			if err != nil {
+				return err
+			}
+		}
+
+		if len(streamFrames) > 0 {
+			chunks, err := golemnet.ValidateAndCountReliableStreamBatch(entry.Transport, streamFrames)
+			if err != nil {
+				return err
+			}
+			var owner golemnet.Releaser
+			if canPoolSlab {
+				retainedUsed++
+				owner = slab
+			}
+			if err := entry.Session.SendBatchOwnedPrevalidated(streamFrames, owner); err != nil {
+				if isDisconnectedSessionSend(err) {
+					continue
+				}
+				return err
+			}
+			total.streamBatchedFrames += len(streamFrames)
+			total.streamWireMsgs += chunks
+		}
+	}
+
+	s.finishInterestPass(&result, total, deltasFlushed)
 	return nil
 }
 

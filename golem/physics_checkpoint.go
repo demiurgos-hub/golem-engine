@@ -919,6 +919,7 @@ func (s *Server) RestorePhysicsCheckpoint(c PhysicsCheckpoint, options PhysicsRe
 		s.interest = interest.NewManager(s.config.CellSize)
 	}
 	s.visibility = visibility.NewManager()
+	s.retiredGroups = nil
 	s.broadcastKnown = make(map[int64]map[int64]struct{})
 	s.ownershipRefresh = nil
 	s.sentSpace = make(map[int64]SpaceID)

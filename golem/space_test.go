@@ -344,13 +344,18 @@ func TestSaveSnapshotOnTickCapturesOneTick(t *testing.T) {
 	if err := s.CreateEntity(e); err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	s.OnTick(func(float64, *Server) {
 		to := SpaceID(5)
 		if e.state[0] == 5 {
 			to = 0
 		}
 		if err := s.MoveToSpace(SpaceTransfer{To: to, Entities: []int64{9}}); err != nil {
-			t.Error(err)
+			// Teardown can cancel the server after the last tick has begun.
+			if ctx.Err() == nil || !errors.Is(err, ErrServerNotRunning) {
+				t.Error(err)
+			}
+			return
 		}
 		e.state = []byte{byte(to)}
 	})
@@ -361,7 +366,6 @@ func TestSaveSnapshotOnTickCapturesOneTick(t *testing.T) {
 		default:
 		}
 	})
-	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- s.Run(ctx) }()
 	defer func() { cancel(); <-runDone }()

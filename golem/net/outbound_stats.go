@@ -39,9 +39,7 @@ type SessionOutboundSnapshot struct {
 // used only to compute how old the head of each reliable datagram queue is.
 func (s *Session) OutboundSnapshot(now time.Time) SessionOutboundSnapshot {
 	out := SessionOutboundSnapshot{SessionID: s.ID}
-	if s.streamSend != nil {
-		out.StreamBatchesQueued = len(s.streamSend)
-	}
+	out.StreamBatchesQueued = s.streamQ.len()
 	if s.unreliableSend != nil {
 		out.UnreliableQueued = len(s.unreliableSend)
 	}

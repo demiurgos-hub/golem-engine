@@ -82,6 +82,11 @@ func (o *replicationObservers) update(change func([]*replicationObserver) []*rep
 	o.list.Store(&next)
 }
 
+func (s *Server) hasReplicationObservers() bool {
+	p := s.replicationObservers.list.Load()
+	return p != nil && len(*p) > 0
+}
+
 // publishReplicationFrame delivers result to replication observers. It costs a
 // single atomic load when no observer is registered.
 func (s *Server) publishReplicationFrame(result registry.FlushResult) {

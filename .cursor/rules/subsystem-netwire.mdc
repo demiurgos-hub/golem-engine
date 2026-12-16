@@ -1,5 +1,5 @@
 ---
-description: internal/netwire — shared Go wire metadata, codecs, framing, chunk boundaries, ACK windows, and ordered buffering.
+description: internal/netwire — shared Go wire metadata, codecs, framing, chunk boundaries, ACK windows, and ordered buffering, stream frame budgeting.
 globs:
   - internal/netwire/**/*.go
   - golem/net/**/*.go
@@ -18,3 +18,5 @@ This standard-library-only package owns the shared Go wire representation and pu
 **Receive state:** `Newer` treats distance 32768 as ambiguous in both directions. `SequenceWindow` accepts its first observed packet/message ID and tracks its 128 predecessors. `ACK.Acknowledges` reports positive receipt only; endpoint code decides loss and retries. `Fresh` reports what `Accept` would return without recording, so clients can acknowledge a reliable packet only after delivering it. `OrderedBuffer` starts at ordered sequence zero, retains the first unresolved gap time through partial drains, and clears it after the gap is fully drained. `AcceptCopy` is for borrowed server decode bytes; `AcceptOwned` transfers the client's already-copied bytes. Server duplicates keep the first future payload; client duplicates replace it. Both endpoints deliver callbacks outside protocol locks.
 
 **Endpoint responsibilities:** do not move goroutines, locks, queue overflow, close policy, callback dispatch, retry/TTL scheduling, or ACK deadline consumption into this package. Server early ACK-loss detection and client timer retries intentionally differ. The server deduplicates unordered message IDs only; the client deduplicates IDs across both reliable lanes. Keep those differences explicit and covered by endpoint tests. ACK coalescing starts on first pending receipt; ordered gaps expire strictly after three seconds, including client idle scheduler ticks.
+
+The single-chunk budget in golem/net/payload.go must conservatively cover both transports and their framing overhead. Mixed, oversized or owner-specific batches require normal validation and chunk accounting.

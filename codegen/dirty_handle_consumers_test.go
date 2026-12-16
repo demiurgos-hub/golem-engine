@@ -6,6 +6,208 @@ import (
 	"testing"
 )
 
+const goScalarFlushContract = `package generated
+
+import (
+	"bytes"
+	"context"
+	"net/http/httptest"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/demiurgos-hub/golem-engine/golem"
+	"github.com/demiurgos-hub/golem-engine/golem/interest"
+	"github.com/demiurgos-hub/golem-engine/golem/pb"
+	"github.com/demiurgos-hub/golem-engine/golem/registry"
+)
+
+func TestRetainDirectUpdatesWithInterestClient(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s := golem.NewServer(golem.ServerConfig{TickRate: 60, CellSize: 8, StateUpdateLane: golem.StateUpdateLaneStream})
+	e := &SyncedCounter{entityID: 257}
+	s.OnConnect(func(session *golem.Session) {
+		if _, exists := s.Get(e.EntityID()); !exists {
+			if err := s.CreateEntity(e, session.ID); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		s.AssignFOI(session.ID, e.EntityID(), 10, 1)
+	})
+	batches := make(chan [][]byte, 3)
+	s.OnUpdates(func(batch [][]byte) {
+		select {
+		case batches <- batch:
+		case <-ctx.Done():
+		}
+	})
+	httpServer := httptest.NewServer(s.WebSocketHandler())
+	defer httpServer.Close()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != context.Canceled {
+			t.Errorf("server stopped: %v", err)
+		}
+	}()
+	dial := func() *websocket.Conn {
+		t.Helper()
+		conn, _, err := websocket.Dial(ctx, "ws"+httpServer.URL[4:], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	owner := dial()
+	defer owner.CloseNow()
+	var other *websocket.Conn
+	var retained [][][]byte
+	var expected [][]byte
+	for step := range 3 {
+		if step > 0 {
+			if err := s.Post(func(*golem.Server) {
+				e.SetScore(int32(step))
+				e.SetBalance(int64(-step))
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, ownerFrame, err := owner.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if step == 0 {
+			// Admit the second client only once the owner has its spawn.
+			other = dial()
+			defer other.CloseNow()
+		}
+		_, frame, err := other.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var batch [][]byte
+		select {
+		case batch = <-batches:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		var auth, public []byte
+		if step == 0 {
+			auth, err = e.FullUpdate()
+			if err == nil {
+				public, err = e.PublicFullUpdate()
+			}
+		} else {
+			auth, err = e.MarshalDeltaMask(counterFieldScore | counterFieldBalance)
+			if err == nil {
+				public, err = e.MarshalDeltaMask(counterFieldScore)
+			}
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if step > 0 && bytes.Equal(auth, public) {
+			t.Fatalf("step %d: no owner-only change", step)
+		}
+		if !bytes.Equal(ownerFrame, golem.WrapEntityUpdate(auth)) {
+			t.Fatalf("step %d: owner received %x, expected authoritative update %x", step, ownerFrame, auth)
+		}
+		if !bytes.Equal(frame, golem.WrapEntityUpdate(public)) {
+			t.Fatalf("step %d: non-owner received %x, expected public update %x", step, frame, public)
+		}
+		retained = append(retained, batch)
+		expected = append(expected, auth)
+	}
+	for i, b := range retained {
+		if len(b) != 1 || cap(b) != 1 || cap(b[0]) != len(b[0]) || !bytes.Equal(b[0], expected[i]) {
+			t.Fatalf("step %d: retained %x, want authoritative update %x", i, b, expected[i])
+		}
+	}
+}
+
+func TestDirectWrappedScalarFlush(t *testing.T) {
+	r := registry.NewRegistry()
+	m := interest.NewManager(8)
+	var result registry.FlushResult
+	var slab []byte
+	var hot [1]registry.SlotDeltaHot
+	var owner [1]registry.SlotDeltaOwner
+	const id = 257
+	for generation := range 2 {
+		if generation != 0 {
+			r.DeleteEntity(id)
+		}
+		e := &SyncedCounter{entityID: id}
+		if err := r.Add(e); err != nil {
+			t.Fatal(err)
+		}
+		m.UpdateGrid(r)
+		if slot, ok := m.LookupSlot(id); !ok || slot != 0 || !r.AllDirectReporters() {
+			t.Fatalf("direct slot not bound: %d, %v", slot, ok)
+		}
+		// Encode the generated Delta message independently of the direct
+		// scalar writer, including explicit zeroes and signed varints.
+		ordinary := func(mask uint64) []byte {
+			d := e.deltaFromMaskLocked(mask)
+			return pb.AppendFramedMessage(nil, _golemEntityTagCounterDelta, d.golemAppendMarshal(nil))
+		}
+		flush := func(mask, public uint64) {
+			t.Helper()
+			clear(hot[:])
+			buf, meta, n, err := r.FlushAllWrappedInto(&result, slab[:0], 1, true, hot[:], owner[:], nil)
+			slab = buf
+			if err != nil || len(meta) != 0 || e.LastFlushMask() != mask {
+				t.Fatalf("mask %x: err %v, fallback %v, last %x", mask, err, meta, e.LastFlushMask())
+			}
+			if mask == 0 {
+				if n != 0 || len(result.Deltas) != 0 || len(slab) != 0 || hot[0].AuthLenFlags != 0 {
+					t.Fatal("unexpected clean delta")
+				}
+				return
+			}
+			raw := ordinary(mask)
+			if n != 1 || !slices.Equal(result.DeltaIDs, []int64{id}) || len(result.Deltas) != 1 || !bytes.Equal(result.Deltas[0], raw) {
+				t.Fatalf("mask %x: raw deltas %x, want %x", mask, result.Deltas, raw)
+			}
+			auth := golem.WrapEntityUpdate(raw)
+			h := hot[0]
+			flags := registry.PackSlotDeltaFlags(uint32(len(auth)), public != mask, public != 0)
+			if h.AuthLenFlags != flags || !bytes.Equal(slab[h.AuthOff:h.AuthOff+uint32(len(auth))], auth) {
+				t.Fatalf("mask %x: descriptor %+v, slab %x, want flags %x auth %x", mask, h, slab, flags, auth)
+			}
+			if public != mask {
+				var want []byte
+				if public != 0 {
+					want = golem.WrapEntityUpdate(ordinary(public))
+				}
+				o := owner[0]
+				if o.ID != id || !bytes.Equal(slab[o.PubOff:o.PubOff+o.PubLen], want) {
+					t.Fatalf("mask %x: public descriptor %+v, want %x", mask, o, want)
+				}
+			}
+		}
+		flush(0, 0)
+		if !slices.Equal(result.SpawnIDs, []int64{id}) {
+			t.Fatalf("generation %d: spawn IDs %v", generation, result.SpawnIDs)
+		}
+		e.SetScore(-7)
+		flush(counterFieldScore, counterFieldScore)
+		e.SetBalance(-99)
+		flush(counterFieldBalance, 0)
+		e.SetScore(0)
+		e.SetBalance(0)
+		flush(counterFieldScore|counterFieldBalance, counterFieldScore)
+		flush(0, 0)
+		e.SetPosition(-3, 5)
+		flush(counterFieldPosX|counterFieldPosY, counterFieldPosX|counterFieldPosY)
+	}
+}
+`
+
 // goDirtyHandleContract registers generated server entities in a registry and
 // checks that the registry flushes them only after a change, with the same
 // output as polling: the changes from before publication on the flush after
@@ -16,8 +218,10 @@ import (
 const goDirtyHandleContract = `package generated
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/demiurgos-hub/golem-engine/golem/interest"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
@@ -28,6 +232,59 @@ func dirtyHandleFlush(t *testing.T, r *registry.Registry) registry.FlushResult {
 		t.Fatal(err)
 	}
 	return res
+}
+
+func TestFullUpdateReusesDestination(t *testing.T) {
+	a:=&SyncedActor{entityID: 11}
+	buf:=make([]byte,0,128)
+	if got:=testing.AllocsPerRun(1000,func(){
+		buf=a.Golem_AppendFullUpdate(buf[:0],false)
+	});got!=0{
+		t.Fatalf("simple full update allocated %v times",got)
+	}
+}
+
+func TestDirectReplicationFrames(t *testing.T) {
+	a := &SyncedActor{entityID: 11}
+	a.SetBlob(bytes.Repeat([]byte{92}, 512))
+	buf := []byte{7}
+	want, err := a.FullUpdate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Golem_AppendFullUpdate(buf, false); got[0] != 7 || !bytes.Equal(got[1:], want) {
+		t.Fatal("full update changed")
+	}
+}
+
+func TestInterestObservesMovementAfterFlush(t *testing.T) {
+	r := registry.NewRegistry()
+	a, b := &SyncedActor{entityID: 1}, &SyncedActor{entityID: 2}
+	b.SetPosition(20, 1)
+	for _, e := range []*SyncedActor{a, b} {
+		if err := r.Add(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	managers := []*interest.Manager{interest.NewManager(16), interest.NewManager(16)}
+	var ar interest.DiffArena
+	for _, m := range managers {
+		m.AssignFOI(1, 1, 5, 1)
+		m.UpdateGrid(r)
+		m.ComputeDiffsInto(&ar, nil)
+	}
+	dirtyHandleFlush(t, r)
+	dirtyHandleFlush(t, r)
+	b.SetPosition(2, 1)
+	dirtyHandleFlush(t, r)
+	dirtyHandleFlush(t, r)
+	for i, m := range managers {
+		m.UpdateGrid(r)
+		m.ComputeDiffsInto(&ar, nil)
+		if len(ar.Entered) != 1 || ar.Entered[0] != 2 {
+			t.Fatalf("manager %d missed movement after flush: %v", i, ar.Entered)
+		}
+	}
 }
 
 func TestDirtyHandleFlushesOnlyChangedEntities(t *testing.T) {

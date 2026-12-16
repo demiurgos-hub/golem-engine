@@ -70,7 +70,14 @@ func TestAllOutboundQueuesCloseOnceWithoutWaiting(t *testing.T) {
 		t.Run(lane, func(t *testing.T) {
 			var closes atomic.Int32
 			release := make(chan struct{})
-			s := newSession(1, &captureReliableChannel{}, &captureDatagramChannel{}, func() error { closes.Add(1); <-release; return nil })
+			drained := make(chan struct{})
+			s := newSession(1, &captureReliableChannel{}, &captureDatagramChannel{}, func() error {
+				if closes.Add(1) == 1 {
+					close(drained)
+				}
+				<-release
+				return nil
+			})
 			t.Cleanup(func() {
 				close(release)
 				s.closeNow()
@@ -114,6 +121,13 @@ func TestAllOutboundQueuesCloseOnceWithoutWaiting(t *testing.T) {
 			}
 			if !s.IsClosing() {
 				t.Fatal("overflow did not fence sends")
+			}
+			// closeNow drains the stream asynchronously before closing the
+			// transport. Compare queue depths on the same side of that drain.
+			select {
+			case <-drained:
+			case <-time.After(time.Second):
+				t.Fatal("transport close did not start")
 			}
 			before := s.OutboundSnapshot(time.Now())
 			enqueue()

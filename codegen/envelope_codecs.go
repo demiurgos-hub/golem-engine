@@ -20,17 +20,35 @@ func writeGoEnvelope(b *strings.Builder, layout schema.EnvelopeLayout) {
 		w("type %s_%s struct { %s *%s }", name, v.MessageType, v.MessageType, v.MessageType)
 		w("func (*%s_%s) is%sPayload() {}", name, v.MessageType, name)
 	}
+	if (name == "EntityUpdate" || name == "ServerEvent") && len(layout.Variants) > 0 {
+		prefix := "_golemEntityTag"
+		if name == "ServerEvent" {
+			prefix = "_golemEventTag"
+		}
+		w("")
+		w("const (")
+		for _, v := range layout.Variants {
+			w("\t%s%s = %d", prefix, v.MessageType, v.Tag)
+		}
+		w(")")
+	}
 	w("")
 	w("// Marshal encodes the envelope to protobuf wire format.")
 	w("func (m *%s) Marshal() []byte {", name)
-	w("\tw := &pb.Writer{}")
+	w("\tvar _buf [128]byte")
+	w("\tvar _inner []byte")
+	w("\tvar _tag int")
 	w("\tswitch p := m.Payload.(type) {")
 	for _, v := range layout.Variants {
 		w("\tcase *%s_%s:", name, v.MessageType)
-		w("\t\tw.Tag(%d, 2).Bytes(p.%s.Marshal())", v.Tag, v.MessageType)
+		w("\t\t_tag = %d", v.Tag)
+		w("\t\t_inner = p.%s.golemAppendMarshal(_buf[:0])", v.MessageType)
 	}
+	w("\tdefault:")
+	w("\t\treturn nil")
 	w("\t}")
-	w("\treturn w.Finish()")
+	w("\t_out := make([]byte, 0, pb.SizeUvarint(uint64(_tag<<3|2))+pb.SizeUvarint(uint64(len(_inner)))+len(_inner))")
+	w("\treturn pb.AppendFramedMessage(_out, _tag, _inner)")
 	w("}")
 	w("")
 	w("// Unmarshal decodes the envelope from protobuf wire format.")

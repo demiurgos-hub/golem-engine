@@ -384,6 +384,7 @@ func TestInterestOwnerSpawnDelta(t *testing.T) {
 	if err := srv.runInterestTick(); err != nil {
 		t.Fatalf("enter tick: %v", err)
 	}
+	assertInterestScratchCleared(t, srv)
 	batchA := mustReadWrappedMessages(t, clientA, 1)[0]
 	batchB := mustReadWrappedMessages(t, clientB, 1)[0]
 
@@ -408,6 +409,7 @@ func TestInterestOwnerSpawnDelta(t *testing.T) {
 	if err := srv.runInterestTick(); err != nil {
 		t.Fatalf("delta tick: %v", err)
 	}
+	assertInterestScratchCleared(t, srv)
 	ownerDelta := mustReadWrappedMessages(t, ownerConn, 1)[0]
 	otherDelta := mustReadWrappedMessages(t, otherConn, 1)[0]
 	if !containsPayload(ownerDelta, []byte("auth-delta-2")) {
@@ -415,6 +417,41 @@ func TestInterestOwnerSpawnDelta(t *testing.T) {
 	}
 	if !containsPayload(otherDelta, []byte("public-delta-2")) {
 		t.Fatalf("non-owner missing public delta: %v", otherDelta)
+	}
+
+	ent.flush, ent.flushMask = []byte("private-only"), ent.ownerMask
+	if err := srv.runInterestTick(); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustReadWrappedMessages(t, ownerConn, 1)[0]; !containsPayload(got, ent.flush) {
+		t.Fatalf("owner missing private delta: %v", got)
+	}
+	// A later public frame on the same ordered stream rules out a private
+	// delivery without depending on the duration of a read timeout.
+	ent.flush = nil
+	anchor.flush = []byte("next-public")
+	if err := srv.runInterestTick(); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustReadWrappedMessages(t, otherConn, 1)[0]; len(got) != 1 || !containsPayload(got, anchor.flush) {
+		t.Fatalf("unexpected non-owner delivery: %v", got)
+	}
+}
+
+func TestSharedFrameBudgetExcludesVisibilityFlags(t *testing.T) {
+	// The fast send loop compares the packed word directly with the budget.
+	maxBudget := uint32(golemnet.SingleChunkFrameBudget(1))
+	if maxBudget == 0 || maxBudget > registry.SlotDeltaLenMask {
+		t.Fatalf("invalid single-frame budget %d", maxBudget)
+	}
+	for _, flags := range []uint32{
+		registry.PackSlotDeltaFlags(0, true, false),
+		registry.PackSlotDeltaFlags(0, false, true),
+		registry.PackSlotDeltaFlags(0, true, true),
+	} {
+		if flags <= maxBudget || flags&registry.SlotDeltaLenMask != 0 {
+			t.Fatalf("visibility flags %#x conflict with shared frame budget %d or length bits", flags, maxBudget)
+		}
 	}
 }
 

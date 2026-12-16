@@ -8,12 +8,16 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- `Registry.PendingRemovalRevision` returns the first queued deletion for an ID without consuming it. `Registry.ExitRevision` resolves that deletion or the current revision for a visibility exit.
 - Golem Inspector’s Workbench adds searchable type filters, one search box for types and IDs, session stars, keyboard shortcuts, camera follow and a density overlay. Customize each type’s color and symbol per project in your browser.
 - Copy an entity’s ID or JSON and download filtered summaries as CSV or JSON, or full decoded state as JSON.
 - Navigation geometry sidecars can mark terrain with the Unity a–d cell diagonal. Upgrade the Go reader before exporting this new geometry kind. Existing sidecars keep their original interpretation.
 - Navigation sources and Object Templates now pass compact heightfields to navmesh-go for baking, cache adoption and incremental updates. `navbuild.DecodeLargeTerrain` explicitly opts into higher compact terrain counts.
 
 ### Changed
+
+- Interest replication reuses visibility results, encoding buffers and queued stream batches. Rebake the Go server to enable direct encoding for generated entities. Older generated entities keep the ordinary serializer path. Wire formats and schema fingerprints are unchanged.
+- Kinematic circle overlap queries can defer Chipmunk body creation until the scene needs the native space.
 
 - Search Inspector entity IDs with `#` to see prefix matches as you type. Press Enter or leave the field to match the exact ID. Follow stays active while the tracked entity matches.
 - Golem Inspector now shows one space at a time. Use the space selector above the entity list for the whole Workbench. Follow switches spaces automatically when the tracked entity moves.
@@ -22,6 +26,11 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Retained `OnUpdates` batches now keep their original entries across ticks. Replacing entries in a callback no longer changes the updates sent to clients during blind broadcast. Deleting another entity in the callback preserves the current removal IDs and revisions.
+- Filtered broadcast, field-of-interest changes and space transitions now send the deletion revision of the entity the client saw, even when `OnUpdates` reuses its ID. Callbacks receive repeated deletions in order.
+- Reusing an entity ID and assigning a visibility group to the replacement now keeps that group when the old deletion is processed.
+- Interest replication releases cached session and frame references after delivery and skips unassigned slots when indexing slot tables.
+- `AppendSessionExited` now extends the requested session's exits. `ReadStructEvents` preserves entries already in the destination slice.
 - If a game server disconnects, Golem Inspector keeps its last snapshot available for inspection and Resync while the hub retains the target.
 - Clear filters now works on the first click during an Inspector ID search, even when the prefix has no exact match.
 - Switching Inspector map planes fits the new plane and keeps the followed entity centered. Resizing the map or opening the protocol log preserves pan and zoom.

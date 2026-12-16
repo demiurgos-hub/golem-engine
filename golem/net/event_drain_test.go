@@ -53,7 +53,7 @@ func TestListenerEventDrainWaitsForEarlierReliableDatagrams(t *testing.T) {
 	if err := listener.SendEvent(1, EventReliableOrdered, event, stream); err != nil {
 		t.Fatal(err)
 	}
-	if batch := <-wt.streamSend; len(batch) != 1 || !bytes.Equal(batch[0], stream) {
+	if batch, ok := wt.streamQ.popCopy(); !ok || len(batch) != 1 || !bytes.Equal(batch[0], stream) {
 		t.Fatalf("event after BeginEventDrain = %q, want the stream frame", batch)
 	}
 	if got := len(wt.protocol.pendingOrdered) + len(wt.protocol.pendingUnordered); got != 3 {

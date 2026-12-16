@@ -22,12 +22,22 @@ type sessionCloseState struct {
 
 // Session represents a single connected client on the active integrated transport.
 type Session struct {
-	ID         int64
+	// Keep scheduling state beside the queue lock for idle-to-ready sends.
+	ID          int64
+	writer      atomic.Pointer[sessionWriter]
+	writerState atomic.Uint32
+	streamQ     streamQueue
+	wake        chan struct{}
+
 	Data       any    // game-specific state; set from OnUpgrade return value before OnConnect fires
 	RemoteAddr string // client address from the upgrade request; set before OnConnect
 	// Transport reports the physical transport selected before OnConnect.
 	// Changing it does not alter runtime routing or transport capabilities.
 	Transport Transport
+
+	closeState atomic.Pointer[sessionCloseState]
+	tickStamps *listenerTickStamps
+	streamPump streamPumpScratch
 
 	actualTransport Transport
 	reliable        reliableMessageChannel
@@ -36,25 +46,17 @@ type Session struct {
 	protocolMu      sync.Mutex
 	closeTransport  func() error
 	abortTransport  func()
-	streamSend      chan [][]byte
-	// tickStamps is the listener's tick stamp (nil for sessions made without
-	// a listener). streamMu orders the stamp check with the enqueue, so a
-	// message queued concurrently cannot overtake the stamp it follows;
-	// lastStamp is the stamp this session received last.
-	tickStamps     *listenerTickStamps
-	streamMu       sync.Mutex
-	lastStamp      *tickStamp
-	unreliableSend chan []byte
-	rawStateSend   chan []byte
-	eventualSend   chan eventualStateDatagram
-	wake           chan struct{}
-	packetScratch  []byte
+	streamMu        sync.Mutex
+	lastStamp       *tickStamp
+	unreliableSend  chan []byte
+	rawStateSend    chan []byte
+	eventualSend    chan eventualStateDatagram
+	packetScratch   []byte
 
-	closeState atomic.Pointer[sessionCloseState]
-	done       chan struct{}
-	closeDone  chan struct{}
-	closeOnce  sync.Once
-	abortOnce  sync.Once
+	done      chan struct{}
+	closeDone chan struct{}
+	closeOnce sync.Once
+	abortOnce sync.Once
 
 	// eventLane packs the session's server event lane state so off-tick
 	// senders never see a torn pair: eventStreamOnlyBit sends datagram-lane
@@ -84,7 +86,6 @@ func newSession(id int64, reliable reliableMessageChannel, datagrams datagramCha
 		reliable:       reliable,
 		datagrams:      datagrams,
 		closeTransport: closeTransport,
-		streamSend:     make(chan [][]byte, sendBufSize),
 		wake:           make(chan struct{}, 1),
 		done:           make(chan struct{}),
 		closeDone:      make(chan struct{}),
@@ -152,47 +153,10 @@ func newWebTransportSession(id int64, session *webtransport.Session, stream *web
 	return s
 }
 
-// writePump drains the session's per-lane queues using ack preemption and
-// guarded bulk drains. Exits when the done channel is closed, ctx is cancelled, or a write fails.
+// writePump runs an isolated writer for a standalone session.
 func (s *Session) writePump(ctx context.Context) {
-	var timer *time.Timer
-	var timerC <-chan time.Time
-	defer func() { stopTimer(timer) }()
-	defer s.closeNow()
-	for {
-		if s.isClosing() {
-			return
-		}
-		if err := s.drainOutbound(ctx); err != nil {
-			if !s.isExpectedSessionCloseError(err) {
-				log.Printf("golem/net: session %d write pump closing reason=%s remote=%q transport=%q error=%v", s.ID, classifySessionError(err), s.RemoteAddr, s.TransportKind(), err)
-			}
-			return
-		}
-		if wakeAt, ok := s.nextOutboundWake(time.Now()); ok {
-			delay := time.Until(wakeAt)
-			if delay <= 0 {
-				continue
-			}
-			if timer == nil {
-				timer = time.NewTimer(delay)
-			} else {
-				resetTimer(timer, delay)
-			}
-			timerC = timer.C
-		} else {
-			stopTimer(timer)
-			timerC = nil
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.done:
-			return
-		case <-s.wake:
-		case <-timerC:
-		}
-	}
+	var g writeGroup
+	g.serve(ctx, s)
 }
 
 func (s *Session) isExpectedSessionCloseError(err error) bool {
@@ -293,14 +257,16 @@ func (s *Session) writeOne(ctx context.Context, now time.Time, budget *datagramD
 			return true, s.writeProtocolDatagram(ctx, packet)
 		}
 	}
-	if frames, ok := s.tryRecvStream(); ok {
-		return true, s.writeBatch(ctx, frames)
+	if frames, owner, ok := s.streamQ.popForPump(&s.streamPump); ok {
+		err := s.writeBatch(ctx, frames)
+		s.streamQ.finishPump(&s.streamPump, owner)
+		return true, err
 	}
 	return false, nil
 }
 
 func (s *Session) nextOutboundWake(now time.Time) (time.Time, bool) {
-	if len(s.streamSend) > 0 {
+	if s.streamQ.len() > 0 {
 		return now, true
 	}
 	if len(s.unreliableSend) > 0 {
@@ -323,15 +289,10 @@ func (s *Session) nextOutboundWake(now time.Time) (time.Time, bool) {
 // nextReliablePacketForWrite selects the next reliable ordered/unordered packet,
 // preferring fresh sends before retries when a drain still has fresh-reserve left.
 func (s *Session) nextReliablePacketForWrite(now time.Time, allowResend bool, preferFresh bool, dst []byte) ([]byte, bool, bool, error) {
-	passes := []bool{allowResend}
-	if preferFresh {
-		passes = passes[:0]
-		passes = append(passes, false)
-		if allowResend {
-			passes = append(passes, true)
-		}
-	}
-	for _, passAllowResend := range passes {
+	// Try fresh packets first when a reserve remains. A second pass
+	// is only needed if this call is also allowed to retransmit.
+	passAllowResend := allowResend && !preferFresh
+	for {
 		s.protocolMu.Lock()
 		packet, ok, resend, err := s.protocol.nextReliablePacketInto(datagramLaneReliableOrdered, now, passAllowResend, dst)
 		if err == nil && !ok {
@@ -341,8 +302,11 @@ func (s *Session) nextReliablePacketForWrite(now time.Time, allowResend bool, pr
 		if err != nil || ok {
 			return packet, ok, resend, err
 		}
+		if passAllowResend || !allowResend {
+			return nil, false, false, nil
+		}
+		passAllowResend = true
 	}
-	return nil, false, false, nil
 }
 
 func (s *Session) nextEventualStatePacketForWrite(now time.Time, dst []byte) ([]byte, bool, error) {
@@ -358,15 +322,6 @@ func (s *Session) nextEventualStatePacketForWrite(now time.Time, dst []byte) ([]
 		default:
 			return s.protocol.nextEventualStatePacketInto(now, dst)
 		}
-	}
-}
-
-func (s *Session) tryRecvStream() ([][]byte, bool) {
-	select {
-	case frames := <-s.streamSend:
-		return frames, true
-	default:
-		return nil, false
 	}
 }
 
@@ -389,6 +344,12 @@ func (s *Session) tryRecvRawState() ([]byte, bool) {
 }
 
 func (s *Session) signalWake() {
+	if w := s.writer.Load(); w != nil {
+		if s.claimWriter() {
+			w.group.enqueue([]*sessionWriter{w})
+		}
+		return
+	}
 	select {
 	case s.wake <- struct{}{}:
 	default:
@@ -654,15 +615,113 @@ func (s *Session) SupportsReliableDatagrams() bool {
 // Send queues a single reliable binary message for delivery. If the session is already
 // closing, the message is silently dropped.
 func (s *Session) Send(data []byte) {
-	s.SendBatch([][]byte{data})
+	var single [1][]byte
+	single[0] = data
+	s.queueStreamWithOwner(single[:], nil)
 }
 
 // SendBatch queues a reliable batch for delivery on the reliable stream lane.
+// The caller retains ownership of the outer frames slice and may reuse it
+// immediately after this call returns.
 func (s *Session) SendBatch(frames [][]byte) {
 	if len(frames) == 0 {
 		return
 	}
-	s.queueStream(append([][]byte(nil), frames...))
+	s.queueStreamWithOwner(frames, nil)
+}
+
+// SendBatchOwned validates and queues pre-wrapped frames for delivery on the
+// reliable stream lane, releasing owner once the transport finishes writing
+// the batch (or immediately if validation fails or the session is closing).
+func (s *Session) SendBatchOwned(frames [][]byte, owner Releaser) error {
+	if len(frames) == 0 {
+		if owner != nil {
+			owner.Release()
+		}
+		return nil
+	}
+	if s.isClosing() {
+		if owner != nil {
+			owner.Release()
+		}
+		return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
+	}
+	if err := validateReliableMessageSizes(frames); err != nil {
+		if owner != nil {
+			owner.Release()
+		}
+		return err
+	}
+	s.queueStreamWithOwner(frames, owner)
+	return nil
+}
+
+// SendBatchOwnedPrevalidated queues already-size-validated pre-wrapped frames
+// on the reliable stream lane, releasing owner once written or discarded.
+func (s *Session) SendBatchOwnedPrevalidated(frames [][]byte, owner Releaser) error {
+	if len(frames) == 0 {
+		if owner != nil {
+			owner.Release()
+		}
+		return nil
+	}
+	if s.isClosing() {
+		if owner != nil {
+			owner.Release()
+		}
+		return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
+	}
+	s.queueStreamWithOwner(frames, owner)
+	return nil
+}
+
+// SendSlabBatchPrevalidated queues caller-owned pointer-free slab frame
+// descriptors on the reliable stream lane without copying frames, releasing
+// owner once written or discarded. Both slab and frames must remain immutable
+// until owner.Release runs (or indefinitely when owner is nil). When
+// checkStamp is false the caller guarantees tick stamping is disabled.
+func (b *StreamWakes) SendSlabBatchPrevalidated(s *Session, slab []byte, frames []SlabFrame, owner Releaser, checkStamp bool) error {
+	if len(frames) == 0 {
+		if owner != nil {
+			owner.Release()
+		}
+		return nil
+	}
+	if !checkStamp || s.tickStamps == nil || s.tickStamps.Load() == nil {
+		ok, closed, wasEmpty := s.streamQ.pushSlab(slab, frames, nil, owner)
+		if !ok {
+			if owner != nil {
+				owner.Release()
+			}
+			if closed {
+				return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
+			}
+			s.closeOnQueueFailure("reliable batch", sendBufSize)
+			return nil
+		}
+		if wasEmpty {
+			b.add(s)
+		}
+		return nil
+	}
+	s.streamMu.Lock()
+	prepend := s.takeStampLocked()
+	ok, closed, wasEmpty := s.streamQ.pushSlab(slab, frames, prepend, owner)
+	s.streamMu.Unlock()
+	if !ok {
+		if owner != nil {
+			owner.Release()
+		}
+		if closed {
+			return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
+		}
+		s.closeOnQueueFailure("reliable batch", sendBufSize)
+		return nil
+	}
+	if wasEmpty {
+		b.add(s)
+	}
+	return nil
 }
 
 // SendUnreliable queues a single lossy datagram for delivery when supported.
@@ -759,13 +818,80 @@ func (s *Session) queueReliable(lane datagramLane, data []byte) error {
 }
 
 func (s *Session) queueStream(frames [][]byte) {
+	s.queueStreamWithOwner(frames, nil)
+}
+
+func (s *Session) queueStreamWithOwner(frames [][]byte, owner Releaser) {
+	if s.isClosing() {
+		if owner != nil {
+			owner.Release()
+		}
+		return
+	}
 	if s.tickStamps == nil || s.tickStamps.Load() == nil {
-		enqueueOutbound(s, s.streamSend, frames, "reliable batch")
+		ok, closed, wasEmpty := s.streamQ.push(frames, nil, owner)
+		if !ok {
+			if owner != nil {
+				owner.Release()
+			}
+			if !closed {
+				s.closeOnQueueFailure("reliable batch", sendBufSize)
+			}
+			return
+		}
+		if wasEmpty {
+			s.signalWake()
+		}
 		return
 	}
 	s.streamMu.Lock()
-	defer s.streamMu.Unlock()
-	enqueueOutbound(s, s.streamSend, s.stampLocked(s.tickStamps.Load(), frames), "reliable batch")
+	prepend := s.takeStampLocked()
+	ok, closed, wasEmpty := s.streamQ.push(frames, prepend, owner)
+	s.streamMu.Unlock()
+	if !ok {
+		if owner != nil {
+			owner.Release()
+		}
+		if !closed {
+			s.closeOnQueueFailure("reliable batch", sendBufSize)
+		}
+		return
+	}
+	if wasEmpty {
+		s.signalWake()
+	}
+}
+
+func (s *Session) queueStreamCopy(data []byte) {
+	if s.isClosing() {
+		return
+	}
+	if s.tickStamps == nil || s.tickStamps.Load() == nil {
+		ok, closed, wasEmpty := s.streamQ.pushCopy(data, nil)
+		if !ok {
+			if !closed {
+				s.closeOnQueueFailure("reliable batch", sendBufSize)
+			}
+			return
+		}
+		if wasEmpty {
+			s.signalWake()
+		}
+		return
+	}
+	s.streamMu.Lock()
+	prepend := s.takeStampLocked()
+	ok, closed, wasEmpty := s.streamQ.pushCopy(data, prepend)
+	s.streamMu.Unlock()
+	if !ok {
+		if !closed {
+			s.closeOnQueueFailure("reliable batch", sendBufSize)
+		}
+		return
+	}
+	if wasEmpty {
+		s.signalWake()
+	}
 }
 
 func (s *Session) queueUnreliable(data []byte) {
@@ -829,9 +955,11 @@ func (s *Session) beginClose(reason string) bool {
 	if !s.closeState.CompareAndSwap(nil, &sessionCloseState{reason: reason}) {
 		return false
 	}
+	s.streamQ.markClosed()
 	if s.done != nil {
 		close(s.done)
 	}
+	s.signalWake()
 	return true
 }
 
@@ -859,12 +987,14 @@ func (s *Session) requestedCloseReason() string {
 // after the session is deleted from the session map.
 func (s *Session) shutdown() {
 	s.beginClose("")
+	s.streamQ.closeAndDrain()
 }
 
 func (s *Session) closeNow() {
 	s.beginClose("")
 	s.closeOnce.Do(func() {
 		defer close(s.closeDone)
+		s.streamQ.closeAndDrain()
 		if s.closeTransport != nil {
 			_ = s.closeTransport()
 		}

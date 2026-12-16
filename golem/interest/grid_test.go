@@ -23,21 +23,34 @@ func TestGridMembershipLifecycle(t *testing.T) {
 			g.Remove(id)
 			delete(expected, id)
 		}
-		if len(g.positions) != len(expected) || len(g.cellOf) != len(expected) {
+		if len(g.idToSlot) != len(expected) || g.Len() != len(expected) {
 			t.Fatalf("step %d: indexes disagree", step)
 		}
 		count := 0
-		for key, cell := range g.cells {
-			if len(cell) == 0 {
-				t.Fatal("empty cell retained")
-			}
-			for member := range cell {
+		checkCell := func(key cellKey, cell []gridCellEntry) {
+			for i, member := range cell {
 				count++
-				want, ok := expected[member]
-				if !ok || g.positions[member] != want || g.cellOf[member] != key || key != g.toCell(want.x, want.y) {
-					t.Fatalf("stale member %d", member)
+				s := g.slots[member.slot]
+				m := g.meta[member.slot]
+				want, ok := expected[m.id]
+				ck := cellKey{int(s.cx), int(s.cy)}
+				if !ok || !m.alive || s.x != want.x || s.y != want.y || ck != key || s.cellIdx != int32(i) || key != g.toCell(want.x, want.y) {
+					t.Fatalf("stale member %d", m.id)
 				}
 			}
+		}
+		for oy := 0; oy < g.denseH; oy++ {
+			for ox := 0; ox < g.denseW; ox++ {
+				if cell := g.denseCells[oy*g.denseW+ox]; len(cell) > 0 {
+					checkCell(cellKey{g.denseMinX + ox, g.denseMinY + oy}, cell)
+				}
+			}
+		}
+		for k, cell := range g.overflow {
+			if len(cell) == 0 {
+				t.Fatal("empty overflow cell retained")
+			}
+			checkCell(cellKey{int(int32(k >> 32)), int(int32(k))}, cell)
 		}
 		if count != len(expected) {
 			t.Fatal("membership count differs")
@@ -46,15 +59,20 @@ func TestGridMembershipLifecycle(t *testing.T) {
 	for id := range expected {
 		g.Remove(id)
 	}
-	if len(g.cells) != 0 || len(g.positions) != 0 || len(g.cellOf) != 0 {
+	if len(g.overflow) != 0 || len(g.idToSlot) != 0 || g.Len() != 0 {
 		t.Fatal("removal did not prune indexes")
+	}
+	for _, cell := range g.denseCells {
+		if len(cell) != 0 {
+			t.Fatal("removal left dense cell entries")
+		}
 	}
 }
 
 func TestGridSameCellPositionAndNegativeBoundary(t *testing.T) {
 	g := NewGrid(2)
 	g.Insert(1, -.1, -.1)
-	if g.cellOf[1] != (cellKey{-1, -1}) {
+	if slot := g.idToSlot[1]; (cellKey{int(g.slots[slot].cx), int(g.slots[slot].cy)}) != (cellKey{-1, -1}) {
 		t.Fatal("negative coordinates must floor")
 	}
 	g.Move(1, -1.5, -1.5)
@@ -65,7 +83,7 @@ func TestGridSameCellPositionAndNegativeBoundary(t *testing.T) {
 		t.Fatalf("stale position: %v", got)
 	}
 	g.Insert(1, 0, 0)
-	if _, ok := g.cells[cellKey{-1, -1}]; ok {
+	if g.inDense(-1, -1) && len(g.denseCells[g.denseOffset(-1, -1)]) != 0 {
 		t.Fatal("old cell retained")
 	}
 	if allocs := testing.AllocsPerRun(100, func() { g.Move(1, .5, .5) }); allocs != 0 {

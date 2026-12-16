@@ -6,7 +6,13 @@ import (
 	// Aliased so a var named bytes cannot shadow it: SnakeToCamel never emits _.
 	_bytes "bytes"
 {{- end}}
+{{- if NeedsMathImport .}}
+	_math "math"
+{{- end}}
 	"sync"
+{{- if NeedsAtomicImport .}}
+	_atomic "sync/atomic"
+{{- end}}
 
 	"{{.GolemImport}}"
 	"{{.GolemImport}}/pb"
@@ -55,12 +61,20 @@ type Synced{{.Name}} struct {
 {{- if .Is3D}}
 	posZ     float32
 {{- end}}
-{{- range .AllVars}}
-	{{.FieldName}} {{.GoType}}
+{{- if not .Is3D}}
+	// golem_posXY packs posX and posY for lock-free 2D Position() reads.
+	golem_posXY _atomic.Uint64
 {{- end}}
+	// Keep position reads beside the lock and dirty mask.
 	dirty         uint64
 	lastFlushMask uint64
 	revision      uint64
+{{- range .TickVars}}
+	{{.FieldName}} {{.GoType}}
+{{- end}}
+{{- range .OnceVars}}
+	{{.FieldName}} {{.GoType}}
+{{- end}}
 	// golem_dirtyHandle tells the registry about the first change since a
 	// flush (see BindDirtyHandle); nil while the registry polls this entity.
 	golem_dirtyHandle *golem.DirtyHandle
@@ -97,8 +111,17 @@ func NewSynced{{.Name}}(posX float32, posY float32{{if .Is3D}}, posZ float32{{en
 		_s.entityID = _id
 		break
 	}
+{{- if not .Is3D}}
+	_s.golem_storePosXY(posX, posY)
+{{- end}}
 	return _s
 }
+{{- if not .Is3D}}
+
+func (s *Synced{{.Name}}) golem_storePosXY(_x, _y float32) {
+	s.golem_posXY.Store(uint64(_math.Float32bits(_x)) | uint64(_math.Float32bits(_y))<<32)
+}
+{{- end}}
 
 func (s *Synced{{.Name}}) EntityID() int64 { return s.entityID }
 
@@ -271,9 +294,14 @@ func (s *Synced{{.Name}}) SnapshotRecordEpoch() uint64 {
 
 // Position returns the entity's current 2D world-space coordinates.
 func (s *Synced{{.Name}}) Position() (float32, float32) {
+{{- if not .Is3D}}
+	_xy := s.golem_posXY.Load()
+	return _math.Float32frombits(uint32(_xy)), _math.Float32frombits(uint32(_xy >> 32))
+{{- else}}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.posX, s.posY
+{{- end}}
 }
 {{- if .Is3D}}
 
@@ -302,6 +330,9 @@ func (s *Synced{{.Name}}) SetPosition(x, y float32) {
 		changed = true
 	}
 	if changed {
+{{- if not .Is3D}}
+		s.golem_storePosXY(s.posX, s.posY)
+{{- end}}
 		s.revision++
 	}
 }
@@ -473,6 +504,20 @@ func (s *Synced{{$.Name}}) Set{{.GoName}}(v {{.GoType}}) {
 	defer s.mu.Unlock()
 	if !s.{{.FieldName}}.golemEqual(&v) {
 		s.{{.FieldName}} = v
+		s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
+		s.revision++
+	}
+}
+{{- else if IsAtomicScalar32 .}}
+func (s *Synced{{$.Name}}) {{.GoName}}() {{.GoType}} {
+	return _atomic.{{AtomicScalarLoad .}}(&s.{{.FieldName}})
+}
+
+func (s *Synced{{$.Name}}) Set{{.GoName}}(v {{.GoType}}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.{{.FieldName}} != v {
+		_atomic.{{AtomicScalarStore .}}(&s.{{.FieldName}}, v)
 		s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
 		s.revision++
 	}
@@ -700,29 +745,114 @@ func (s *Synced{{.Name}}) FullState() *{{.Name}}State {
 }
 {{- end}}
 
+// Golem_DirectFlushSelf returns the concrete *Synced{{.Name}} pointer so the
+// registry enables direct slab flushing only when this entity is not wrapped
+// by an outer type that may override FlushUpdate.
+func (s *Synced{{.Name}}) Golem_DirectFlushSelf() any { return s }
+
+// golem_appendDeltaLocked appends an EntityUpdate carrying {{.Name}}Delta for
+// mask directly into dst without intermediate delta/envelope allocations.
+// Caller holds s.mu.
+func (s *Synced{{.Name}}) golem_appendDeltaLocked(_dst []byte, _mask uint64) []byte {
+{{- if HasFixedScalarDelta .}}
+{{template "appendFixedScalarDelta" .}}
+	return _dst
+{{- else if HasDirectScalarDelta .}}
+	_start := len(_dst)
+	_dst = append(_dst, 0, 0)
+	if s.entityID != 0 {
+		_dst = pb.AppendTag(_dst, 1, 0)
+		_dst = pb.AppendInt64(_dst, s.entityID)
+	}
+	if _mask&{{.LowerName}}FieldPosX != 0 {
+		_dst = pb.AppendTag(_dst, 2, 5)
+		_dst = pb.AppendFloat32(_dst, s.posX)
+	}
+	if _mask&{{.LowerName}}FieldPosY != 0 {
+		_dst = pb.AppendTag(_dst, 3, 5)
+		_dst = pb.AppendFloat32(_dst, s.posY)
+	}
+{{- if .Is3D}}
+	if _mask&{{.LowerName}}FieldPosZ != 0 {
+		_dst = pb.AppendTag(_dst, 4, 5)
+		_dst = pb.AppendFloat32(_dst, s.posZ)
+	}
+{{- end}}
+	if s.revision != 0 {
+		_dst = pb.AppendTag(_dst, 1000, 0)
+		_dst = pb.AppendUint64(_dst, s.revision)
+	}
+{{- range .TickVars}}
+	if _mask&{{$.LowerName}}Field{{.GoName}} != 0 {
+		_dst = pb.AppendTag(_dst, {{.ProtoTag}}, {{ScalarWireType .ProtoType}})
+		_dst = pb.{{GoAppendMethod .ProtoType}}(_dst, s.{{.FieldName}})
+	}
+{{- end}}
+	return pb.PatchFramedHeader(_dst, _start, _golemEntityTag{{.Name}}Delta)
+{{- else}}
+	_d := s.deltaFromMaskLocked(_mask)
+	var _buf [128]byte
+	_inner := _d.golemAppendMarshal(_buf[:0])
+	return pb.AppendFramedMessage(_dst, _golemEntityTag{{.Name}}Delta, _inner)
+{{- end}}
+}
+
+// Golem_AppendFlushUpdate flushes dirty fields directly into dst and returns
+// the extended slice and flushed field mask (0 if nothing changed).
+// Only the registry may pass its currently dequeued handle.
+func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
+	s.mu.Lock()
+	_mask := s.dirty
+	s.lastFlushMask = _mask
+	s.dirty = 0
+	if _mask == 0 {
+		if _queued != nil && _queued == s.golem_dirtyHandle {
+			_queued.ClearQueued()
+		}
+		s.mu.Unlock()
+		return _dst, 0, nil
+	}
+{{- if HasFixedScalarDelta .}}
+{{template "appendFixedScalarDelta" .}}
+{{- else}}
+	_dst = s.golem_appendDeltaLocked(_dst, _mask)
+{{- end}}
+	s.mu.Unlock()
+	return _dst, _mask, nil
+}
+
+// Golem_AppendDeltaMask appends an EntityUpdate delta for the current values
+// selected by mask directly into dst.
+func (s *Synced{{.Name}}) Golem_AppendDeltaMask(_dst []byte, _mask uint64) ([]byte, error) {
+	if _mask == 0 {
+		return _dst, nil
+	}
+	s.mu.Lock()
+	_dst = s.golem_appendDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, nil
+}
+
 func (s *Synced{{.Name}}) FlushUpdate() ([]byte, error) {
-	d := s.{{if .HasOwnedState}}golem_flushDeltaShared{{else}}FlushDelta{{end}}()
-	if d == nil {
-		return nil, nil
+	var _buf [128]byte
+	_out, _mask, _err := s.Golem_AppendFlushUpdate(_buf[:0], nil)
+	if _err != nil || _mask == 0 {
+		return nil, _err
 	}
-	msg := &EntityUpdate{
-		Payload: &EntityUpdate_{{.Name}}Delta{{"{"}}{{.Name}}Delta: d},
-	}
-	return msg.Marshal(), nil
+	return append([]byte(nil), _out...), nil
 }
 
 // MarshalDeltaMask returns an EntityUpdate delta for the current values in mask.
 func (s *Synced{{.Name}}) MarshalDeltaMask(mask uint64) ([]byte, error) {
-	s.mu.Lock()
-	d := s.deltaFromMaskLocked(mask)
-	s.mu.Unlock()
-	if d == nil {
+	if mask == 0 {
 		return nil, nil
 	}
-	msg := &EntityUpdate{
-		Payload: &EntityUpdate_{{.Name}}Delta{{"{"}}{{.Name}}Delta: d},
+	var _buf [128]byte
+	_out, _err := s.Golem_AppendDeltaMask(_buf[:0], mask)
+	if _err != nil || len(_out) == 0 {
+		return nil, _err
 	}
-	return msg.Marshal(), nil
+	return append([]byte(nil), _out...), nil
 }
 
 // MarshalCompactDeltaMask returns a compact datagram record for current values in mask.
@@ -743,6 +873,25 @@ func (s *Synced{{.Name}}) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
 	w.Uint64(mask)
 	w.Raw(d.Marshal())
 	return w.Finish(), nil
+}
+
+// Golem_AppendFullUpdate appends the requested view to a replication buffer.
+func (s *Synced{{.Name}}) Golem_AppendFullUpdate(_dst []byte, _public bool) []byte {
+	var st *{{.Name}}State
+	s.mu.Lock()
+{{- if .HasOwnerVars}}
+	if _public {
+		st = {{template "fullStateLiteral" (FullStateProjection . false)}}
+	} else {
+		st = {{template "fullStateLiteral" (FullStateProjection . true)}}
+	}
+{{- else}}
+	st = {{template "fullStateLiteral" (FullStateProjection . true)}}
+{{- end}}
+	s.mu.Unlock()
+	_start := len(_dst)
+	_dst = st.golemAppendMarshal(append(_dst, 0, 0))
+	return pb.PatchFramedHeader(_dst, _start, _golemEntityTag{{.Name}}State)
 }
 
 func (s *Synced{{.Name}}) FullUpdate() ([]byte, error) {
@@ -788,6 +937,8 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.posY = st.PosY
 {{- if .Is3D}}
 	s.posZ = st.PosZ
+{{- else}}
+	s.golem_storePosXY(st.PosX, st.PosY)
 {{- end}}
 	s.revision = st.Revision
 {{- range .AllVars}}
@@ -795,6 +946,8 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.{{.FieldName}} = _bytes.Clone(st.{{.GoName}})
 {{- else if and .NeedsOwnedCopy $.SnapshotReuse}}
 	s.{{.FieldName}} = {{OwnedCopy . (printf "st.%s" .GoName)}}
+{{- else if and (ne .Sync "once") (IsAtomicScalar32 .)}}
+	_atomic.{{AtomicScalarStore .}}(&s.{{.FieldName}}, st.{{.GoName}})
 {{- else}}
 	s.{{.FieldName}} = st.{{.GoName}}
 {{- end}}
@@ -817,4 +970,51 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 {{- range .Fields}}
 		{{.GoName}}: s.{{.FieldName}},
 {{- end}}
+	}{{end}}
+
+{{define "appendFixedScalarDelta"}}	const _max = {{FixedScalarDeltaMaxBytes .}}
+	_dst = pb.Grow(_dst, _max)
+	_start := len(_dst)
+	_b := _dst[:_start+_max]
+	_ = _b[_start+_max-1]
+	_p := _start + 2
+	if s.entityID != 0 {
+		_b[_p] = 0x08
+		_p = pb.PutInt64(_b, _p+1, s.entityID)
+	}
+	if _mask&{{.LowerName}}FieldPosX != 0 {
+		_b[_p] = 0x15
+		_p = pb.PutFloat32(_b, _p+1, s.posX)
+	}
+	if _mask&{{.LowerName}}FieldPosY != 0 {
+		_b[_p] = 0x1d
+		_p = pb.PutFloat32(_b, _p+1, s.posY)
+	}
+{{- if .Is3D}}
+	if _mask&{{.LowerName}}FieldPosZ != 0 {
+		_b[_p] = 0x25
+		_p = pb.PutFloat32(_b, _p+1, s.posZ)
+	}
+{{- end}}
+	if s.revision != 0 {
+		_b[_p] = 0xc0
+		_b[_p+1] = 0x3e
+		_p = pb.PutUint64(_b, _p+2, s.revision)
+	}
+{{- range .TickVars}}
+	if _mask&{{$.LowerName}}Field{{.GoName}} != 0 {
+{{- $tb := ProtoTagBytes .ProtoTag (ScalarWireType .ProtoType)}}
+{{- range $i, $bv := $tb}}
+		_b[_p{{if $i}}+{{$i}}{{end}}] = {{printf "0x%02x" $bv}}
+{{- end}}
+		_p = pb.{{GoPutMethod .ProtoType}}(_b, _p+{{len $tb}}, s.{{.FieldName}})
+	}
+{{- end}}
+	_n := _p - (_start + 2)
+	if _golemEntityTag{{.Name}}Delta < 16 && _n < 0x80 {
+		_b[_start] = byte((_golemEntityTag{{.Name}}Delta & 15)<<3 | 2)
+		_b[_start+1] = byte(_n)
+		_dst = _b[:_p]
+	} else {
+		_dst = pb.PatchFramedHeader(_b[:_p], _start, _golemEntityTag{{.Name}}Delta)
 	}{{end}}

@@ -137,6 +137,13 @@ type EntityRemoved struct {
 	Revision uint64
 }
 
+const _golemEntityTagEntityRemoved = 3
+
+func (m *EntityRemoved) golemAppendMarshal(dst []byte) []byte {
+	dst = binary.AppendUvarint(dst, uint64(m.EntityId))
+	return binary.AppendUvarint(dst, m.Revision)
+}
+
 type EntityUpdate_EntityRemoved struct {
 	EntityRemoved *EntityRemoved
 }

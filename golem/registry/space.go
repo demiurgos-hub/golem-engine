@@ -85,6 +85,8 @@ func (r *Registry) moveLocked(id int64, space SpaceID) {
 	if from == space {
 		return
 	}
+	ver := r.structVer.Add(1)
+	r.resetStructLogLocked(ver)
 	r.setSpaceLocked(id, space)
 	if r.moveGen == nil {
 		r.moveGen = make(map[int64]uint64)
@@ -144,16 +146,16 @@ func (r *Registry) SpacesInUse() bool {
 func (r *Registry) AppendSpaced(dst []SpacedEntity) []SpacedEntity {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	dst = slices.Grow(dst, len(r.entities))
+	dst = slices.Grow(dst, len(r.published))
 	if len(r.spaces) == 0 {
 		// Every entity is in space 0: skip the per-entity space lookup.
-		for _, e := range r.entities {
+		for _, e := range r.published {
 			dst = append(dst, SpacedEntity{Entity: e})
 		}
 		return dst
 	}
-	for id, e := range r.entities {
-		dst = append(dst, SpacedEntity{Entity: e, Space: r.spaces[id]})
+	for _, e := range r.published {
+		dst = append(dst, SpacedEntity{Entity: e, Space: r.spaces[e.EntityID()]})
 	}
 	return dst
 }
