@@ -6,7 +6,7 @@ alwaysApply: false
 
 # `golem/net`
 
-At startup the integrated WebTransport listener resolves a zero `WebTransportSocketCount` to `min(4, runtime.GOMAXPROCS(0))` on Linux and one elsewhere. Pass explicit counts unchanged to the fork's `NewServerTransport`. The fork owns binding the entire group, platform fallback, shared connection routing and cleanup. Keep the transport alive through WebTransport shutdown. `WebTransportSocketStats` exposes snapshots while the listener runs.
+At startup the integrated WebTransport listener resolves a zero `WebTransportSocketCount` to `min(4, runtime.GOMAXPROCS(0))` on Linux and one elsewhere. Pass explicit counts unchanged to the fork's `NewServerTransport`. The fork claims the port before sharing it across the group and owns platform fallback, shared connection routing and cleanup. Propagate bind errors through both `ListenAndServe` and `WaitReady`. Keep the transport alive through WebTransport shutdown and `WebTransportSocketStats` available until session disconnect hooks finish.
 
 **Networking:** `Listener` owns the primary integrated transport selected by `Config.Transport`: WebSocket (`/ws` by default) or WebTransport (`/wt` by default). `WebSocketHandler` is always available so a WebTransport-primary listener can mount a fallback on a caller-owned HTTP server; both handlers share session IDs, hooks, snapshots, sends, statistics, and shutdown. It manages per-client `Session`s, optional static/map file serving, and WebTransport datagrams. Imports **`golem/registry`** for entity snapshots; does **not** import `golem/` (loop/Server). The parent **`golem`** package normally creates and owns the `Listener`, but callers can mount it on custom servers.
 

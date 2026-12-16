@@ -905,8 +905,8 @@ func (s *Server) TickStats() TickStats {
 func (s *Server) Transport() Transport { return s.config.Transport }
 
 // WebTransportSocketStats returns cumulative UDP counters in socket bind order.
-// Its length is the actual socket count. It returns nil while the integrated
-// WebTransport listener is inactive.
+// Its length is the actual socket count. Counters remain available through
+// listener shutdown and are nil while the integrated listener is inactive.
 func (s *Server) WebTransportSocketStats() []quic.ServerSocketStats {
 	return s.listener.WebTransportSocketStats()
 }

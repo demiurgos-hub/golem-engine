@@ -23,7 +23,8 @@ const (
 	// ServerConfig.WebTransportAllowedOrigins with a comma-separated list.
 	EnvWebTransportAllowedOrigins = "GOLEM_WT_ALLOWED_ORIGINS"
 	// EnvWebTransportSocketCount overrides ServerConfig.WebTransportSocketCount.
-	// Zero restores automatic socket selection.
+	// Zero restores automatic socket selection. Golem Deploy reserves GOLEM_
+	// variables, so set the field in code for deployments managed by it.
 	EnvWebTransportSocketCount = "GOLEM_WT_SOCKET_COUNT"
 	// EnvTickRate overrides ServerConfig.TickRate with a positive integer.
 	EnvTickRate = "GOLEM_TICK_RATE"
@@ -74,20 +75,9 @@ func ServerConfigFromEnv(base ServerConfig) ServerConfig {
 	if v, ok := lookupEnvTrimmed(EnvWebTransportAllowedOrigins); ok {
 		cfg.WebTransportAllowedOrigins = splitEnvList(v)
 	}
-	if v, ok := lookupEnvTrimmed(EnvWebTransportSocketCount); ok {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			cfg.WebTransportSocketCount = n
-		} else {
-			logIgnoredEnv(EnvWebTransportSocketCount, v, "want a non-negative integer, or 0 for automatic selection")
-		}
-	}
-	if v, ok := lookupEnvTrimmed(EnvTickRate); ok {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			cfg.TickRate = n
-		} else {
-			logIgnoredEnv(EnvTickRate, v, "want a positive integer")
-		}
-	}
+	cfg.WebTransportSocketCount = envIntAtLeast(EnvWebTransportSocketCount, base.WebTransportSocketCount, 0,
+		"want a non-negative integer, or 0 for automatic selection")
+	cfg.TickRate = envIntAtLeast(EnvTickRate, base.TickRate, 1, "want a positive integer")
 	return cfg
 }
 
@@ -127,6 +117,19 @@ func RealtimeConfigOptionsFromEnv(base RealtimeConfigOptions) RealtimeConfigOpti
 func lookupEnvTrimmed(name string) (string, bool) {
 	v := strings.TrimSpace(os.Getenv(name))
 	return v, v != ""
+}
+
+func envIntAtLeast(name string, fallback, minimum int, reason string) int {
+	v, ok := lookupEnvTrimmed(name)
+	if !ok {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < minimum {
+		logIgnoredEnv(name, v, reason)
+		return fallback
+	}
+	return n
 }
 
 func splitEnvList(v string) []string {

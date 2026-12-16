@@ -16,6 +16,46 @@ import (
 	"github.com/demiurgos-hub/webtransport-go"
 )
 
+func TestWebTransportSocketStatsDuringShutdown(t *testing.T) {
+	listener := NewListener(registry.NewRegistry(), Config{
+		Transport: TransportWebTransport, Addr: "127.0.0.1:0",
+		DevSelfSignedCert: true, WebTransportSocketCount: 1,
+	})
+	connected := make(chan int64, 1)
+	disconnected := make(chan int, 1)
+	listener.OnConnect(func(s *Session) { connected <- s.ID })
+	listener.OnDisconnect(func(*Session) { disconnected <- len(listener.WebTransportSocketStats()) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- listener.ListenAndServe(ctx) }()
+	if err := listener.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	connectTestSession(t, "https://"+listener.boundAddr.Load().(string)+listener.config.Path, connected)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("listener shutdown timed out")
+	}
+	select {
+	case count := <-disconnected:
+		if count != 1 {
+			t.Fatalf("socket count during OnDisconnect = %d, want 1", count)
+		}
+	default:
+		t.Fatal("listener returned before OnDisconnect")
+	}
+	if stats := listener.WebTransportSocketStats(); stats != nil {
+		t.Fatalf("socket stats after shutdown = %v, want nil", stats)
+	}
+}
+
 func decodeReliableBatchPayload(t *testing.T, payload []byte) [][]byte {
 	t.Helper()
 	rd := bytes.NewReader(payload)

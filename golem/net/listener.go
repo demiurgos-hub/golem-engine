@@ -767,6 +767,8 @@ func (l *Listener) SendEventualStateOwned(sessionID int64, token uint64, data []
 // directory. When MapDir is configured, map files are served at /maps/.
 // Blocks until ctx is cancelled, then shuts down gracefully.
 func (l *Listener) ListenAndServe(ctx context.Context) error {
+	// Disconnect hooks can still sample the final counters during CloseSessions.
+	defer l.udpTransport.Store(nil)
 	defer l.CloseSessions()
 	mux := l.newServeMux()
 	if l.config.Transport == TransportWebTransport {
@@ -804,7 +806,8 @@ func (l *Listener) listenAndServeWebSocket(ctx context.Context, mux *http.ServeM
 	return err
 }
 
-// WebTransportSocketStats returns cumulative UDP counters in bind order while the integrated listener runs.
+// WebTransportSocketStats returns cumulative UDP counters in bind order from
+// listener startup through session shutdown. It returns nil while inactive.
 func (l *Listener) WebTransportSocketStats() []quic.ServerSocketStats {
 	if tr := l.udpTransport.Load(); tr != nil {
 		return tr.ServerSocketStats()
@@ -855,7 +858,6 @@ func (l *Listener) listenAndServeWebTransport(ctx context.Context, mux *http.Ser
 	}()
 	l.boundAddr.Store(ln.Addr().String())
 	l.udpTransport.Store(transport)
-	defer l.udpTransport.Store(nil)
 	log.Printf("golem/net: WebTransport requested_sockets=%d udp_sockets=%d", count, len(transport.ServerSocketStats()))
 	stopReloadPoll := l.startCertificateReloadPoll(ctx)
 	defer stopReloadPoll()

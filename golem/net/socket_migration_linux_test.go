@@ -1,12 +1,16 @@
+//go:build linux && !android
+
 package net
 
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -14,6 +18,29 @@ import (
 	"github.com/demiurgos-hub/quic-go/testutils/rebind"
 	"github.com/demiurgos-hub/webtransport-go"
 )
+
+func TestWebTransportSocketPortInUse(t *testing.T) {
+	config := Config{
+		Transport: TransportWebTransport, Addr: "127.0.0.1:0",
+		DevSelfSignedCert: true, WebTransportSocketCount: 2,
+	}
+	owner := NewListener(registry.NewRegistry(), config)
+	startIntegratedWebTransportListener(t, owner)
+	config.Addr = owner.boundAddr.Load().(string)
+	other := NewListener(registry.NewRegistry(), config)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := other.ListenAndServe(ctx); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("ListenAndServe = %v, want address in use", err)
+	}
+	if err := other.WaitReady(ctx); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("WaitReady = %v, want address in use", err)
+	}
+	if stats := other.WebTransportSocketStats(); stats != nil {
+		t.Fatalf("failed listener published socket stats: %v", stats)
+	}
+}
 
 func TestWebTransportSocketMigration(t *testing.T) {
 	l := NewListener(registry.NewRegistry(), Config{Transport: TransportWebTransport, Addr: "127.0.0.1:0", DevSelfSignedCert: true, WebTransportSocketCount: 2})
