@@ -77,7 +77,8 @@ type Listener struct {
 	tlsReloadMu    sync.Mutex
 	tlsFileStamps  certificateFileStamps
 	// boundAddr records the integrated listener's bound local address (string).
-	boundAddr atomic.Value
+	boundAddr    atomic.Value
+	udpTransport atomic.Pointer[quic.Transport]
 
 	// Deltas for OutboundBacklogForLog: previous cumulative wire counters per session.
 	outboundLogMu sync.Mutex
@@ -803,6 +804,14 @@ func (l *Listener) listenAndServeWebSocket(ctx context.Context, mux *http.ServeM
 	return err
 }
 
+// WebTransportSocketStats returns cumulative UDP counters in bind order while the integrated listener runs.
+func (l *Listener) WebTransportSocketStats() []quic.ServerSocketStats {
+	if tr := l.udpTransport.Load(); tr != nil {
+		return tr.ServerSocketStats()
+	}
+	return nil
+}
+
 func (l *Listener) listenAndServeWebTransport(ctx context.Context, mux *http.ServeMux) error {
 	h3 := &http3.Server{
 		Addr:    l.config.Addr,
@@ -819,13 +828,15 @@ func (l *Listener) listenAndServeWebTransport(ctx context.Context, mux *http.Ser
 	if l.config.DevSelfSignedCert && len(certificate.hashes) > 0 {
 		log.Printf("golem/net: webtransport dev self-signed certificate ready addr=%q hashes=%s", l.config.Addr, formatCertificateHashes(certificate.hashes))
 	}
-	packetConn, err := net.ListenPacket("udp", l.config.Addr)
+	count := l.config.WebTransportSocketCount
+	if count == 0 {
+		count = 1
+	}
+	transport, err := quic.NewServerTransport(l.config.Addr, count)
 	if err != nil {
 		l.signalReady(err)
 		return err
 	}
-	defer packetConn.Close()
-	transport := &quic.Transport{Conn: packetConn}
 	defer transport.Close()
 	config := h3.QUICConfig.Clone()
 	config.EnableDatagrams = true
@@ -846,6 +857,9 @@ func (l *Listener) listenAndServeWebTransport(ctx context.Context, mux *http.Ser
 		connections.Wait()
 	}()
 	l.boundAddr.Store(ln.Addr().String())
+	l.udpTransport.Store(transport)
+	defer l.udpTransport.Store(nil)
+	log.Printf("golem/net: WebTransport requested_sockets=%d udp_sockets=%d", count, len(transport.ServerSocketStats()))
 	stopReloadPoll := l.startCertificateReloadPoll(ctx)
 	defer stopReloadPoll()
 	log.Printf("golem/net: listening transport=%q addr=%q path=%q", l.config.Transport, l.config.Addr, l.config.Path)
@@ -853,7 +867,7 @@ func (l *Listener) listenAndServeWebTransport(ctx context.Context, mux *http.Ser
 	for {
 		conn, err := ln.Accept(ctx)
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, quic.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
+			if ctx.Err() != nil || errors.Is(err, quic.ErrServerClosed) {
 				return nil
 			}
 			log.Printf("golem/net: listener stopped transport=%q addr=%q path=%q error=%v", l.config.Transport, l.config.Addr, l.config.Path, err)

@@ -6,6 +6,8 @@ alwaysApply: false
 
 # `golem/net`
 
+The integrated WebTransport listener passes `WebTransportSocketCount` to the fork's `NewServerTransport` (zero defaults to one). The fork owns socket creation, shared connection routing and cleanup. Keep the transport alive through WebTransport shutdown. `WebTransportSocketStats` exposes snapshots while the listener runs.
+
 **Networking:** `Listener` owns the primary integrated transport selected by `Config.Transport`: WebSocket (`/ws` by default) or WebTransport (`/wt` by default). `WebSocketHandler` is always available so a WebTransport-primary listener can mount a fallback on a caller-owned HTTP server; both handlers share session IDs, hooks, snapshots, sends, statistics, and shutdown. It manages per-client `Session`s, optional static/map file serving, and WebTransport datagrams. Imports **`golem/registry`** for entity snapshots; does **not** import `golem/` (loop/Server). The parent **`golem`** package normally creates and owns the `Listener`, but callers can mount it on custom servers.
 
 **Transport boundary:** `reliableMessageChannel` is the transport-neutral reliable stream lane used by `Session.writeBatch`. `datagramChannel` is the raw WebTransport datagram substrate. `Session` owns scheduling, ACK consumption, resend state, and delivery policy. `internal/netwire` owns shared Go codecs, wire metadata, control frames, stream framing, chunk boundaries, selective ACK windows, and ordered buffering; see `subsystem-netwire.mdc` for contracts and endpoint differences. Server wrappers retain size validation, error sentinels, and borrowed decode semantics. Keep JS/Unity wire budgets aligned with the fixed 128-bit selective ACK field.

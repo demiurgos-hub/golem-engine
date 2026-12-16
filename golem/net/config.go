@@ -29,4 +29,6 @@ type Config struct {
 	// the WebSocket endpoint accepts any scheme because local pages may be
 	// served over plain HTTP.
 	WebTransportAllowSameHostOrigin bool
+	// WebTransportSocketCount requests a group of UDP sockets on Linux. Zero defaults to one.
+	WebTransportSocketCount int
 }

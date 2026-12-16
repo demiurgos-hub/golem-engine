@@ -8,6 +8,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- On Linux, `ServerConfig.WebTransportSocketCount` lets one WebTransport listener spread connections across UDP sockets on the same port. Zero keeps one socket. Other platforms fall back to one socket with a warning. `Server.WebTransportSocketStats` reports per-socket traffic and assignments.
+
 - `Registry.PendingRemovalRevision` returns the first queued deletion for an ID without consuming it. `Registry.ExitRevision` resolves that deletion or the current revision for a visibility exit.
 - Golem Inspector’s Workbench adds searchable type filters, one search box for types and IDs, session stars, keyboard shortcuts, camera follow and a density overlay. Customize each type’s color and symbol per project in your browser.
 - Copy an entity’s ID or JSON and download filtered summaries as CSV or JSON, or full decoded state as JSON.

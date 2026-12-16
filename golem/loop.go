@@ -21,6 +21,7 @@ import (
 	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 	"github.com/demiurgos-hub/golem-engine/golem/visibility"
 	"github.com/demiurgos-hub/golem-engine/golem/world"
+	"github.com/demiurgos-hub/quic-go"
 	"github.com/demiurgos-hub/quic-go/http3"
 	"github.com/demiurgos-hub/webtransport-go"
 
@@ -111,10 +112,13 @@ type ServerConfig struct {
 	// the request host, regardless of port. WebTransport requires an HTTPS
 	// origin; the WebSocket endpoint accepts any scheme.
 	WebTransportAllowSameHostOrigin bool
-	StaticDir                       string          // directory of static files served over HTTP (optional)
-	MapDir                          string          // directory of map files served at /maps/ over HTTP (optional)
-	CellSize                        float64         // spatial hash cell size; >0 enables interest management
-	StateUpdateLane                 StateUpdateLane // incremental entity update transport lane (default: datagram)
+	// WebTransportSocketCount requests a shared UDP port on Linux. Zero uses one socket.
+	// Other platforms warn and use one socket when asked for more than one.
+	WebTransportSocketCount int
+	StaticDir               string          // directory of static files served over HTTP (optional)
+	MapDir                  string          // directory of map files served at /maps/ over HTTP (optional)
+	CellSize                float64         // spatial hash cell size; >0 enables interest management
+	StateUpdateLane         StateUpdateLane // incremental entity update transport lane (default: datagram)
 	// LogReplicationStats emits a log line about once per second with batched
 	// state-update counts, wire message counts, and registry delta flush size
 	// for the most recently completed tick (reliable stream vs datagrams).
@@ -500,6 +504,7 @@ func NewServer(cfg ServerConfig) *Server {
 		TLSReloadInterval:               cfg.TLSReloadInterval,
 		WebTransportAllowedOrigins:      cfg.WebTransportAllowedOrigins,
 		WebTransportAllowSameHostOrigin: cfg.WebTransportAllowSameHostOrigin,
+		WebTransportSocketCount:         cfg.WebTransportSocketCount,
 		StaticDir:                       cfg.StaticDir,
 		MapDir:                          cfg.MapDir,
 	})
@@ -895,6 +900,11 @@ func (s *Server) TickStats() TickStats {
 // ServerConfig.Transport was empty). It is immutable after NewServer and safe
 // to call from any goroutine.
 func (s *Server) Transport() Transport { return s.config.Transport }
+
+// WebTransportSocketStats returns cumulative UDP counters for the integrated WebTransport listener.
+func (s *Server) WebTransportSocketStats() []quic.ServerSocketStats {
+	return s.listener.WebTransportSocketStats()
+}
 
 // OnUpdates registers a callback that receives all serialized entity updates
 // (spawns, deltas, and removals) after each tick. When integrated networking
