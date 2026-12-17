@@ -798,34 +798,14 @@ func (b *StreamWakes) SendSlabBatchPrevalidated(s *Session, slab []byte, frames 
 // releasing owner once the packet is encoded or discarded on close/overflow.
 // The caller guarantees total encoded bytes fit the eventual-state datagram
 // payload budget and that slab and frames remain immutable until owner.Release.
+// Empty batches are skipped. A closing or overflowing queue rejects a nonempty
+// batch with ErrSessionNotFound. Rejected and skipped owners are released here.
 func (b *StreamWakes) SendEventualSlabPrevalidated(s *Session, token uint64, slab []byte, frames []SlabFrame, owner Releaser, now time.Time) error {
-	if s.protocol == nil {
-		if owner != nil {
-			owner.Release()
-		}
-		return ErrReliableDatagramsNotSupported
+	accepted, err := s.queueEventualSlab(token, slab, frames, owner, now, b)
+	if !accepted && owner != nil {
+		owner.Release()
 	}
-	if len(frames) == 0 {
-		if owner != nil {
-			owner.Release()
-		}
-		return nil
-	}
-	ok, closed, wasEmpty := s.eventualQ.pushSlab(token, slab, frames, owner, now)
-	if !ok {
-		if owner != nil {
-			owner.Release()
-		}
-		if closed {
-			return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
-		}
-		s.closeOnQueueFailure("eventual state datagram", sendBufSize)
-		return nil
-	}
-	if wasEmpty {
-		b.add(s)
-	}
-	return nil
+	return err
 }
 
 // SendUnreliable queues a single lossy datagram for delivery when supported.
@@ -906,33 +886,29 @@ func (s *Session) sendEventualStateOwned(token uint64, data []byte) error {
 	return nil
 }
 
-func (s *Session) sendEventualSlabOwned(token uint64, slab []byte, frames []SlabFrame, owner Releaser) error {
+// Accepted batches transfer ownership to the queue. Otherwise the caller must
+// release the owner after dropping any listener lock.
+func (s *Session) queueEventualSlab(token uint64, slab []byte, frames []SlabFrame, owner Releaser, now time.Time, wakes *StreamWakes) (bool, error) {
 	if s.protocol == nil {
-		if owner != nil {
-			owner.Release()
-		}
-		return ErrReliableDatagramsNotSupported
+		return false, ErrReliableDatagramsNotSupported
 	}
-	if len(frames) == 0 || s.isClosing() {
-		if owner != nil {
-			owner.Release()
-		}
-		return nil
+	if len(frames) == 0 {
+		return false, nil
 	}
-	ok, closed, wasEmpty := s.eventualQ.pushSlab(token, slab, frames, owner, time.Now())
+	if s.isClosing() {
+		return false, ErrSessionNotFound
+	}
+	ok, closed, wasEmpty := s.eventualQ.pushSlab(token, slab, frames, owner, now)
 	if !ok {
-		if owner != nil {
-			owner.Release()
-		}
 		if !closed {
 			s.closeOnQueueFailure("eventual state datagram", sendBufSize)
 		}
-		return nil
+		return false, ErrSessionNotFound
 	}
 	if wasEmpty {
-		s.signalWake()
+		wakes.add(s) // nil wakes signals the writer immediately
 	}
-	return nil
+	return true, nil
 }
 
 func (s *Session) queueReliable(lane datagramLane, data []byte) error {

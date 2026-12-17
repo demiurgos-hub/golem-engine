@@ -786,6 +786,9 @@ func (l *Listener) SendEventualStateOwned(sessionID int64, token uint64, data []
 // slab frame offsets without copying bytes, releasing owner once the packet is
 // encoded or discarded on error/close/overflow. Keep slab and frames immutable
 // until owner.Release. Each frame must lie within the supplied slab.
+// Empty batches are skipped. A closing or overflowing queue rejects a nonempty
+// batch with ErrSessionNotFound. Skipped and rejected owners are released
+// before return, outside the listener lock.
 func (l *Listener) SendEventualSlabOwned(sessionID int64, token uint64, slab []byte, frames []SlabFrame, owner Releaser) error {
 	var total uint64
 	for _, sf := range frames {
@@ -803,12 +806,13 @@ func (l *Listener) SendEventualSlabOwned(sessionID int64, token uint64, slab []b
 		}
 		return fmt.Errorf("golem/net: eventual state datagram payload size %d exceeds max %d", total, maxEventualStateDatagramPayloadBytes)
 	}
-	handedOff := false
+	var accepted bool
 	err := l.withDatagramSession(sessionID, reliableDatagrams, func(s *Session) error {
-		handedOff = true
-		return s.sendEventualSlabOwned(token, slab, frames, owner)
+		var err error
+		accepted, err = s.queueEventualSlab(token, slab, frames, owner, time.Now(), nil)
+		return err
 	})
-	if !handedOff && owner != nil {
+	if !accepted && owner != nil {
 		owner.Release()
 	}
 	return err
