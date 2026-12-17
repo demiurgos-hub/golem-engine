@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -60,9 +61,17 @@ func replicationTestPeerWith(t testing.TB, cfg ServerConfig) (*Server, *webtrans
 	if err := s.WaitReady(readyCtx); err != nil {
 		t.Fatal(err)
 	}
+	peer, stream, sid := dialReplicationPeer(t, s)
+	return s, peer, stream, sid
+}
+
+func dialReplicationPeer(t testing.TB, s *Server) (*webtransport.Session, io.Reader, int64) {
+	t.Helper()
+	readyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	dialer := &webtransport.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	t.Cleanup(func() { _ = dialer.Close() })
-	_, peer, err := dialer.Dial(readyCtx, "https://"+addr+"/wt", nil)
+	_, peer, err := dialer.Dial(readyCtx, "https://"+s.config.Addr+"/wt", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,11 +89,11 @@ func replicationTestPeerWith(t testing.TB, cfg ServerConfig) (*Server, *webtrans
 		if m.kind != msgConnect {
 			t.Fatalf("expected connect, got %v", m.kind)
 		}
-		return s, peer, stream, m.sess.ID
+		return peer, stream, m.sess.ID
 	case <-readyCtx.Done():
 		t.Fatal("session was not admitted")
 	}
-	return nil, nil, nil, 0
+	return nil, nil, 0
 }
 
 func receiveReplicationDatagram(t testing.TB, peer *webtransport.Session) []byte {
@@ -214,7 +223,7 @@ func TestEventualSendCorePartialFailureAndOwnership(t *testing.T) {
 	if !errors.Is(err, boom) || stats.datagramWirePayloads != 1 || stats.datagramBatchedFrames != 1 {
 		t.Fatalf("partial stats=%+v err=%v", stats, err)
 	}
-	if _, dirty := tracker.dirtySet[1]; dirty || len(tracker.dirtySet) != 2 || len(tracker.inFlight) != 1 {
+	if _, dirty := tracker.dirtySet[1]; dirty || len(tracker.dirtySet) != 2 || tracker.inFlightCount() != 1 {
 		t.Fatal("partial send changed unsent dirty state")
 	}
 	// Reuse descriptors and the unsent packet buffer before consuming transport output.
@@ -222,9 +231,11 @@ func TestEventualSendCorePartialFailureAndOwnership(t *testing.T) {
 	if _, err := s.sendPreparedEventualStateFrames(sid, tracker, []eventualPreparedFrame{third}); err != nil {
 		t.Fatal(err)
 	}
-	for token, changes := range tracker.inFlight {
+	for i := tracker.inFlightHead; i < len(tracker.inFlight); i++ {
+		e := tracker.inFlight[i]
+		changes := tracker.inFlightBuf[e.start : e.start+e.count]
 		if len(changes) != 1 || changes[0].id == 2 {
-			t.Fatalf("aliased in-flight descriptors: %d: %+v", token, changes)
+			t.Fatalf("aliased in-flight descriptors: %d: %+v", e.token, changes)
 		}
 	}
 	seen := map[byte]bool{}
@@ -405,17 +416,21 @@ func BenchmarkSendEventualConnected(b *testing.B) {
 		if err := peer.SendDatagram(ackBuffer); err != nil {
 			b.Fatal(err)
 		}
-		select {
-		case m := <-s.msgQueue:
-			if m.kind != msgEventualFeedback {
-				b.Fatalf("unexpected event: %v", m.kind)
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			if batch := s.takeEventualFeedback(); len(batch) > 0 {
+				for _, item := range batch {
+					tracker.applySingleFeedback(item.delivery, nil, nil, nil)
+				}
+				if tracker.inFlightCount() != 0 {
+					b.Fatal("ACK did not release in-flight state")
+				}
+				break
 			}
-			tracker.applyFeedback(m.eventualFeedback, nil)
-			if len(tracker.inFlight) != 0 {
-				b.Fatal("ACK did not release in-flight state")
+			if time.Now().After(deadline) {
+				b.Fatal("feedback timed out")
 			}
-		case <-time.After(3 * time.Second):
-			b.Fatal("feedback timed out")
+			runtime.Gosched()
 		}
 		b.StartTimer()
 	}
@@ -1302,4 +1317,192 @@ func TestSetOwnerBumpsStateRevisionOnChange(t *testing.T) {
 	if s.SetOwner(99, 1) || e.bumps != 2 {
 		t.Fatal("unknown entity changed revisions")
 	}
+}
+
+type directCompactContractEntity struct {
+	slotTickEntity
+	authCompact []byte
+	pubCompact  []byte
+	ownerMask   uint64
+	dirtyMask   uint64
+}
+
+func (e *directCompactContractEntity) Golem_DirectFlushSelf() any { return e }
+
+func (e *directCompactContractEntity) MarshalDeltaMask(uint64) ([]byte, error) {
+	return e.flush, nil
+}
+
+func (e *directCompactContractEntity) Golem_AppendCompactFlushUpdate(dst []byte, h *DirtyHandle) ([]byte, uint64, error) {
+	m := e.dirtyMask
+	e.flushMask = m
+	e.dirtyMask = 0
+	if m == 0 {
+		if h != nil {
+			h.ClearQueued()
+		}
+		return dst, 0, nil
+	}
+	return e.appendCompact(dst, m), m, nil
+}
+
+func (e *directCompactContractEntity) Golem_AppendCompactDeltaMask(dst []byte, mask uint64) ([]byte, error) {
+	if mask == 0 {
+		return dst, nil
+	}
+	return e.appendCompact(dst, mask), nil
+}
+
+func (e *directCompactContractEntity) appendCompact(dst []byte, mask uint64) []byte {
+	body := e.authCompact
+	if mask&e.ownerMask == 0 && e.pubCompact != nil {
+		body = e.pubCompact
+	}
+	dst = append(dst, byte(e.id), byte(e.revision), byte(mask))
+	return append(dst, body...)
+}
+
+func (e *directCompactContractEntity) PublicFullUpdate() ([]byte, error) { return e.full, nil }
+
+func (e *directCompactContractEntity) PublicReplicationMask(mask uint64) uint64 {
+	return mask &^ e.ownerMask
+}
+
+// TestDatagramArenaFastPathOwnerMultiAndLossRequeue exercises the zero-copy
+// compact datagram arena path end-to-end over a real WebTransport peer:
+// steady-state public fast path, owner-only redaction, multi-datagram split,
+// ACK delivery through eventualFeedbackInbox, and loss requeue + mask merge.
+func TestDatagramArenaFastPathOwnerMultiAndLossRequeue(t *testing.T) {
+	s, peer, stream, sid := replicationTestPeerWith(t, ServerConfig{
+		CellSize:        8,
+		StateUpdateLane: StateUpdateLaneDatagram,
+	})
+	ownerEnt := &directCompactContractEntity{
+		slotTickEntity: slotTickEntity{interestTickEntity: interestTickEntity{id: 1, full: []byte("owner-full"), revision: 1}},
+		authCompact:    []byte("AUTH-SECRET"),
+		pubCompact:     []byte("PUB-ONLY"),
+		ownerMask:      0b100,
+	}
+	otherEnt := &directCompactContractEntity{
+		slotTickEntity: slotTickEntity{interestTickEntity: interestTickEntity{id: 2, x: 1, full: []byte("other-full"), revision: 1}},
+		authCompact:    []byte("OTHER-SECRET"),
+		pubCompact:     []byte("OTHER-PUB"),
+		ownerMask:      0b100,
+	}
+	if err := s.CreateEntity(ownerEnt, sid); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateEntity(otherEnt, sid+100); err != nil {
+		t.Fatal(err)
+	}
+	s.AssignFOI(sid, ownerEnt.id, 10, 1)
+
+	// Initial spawn tick delivers full states on stream.
+	if err := s.runInterestTick(); err != nil {
+		t.Fatal(err)
+	}
+	_ = mustReadReliableFrame(t, stream)
+	_ = mustReadReliableFrame(t, stream)
+
+	// 1. Steady-state fast path: only public bit (0b001) changed on both entities.
+	ownerEnt.revision = 2
+	ownerEnt.dirtyMask = 0b001
+	ownerEnt.handle.Mark()
+	otherEnt.revision = 2
+	otherEnt.dirtyMask = 0b001
+	otherEnt.handle.Mark()
+	if err := s.runInterestTick(); err != nil {
+		t.Fatal(err)
+	}
+	pkt1, err := netwire.DecodePacket(receiveReplicationDatagram(t, peer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(pkt1.Payload, []byte("PUB-ONLY")) || !bytes.Contains(pkt1.Payload, []byte("OTHER-PUB")) {
+		t.Fatalf("fast-path datagram missing public payloads: %q", pkt1.Payload)
+	}
+
+	// ACK pkt1 through the real datagram wire and drain via eventualFeedbackInbox.
+	var win netwire.SequenceWindow
+	win.Accept(pkt1.Sequence)
+	ackBytes, err := netwire.EncodePacketInto(nil, netwire.Packet{Flags: netwire.FlagACKOnly, ACK: win.Snapshot()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.SendDatagram(ackBytes); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		s.drainMessages()
+		if s.eventualTrackers[sid].inFlightCount() == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ACK was not processed via eventualFeedbackInbox")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 2. Owner-diff path: private bit set on both; session owns #1 (gets auth),
+	// does NOT own #2 (gets pub only; private-only on #2 sends nothing).
+	ownerEnt.revision = 3
+	ownerEnt.dirtyMask = 0b101
+	ownerEnt.handle.Mark()
+	otherEnt.revision = 3
+	otherEnt.dirtyMask = 0b101
+	otherEnt.handle.Mark()
+	if err := s.runInterestTick(); err != nil {
+		t.Fatal(err)
+	}
+	pkt2, err := netwire.DecodePacket(receiveReplicationDatagram(t, peer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(pkt2.Payload, []byte("AUTH-SECRET")) || !bytes.Contains(pkt2.Payload, []byte("OTHER-PUB")) || bytes.Contains(pkt2.Payload, []byte("OTHER-SECRET")) {
+		t.Fatalf("owner-diff datagram mismatch: %q", pkt2.Payload)
+	}
+
+	// 3. Multi-datagram split: two compact frames each > half the budget -> 2 datagrams.
+	half := golemnet.EventualStateDatagramPayloadBudget()/2 + 32
+	ownerEnt.pubCompact = bytes.Repeat([]byte("A"), half)
+	otherEnt.pubCompact = bytes.Repeat([]byte("B"), half)
+	ownerEnt.revision = 4
+	ownerEnt.dirtyMask = 0b001
+	ownerEnt.handle.Mark()
+	otherEnt.revision = 4
+	otherEnt.dirtyMask = 0b001
+	otherEnt.handle.Mark()
+	if err := s.runInterestTick(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ReplicationStats().DatagramWirePayloads; got != 2 {
+		t.Fatalf("multi-datagram payloads = %d, want 2", got)
+	}
+	dA := receiveReplicationDatagram(t, peer)
+	dB := receiveReplicationDatagram(t, peer)
+	if !((bytes.Contains(dA, []byte("AAAA")) && bytes.Contains(dB, []byte("BBBB"))) ||
+		(bytes.Contains(dB, []byte("AAAA")) && bytes.Contains(dA, []byte("BBBB")))) {
+		t.Fatalf("multi-datagram contents mismatch")
+	}
+
+	// 4. Simulate packet loss of pkt2 token + new dirty bit -> merged retry mask!
+	ownerEnt.authCompact = []byte("MERGED-RETRY")
+	ownerEnt.pubCompact = []byte("PUB-RETRY")
+	s.enqueueEventualStateFeedback(&Session{ID: sid}, []golemnet.EventualStateDelivery{{Token: pkt2.StateToken, Delivered: false}})
+	s.applyEventualFeedbackInbox()
+	ownerEnt.revision = 5
+	ownerEnt.dirtyMask = 0b010
+	ownerEnt.handle.Mark()
+	if err := s.runInterestTick(); err != nil {
+		t.Fatal(err)
+	}
+	pktRetry, err := netwire.DecodePacket(receiveReplicationDatagram(t, peer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ownerEnt had lost 0b101 (subtracting 0b001 sent in newer token -> 0b100) merged with 0b010 -> 0b110!
+	if !bytes.Contains(pktRetry.Payload, []byte{1, 5, 0b110}) || !bytes.Contains(pktRetry.Payload, []byte("MERGED-RETRY")) {
+		t.Fatalf("merged retry payload = %x (%q)", pktRetry.Payload, pktRetry.Payload)
+	}
+	assertInterestScratchCleared(t, s)
 }

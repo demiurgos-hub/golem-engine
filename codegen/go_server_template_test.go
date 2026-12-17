@@ -393,11 +393,12 @@ func TestGenerateGoServerTemplateIncludesFloat32PositionsAndCompactDelta(t *test
 		"func (s *SyncedPlayer) Position() (float32, float32)",
 		"func (s *SyncedPlayer) SetPosition(x, y float32)",
 		"d.PosX = pb.Float32(s.posX)",
+		"func (s *SyncedPlayer) Golem_AppendCompactFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {",
+		"func (s *SyncedPlayer) Golem_AppendCompactDeltaMask(_dst []byte, _mask uint64) ([]byte, error) {",
 		"func (s *SyncedPlayer) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {",
-		"w.Int64(entityID)",
-		"w.Uint64(revision)",
-		"w.Uint64(mask)",
-		"w.Raw(d.Marshal())",
+		"pb.PutInt64(_b, _start, s.entityID)",
+		"pb.PutUint64(_b, _p, s.revision)",
+		"pb.PutUint64(_b, _p, _mask)",
 	} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("generated server helper missing %q\n%s", want, content)

@@ -390,10 +390,7 @@ func TestSessionReadPumpAppliesReliableAckControlFrame(t *testing.T) {
 
 	reliable := &scriptedReliableChannel{messages: [][]byte{frame}}
 	sess := newSession(11, reliable, &captureDatagramChannel{}, reliable.Close)
-	sess.protocol.inFlightEventual[5] = pendingEventualStateDatagram{
-		token:  99,
-		sentAt: time.Now(),
-	}
+	sess.protocol.recordInFlightEventual(5, 99, time.Now())
 	var gotMsg []byte
 	var gotFeedback []EventualStateDelivery
 
@@ -518,10 +515,7 @@ func TestSessionWritePumpLogsEventualStateStall(t *testing.T) {
 	reliable := &captureReliableChannel{}
 	datagrams := &captureDatagramChannel{}
 	sess := newSession(10, reliable, datagrams, reliable.Close)
-	sess.protocol.inFlightEventual[1] = pendingEventualStateDatagram{
-		token:  1,
-		sentAt: time.Now().Add(-datagramEventualStateTTL - time.Millisecond),
-	}
+	sess.protocol.recordInFlightEventual(1, 1, time.Now().Add(-datagramEventualStateTTL-time.Millisecond))
 
 	var logBuf bytes.Buffer
 	prevWriter := log.Writer()

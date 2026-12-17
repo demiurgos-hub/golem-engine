@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"encoding/binary"
 	"sync"
 	"sync/atomic"
 
@@ -35,16 +36,18 @@ type DirtyReporter interface {
 // has changes to flush. The registry creates one per publication and stops
 // listening to it when the entity is deleted or replaced.
 type DirtyHandle struct {
-	inQueue       atomic.Bool
-	retired       atomic.Bool
-	isDirect      bool
-	isOwnerScoped bool
-	interestSlot  uint32
-	id            int64
-	q             *dirtyQueue
-	direct        DirectFlushEntity
-	entity        Entity
-	ownerScoped   OwnerScopedEntity
+	inQueue         atomic.Bool
+	retired         atomic.Bool
+	isDirect        bool
+	isDirectCompact bool
+	isOwnerScoped   bool
+	interestSlot    uint32
+	id              int64
+	q               *dirtyQueue
+	direct          DirectFlushEntity
+	directCompact   DirectCompactFlushEntity
+	entity          Entity
+	ownerScoped     OwnerScopedEntity
 }
 
 const unboundInterestSlot = ^uint32(0)
@@ -64,13 +67,56 @@ type SlotDeltaOwner struct {
 	PubLen uint32
 }
 
+// SlotCompactHot holds one compact datagram frame descriptor plus entity ID
+// and dirty mask in a 32-byte cache-line-aligned slot. Gen == tickGen marks
+// slots flushed on the current tick, avoiding per-tick table clears.
+type SlotCompactHot struct {
+	Gen          uint32
+	AuthOff      uint32
+	AuthLenFlags uint32 // low 28 bits: framed len (4+compactLen); bit 29: fallback; bit 30: hasOwnerDiff; bit 31: hasPub
+	_            uint32
+	ID           int64
+	Mask         uint64
+}
+
+// SlotCompactOwner holds the cold public-view compact frame descriptor touched
+// only when SlotCompactHasOwnerDiff is set on the corresponding SlotCompactHot.
+type SlotCompactOwner struct {
+	PubMask uint64
+	PubOff  uint32
+	PubLen  uint32
+}
+
+// FlushedCompactMeta holds compact delta metadata for unbound or polled
+// entities not written directly into SlotCompactHot during FlushAllCompactInto.
+type FlushedCompactMeta struct {
+	ID           int64
+	Mask         uint64
+	PubMask      uint64
+	InterestSlot uint32
+	AuthOff      uint32
+	AuthLen      uint32
+	PubOff       uint32
+	PubLen       uint32
+	Fallback     bool
+	HasOwnerDiff bool
+	HasPub       bool
+}
+
 const (
 	// SlotDeltaLenMask masks the frame byte length stored in SlotDelta.AuthLenFlags.
 	SlotDeltaLenMask uint32 = (1 << 28) - 1
+	// SlotCompactFallback marks compact deltas that must resolve via fallback
+	// (oversized, non-direct, or custom entities).
+	SlotCompactFallback uint32 = 1 << 29
 	// SlotDeltaHasOwnerDiff marks deltas whose non-owner view differs from authoritative.
 	SlotDeltaHasOwnerDiff uint32 = 1 << 30
 	// SlotDeltaHasPub marks a separate public frame on an owner-specific delta.
 	SlotDeltaHasPub uint32 = 1 << 31
+	// SlotCompactHasOwnerDiff aliases SlotDeltaHasOwnerDiff for compact slots.
+	SlotCompactHasOwnerDiff uint32 = SlotDeltaHasOwnerDiff
+	// SlotCompactHasPub aliases SlotDeltaHasPub for compact slots.
+	SlotCompactHasPub uint32 = SlotDeltaHasPub
 )
 
 // PackSlotDeltaFlags packs authLen and visibility flags into SlotDelta.AuthLenFlags.
@@ -81,6 +127,21 @@ func PackSlotDeltaFlags(authLen uint32, hasOwnerDiff, hasPub bool) uint32 {
 	}
 	if hasPub && (hasOwnerDiff || authLen == 0) {
 		v |= SlotDeltaHasPub
+	}
+	return v
+}
+
+// PackSlotCompactFlags packs framed compact byte length and fallback/visibility flags.
+func PackSlotCompactFlags(authLen uint32, fallback, hasOwnerDiff, hasPub bool) uint32 {
+	v := authLen & SlotDeltaLenMask
+	if fallback {
+		v |= SlotCompactFallback
+	}
+	if hasOwnerDiff {
+		v |= SlotCompactHasOwnerDiff
+	}
+	if hasPub && (hasOwnerDiff || authLen == 0) {
+		v |= SlotCompactHasPub
 	}
 	return v
 }
@@ -211,6 +272,10 @@ func (r *Registry) trackPublishedLocked(id int64, e Entity) {
 		if df, ok := e.(DirectFlushEntity); ok && any(e) == df.Golem_DirectFlushSelf() {
 			h.direct = df
 			h.isDirect = true
+		}
+		if dc, ok := e.(DirectCompactFlushEntity); ok && any(e) == dc.Golem_DirectFlushSelf() {
+			h.directCompact = dc
+			h.isDirectCompact = true
 		}
 		if os, ok := e.(OwnerScopedEntity); ok {
 			h.ownerScoped = os
@@ -644,4 +709,196 @@ func (r *Registry) preparePolledDeltaLocked(
 		slab = append(slab, pubRaw...)
 	}
 	return slab, authOff, authLen, uint32(pStart), uint32(len(slab) - pStart), true, true, nil
+}
+
+// flushReportersCompactLocked flushes dirty reporting entities directly into
+// slab as 4-byte length-prefixed compact datagram records and stamps bound
+// slots in slotHot with tickGen. Caller holds r.mu.
+func (r *Registry) flushReportersCompactLocked(
+	result *FlushResult,
+	spawnedIDs map[int64]bool,
+	slab []byte,
+	maxPayloadBytes int,
+	populateDeltaIDs bool,
+	tickGen uint32,
+	slotHot []SlotCompactHot,
+	slotOwner []SlotCompactOwner,
+	metaOut []FlushedCompactMeta,
+) ([]byte, []FlushedCompactMeta, int, error) {
+	batch := r.dirty.take()
+	defer r.dirty.release(batch)
+	requeue := r.dirty.requeue[:0]
+	var clearedRequeue []*DirtyHandle
+	defer func() {
+		clear(requeue)
+		r.dirty.requeue = requeue[:0]
+	}()
+	flushedCount := 0
+	slotLen := len(slotHot)
+	for i, h := range batch {
+		if h.retired.Load() {
+			continue
+		}
+		if spawnedIDs != nil && spawnedIDs[h.id] {
+			requeue = append(requeue, h)
+			continue
+		}
+		var err error
+		if h.isDirectCompact {
+			start := len(slab)
+			slab = append(slab, 0, 0, 0, 0)
+			recStart := len(slab)
+			var mask uint64
+			slab, mask, err = h.directCompact.Golem_AppendCompactFlushUpdate(slab, h)
+			if err != nil {
+				slab = slab[:start]
+				goto flushErr
+			}
+			if mask == 0 {
+				slab = slab[:start]
+				continue
+			}
+			compactLen := len(slab) - recStart
+			framedLen := 4 + compactLen
+			var (
+				authOff      uint32
+				authLen      uint32
+				pubOff       uint32
+				pubLen       uint32
+				pubMask      uint64
+				hasOwnerDiff bool
+				hasPub       bool
+				fallback     bool
+			)
+			if framedLen <= maxPayloadBytes {
+				binary.BigEndian.PutUint32(slab[start:recStart], uint32(compactLen))
+				authOff = uint32(start)
+				authLen = uint32(framedLen)
+				if h.isOwnerScoped {
+					pubMask = h.ownerScoped.PublicReplicationMask(mask)
+					if pubMask == mask {
+						hasPub = true
+					} else {
+						hasOwnerDiff = true
+						if pubMask != 0 {
+							pStart := len(slab)
+							slab = append(slab, 0, 0, 0, 0)
+							pRecStart := len(slab)
+							slab, err = h.directCompact.Golem_AppendCompactDeltaMask(slab, pubMask)
+							if err != nil {
+								slab = slab[:pStart]
+								goto flushErr
+							}
+							pCompactLen := len(slab) - pRecStart
+							pFramedLen := 4 + pCompactLen
+							if pCompactLen > 0 && pFramedLen <= maxPayloadBytes {
+								binary.BigEndian.PutUint32(slab[pStart:pRecStart], uint32(pCompactLen))
+								pubOff = uint32(pStart)
+								pubLen = uint32(pFramedLen)
+								hasPub = true
+							} else {
+								slab = slab[:pStart]
+								fallback = true
+							}
+						}
+					}
+				} else {
+					hasPub = true
+				}
+			} else {
+				slab = slab[:start]
+				fallback = true
+			}
+			if populateDeltaIDs {
+				result.DeltaIDs = append(result.DeltaIDs, h.id)
+			}
+			flushedCount++
+			if slot := h.interestSlot; uint(slot) < uint(slotLen) {
+				slotHot[slot] = SlotCompactHot{
+					Gen:          tickGen,
+					AuthOff:      authOff,
+					AuthLenFlags: PackSlotCompactFlags(authLen, fallback, hasOwnerDiff, hasPub),
+					ID:           h.id,
+					Mask:         mask,
+				}
+				if hasOwnerDiff {
+					slotOwner[slot] = SlotCompactOwner{
+						PubMask: pubMask,
+						PubOff:  pubOff,
+						PubLen:  pubLen,
+					}
+				}
+			} else {
+				metaOut = append(metaOut, FlushedCompactMeta{
+					ID:           h.id,
+					Mask:         mask,
+					PubMask:      pubMask,
+					InterestSlot: h.interestSlot,
+					AuthOff:      authOff,
+					AuthLen:      authLen,
+					PubOff:       pubOff,
+					PubLen:       pubLen,
+					Fallback:     fallback,
+					HasOwnerDiff: hasOwnerDiff,
+					HasPub:       hasPub,
+				})
+			}
+			requeue = append(requeue, h)
+			continue
+		}
+
+		{
+			h.inQueue.Store(false)
+			var rawDelta []byte
+			rawDelta, err = h.entity.FlushUpdate()
+			if err != nil {
+				clearedRequeue = append(clearedRequeue, h)
+				goto flushErr
+			}
+			if rawDelta == nil {
+				continue
+			}
+			var mask uint64
+			if d, ok := h.entity.(ReplicationDeltaEntity); ok {
+				mask = d.LastFlushMask()
+			}
+			if populateDeltaIDs {
+				result.DeltaIDs = append(result.DeltaIDs, h.id)
+			}
+			flushedCount++
+			if slot := h.interestSlot; uint(slot) < uint(slotLen) {
+				slotHot[slot] = SlotCompactHot{
+					Gen:          tickGen,
+					AuthLenFlags: PackSlotCompactFlags(0, true, false, false),
+					ID:           h.id,
+					Mask:         mask,
+				}
+			} else {
+				metaOut = append(metaOut, FlushedCompactMeta{
+					ID:           h.id,
+					Mask:         mask,
+					InterestSlot: h.interestSlot,
+					Fallback:     true,
+				})
+			}
+			clearedRequeue = append(clearedRequeue, h)
+			continue
+		}
+
+	flushErr:
+		if h.isDirectCompact {
+			requeue = append(requeue, h)
+		}
+		for _, rest := range batch[i+1:] {
+			if !rest.retired.Load() {
+				requeue = append(requeue, rest)
+			}
+		}
+		r.dirty.enqueueStillQueued(requeue)
+		r.dirty.enqueueMany(clearedRequeue)
+		return slab, metaOut, flushedCount, flushError(h.id, h.entity, err)
+	}
+	r.dirty.enqueueStillQueued(requeue)
+	r.dirty.enqueueMany(clearedRequeue)
+	return slab, metaOut, flushedCount, nil
 }

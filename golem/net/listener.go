@@ -40,6 +40,7 @@ type Listener struct {
 	closing         bool
 	sessionHandlers sync.WaitGroup
 	nextID          atomic.Int64
+	wsSessions      atomic.Int32
 
 	interestEnabled         bool // when true, skip entity snapshot on connect (interest system handles it)
 	onUpgrade               func(*http.Request) (any, error)
@@ -239,7 +240,20 @@ func (l *Listener) OnReliableUnordered(fn func(*Session, []byte)) { l.onReliable
 func (l *Listener) OnReliableOrdered(fn func(*Session, []byte)) { l.onReliableOrdered = fn }
 
 // OnEventualStateFeedback registers a hook called when eventual state datagrams are ACKed or lost.
+// The callback may retain its feedback slice.
 func (l *Listener) OnEventualStateFeedback(fn func(*Session, []EventualStateDelivery)) {
+	if fn == nil {
+		l.onEventualStateFeedback = nil
+		return
+	}
+	l.onEventualStateFeedback = func(s *Session, feedback []EventualStateDelivery) {
+		fn(s, append([]EventualStateDelivery(nil), feedback...))
+	}
+}
+
+// OnBorrowedEventualStateFeedback replaces the feedback hook with one that
+// consumes a borrowed slice. Copy any entries needed after the callback returns.
+func (l *Listener) OnBorrowedEventualStateFeedback(fn func(*Session, []EventualStateDelivery)) {
 	l.onEventualStateFeedback = fn
 }
 
@@ -419,6 +433,12 @@ func (l *Listener) FilterConnectedSessions(ids []int64) []int64 {
 	}
 	l.mu.RUnlock()
 	return out
+}
+
+// HasWebSocketSessions reports whether any currently connected session uses a
+// non-WebTransport (e.g. WebSocket) transport. Lock-free.
+func (l *Listener) HasWebSocketSessions() bool {
+	return l.wsSessions.Load() > 0
 }
 
 // SessionTransport returns the transport used by a connected session.
@@ -760,6 +780,42 @@ func (l *Listener) SendEventualStateOwned(sessionID int64, token uint64, data []
 		}
 		return s.sendEventualStateOwned(token, data)
 	})
+}
+
+// SendEventualSlabOwned sends one state-aware datagram payload described by
+// slab frame offsets without copying bytes, releasing owner once the packet is
+// encoded or discarded on error/close/overflow. Keep slab and frames immutable
+// until owner.Release. Each frame must lie within the supplied slab.
+// Empty batches are skipped. A closing or overflowing queue rejects a nonempty
+// batch with ErrSessionNotFound. Skipped and rejected owners are released
+// before return, outside the listener lock.
+func (l *Listener) SendEventualSlabOwned(sessionID int64, token uint64, slab []byte, frames []SlabFrame, owner Releaser) error {
+	var total uint64
+	for _, sf := range frames {
+		if uint64(sf.Off)+uint64(sf.Len) > uint64(len(slab)) || sf.Off+sf.Len < sf.Off {
+			if owner != nil {
+				owner.Release()
+			}
+			return fmt.Errorf("golem/net: datagram frame at %d with length %d outside slab", sf.Off, sf.Len)
+		}
+		total += uint64(sf.Len)
+	}
+	if total > uint64(maxEventualStateDatagramPayloadBytes) {
+		if owner != nil {
+			owner.Release()
+		}
+		return fmt.Errorf("golem/net: eventual state datagram payload size %d exceeds max %d", total, maxEventualStateDatagramPayloadBytes)
+	}
+	var accepted bool
+	err := l.withDatagramSession(sessionID, reliableDatagrams, func(s *Session) error {
+		var err error
+		accepted, err = s.queueEventualSlab(token, slab, frames, owner, time.Now(), nil)
+		return err
+	})
+	if !accepted && owner != nil {
+		owner.Release()
+	}
+	return err
 }
 
 // ListenAndServe starts the configured integrated listener.
@@ -1141,8 +1197,14 @@ func (l *Listener) addSession(s *Session) bool {
 	if l.closing {
 		return false
 	}
-	_, exists := l.sessions[s.ID]
+	prev, exists := l.sessions[s.ID]
 	l.sessions[s.ID] = s
+	if exists && prev.TransportKind() != TransportWebTransport {
+		l.wsSessions.Add(-1)
+	}
+	if s.TransportKind() != TransportWebTransport {
+		l.wsSessions.Add(1)
+	}
 	entry := SessionEntry{ID: s.ID, Session: s, Transport: s.TransportKind()}
 	if exists {
 		idx := sort.Search(len(l.sortedIDs), func(i int) bool { return l.sortedIDs[i] >= s.ID })
@@ -1172,6 +1234,9 @@ func (l *Listener) removeSession(s *Session) {
 	delete(l.pendingSessions, s)
 	if cur, ok := l.sessions[s.ID]; ok && cur == s {
 		delete(l.sessions, s.ID)
+		if cur.TransportKind() != TransportWebTransport {
+			l.wsSessions.Add(-1)
+		}
 		idx := sort.Search(len(l.sortedIDs), func(i int) bool { return l.sortedIDs[i] >= s.ID })
 		if idx < len(l.sortedIDs) && l.sortedIDs[idx] == s.ID {
 			copy(l.sortedIDs[idx:], l.sortedIDs[idx+1:])

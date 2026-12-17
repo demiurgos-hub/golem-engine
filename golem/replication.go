@@ -185,7 +185,8 @@ func (s *Server) prepareReplicationTick(result registry.FlushResult) (*replicati
 
 	cache := (*eventualStateTickCache)(nil)
 	if s.usesDatagramStateUpdates() {
-		cache = newEventualStateTickCache()
+		s.eventualCache.reset()
+		cache = &s.eventualCache
 	}
 	return &replicationTick{replicationScratch: scratch, ownerScopedDeltas: ownerScopedDeltas, eventualCache: cache}, nil
 }

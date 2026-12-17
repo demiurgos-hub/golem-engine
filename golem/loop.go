@@ -38,7 +38,6 @@ const (
 	msgDatagram          msgKind = 2
 	msgReliableUnordered msgKind = 3
 	msgReliableOrdered   msgKind = 4
-	msgEventualFeedback  msgKind = 5
 	msgDisconnect        msgKind = 6
 	msgUpgradeAbandoned  msgKind = 7
 )
@@ -52,11 +51,10 @@ func (k msgKind) lifecycle() bool {
 // pendingMsg is a session event queued from a connection goroutine to be
 // dispatched on the tick goroutine.
 type pendingMsg struct {
-	kind             msgKind
-	sess             *Session
-	data             []byte
-	eventualFeedback []golemnet.EventualStateDelivery
-	upgradeData      any // msgUpgradeAbandoned: what OnUpgrade returned
+	kind        msgKind
+	sess        *Session
+	data        []byte
+	upgradeData any // msgUpgradeAbandoned: what OnUpgrade returned
 }
 
 const msgQueueCap = 4096
@@ -82,6 +80,7 @@ const (
 	StateUpdateLaneStream StateUpdateLane = "stream"
 	// StateUpdateLaneDatagram sends incremental entity updates over
 	// state-aware WebTransport datagrams that rebase lost fields to current values.
+	// Record order and packet grouping can vary across ticks and recipients.
 	StateUpdateLaneDatagram StateUpdateLane = "datagram"
 )
 
@@ -211,6 +210,13 @@ type Contact3DFunc func(contacts []collision3d.Contact)
 // EntityUpdate message. Provided by generated code (e.g. synced.MarshalEntityRemoved).
 type RemovalSerializer func(entityID int64, revision uint64) ([]byte, error)
 
+type sessionEventualFeedback struct {
+	sessionID int64
+	delivery  golemnet.EventualStateDelivery
+}
+
+const eventualFeedbackRetainCap = 16384
+
 // Server runs the core game loop and, when Addr is configured, an integrated
 // transport server for client connections.
 type Server struct {
@@ -254,6 +260,7 @@ type Server struct {
 	onTick               TickFunc
 	onUpdates            UpdateFunc
 	replicationObservers replicationObservers
+	observerRemoved      []RemovedEntity
 	onContact            ContactFunc
 	onContact3D          Contact3DFunc
 	removalSerializer    RemovalSerializer
@@ -280,22 +287,38 @@ type Server struct {
 	// msgPending is the undispatched rest of the batch drainMessages is
 	// dispatching, so a hook that panics does not lose it: Run's
 	// finishSessionEvents reads it first. Tick goroutine only.
-	msgPending         []pendingMsg
-	replicationScratch replicationScratch
-	eventualScratch    eventualStateSendScratch
-	eventualTrackers   map[int64]*eventualStateTracker
-	nextEventualToken  uint64
+	msgPending            []pendingMsg
+	replicationScratch    replicationScratch
+	eventualScratch       eventualStateSendScratch
+	eventualTrackers      map[int64]*eventualStateTracker
+	eventualDirtyTrackers map[int64]*eventualStateTracker
+	eventualRemoved       map[int64]uint64
+	eventualCache         eventualStateTickCache
+	nextEventualToken     uint64
+
+	// Eventual-state ACK/loss feedback waiting for the next drainMessages,
+	// kept outside msgQueue so ACKs never contend with gameplay commands or
+	// drop under burst load. eventualFeedbackQueued follows spaceAckQueued.
+	eventualFeedbackMu     sync.Mutex
+	eventualFeedbackInbox  []sessionEventualFeedback
+	eventualFeedbackSpare  []sessionEventualFeedback
+	eventualFeedbackQueued atomic.Bool
 
 	// Reused tick-only interest replication scratch (zero allocations per tick).
-	diffArena      interest.DiffArena
-	tickDiffs      map[int64]*interest.Diff
-	flushResult    registry.FlushResult
-	flushedMeta    []registry.FlushedDeltaMeta
-	sessionEntries []golemnet.SessionEntry
-	spawnGen       []uint32
-	slotHot        []registry.SlotDeltaHot
-	slotOwner      []registry.SlotDeltaOwner
-	deltaTickGen   uint32
+	diffArena          interest.DiffArena
+	tickDiffs          map[int64]*interest.Diff
+	flushResult        registry.FlushResult
+	flushedMeta        []registry.FlushedDeltaMeta
+	flushedCompactMeta []registry.FlushedCompactMeta
+	sessionEntries     []golemnet.SessionEntry
+	spawnGen           []uint32
+	slotHot            []registry.SlotDeltaHot
+	slotOwner          []registry.SlotDeltaOwner
+	slotCompactHot     []registry.SlotCompactHot
+	slotCompactOwner   []registry.SlotCompactOwner
+	deltaTickGen       uint32
+	compactTickGen     uint32
+	slabFree           chan *tickSlab
 
 	// SpaceAcks waiting for the tick: the latest acknowledged transition per
 	// session, kept outside msgQueue so none is ever dropped. spaceAckQueued
@@ -531,7 +554,7 @@ func NewServer(cfg ServerConfig) *Server {
 	s.listener.OnDatagram(s.enqueueDatagram)
 	s.listener.OnReliableUnordered(s.enqueueReliableUnordered)
 	s.listener.OnReliableOrdered(s.enqueueReliableOrdered)
-	s.listener.OnEventualStateFeedback(s.enqueueEventualStateFeedback)
+	s.listener.OnBorrowedEventualStateFeedback(s.enqueueEventualStateFeedback)
 	s.listener.OnSpaceAck(s.enqueueSpaceAck)
 	s.listener.OnEntityResync(s.enqueueEntityResync)
 	s.listener.OnDisconnect(s.enqueueDisconnect)
@@ -1831,10 +1854,66 @@ func (s *Server) enqueueReliableOrdered(sess *Session, data []byte) {
 	s.enqueuePayload(msgReliableOrdered, sess, data)
 }
 
-// enqueueEventualStateFeedback is installed on the Listener as the eventual state feedback hook.
-// It runs on the connection goroutine and pushes ACK/loss feedback for tick-time dispatch.
+// enqueueEventualStateFeedback is installed on the Listener as the eventual
+// state feedback hook. It runs on the connection goroutine and appends borrowed
+// ACK/loss feedback directly into eventualFeedbackInbox for tick-time dispatch
+// without allocating or contending on msgQueue.
 func (s *Server) enqueueEventualStateFeedback(sess *Session, feedback []golemnet.EventualStateDelivery) {
-	s.enqueue(pendingMsg{kind: msgEventualFeedback, sess: sess, eventualFeedback: feedback})
+	if len(feedback) == 0 || sess == nil {
+		return
+	}
+	sid := sess.ID
+	s.eventualFeedbackMu.Lock()
+	for _, f := range feedback {
+		s.eventualFeedbackInbox = append(s.eventualFeedbackInbox, sessionEventualFeedback{
+			sessionID: sid,
+			delivery:  f,
+		})
+	}
+	s.eventualFeedbackQueued.Store(true)
+	s.eventualFeedbackMu.Unlock()
+}
+
+// takeEventualFeedback swaps out all queued eventual-state feedback items in O(1).
+func (s *Server) takeEventualFeedback() []sessionEventualFeedback {
+	if !s.eventualFeedbackQueued.Load() {
+		return nil
+	}
+	s.eventualFeedbackMu.Lock()
+	batch := s.eventualFeedbackInbox
+	s.eventualFeedbackInbox = s.eventualFeedbackSpare[:0]
+	s.eventualFeedbackSpare = nil
+	s.eventualFeedbackQueued.Store(false)
+	s.eventualFeedbackMu.Unlock()
+	return batch
+}
+
+// applyEventualFeedbackInbox applies all queued ACK/loss feedback on the tick goroutine.
+func (s *Server) applyEventualFeedbackInbox() {
+	batch := s.takeEventualFeedback()
+	if len(batch) == 0 {
+		return
+	}
+	if s.eventualTrackers != nil {
+		var lastSID int64
+		var lastTracker *eventualStateTracker
+		for _, item := range batch {
+			if item.sessionID != lastSID {
+				lastSID = item.sessionID
+				lastTracker = s.eventualTrackers[lastSID]
+			}
+			if lastTracker != nil {
+				lastTracker.applySingleFeedback(item.delivery, s.reg, nil, s.eventualRemoved)
+			}
+		}
+	}
+	if cap(batch) <= eventualFeedbackRetainCap {
+		s.eventualFeedbackMu.Lock()
+		if cap(s.eventualFeedbackSpare) < cap(batch) {
+			s.eventualFeedbackSpare = batch[:0]
+		}
+		s.eventualFeedbackMu.Unlock()
+	}
 }
 
 // enqueueSpaceAck is installed on the Listener as the SpaceAck hook. It runs on
@@ -1871,6 +1950,7 @@ func (s *Server) drainMessages() {
 		s.msgPending = nil
 		s.doneWithBatch(batch)
 	}
+	s.applyEventualFeedbackInbox()
 	s.applySpaceAcks()
 	s.drainPreparedSpaceChanges()
 }
@@ -1898,14 +1978,15 @@ func (s *Server) dispatchSessionEvent(m pendingMsg) {
 		if s.onReliableOrdered != nil {
 			s.onReliableOrdered(m.sess, m.data)
 		}
-	case msgEventualFeedback:
-		s.applyEventualStateFeedback(m.sess.ID, m.eventualFeedback)
 	case msgDisconnect:
 		// The session's terminal event: its reservation ends here.
 		s.releaseSessionReservation()
 		// Listener disconnect events always carry a non-nil *Session.
 		if s.eventualTrackers != nil {
 			delete(s.eventualTrackers, m.sess.ID)
+		}
+		if s.eventualDirtyTrackers != nil {
+			delete(s.eventualDirtyTrackers, m.sess.ID)
 		}
 		if s.onDisconnect != nil {
 			s.onDisconnect(m.sess)
@@ -2638,7 +2719,10 @@ func (s *Server) runInterestTick() error {
 	hasOrphans := len(s.foiOrphanKnown) > 0
 	if !spacesActive && !hasOrphans {
 		ownershipPending := s.snapshotOwnershipRefreshLocked()
-		needStayedIDs := s.usesDatagramStateUpdates() || len(ownershipPending) > 0 || len(resyncs) > 0
+		needStayedIDs := len(ownershipPending) > 0 || len(resyncs) > 0
+		if s.usesDatagramStateUpdates() && (s.onUpdates != nil || s.listener.HasWebSocketSessions()) {
+			needStayedIDs = true
+		}
 		s.diffArena.NeedStayedIDs = needStayedIDs
 		s.interest.ComputeDiffsInto(&s.diffArena, allow)
 		s.interestMu.Unlock()
@@ -2744,16 +2828,609 @@ func (s *Server) prepareDeltaSlots() (int, uint32, []registry.SlotDeltaHot, []re
 	return slotCap, s.deltaTickGen, s.slotHot, s.slotOwner
 }
 
+// prepareCompactDeltaSlots advances the compact slot generation counter and
+// grows dense compact slot tables on demand without clearing them per tick.
+func (s *Server) prepareCompactDeltaSlots() (int, uint32, []registry.SlotCompactHot, []registry.SlotCompactOwner) {
+	slotCap := s.interest.SlotCapacity()
+	if len(s.slotCompactHot) < slotCap {
+		s.slotCompactHot = make([]registry.SlotCompactHot, slotCap)
+		s.slotCompactOwner = make([]registry.SlotCompactOwner, slotCap)
+	}
+	if len(s.spawnGen) < slotCap {
+		s.spawnGen = make([]uint32, slotCap)
+	}
+	s.compactTickGen++
+	if s.compactTickGen == 0 {
+		clear(s.slotCompactHot)
+		clear(s.spawnGen)
+		s.compactTickGen = 1
+	}
+	return slotCap, s.compactTickGen, s.slotCompactHot, s.slotCompactOwner
+}
+
+// deliverInterestDatagramArenaTick is the zero-allocation single-space
+// datagram fast path: dirty entities flush compact length-prefixed records
+// straight into a pooled refcounted tickSlab indexed by dense interest slots,
+// and WebTransport sessions enqueue pointer-free SlabFrame descriptors via
+// batched StreamWakes without per-session buffer allocations, map lookups, or
+// redundant byte copies.
+func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
+	slab := s.acquireTickSlab()
+	defer slab.Release()
+
+	defaultWrap := s.listener.UsesDefaultEntityWrapper()
+	maxDatagramPayload := golemnet.EventualStateDatagramPayloadBudget()
+	hasObservers := s.hasReplicationObservers()
+	slotCap, tickGen, slotHot, slotOwner := s.prepareCompactDeltaSlots()
+
+	var (
+		deltasFlushed int
+		err           error
+	)
+	slab.buf, s.flushedCompactMeta, deltasFlushed, err = s.reg.FlushAllCompactInto(
+		&s.flushResult, slab.buf, maxDatagramPayload, hasObservers,
+		tickGen, slotHot, slotOwner, s.flushedCompactMeta[:0],
+	)
+	if err != nil {
+		s.flushResult.Reset()
+		s.flushedCompactMeta = s.flushedCompactMeta[:0]
+		return err
+	}
+
+	scratch := &s.replicationScratch
+	scratch.init()
+	s.eventualCache.reset()
+	// Registered after slab.Release() so observers run before the slab is released.
+	defer func() {
+		clear(s.sessionEntries)
+		s.sessionEntries = s.sessionEntries[:0]
+		scratch.reset()
+		s.eventualCache.reset()
+		if hasObservers {
+			s.publishReplicationFrame(s.flushResult)
+		}
+		s.flushResult.Reset()
+		s.flushedCompactMeta = s.flushedCompactMeta[:0]
+	}()
+
+	result := s.flushResult
+
+	// Index any unbound or polled compact deltas into the dense slot table.
+	for i := range s.flushedCompactMeta {
+		dm := &s.flushedCompactMeta[i]
+		slot := dm.InterestSlot
+		if uint(slot) >= uint(slotCap) {
+			var ok bool
+			slot, ok = s.interest.LookupSlot(dm.ID)
+			if !ok {
+				continue
+			}
+		}
+		slotHot[slot] = registry.SlotCompactHot{
+			Gen:          tickGen,
+			AuthOff:      dm.AuthOff,
+			AuthLenFlags: registry.PackSlotCompactFlags(dm.AuthLen, dm.Fallback, dm.HasOwnerDiff, dm.HasPub),
+			ID:           dm.ID,
+			Mask:         dm.Mask,
+		}
+		if dm.HasOwnerDiff {
+			slotOwner[slot] = registry.SlotCompactOwner{
+				PubMask: dm.PubMask,
+				PubOff:  dm.PubOff,
+				PubLen:  dm.PubLen,
+			}
+		}
+	}
+
+	hasSpawns := len(result.SpawnIDs) > 0
+	hasStayedSpawns := false
+	if hasSpawns {
+		spawnGen := s.spawnGen
+		for i, id := range result.SpawnIDs {
+			data := result.Spawns[i]
+			scratch.spawnData[id] = data
+			scratch.wrappedFull[id] = s.listener.Wrap(data)
+			if slot, ok := s.interest.LookupSlot(id); ok {
+				if !s.interest.IsFreshThisTick(slot) {
+					spawnGen[slot] = tickGen
+					hasStayedSpawns = true
+				}
+			}
+		}
+	}
+
+	if len(result.Removals) > 0 {
+		var removalSlab *tickSlab
+		if defaultWrap {
+			removalSlab = slab
+		}
+		if err := s.prepareRemovals(&result, removalSlab); err != nil {
+			return err
+		}
+	}
+
+	entries := s.listener.AppendSessionEntries(s.sessionEntries[:0])
+	s.sessionEntries = entries
+
+	tick := &replicationTick{
+		replicationScratch: scratch,
+		eventualCache:      &s.eventualCache,
+		entityResyncs:      resyncs,
+	}
+	if defaultWrap {
+		tick.slab = slab
+	}
+
+	arena := &s.diffArena
+	sessions := arena.Sessions
+	hasOwnership := len(ownershipPending) > 0
+	hasResyncs := len(resyncs) > 0
+	spawnGen := s.spawnGen
+	now := time.Now()
+
+	var wakes golemnet.StreamWakes
+	defer wakes.Flush()
+
+	var total eventualStateSendStats
+	streamFrames := scratch.streamFrames[:0]
+	fallbackStreamFrames := s.eventualScratch.streamFrames[:0]
+	pendingChanges := s.eventualScratch.pendingChanges[:0]
+	slabFrames := slab.frames[:0]
+	defer func() {
+		clear(streamFrames)
+		clear(fallbackStreamFrames)
+		scratch.streamFrames = streamFrames[:0]
+		s.eventualScratch.streamFrames = fallbackStreamFrames[:0]
+		s.eventualScratch.pendingChanges = pendingChanges[:0]
+		slab.frames = slabFrames
+	}()
+
+	preRetained := int32(0)
+	retainedUsed := int32(0)
+	if len(entries) > 0 {
+		preRetained = int32(len(entries))
+		slab.RetainN(preRetained)
+		defer func() {
+			if unused := preRetained - retainedUsed; unused > 0 {
+				slab.ReleaseN(unused)
+			}
+		}()
+	}
+	takeSlabRef := func() golemnet.Releaser {
+		if retainedUsed < preRetained {
+			retainedUsed++
+		} else {
+			slab.Retain()
+		}
+		return slab
+	}
+
+	si := 0
+	for i := range entries {
+		entry := &entries[i]
+		sid := entry.ID
+		for si < len(sessions) && sessions[si].SessionID < sid {
+			si++
+		}
+		if si >= len(sessions) || sessions[si].SessionID != sid {
+			continue
+		}
+		span := &sessions[si]
+		si++
+
+		stayedSlots := span.StayedDirect
+		if stayedSlots == nil && span.StayStart < span.StayEnd {
+			stayedSlots = arena.StayedSlots[span.StayStart:span.StayEnd]
+		}
+
+		isWT := entry.Transport == golemnet.TransportWebTransport
+		var tracker *eventualStateTracker
+		if isWT {
+			tracker = s.eventualTracker(sid)
+		}
+
+		// Zero-copy pointer-free SlabFrame fast path for steady-state WebTransport
+		// sessions with only stayed compact deltas and no requeued loss state.
+		if isWT && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd &&
+			!hasOwnership && !hasResyncs && !hasStayedSpawns && !tracker.hasDirty() {
+			if len(stayedSlots) == 0 {
+				continue
+			}
+			fStart := len(slabFrames)
+			if cap(slabFrames)-fStart < len(stayedSlots) {
+				slabFrames = slices.Grow(slabFrames, len(stayedSlots))
+			}
+			dstFrames := slabFrames[fStart : fStart+len(stayedSlots)]
+			pendingChanges = pendingChanges[:0]
+			nFrames := 0
+			pendingBytes := 0
+			needGeneral := false
+			for _, slot := range stayedSlots {
+				sh := &slotHot[slot]
+				if sh.Gen != tickGen {
+					continue
+				}
+				flags := sh.AuthLenFlags
+				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 {
+					needGeneral = true
+					break
+				}
+				fLen := int(flags & registry.SlotDeltaLenMask)
+				if pendingBytes > 0 && pendingBytes+fLen > maxDatagramPayload {
+					needGeneral = true
+					break
+				}
+				dstFrames[nFrames] = golemnet.SlabFrame{Off: sh.AuthOff, Len: uint32(fLen)}
+				nFrames++
+				pendingChanges = append(pendingChanges, eventualStateChange{id: sh.ID, mask: sh.Mask})
+				pendingBytes += fLen
+			}
+			if !needGeneral {
+				if nFrames == 0 {
+					continue
+				}
+				slabFrames = slabFrames[:fStart+nFrames]
+				token := s.nextEventualStateToken()
+				owner := takeSlabRef()
+				if err := wakes.SendEventualSlabPrevalidated(entry.Session, token, slab.buf, slabFrames[fStart:len(slabFrames)], owner, now); err != nil {
+					if isDisconnectedSessionSend(err) {
+						continue
+					}
+					return err
+				}
+				tracker.markSent(token, pendingChanges)
+				total.datagramBatchedFrames += nFrames
+				total.datagramWirePayloads++
+				continue
+			}
+		}
+
+		// General arena path: handles enters, exits, stayed spawns, ownership
+		// refreshes, EntityResyncs, owner-diff fields, multi-datagram sessions,
+		// packet-loss retries, oversized/custom fallbacks, and racing WS clients.
+		clear(streamFrames)
+		streamFrames = streamFrames[:0]
+
+		if span.EnterStart < span.EnterEnd {
+			for _, id := range arena.Entered[span.EnterStart:span.EnterEnd] {
+				if isWT {
+					tracker.clearEntity(id)
+				}
+				data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+				if err != nil {
+					return fmt.Errorf("full update for entity %d entering %s: %w", id, replicationFOI, err)
+				}
+				if ok {
+					streamFrames = append(streamFrames, data)
+				}
+			}
+		}
+
+		if hasStayedSpawns && len(stayedSlots) > 0 {
+			for _, slot := range stayedSlots {
+				if spawnGen[slot] == tickGen {
+					for _, id := range result.SpawnIDs {
+						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
+							data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+							if err != nil {
+								return err
+							}
+							if ok {
+								streamFrames = append(streamFrames, data)
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+
+		if !isWT && len(stayedSlots) > 0 {
+			// Rare race: WebSocket session connected after HasWebSocketSessions().
+			for _, slot := range stayedSlots {
+				sh := &slotHot[slot]
+				if sh.Gen != tickGen {
+					continue
+				}
+				data, ok, err := s.streamDeltaForCompactSlot(sid, sh.ID, sh.Mask, scratch.wrappedDeltas, scratch.wrappedPublicDelta)
+				if err != nil {
+					return err
+				}
+				if ok {
+					streamFrames = append(streamFrames, data)
+				}
+			}
+		}
+
+		if span.ExitStart < span.ExitEnd {
+			for _, id := range arena.Exited[span.ExitStart:span.ExitEnd] {
+				if isWT {
+					tracker.clearEntity(id)
+				}
+				data, err := s.wrappedExit(tick, id, replicationFOI)
+				if err != nil {
+					return err
+				}
+				streamFrames = append(streamFrames, data)
+			}
+		}
+
+		if hasOwnership {
+			var err error
+			streamFrames, err = s.appendOwnershipRefreshFrames(sid, ownershipPending, arena.Stayed[span.StayStart:span.StayEnd], scratch.wrappedFull, scratch.wrappedPublicFull, streamFrames)
+			if err != nil {
+				return err
+			}
+		}
+		if hasResyncs && isWT {
+			var err error
+			streamFrames, err = s.appendEntityResyncFrames(sid, resyncs[sid], arena.Stayed[span.StayStart:span.StayEnd], tick, streamFrames)
+			if err != nil {
+				return err
+			}
+		}
+
+		if len(streamFrames) > 0 {
+			chunks, err := golemnet.ValidateAndCountReliableStreamBatch(entry.Transport, streamFrames)
+			if err != nil {
+				return err
+			}
+			owner := takeSlabRef()
+			if err := entry.Session.SendBatchOwnedPrevalidated(streamFrames, owner); err != nil {
+				if isDisconnectedSessionSend(err) {
+					continue
+				}
+				return err
+			}
+			total.streamBatchedFrames += len(streamFrames)
+			total.streamWireMsgs += chunks
+		}
+
+		if !isWT {
+			continue
+		}
+
+		// If this session has requeued lost state from packet loss, merge this
+		// tick's stayed changes into the tracker and flush via sendEventualState.
+		if tracker.hasDirty() {
+			for _, slot := range stayedSlots {
+				sh := &slotHot[slot]
+				if sh.Gen != tickGen {
+					continue
+				}
+				ch, send := s.compactSlotChangeForSession(sid, sh, &slotOwner[slot])
+				if send {
+					tracker.markDirtyChange(ch)
+				}
+			}
+			sent, err := s.sendEventualState(sid, tracker, &s.eventualCache)
+			total.add(sent)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+
+		// Pack stayed compact datagrams (including multi-datagram, owner-diff,
+		// and fallback frames) directly into slabFrames.
+		clear(fallbackStreamFrames)
+		fallbackStreamFrames = fallbackStreamFrames[:0]
+		pendingChanges = pendingChanges[:0]
+		fStart := len(slabFrames)
+		pendingBytes := 0
+		disconnected := false
+
+		flushDatagram := func() error {
+			if len(pendingChanges) == 0 {
+				return nil
+			}
+			token := s.nextEventualStateToken()
+			owner := takeSlabRef()
+			if err := wakes.SendEventualSlabPrevalidated(entry.Session, token, slab.buf, slabFrames[fStart:len(slabFrames)], owner, now); err != nil {
+				if isDisconnectedSessionSend(err) {
+					disconnected = true
+					return nil
+				}
+				return err
+			}
+			tracker.markSent(token, pendingChanges)
+			total.datagramBatchedFrames += len(pendingChanges)
+			total.datagramWirePayloads++
+			pendingChanges = pendingChanges[:0]
+			fStart = len(slabFrames)
+			pendingBytes = 0
+			return nil
+		}
+
+		for _, slot := range stayedSlots {
+			sh := &slotHot[slot]
+			if sh.Gen != tickGen {
+				continue
+			}
+			flags := sh.AuthLenFlags
+			if flags&registry.SlotCompactFallback == 0 {
+				var sf golemnet.SlabFrame
+				var ch eventualStateChange
+				if flags&registry.SlotCompactHasOwnerDiff == 0 {
+					sf = golemnet.SlabFrame{Off: sh.AuthOff, Len: flags & registry.SlotDeltaLenMask}
+					ch = eventualStateChange{id: sh.ID, mask: sh.Mask}
+				} else if s.sessionOwnsEntity(sid, sh.ID) {
+					sf = golemnet.SlabFrame{Off: sh.AuthOff, Len: flags & registry.SlotDeltaLenMask}
+					ch = eventualStateChange{id: sh.ID, mask: sh.Mask}
+				} else if flags&registry.SlotCompactHasPub != 0 {
+					so := &slotOwner[slot]
+					sf = golemnet.SlabFrame{Off: so.PubOff, Len: so.PubLen}
+					ch = eventualStateChange{id: sh.ID, mask: so.PubMask, public: true}
+				} else {
+					continue
+				}
+				if pendingBytes > 0 && pendingBytes+int(sf.Len) > maxDatagramPayload {
+					if err := flushDatagram(); err != nil {
+						return err
+					}
+					if disconnected {
+						break
+					}
+				}
+				slabFrames = append(slabFrames, sf)
+				pendingChanges = append(pendingChanges, ch)
+				pendingBytes += int(sf.Len)
+				continue
+			}
+
+			// Fallback slot (oversized compact record, non-direct, or custom entity).
+			baseCh := eventualStateChange{id: sh.ID, mask: sh.Mask, full: sh.Mask == 0}
+			ch, send := s.eventualChangeForSession(sid, baseCh)
+			if !send {
+				continue
+			}
+			frame, live, err := s.eventualCache.frame(s, ch)
+			if err != nil {
+				return err
+			}
+			if live && frame.ownerScoped && !ch.public && !s.sessionOwnsEntity(sid, ch.id) {
+				ch, frame, live, err = s.publicEventualFrame(ch, &s.eventualCache)
+				if err != nil {
+					return err
+				}
+			}
+			if !live || (frame.datagram == nil && frame.stream == nil) {
+				continue
+			}
+			if !frame.fitsDatagram {
+				fallbackStreamFrames = append(fallbackStreamFrames, frame.stream)
+				continue
+			}
+			if pendingBytes > 0 && pendingBytes+frame.payloadLen > maxDatagramPayload {
+				if err := flushDatagram(); err != nil {
+					return err
+				}
+				if disconnected {
+					break
+				}
+			}
+			start := len(slab.buf)
+			slab.buf = golemnet.AppendCompactStateDatagramFrame(slab.buf, frame.datagram)
+			slabFrames = append(slabFrames, golemnet.SlabFrame{Off: uint32(start), Len: uint32(len(slab.buf) - start)})
+			pendingChanges = append(pendingChanges, ch)
+			pendingBytes += frame.payloadLen
+		}
+		if disconnected {
+			continue
+		}
+		if err := flushDatagram(); err != nil {
+			return err
+		}
+		if disconnected {
+			continue
+		}
+		if len(fallbackStreamFrames) > 0 {
+			chunks, err := golemnet.ValidateAndCountReliableStreamBatch(entry.Transport, fallbackStreamFrames)
+			if err != nil {
+				return err
+			}
+			if err := entry.Session.SendBatchOwnedPrevalidated(fallbackStreamFrames, nil); err != nil {
+				if isDisconnectedSessionSend(err) {
+					continue
+				}
+				return err
+			}
+			total.streamBatchedFrames += len(fallbackStreamFrames)
+			total.streamWireMsgs += chunks
+		}
+	}
+
+	s.finishInterestPass(&result, total, deltasFlushed)
+	return nil
+}
+
+func (s *Server) compactSlotChangeForSession(sid int64, sh *registry.SlotCompactHot, so *registry.SlotCompactOwner) (eventualStateChange, bool) {
+	flags := sh.AuthLenFlags
+	if flags&registry.SlotCompactFallback == 0 {
+		if flags&registry.SlotCompactHasOwnerDiff == 0 || s.sessionOwnsEntity(sid, sh.ID) {
+			return eventualStateChange{id: sh.ID, mask: sh.Mask}, true
+		}
+		if flags&registry.SlotCompactHasPub != 0 {
+			return eventualStateChange{id: sh.ID, mask: so.PubMask, public: true}, true
+		}
+		return eventualStateChange{}, false
+	}
+	baseCh := eventualStateChange{id: sh.ID, mask: sh.Mask, full: sh.Mask == 0}
+	return s.eventualChangeForSession(sid, baseCh)
+}
+
+func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, authCache, publicCache map[int64][]byte) ([]byte, bool, error) {
+	e, ok := s.reg.Get(entityID)
+	if !ok {
+		return nil, false, nil
+	}
+	view := s.viewForSession(sid, e)
+	if view == authoritativeView {
+		if wrapped, hit := authCache[entityID]; hit {
+			return wrapped, wrapped != nil, nil
+		}
+		var raw []byte
+		var err error
+		if d, ok := e.(registry.ReplicationDeltaEntity); ok && mask != 0 {
+			raw, err = d.MarshalDeltaMask(mask)
+		} else {
+			raw, err = e.FullUpdate()
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if raw == nil {
+			authCache[entityID] = nil
+			return nil, false, nil
+		}
+		wrapped := s.listener.Wrap(raw)
+		authCache[entityID] = wrapped
+		return wrapped, true, nil
+	}
+	if wrapped, hit := publicCache[entityID]; hit {
+		return wrapped, wrapped != nil, nil
+	}
+	scoped := e.(registry.OwnerScopedEntity)
+	var raw []byte
+	var err error
+	if d, ok := e.(registry.ReplicationDeltaEntity); ok && mask != 0 {
+		pubMask := scoped.PublicReplicationMask(mask)
+		if pubMask == 0 {
+			publicCache[entityID] = nil
+			return nil, false, nil
+		}
+		raw, err = d.MarshalDeltaMask(pubMask)
+	} else {
+		raw, err = scoped.PublicFullUpdate()
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if raw == nil {
+		publicCache[entityID] = nil
+		return nil, false, nil
+	}
+	wrapped := s.listener.Wrap(raw)
+	publicCache[entityID] = wrapped
+	return wrapped, true, nil
+}
+
 // deliverInterestArenaTick flushes dirty entities into a refcounted contiguous
 // slab and delivers single-space diffs from s.diffArena with zero steady-state
-// heap allocations on the reliable stream lane.
+// heap allocations on both reliable stream and eventual datagram lanes.
 func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
 	defer s.diffArena.Reset()
 	useDatagrams := s.usesDatagramStateUpdates()
+	// A WebSocket can join after the diff. If it contains only slots, stay
+	// on the compact path, which also handles late stream recipients. The
+	// ordinary path requires Stayed IDs for every existing recipient.
+	if useDatagrams && s.onUpdates == nil && (!s.diffArena.NeedStayedIDs || !s.listener.HasWebSocketSessions()) {
+		return s.deliverInterestDatagramArenaTick(ownershipPending, resyncs)
+	}
 	canPoolSlab := s.onUpdates == nil && !useDatagrams
 	var slab *tickSlab
 	if canPoolSlab {
-		slab = acquireTickSlab()
+		slab = s.acquireTickSlab()
 		defer slab.Release()
 	} else {
 		slab = &tickSlab{buf: make([]byte, 0, 64*1024)}
@@ -2836,10 +3513,11 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			}
 			scratch.eventualChanges[id] = s.eventualChangeForDelta(id)
 		}
+		s.eventualCache.reset()
 		tick := &replicationTick{
 			replicationScratch: scratch,
 			ownerScopedDeltas:  ownerScopedDeltas,
-			eventualCache:      newEventualStateTickCache(),
+			eventualCache:      &s.eventualCache,
 			entityResyncs:      resyncs,
 		}
 		entries := s.listener.AppendSessionEntries(s.sessionEntries[:0])

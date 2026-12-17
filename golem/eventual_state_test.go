@@ -7,6 +7,12 @@ import (
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 )
 
+func (t *eventualStateTracker) applyFeedback(feedback []golemnet.EventualStateDelivery, isLive func(int64) bool) {
+	for _, f := range feedback {
+		t.applySingleFeedback(f, nil, isLive, nil)
+	}
+}
+
 type maskAwareEventualEntity struct {
 	id            int64
 	lastFlushMask uint64
@@ -33,6 +39,51 @@ func (e *maskAwareEventualEntity) LastFlushMask() uint64 { return e.lastFlushMas
 func (e *maskAwareEventualEntity) MarshalDeltaMask(mask uint64) ([]byte, error) {
 	e.deltaCalls++
 	return append([]byte(nil), e.delta...), nil
+}
+
+func TestInFlightStorageUnderInterestChurn(t *testing.T) {
+	for _, mode := range []string{"exit", "partial", "out-of-order", "overwrite"} {
+		t.Run(mode, func(t *testing.T) {
+			var tracker eventualStateTracker
+			anchor := eventualStateChange{id: 1, mask: 1}
+			tracker.markSent(1, []eventualStateChange{anchor})
+			var capacity int
+			for i := uint64(2); i < 100002; i++ {
+				current := eventualStateChange{id: int64(i%2 + 2), mask: 1 << (i % 32)}
+				token := i
+				switch mode {
+				case "exit":
+					tracker.markSent(i, []eventualStateChange{current})
+					tracker.clearEntity(anchor.id)
+					tracker.applySingleFeedback(golemnet.EventualStateDelivery{Token: i - 1, Delivered: i%2 == 0}, nil, nil, nil)
+					anchor = current
+				case "partial":
+					tracker.markSent(i, []eventualStateChange{anchor, current})
+					tracker.clearEntity(current.id)
+					tracker.applySingleFeedback(golemnet.EventualStateDelivery{Token: i, Delivered: true}, nil, nil, nil)
+					token = 1
+				case "out-of-order":
+					tracker.markSent(i, []eventualStateChange{current})
+					tracker.applySingleFeedback(golemnet.EventualStateDelivery{Token: i, Delivered: true}, nil, nil, nil)
+					token = 1
+				case "overwrite":
+					token = 1
+					tracker.markSent(token, []eventualStateChange{current})
+					anchor = current
+				}
+				got, ok := tracker.inFlightChangesForToken(token)
+				if !ok || len(got) != 1 || got[0] != anchor || tracker.inFlightCount() != 1 || tracker.hasDirty() {
+					t.Fatalf("iteration %d: unexpected in-flight changes %v, dirty %v", i, got, tracker.dirtySet)
+				}
+				if i == 64 {
+					capacity = cap(tracker.inFlightBuf)
+				}
+			}
+			if got := cap(tracker.inFlightBuf); got != capacity {
+				t.Fatalf("capacity grew from %d to %d with one surviving change", capacity, got)
+			}
+		})
+	}
 }
 
 func eventualFullChanges(ids ...int64) []eventualStateChange {
@@ -120,19 +171,19 @@ func TestEventualStateTrackerClearsAckedEntities(t *testing.T) {
 func TestEventualStateTrackerReusesAckedInFlightSlice(t *testing.T) {
 	tracker := newEventualStateTracker()
 	tracker.markSent(1, []eventualStateChange{{id: 1, mask: 0b001}, {id: 2, mask: 0b010}})
-	first := tracker.inFlight[1]
+	firstCap := cap(tracker.inFlightBuf)
 	tracker.applyFeedback([]golemnet.EventualStateDelivery{{Token: 1, Delivered: true}}, func(int64) bool { return true })
-	if len(tracker.inFlightFree) == 0 {
-		t.Fatal("inFlightFree len = 0, want released slice")
+	if tracker.inFlightCount() != 0 {
+		t.Fatalf("inFlightCount = %d, want 0", tracker.inFlightCount())
 	}
 
 	tracker.markSent(2, []eventualStateChange{{id: 3, mask: 0b100}})
-	second := tracker.inFlight[2]
-	if len(second) != 1 || second[0].id != 3 {
-		t.Fatalf("reused in-flight changes = %+v, want id 3", second)
+	second, ok := tracker.inFlightChangesForToken(2)
+	if !ok || len(second) != 1 || second[0].id != 3 {
+		t.Fatalf("reused in-flight changes = %+v ok=%v, want id 3", second, ok)
 	}
-	if cap(second) != cap(first) {
-		t.Fatalf("reused cap = %d, want %d", cap(second), cap(first))
+	if cap(tracker.inFlightBuf) != firstCap {
+		t.Fatalf("inFlightBuf cap = %d, want %d", cap(tracker.inFlightBuf), firstCap)
 	}
 }
 
@@ -145,8 +196,8 @@ func TestEventualStateTrackerSkipsRemovedEntitiesOnLoss(t *testing.T) {
 	if got := tracker.dirtyIDs(); len(got) != 0 {
 		t.Fatalf("dirtyIDs after removed loss = %v, want empty", got)
 	}
-	if len(tracker.inFlightFree) == 0 {
-		t.Fatal("inFlightFree len = 0, want released lost slice")
+	if tracker.inFlightCount() != 0 || len(tracker.inFlightBuf) != 0 {
+		t.Fatalf("inFlight not reset after loss: count=%d bufLen=%d", tracker.inFlightCount(), len(tracker.inFlightBuf))
 	}
 }
 
@@ -221,11 +272,11 @@ func TestEventualStateTrackerClearEntityRemovesDirtyAndInFlight(t *testing.T) {
 	if got := tracker.dirtyIDs(); len(got) != 1 || got[0] != 1 {
 		t.Fatalf("dirty IDs = %v, want [1]", got)
 	}
-	if len(tracker.inFlight) != 0 {
-		t.Fatalf("inFlight len = %d, want 0", len(tracker.inFlight))
+	if tracker.inFlightCount() != 0 {
+		t.Fatalf("inFlightCount = %d, want 0", tracker.inFlightCount())
 	}
-	if len(tracker.inFlightFree) == 0 {
-		t.Fatal("inFlightFree len = 0, want released cleared slice")
+	if len(tracker.inFlightBuf) != 0 {
+		t.Fatalf("inFlightBuf len = %d, want 0", len(tracker.inFlightBuf))
 	}
 }
 
@@ -236,21 +287,18 @@ func TestEventualStateTrackerClearEntityKeepsPartialInFlightSlice(t *testing.T) 
 		{id: 2, mask: 0b010},
 		{id: 3, mask: 0b100},
 	})
-	beforeCap := cap(tracker.inFlight[10])
+	beforeCap := cap(tracker.inFlightBuf)
 	tracker.clearEntity(2)
 
-	changes := tracker.inFlight[10]
-	if len(changes) != 2 {
-		t.Fatalf("in-flight len = %d, want 2", len(changes))
+	changes, ok := tracker.inFlightChangesForToken(10)
+	if !ok || len(changes) != 2 {
+		t.Fatalf("in-flight len = %d ok=%v, want 2", len(changes), ok)
 	}
 	if changes[0].id != 1 || changes[1].id != 3 {
 		t.Fatalf("in-flight changes = %+v, want ids [1 3]", changes)
 	}
-	if cap(changes) != beforeCap {
-		t.Fatalf("in-flight cap = %d, want %d", cap(changes), beforeCap)
-	}
-	if len(tracker.inFlightFree) != 0 {
-		t.Fatalf("inFlightFree len = %d, want 0 for partial clear", len(tracker.inFlightFree))
+	if cap(tracker.inFlightBuf) != beforeCap {
+		t.Fatalf("inFlightBuf cap = %d, want %d", cap(tracker.inFlightBuf), beforeCap)
 	}
 }
 
@@ -360,5 +408,90 @@ func TestEventualStateTrackerGatedChangesBecomeDirtyOnRelease(t *testing.T) {
 		if tracker.dirtySet[id] != ch {
 			t.Fatalf("dirty[%d] = %+v, want %+v", id, tracker.dirtySet[id], ch)
 		}
+	}
+}
+
+func TestClearEventualEntitiesLazyRemovalAcrossIDReuse(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		Transport:       golemnet.TransportWebTransport,
+		StateUpdateLane: StateUpdateLaneDatagram,
+	})
+	e1 := &maskAwareEventualEntity{id: 1, lastFlushMask: 0b001, delta: []byte("d1"), full: []byte("f1")}
+	if err := srv.CreateEntity(e1); err != nil {
+		t.Fatal(err)
+	}
+	tracker := srv.eventualTracker(10)
+	tokOld := srv.nextEventualStateToken()
+	tracker.markSent(tokOld, []eventualStateChange{{id: 1, mask: 0b001}})
+
+	// Delete entity 1 and immediately reuse ID 1 for a replacement entity.
+	srv.DeleteEntity(1)
+	srv.clearEventualEntities([]int64{1})
+	e2 := &maskAwareEventualEntity{id: 1, lastFlushMask: 0b010, delta: []byte("d2"), full: []byte("f2")}
+	if err := srv.CreateEntity(e2); err != nil {
+		t.Fatal(err)
+	}
+	// Loss of tokOld (sent before removal) must NOT requeue onto the replacement.
+	srv.enqueueEventualStateFeedback(&Session{ID: 10}, []golemnet.EventualStateDelivery{{Token: tokOld, Delivered: false}})
+	srv.applyEventualFeedbackInbox()
+	if tracker.hasDirty() {
+		t.Fatalf("lost pre-removal token requeued replacement entity: %+v", tracker.dirtyIDs())
+	}
+
+	// A new token sent for the replacement MUST requeue on loss.
+	tokNew := srv.nextEventualStateToken()
+	tracker.markSent(tokNew, []eventualStateChange{{id: 1, mask: 0b010}})
+	srv.enqueueEventualStateFeedback(&Session{ID: 10}, []golemnet.EventualStateDelivery{{Token: tokNew, Delivered: false}})
+	srv.applyEventualFeedbackInbox()
+	if got := tracker.dirtyChangesInto(nil); len(got) != 1 || got[0].id != 1 || got[0].mask != 0b010 {
+		t.Fatalf("replacement loss dirty = %+v, want id=1 mask=0b010", got)
+	}
+
+	// Removal while dirtySet/gated is populated clears dirty/gated immediately.
+	tracker.markGated(eventualStateChange{id: 1, mask: 0b100})
+	srv.clearEventualEntities([]int64{1})
+	if tracker.hasDirty() || len(tracker.gated) != 0 {
+		t.Fatalf("clearEventualEntities did not clear dirty=%v gated=%v", tracker.dirtySet, tracker.gated)
+	}
+	if len(srv.eventualDirtyTrackers) != 0 {
+		t.Fatalf("eventualDirtyTrackers not cleaned up: %d", len(srv.eventualDirtyTrackers))
+	}
+}
+
+func TestEventualStateTrackerOutOfOrderAckAndCompaction(t *testing.T) {
+	tracker := newEventualStateTracker()
+	for tok := uint64(1); tok <= 6; tok++ {
+		tracker.markSent(tok, []eventualStateChange{{id: int64(tok), mask: 1}})
+	}
+	// ACK middle tokens out of order, then lose token 2, then ACK remaining.
+	tracker.applyFeedback([]golemnet.EventualStateDelivery{
+		{Token: 4, Delivered: true},
+		{Token: 2, Delivered: false},
+		{Token: 1, Delivered: true},
+		{Token: 6, Delivered: true},
+	}, func(int64) bool { return true })
+	if got := tracker.dirtyIDs(); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("dirtyIDs after out-of-order loss = %v, want [2]", got)
+	}
+	if tracker.inFlightCount() != 2 {
+		t.Fatalf("remaining inFlightCount = %d, want 2 (tokens 3 and 5)", tracker.inFlightCount())
+	}
+	// Compaction preserves remaining entries cleanly.
+	tracker.compactInFlight()
+	if tracker.inFlightCount() != 2 {
+		t.Fatalf("after compact inFlightCount = %d, want 2", tracker.inFlightCount())
+	}
+	if ch, ok := tracker.inFlightChangesForToken(3); !ok || len(ch) != 1 || ch[0].id != 3 {
+		t.Fatalf("token 3 after compact = %+v ok=%v", ch, ok)
+	}
+	if ch, ok := tracker.inFlightChangesForToken(5); !ok || len(ch) != 1 || ch[0].id != 5 {
+		t.Fatalf("token 5 after compact = %+v ok=%v", ch, ok)
+	}
+	tracker.applyFeedback([]golemnet.EventualStateDelivery{
+		{Token: 3, Delivered: true},
+		{Token: 5, Delivered: true},
+	}, nil)
+	if tracker.inFlightCount() != 0 || len(tracker.inFlightBuf) != 0 {
+		t.Fatalf("expected empty tracker, count=%d buf=%d", tracker.inFlightCount(), len(tracker.inFlightBuf))
 	}
 }

@@ -939,6 +939,9 @@ func (s *Server) RestorePhysicsCheckpoint(c PhysicsCheckpoint, options PhysicsRe
 	s.avatarSession = map[int64]int64{}
 	s.avatarMu.Unlock()
 	s.eventualTrackers = nil
+	s.eventualDirtyTrackers = nil
+	s.eventualRemoved = nil
+	s.eventualCache.reset()
 	for i, entry := range entries {
 		s.runtime(entry.Space).applyColliderAdd(entry.Entity.EntityID(), colliders[i])
 	}

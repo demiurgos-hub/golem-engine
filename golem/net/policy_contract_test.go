@@ -94,7 +94,7 @@ func TestAllOutboundQueuesCloseOnceWithoutWaiting(t *testing.T) {
 				case "raw":
 					s.queueRawState([]byte("x"))
 				case "eventual":
-					s.queueEventualState(eventualStateDatagram{payload: []byte("x")})
+					_ = s.SendEventualState(1, []byte("x"))
 				case "ordered":
 					_ = s.queueReliable(datagramLaneReliableOrdered, []byte("x"))
 				case "unordered":

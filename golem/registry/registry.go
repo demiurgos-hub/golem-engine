@@ -597,6 +597,88 @@ func (r *Registry) FlushAllWrappedInto(
 	return slab, metaOut, flushedCount, nil
 }
 
+// FlushAllCompactInto flushes dirty entities directly into a compact datagram
+// byte slab (each record prefixed with its 4-byte big-endian length) and writes
+// slot descriptors into slotHot/slotOwner stamped with tickGen. Spawns and
+// removals populate result as in FlushAllWrappedInto. Non-direct entities,
+// oversized records, and unbound slots are flagged for fallback without losing
+// FlushUpdate semantics.
+func (r *Registry) FlushAllCompactInto(
+	result *FlushResult,
+	slab []byte,
+	maxPayloadBytes int,
+	populateDeltaIDs bool,
+	tickGen uint32,
+	slotHot []SlotCompactHot,
+	slotOwner []SlotCompactOwner,
+	metaOut []FlushedCompactMeta,
+) ([]byte, []FlushedCompactMeta, int, error) {
+	result.Reset()
+	metaOut = metaOut[:0]
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var spawnedIDs map[int64]bool
+	if len(r.spawned) > 0 {
+		spawnedIDs = make(map[int64]bool, len(r.spawned))
+	}
+	for _, e := range r.spawned {
+		id := e.EntityID()
+		spawnedIDs[id] = true
+		data, err := e.FullUpdate()
+		if err != nil {
+			return slab, metaOut, 0, fmt.Errorf("spawning entity %d (%s): %w", id, e.TypeName(), err)
+		}
+		result.SpawnIDs = append(result.SpawnIDs, id)
+		result.Spawns = append(result.Spawns, data)
+	}
+
+	flushedCount := 0
+	polled := r.entities
+	if r.polled != nil {
+		polled = r.polled
+	}
+	for _, e := range polled {
+		id := e.EntityID()
+		if spawnedIDs != nil && spawnedIDs[id] {
+			continue
+		}
+		data, err := e.FlushUpdate()
+		if err != nil {
+			return slab, metaOut, flushedCount, flushError(id, e, err)
+		}
+		if data != nil {
+			var mask uint64
+			if d, ok := e.(ReplicationDeltaEntity); ok {
+				mask = d.LastFlushMask()
+			}
+			if populateDeltaIDs {
+				result.DeltaIDs = append(result.DeltaIDs, id)
+			}
+			flushedCount++
+			metaOut = append(metaOut, FlushedCompactMeta{
+				ID:           id,
+				Mask:         mask,
+				InterestSlot: unboundInterestSlot,
+				Fallback:     true,
+			})
+		}
+	}
+	if len(r.reporters) != 0 {
+		var repCount int
+		var err error
+		slab, metaOut, repCount, err = r.flushReportersCompactLocked(result, spawnedIDs, slab, maxPayloadBytes, populateDeltaIDs, tickGen, slotHot, slotOwner, metaOut)
+		flushedCount += repCount
+		if err != nil {
+			return slab, metaOut, flushedCount, err
+		}
+	}
+
+	r.finishFlushLocked(result, spawnedIDs)
+	return slab, metaOut, flushedCount, nil
+}
+
 func flushError(id int64, e Entity, err error) error {
 	return fmt.Errorf("flushing entity %d (%s): %w", id, e.TypeName(), err)
 }

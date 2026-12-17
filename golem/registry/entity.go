@@ -125,3 +125,17 @@ type DirectFlushEntity interface {
 	Golem_AppendFlushUpdate(dst []byte, queued *DirtyHandle) (out []byte, mask uint64, err error)
 	Golem_AppendDeltaMask(dst []byte, mask uint64) (out []byte, err error)
 }
+
+// DirectCompactFlushEntity is optionally implemented by generated Synced*
+// entities to append compact datagram delta records directly into a
+// caller-supplied buffer without intermediate delta struct or slice allocations.
+//
+// Golem_DirectFlushSelf returns the concrete *Synced* receiver so the registry
+// enables direct compact flushing only when the registered entity IS that
+// concrete type (not an embedding wrapper that may override FlushUpdate or
+// MarshalCompactDeltaMask).
+type DirectCompactFlushEntity interface {
+	Golem_DirectFlushSelf() any
+	Golem_AppendCompactFlushUpdate(dst []byte, queued *DirtyHandle) (out []byte, mask uint64, err error)
+	Golem_AppendCompactDeltaMask(dst []byte, mask uint64) (out []byte, err error)
+}

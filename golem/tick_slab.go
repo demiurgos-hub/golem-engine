@@ -13,6 +13,7 @@ const (
 	tickSlabMaxPoolCap       = 4 * 1024 * 1024
 	tickSlabInitialFramesCap = 32 * 1024
 	tickSlabMaxFramesPoolCap = 256 * 1024
+	tickSlabServerCacheCap   = 4
 )
 
 // tickSlab is a refcounted contiguous byte and frame-descriptor buffer holding
@@ -24,6 +25,7 @@ type tickSlab struct {
 	refs   atomic.Int32
 	buf    []byte
 	frames []golemnet.SlabFrame
+	free   chan *tickSlab // server-owned bounded reuse ring; avoids GC pool eviction
 }
 
 var tickSlabPool = sync.Pool{
@@ -39,8 +41,26 @@ func acquireTickSlab() *tickSlab {
 	s := tickSlabPool.Get().(*tickSlab)
 	s.buf = s.buf[:0]
 	s.frames = s.frames[:0]
+	s.free = nil
 	s.refs.Store(1)
 	return s
+}
+
+func (s *Server) acquireTickSlab() *tickSlab {
+	if s.slabFree == nil {
+		s.slabFree = make(chan *tickSlab, tickSlabServerCacheCap)
+	}
+	select {
+	case slab := <-s.slabFree:
+		slab.buf = slab.buf[:0]
+		slab.frames = slab.frames[:0]
+		slab.refs.Store(1)
+		return slab
+	default:
+		slab := acquireTickSlab()
+		slab.free = s.slabFree
+		return slab
+	}
 }
 
 // finishEntity patches only the unpublished suffix. Earlier batches may
@@ -69,6 +89,14 @@ func (s *tickSlab) ReleaseN(n int32) {
 		if cap(s.buf) <= tickSlabMaxPoolCap && cap(s.frames) <= tickSlabMaxFramesPoolCap {
 			s.buf = s.buf[:0]
 			s.frames = s.frames[:0]
+			if s.free != nil {
+				select {
+				case s.free <- s:
+					return
+				default:
+				}
+				s.free = nil
+			}
 			tickSlabPool.Put(s)
 		}
 	}

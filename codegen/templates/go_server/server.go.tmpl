@@ -855,24 +855,96 @@ func (s *Synced{{.Name}}) MarshalDeltaMask(mask uint64) ([]byte, error) {
 	return append([]byte(nil), _out...), nil
 }
 
+// golem_appendCompactDeltaLocked appends a compact datagram record for mask
+// directly into dst without intermediate delta struct or slice allocations.
+// Caller holds s.mu.
+func (s *Synced{{.Name}}) golem_appendCompactDeltaLocked(_dst []byte, _mask uint64) []byte {
+{{- if HasFixedScalarDelta .}}
+{{template "appendFixedCompactDelta" .}}
+	return _dst
+{{- else if HasDirectScalarDelta .}}
+	_dst = pb.AppendInt64(_dst, s.entityID)
+	_dst = pb.AppendUint64(_dst, s.revision)
+	_dst = pb.AppendUint64(_dst, _mask)
+	if _mask&{{.LowerName}}FieldPosX != 0 {
+		_dst = pb.AppendTag(_dst, 2, 5)
+		_dst = pb.AppendFloat32(_dst, s.posX)
+	}
+	if _mask&{{.LowerName}}FieldPosY != 0 {
+		_dst = pb.AppendTag(_dst, 3, 5)
+		_dst = pb.AppendFloat32(_dst, s.posY)
+	}
+{{- if .Is3D}}
+	if _mask&{{.LowerName}}FieldPosZ != 0 {
+		_dst = pb.AppendTag(_dst, 4, 5)
+		_dst = pb.AppendFloat32(_dst, s.posZ)
+	}
+{{- end}}
+{{- range .TickVars}}
+	if _mask&{{$.LowerName}}Field{{.GoName}} != 0 {
+		_dst = pb.AppendTag(_dst, {{.ProtoTag}}, {{ScalarWireType .ProtoType}})
+		_dst = pb.{{GoAppendMethod .ProtoType}}(_dst, s.{{.FieldName}})
+	}
+{{- end}}
+	return _dst
+{{- else}}
+	_d := s.deltaFromMaskLocked(_mask)
+	_d.EntityId = 0
+	_d.Revision = 0
+	_dst = pb.AppendInt64(_dst, s.entityID)
+	_dst = pb.AppendUint64(_dst, s.revision)
+	_dst = pb.AppendUint64(_dst, _mask)
+	return _d.golemAppendMarshal(_dst)
+{{- end}}
+}
+
+// Golem_AppendCompactFlushUpdate flushes dirty fields directly into dst as a
+// compact datagram record and returns the extended slice and flushed mask
+// (0 if nothing changed). Only the registry may pass its dequeued handle.
+func (s *Synced{{.Name}}) Golem_AppendCompactFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
+	s.mu.Lock()
+	_mask := s.dirty
+	s.lastFlushMask = _mask
+	s.dirty = 0
+	if _mask == 0 {
+		if _queued != nil && _queued == s.golem_dirtyHandle {
+			_queued.ClearQueued()
+		}
+		s.mu.Unlock()
+		return _dst, 0, nil
+	}
+{{- if HasFixedScalarDelta .}}
+{{template "appendFixedCompactDelta" .}}
+{{- else}}
+	_dst = s.golem_appendCompactDeltaLocked(_dst, _mask)
+{{- end}}
+	s.mu.Unlock()
+	return _dst, _mask, nil
+}
+
+// Golem_AppendCompactDeltaMask appends a compact datagram record for the
+// current values selected by mask directly into dst.
+func (s *Synced{{.Name}}) Golem_AppendCompactDeltaMask(_dst []byte, _mask uint64) ([]byte, error) {
+	if _mask == 0 {
+		return _dst, nil
+	}
+	s.mu.Lock()
+	_dst = s.golem_appendCompactDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, nil
+}
+
 // MarshalCompactDeltaMask returns a compact datagram record for current values in mask.
 func (s *Synced{{.Name}}) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
-	s.mu.Lock()
-	d := s.deltaFromMaskLocked(mask)
-	entityID := s.entityID
-	revision := s.revision
-	s.mu.Unlock()
-	if d == nil {
+	if mask == 0 {
 		return nil, nil
 	}
-	d.EntityId = 0
-	d.Revision = 0
-	w := &pb.Writer{}
-	w.Int64(entityID)
-	w.Uint64(revision)
-	w.Uint64(mask)
-	w.Raw(d.Marshal())
-	return w.Finish(), nil
+	var _buf [128]byte
+	_out, _err := s.Golem_AppendCompactDeltaMask(_buf[:0], mask)
+	if _err != nil || len(_out) == 0 {
+		return nil, _err
+	}
+	return append([]byte(nil), _out...), nil
 }
 
 // Golem_AppendFullUpdate appends the requested view to a replication buffer.
@@ -1018,3 +1090,36 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	} else {
 		_dst = pb.PatchFramedHeader(_b[:_p], _start, _golemEntityTag{{.Name}}Delta)
 	}{{end}}
+
+{{define "appendFixedCompactDelta"}}	const _max = {{FixedCompactDeltaMaxBytes .}}
+	_dst = pb.Grow(_dst, _max)
+	_start := len(_dst)
+	_b := _dst[:_start+_max]
+	_ = _b[_start+_max-1]
+	_p := pb.PutInt64(_b, _start, s.entityID)
+	_p = pb.PutUint64(_b, _p, s.revision)
+	_p = pb.PutUint64(_b, _p, _mask)
+	if _mask&{{.LowerName}}FieldPosX != 0 {
+		_b[_p] = 0x15
+		_p = pb.PutFloat32(_b, _p+1, s.posX)
+	}
+	if _mask&{{.LowerName}}FieldPosY != 0 {
+		_b[_p] = 0x1d
+		_p = pb.PutFloat32(_b, _p+1, s.posY)
+	}
+{{- if .Is3D}}
+	if _mask&{{.LowerName}}FieldPosZ != 0 {
+		_b[_p] = 0x25
+		_p = pb.PutFloat32(_b, _p+1, s.posZ)
+	}
+{{- end}}
+{{- range .TickVars}}
+	if _mask&{{$.LowerName}}Field{{.GoName}} != 0 {
+{{- $tb := ProtoTagBytes .ProtoTag (ScalarWireType .ProtoType)}}
+{{- range $i, $bv := $tb}}
+		_b[_p{{if $i}}+{{$i}}{{end}}] = {{printf "0x%02x" $bv}}
+{{- end}}
+		_p = pb.{{GoPutMethod .ProtoType}}(_b, _p+{{len $tb}}, s.{{.FieldName}})
+	}
+{{- end}}
+	_dst = _b[:_p]{{end}}
