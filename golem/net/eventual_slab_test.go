@@ -20,7 +20,7 @@ type releaseCallback func()
 func (fn releaseCallback) Release() { fn() }
 
 func TestListenerSlabReleaseReentersShutdown(t *testing.T) {
-	for _, mode := range []string{"empty", "closing", "overflow"} {
+	for _, mode := range []string{"empty", "closing", "overflow", "queued"} {
 		t.Run(mode, func(t *testing.T) {
 			l := NewListener(nil, Config{Transport: TransportWebTransport})
 			s := newSession(1, &captureReliableChannel{}, &captureDatagramChannel{}, nil)
@@ -44,10 +44,17 @@ func TestListenerSlabReleaseReentersShutdown(t *testing.T) {
 				l.CloseSessions()
 			})
 			done := make(chan error, 1)
-			go func() { done <- l.SendEventualSlabOwned(s.ID, 999, []byte("x"), frames, owner) }()
+			go func() {
+				err := l.SendEventualSlabOwned(s.ID, 999, []byte("x"), frames, owner)
+				if mode == "queued" {
+					s.Close()
+				}
+				done <- err
+			}()
 			select {
 			case err := <-done:
-				if mode == "empty" && err != nil || mode != "empty" && !errors.Is(err, ErrSessionNotFound) {
+				rejected := mode == "closing" || mode == "overflow"
+				if !rejected && err != nil || rejected && !errors.Is(err, ErrSessionNotFound) {
 					t.Fatalf("unexpected submission result: %v", err)
 				}
 				if calls.Load() != 1 || !s.IsClosing() {

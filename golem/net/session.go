@@ -1083,11 +1083,11 @@ func (s *Session) shutdown() {
 }
 
 func (s *Session) closeNow() {
-	s.beginClose("")
+	// Each queue detaches its owners only once. Release them outside closeOnce
+	// so a release callback can request listener shutdown without reentering it.
+	s.shutdown()
 	s.closeOnce.Do(func() {
 		defer close(s.closeDone)
-		s.streamQ.closeAndDrain()
-		s.eventualQ.closeAndDrain()
 		if s.closeTransport != nil {
 			_ = s.closeTransport()
 		}

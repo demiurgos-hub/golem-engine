@@ -5,9 +5,10 @@ import (
 	"sync/atomic"
 )
 
-// Releaser is implemented by refcounted buffers handed to Session stream
-// sends. Release is invoked once after the transport writes the batch or when
-// the batch is discarded on session close/overflow.
+// Releaser owns storage submitted to a stream or datagram queue. Each submission
+// releases its reference once after writing a stream batch, encoding a datagram,
+// or discarding the submission. Release may run on a session handler, so it
+// must not wait for that handler to finish.
 type Releaser interface {
 	Release()
 }
