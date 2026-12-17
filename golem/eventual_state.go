@@ -28,12 +28,12 @@ type eventualStateTracker struct {
 	// dirtySet stays nil until loss/gating occurs so hasDirty() checks a single
 	// word without chasing an empty map header. inFlightInline holds the common
 	// 1..4 in-flight tokens directly beside it to avoid a second heap pointer chase.
-	dirtySet        map[int64]eventualStateChange
-	inFlight        []eventualInFlightEntry
-	inFlightHead    int
-	inFlightBuf     []eventualStateChange
-	inFlightInline  [4]eventualInFlightEntry
-	inFlightBufHead int
+	dirtySet       map[int64]eventualStateChange
+	inFlight       []eventualInFlightEntry
+	inFlightHead   int
+	inFlightBuf    []eventualStateChange
+	inFlightInline [4]eventualInFlightEntry
+	inFlightGaps   bool // retired or shortened records leave space until compaction
 
 	dirtyQueue []int64
 	// gated merges changes sent on the stream while a space transition awaits
@@ -270,18 +270,16 @@ func (t *eventualStateTracker) hasDirty() bool {
 	return len(t.dirtySet) != 0
 }
 
+func (t *eventualStateTracker) resetInFlight() {
+	t.inFlight = t.inFlight[:0]
+	t.inFlightHead = 0
+	t.inFlightBuf = t.inFlightBuf[:0]
+	t.inFlightGaps = false
+}
+
 func (t *eventualStateTracker) markSent(token uint64, changes []eventualStateChange) {
 	if len(changes) == 0 {
 		return
-	}
-	if t.inFlightHead == len(t.inFlight) {
-		t.inFlight = t.inFlight[:0]
-		t.inFlightHead = 0
-		t.inFlightBuf = t.inFlightBuf[:0]
-		t.inFlightBufHead = 0
-	} else if (cap(t.inFlightBuf)-len(t.inFlightBuf) < len(changes) && t.inFlightBufHead > 0) ||
-		(len(t.inFlight) == cap(t.inFlight) && t.inFlightHead > 0) {
-		t.compactInFlight()
 	}
 
 	// Handle rare overwrite of an existing token (synthetic tests).
@@ -290,6 +288,7 @@ func (t *eventualStateTracker) markSent(token uint64, changes []eventualStateCha
 			if t.inFlight[i].token == token {
 				copy(t.inFlight[i:], t.inFlight[i+1:])
 				t.inFlight = t.inFlight[:len(t.inFlight)-1]
+				t.inFlightGaps = true
 				break
 			}
 			if t.inFlight[i].token < token {
@@ -298,6 +297,12 @@ func (t *eventualStateTracker) markSent(token uint64, changes []eventualStateCha
 		}
 	}
 
+	if t.inFlightHead == len(t.inFlight) {
+		t.resetInFlight()
+	} else if (cap(t.inFlightBuf)-len(t.inFlightBuf) < len(changes) && t.inFlightGaps) ||
+		(len(t.inFlight) == cap(t.inFlight) && t.inFlightHead > 0) {
+		t.compactInFlight()
+	}
 	start := int32(len(t.inFlightBuf))
 	t.inFlightBuf = append(t.inFlightBuf, changes...)
 	entry := eventualInFlightEntry{token: token, start: start, count: int32(len(changes))}
@@ -324,12 +329,10 @@ func (t *eventualStateTracker) markSent(token uint64, changes []eventualStateCha
 
 func (t *eventualStateTracker) compactInFlight() {
 	if t.inFlightHead == len(t.inFlight) {
-		t.inFlight = t.inFlight[:0]
-		t.inFlightHead = 0
-		t.inFlightBuf = t.inFlightBuf[:0]
-		t.inFlightBufHead = 0
+		t.resetInFlight()
 		return
 	}
+	t.inFlightGaps = false
 	active := t.inFlight[t.inFlightHead:]
 	ordered := true
 	prevEnd := int32(0)
@@ -352,7 +355,6 @@ func (t *eventualStateTracker) compactInFlight() {
 		t.inFlight = t.inFlight[:len(active)]
 		t.inFlightHead = 0
 		t.inFlightBuf = t.inFlightBuf[:w]
-		t.inFlightBufHead = 0
 		return
 	}
 	total := int32(0)
@@ -368,7 +370,6 @@ func (t *eventualStateTracker) compactInFlight() {
 	t.inFlight = t.inFlight[:len(active)]
 	t.inFlightHead = 0
 	t.inFlightBuf = fresh
-	t.inFlightBufHead = 0
 }
 
 func (t *eventualStateTracker) clearDirty(id int64) {
@@ -411,6 +412,9 @@ func (t *eventualStateTracker) clearEntity(id int64) {
 				dst = append(dst, ch)
 			}
 		}
+		if len(dst) < len(changes) {
+			t.inFlightGaps = true
+		}
 		if len(dst) == 0 {
 			continue
 		}
@@ -420,10 +424,7 @@ func (t *eventualStateTracker) clearEntity(id int64) {
 	}
 	t.inFlight = t.inFlight[:w]
 	if t.inFlightHead == len(t.inFlight) {
-		t.inFlight = t.inFlight[:0]
-		t.inFlightHead = 0
-		t.inFlightBuf = t.inFlightBuf[:0]
-		t.inFlightBufHead = 0
+		t.resetInFlight()
 	}
 }
 
@@ -509,25 +510,13 @@ func (t *eventualStateTracker) applySingleFeedback(f golemnet.EventualStateDeliv
 	head := t.inFlight[t.inFlightHead]
 	if head.token == f.Token {
 		t.inFlightHead++
-		if f.Delivered {
-			if t.inFlightHead == n {
-				t.inFlight = t.inFlight[:0]
-				t.inFlightHead = 0
-				t.inFlightBuf = t.inFlightBuf[:0]
-				t.inFlightBufHead = 0
-			} else if nextStart := int(t.inFlight[t.inFlightHead].start); nextStart > t.inFlightBufHead {
-				t.inFlightBufHead = nextStart
-			}
-			return
+		if !f.Delivered {
+			t.requeueLostChanges(f.Token, t.inFlightBuf[head.start:head.start+head.count], reg, isLive, removed)
 		}
-		t.requeueLostChanges(f.Token, t.inFlightBuf[head.start:head.start+head.count], reg, isLive, removed)
 		if t.inFlightHead == n {
-			t.inFlight = t.inFlight[:0]
-			t.inFlightHead = 0
-			t.inFlightBuf = t.inFlightBuf[:0]
-			t.inFlightBufHead = 0
-		} else if nextStart := int(t.inFlight[t.inFlightHead].start); nextStart > t.inFlightBufHead {
-			t.inFlightBufHead = nextStart
+			t.resetInFlight()
+		} else {
+			t.inFlightGaps = true
 		}
 		return
 	}
@@ -567,14 +556,10 @@ func (t *eventualStateTracker) applySingleFeedback(f golemnet.EventualStateDeliv
 	entry := t.inFlight[idx]
 	copy(t.inFlight[idx:], t.inFlight[idx+1:])
 	t.inFlight = t.inFlight[:n-1]
+	// The earlier head is still outstanding.
+	t.inFlightGaps = true
 	if !f.Delivered {
 		t.requeueLostChanges(f.Token, t.inFlightBuf[entry.start:entry.start+entry.count], reg, isLive, removed)
-	}
-	if t.inFlightHead == len(t.inFlight) {
-		t.inFlight = t.inFlight[:0]
-		t.inFlightHead = 0
-		t.inFlightBuf = t.inFlightBuf[:0]
-		t.inFlightBufHead = 0
 	}
 }
 
