@@ -31,22 +31,6 @@ func (p *datagramProtocolState) enqueueReliable(lane datagramLane, payload []byt
 	return nil
 }
 
-func (p *datagramProtocolState) enqueueEventualState(token uint64, payload []byte, now time.Time) error {
-	if err := validateEventualStateDatagramPayloadSize(payload); err != nil {
-		return err
-	}
-	if p.pendingEventualLen() >= sendBufSize {
-		return fmt.Errorf("golem/net: datagram send buffer overflow for lane %d", datagramLaneEventualState)
-	}
-	p.compactPendingEventualForAppend()
-	p.pendingEventual = append(p.pendingEventual, eventualStateDatagram{
-		token:    token,
-		payload:  payload,
-		queuedAt: now,
-	})
-	return nil
-}
-
 func (p *datagramProtocolState) nextAckPacket(now time.Time) ([]byte, bool, error) {
 	return p.nextAckPacketInto(now, nil)
 }
@@ -99,34 +83,6 @@ func (p *datagramProtocolState) nextReliablePacketInto(lane datagramLane, now ti
 		return packetBytes, true, resend, nil
 	}
 	return nil, false, false, nil
-}
-
-func (p *datagramProtocolState) nextEventualStatePacket(now time.Time) ([]byte, bool, error) {
-	return p.nextEventualStatePacketInto(now, nil)
-}
-
-func (p *datagramProtocolState) nextEventualStatePacketInto(now time.Time, dst []byte) ([]byte, bool, error) {
-	if len(p.inFlightEventual) > datagramEventualStatePendingLimit {
-		return nil, false, errEventualStateDatagramStalled
-	}
-	if p.pendingEventualLen() == 0 {
-		if err := p.checkEventualStateExpiry(now); err != nil {
-			return nil, false, err
-		}
-		return nil, false, nil
-	}
-	msg := p.popPendingEventual()
-	sentAt := now
-	packetBytes, err := p.newPacketInto(datagramPacket{
-		Lane:       datagramLaneEventualState,
-		StateToken: msg.token,
-		Payload:    msg.payload,
-	}, dst)
-	if err != nil {
-		return nil, false, err
-	}
-	p.recordInFlightEventual(p.lastPacketSeq(), msg.token, sentAt)
-	return packetBytes, true, nil
 }
 
 // encodeEventualItemInto encodes one queued eventual-state datagram (either a
@@ -221,9 +177,6 @@ func (p *datagramProtocolState) nextWakeTime(now time.Time) (time.Time, bool) {
 			}
 		}
 	}
-	if p.pendingEventualLen() > 0 {
-		add(now)
-	}
 	if p.eventualExpiry.IsZero() && len(p.inFlightEventual) > 0 {
 		p.recomputeEventualExpiry()
 	}
@@ -234,54 +187,6 @@ func (p *datagramProtocolState) nextWakeTime(now time.Time) (time.Time, bool) {
 		add(p.orderedRecv.GapSince().Add(datagramReliableOrderedGapTimeout))
 	}
 	return wake, ok
-}
-
-// pendingEventualLen returns the number of queued eventual-state messages.
-func (p *datagramProtocolState) pendingEventualLen() int {
-	return len(p.pendingEventual) - p.pendingEventualHead
-}
-
-// compactPendingEventualForAppend reclaims consumed queue slots before append
-// when the backing slice would otherwise grow or too much prefix is stale.
-func (p *datagramProtocolState) compactPendingEventualForAppend() {
-	if p.pendingEventualHead == 0 {
-		return
-	}
-	if p.pendingEventualHead == len(p.pendingEventual) {
-		clear(p.pendingEventual)
-		p.pendingEventual = p.pendingEventual[:0]
-		p.pendingEventualHead = 0
-		return
-	}
-	if len(p.pendingEventual) < cap(p.pendingEventual) && p.pendingEventualHead <= len(p.pendingEventual)/2 {
-		return
-	}
-	p.compactPendingEventualNow()
-}
-
-// popPendingEventual removes and returns the oldest queued eventual-state message.
-func (p *datagramProtocolState) popPendingEventual() eventualStateDatagram {
-	msg := p.pendingEventual[p.pendingEventualHead]
-	p.pendingEventual[p.pendingEventualHead] = eventualStateDatagram{}
-	p.pendingEventualHead++
-	if p.pendingEventualHead == len(p.pendingEventual) {
-		p.pendingEventual = p.pendingEventual[:0]
-		p.pendingEventualHead = 0
-	} else if p.pendingEventualHead > 32 && p.pendingEventualHead > len(p.pendingEventual)/2 {
-		p.compactPendingEventualNow()
-	}
-	return msg
-}
-
-// compactPendingEventualNow moves the live queue suffix to the front.
-func (p *datagramProtocolState) compactPendingEventualNow() {
-	if p.pendingEventualHead == 0 {
-		return
-	}
-	remaining := copy(p.pendingEventual, p.pendingEventual[p.pendingEventualHead:])
-	clear(p.pendingEventual[remaining:])
-	p.pendingEventual = p.pendingEventual[:remaining]
-	p.pendingEventualHead = 0
 }
 
 // trackEventualExpiry records the earliest eventual-state in-flight deadline.
@@ -374,15 +279,6 @@ func (p *datagramProtocolState) applyPeerAcks(ackSeq uint16, ackMask ackMask128,
 		return wake, errEventual
 	}
 	return wake, nil
-}
-
-func (p *datagramProtocolState) drainEventualFeedback() []EventualStateDelivery {
-	if len(p.eventualFeedback) == 0 {
-		return nil
-	}
-	out := append([]EventualStateDelivery(nil), p.eventualFeedback...)
-	p.eventualFeedback = p.eventualFeedback[:0]
-	return out
 }
 
 func (p *datagramProtocolState) drainEventualFeedbackInto(dst []EventualStateDelivery) []EventualStateDelivery {

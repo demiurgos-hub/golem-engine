@@ -38,7 +38,6 @@ const (
 	msgDatagram          msgKind = 2
 	msgReliableUnordered msgKind = 3
 	msgReliableOrdered   msgKind = 4
-	msgEventualFeedback  msgKind = 5
 	msgDisconnect        msgKind = 6
 	msgUpgradeAbandoned  msgKind = 7
 )
@@ -52,11 +51,10 @@ func (k msgKind) lifecycle() bool {
 // pendingMsg is a session event queued from a connection goroutine to be
 // dispatched on the tick goroutine.
 type pendingMsg struct {
-	kind             msgKind
-	sess             *Session
-	data             []byte
-	eventualFeedback []golemnet.EventualStateDelivery
-	upgradeData      any // msgUpgradeAbandoned: what OnUpgrade returned
+	kind        msgKind
+	sess        *Session
+	data        []byte
+	upgradeData any // msgUpgradeAbandoned: what OnUpgrade returned
 }
 
 const msgQueueCap = 4096
@@ -1979,8 +1977,6 @@ func (s *Server) dispatchSessionEvent(m pendingMsg) {
 		if s.onReliableOrdered != nil {
 			s.onReliableOrdered(m.sess, m.data)
 		}
-	case msgEventualFeedback:
-		s.applyEventualStateFeedback(m.sess.ID, m.eventualFeedback)
 	case msgDisconnect:
 		// The session's terminal event: its reservation ends here.
 		s.releaseSessionReservation()

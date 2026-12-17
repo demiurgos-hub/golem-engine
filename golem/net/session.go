@@ -247,18 +247,7 @@ func (s *Session) writeOneOrWake(ctx context.Context, now time.Time, budget *dat
 			s.protocolMu.Unlock()
 			return false, time.Time{}, false, errEventualStateDatagramStalled
 		}
-		if s.protocol.pendingEventualLen() > 0 {
-			packet, ok, err := s.protocol.nextEventualStatePacketInto(now, s.packetScratch[:0])
-			s.protocolMu.Unlock()
-			if err != nil {
-				return false, time.Time{}, false, err
-			}
-			if ok {
-				s.packetScratch = packet
-				return true, time.Time{}, false, s.writeProtocolDatagram(ctx, packet)
-			}
-			s.protocolMu.Lock()
-		} else if item, ok := s.eventualQ.pop(); ok {
+		if item, ok := s.eventualQ.pop(); ok {
 			packet, err := s.protocol.encodeEventualItemInto(item, now, s.packetScratch[:0])
 			s.protocolMu.Unlock()
 			if item.owner != nil {
@@ -622,15 +611,6 @@ func classifySessionError(err error) string {
 	default:
 		return "transport_error"
 	}
-}
-
-func (s *Session) drainEventualStateFeedback() []EventualStateDelivery {
-	if s.protocol == nil {
-		return nil
-	}
-	s.protocolMu.Lock()
-	defer s.protocolMu.Unlock()
-	return s.protocol.drainEventualFeedback()
 }
 
 // handleReliableAckControlFrame applies ACK state piggybacked on a stream frame.
@@ -1014,22 +994,6 @@ func (s *Session) queueUnreliable(data []byte) {
 
 func (s *Session) queueRawState(data []byte) {
 	enqueueOutbound(s, s.rawStateSend, data, "raw state datagram")
-}
-
-func (s *Session) queueEventualState(msg eventualStateDatagram) {
-	if s.isClosing() {
-		return
-	}
-	ok, closed, wasEmpty := s.eventualQ.pushOwned(msg.token, msg.payload, msg.queuedAt)
-	if !ok {
-		if !closed {
-			s.closeOnQueueFailure("eventual state datagram", sendBufSize)
-		}
-		return
-	}
-	if wasEmpty {
-		s.signalWake()
-	}
 }
 
 func laneName(lane datagramLane) string {

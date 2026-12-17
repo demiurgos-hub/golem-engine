@@ -1476,7 +1476,8 @@ func TestDatagramArenaFastPathOwnerMultiAndLossRequeue(t *testing.T) {
 	// 4. Simulate packet loss of pkt2 token + new dirty bit -> merged retry mask!
 	ownerEnt.authCompact = []byte("MERGED-RETRY")
 	ownerEnt.pubCompact = []byte("PUB-RETRY")
-	s.applyEventualStateFeedback(sid, []golemnet.EventualStateDelivery{{Token: pkt2.StateToken, Delivered: false}})
+	s.enqueueEventualStateFeedback(&Session{ID: sid}, []golemnet.EventualStateDelivery{{Token: pkt2.StateToken, Delivered: false}})
+	s.applyEventualFeedbackInbox()
 	ownerEnt.revision = 5
 	ownerEnt.dirtyMask = 0b010
 	ownerEnt.handle.Mark()

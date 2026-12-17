@@ -49,7 +49,6 @@ func (s *Session) OutboundSnapshot(now time.Time) SessionOutboundSnapshot {
 	}
 	s.protocolMu.Lock()
 	p := s.protocol
-	out.EventualQueued += p.pendingEventualLen()
 	for _, m := range p.pendingOrdered {
 		out.PendingOrdered++
 		if m.inFlight {

@@ -495,12 +495,6 @@ func (t *eventualStateTracker) compactDirtyQueueNow() {
 	t.dirtyQueue = t.dirtyIDsInto(t.dirtyQueue[:0])
 }
 
-func (t *eventualStateTracker) applyFeedback(feedback []golemnet.EventualStateDelivery, isLive func(int64) bool) {
-	for _, f := range feedback {
-		t.applySingleFeedback(f, nil, isLive, nil)
-	}
-}
-
 func (t *eventualStateTracker) applySingleFeedback(f golemnet.EventualStateDelivery, reg *registry.Registry, isLive func(int64) bool, removed map[int64]uint64) {
 	n := len(t.inFlight)
 	if t.inFlightHead >= n {
@@ -635,17 +629,6 @@ func (s *Server) eventualTracker(sessionID int64) *eventualStateTracker {
 		s.eventualTrackers[sessionID] = t
 	}
 	return t
-}
-
-func (s *Server) applyEventualStateFeedback(sessionID int64, feedback []golemnet.EventualStateDelivery) {
-	if len(feedback) == 0 || s.eventualTrackers == nil {
-		return
-	}
-	if t := s.eventualTrackers[sessionID]; t != nil {
-		for _, f := range feedback {
-			t.applySingleFeedback(f, s.reg, nil, s.eventualRemoved)
-		}
-	}
 }
 
 func (s *Server) nextEventualStateToken() uint64 {

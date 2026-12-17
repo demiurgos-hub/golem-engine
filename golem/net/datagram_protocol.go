@@ -82,12 +82,6 @@ type EventualStateDelivery struct {
 	Delivered bool
 }
 
-type eventualStateDatagram struct {
-	token    uint64
-	payload  []byte
-	queuedAt time.Time
-}
-
 type pendingEventualStateDatagram struct {
 	packetSeq uint16
 	token     uint64
@@ -109,15 +103,13 @@ type datagramProtocolState struct {
 	ackDirty         bool
 	ackDueAt         time.Time
 
-	pendingOrdered      []*reliableDatagramMessage
-	pendingUnordered    []*reliableDatagramMessage
-	pendingEventual     []eventualStateDatagram
-	pendingEventualHead int
-	inFlightEventual    []pendingEventualStateDatagram
-	eventualExpiry      time.Time
-	eventualFeedback    []EventualStateDelivery
-	inboundPackets      uint64
-	inboundAckOnly      uint64
+	pendingOrdered   []*reliableDatagramMessage
+	pendingUnordered []*reliableDatagramMessage
+	inFlightEventual []pendingEventualStateDatagram
+	eventualExpiry   time.Time
+	eventualFeedback []EventualStateDelivery
+	inboundPackets   uint64
+	inboundAckOnly   uint64
 }
 
 func newDatagramProtocolState() *datagramProtocolState {

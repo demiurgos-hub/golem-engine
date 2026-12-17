@@ -211,12 +211,9 @@ func TestListenerSendEventualSlabOwnedReleasesOnErrors(t *testing.T) {
 func TestEventualAckDoesNotWakeWriter(t *testing.T) {
 	state := newDatagramProtocolState()
 	now := time.UnixMilli(1000)
-	if err := state.enqueueEventualState(10, []byte("state"), now); err != nil {
+	pkt, err := state.encodeEventualItemInto(eventualDatagramItem{token: 10, payload: []byte("state")}, now, nil)
+	if err != nil {
 		t.Fatal(err)
-	}
-	pkt, ok, err := state.nextEventualStatePacket(now)
-	if err != nil || !ok {
-		t.Fatalf("nextEventualStatePacket ok=%v err=%v", ok, err)
 	}
 	sent, err := decodeDatagramPacket(pkt)
 	if err != nil {
@@ -240,7 +237,7 @@ func TestEventualAckDoesNotWakeWriter(t *testing.T) {
 	if len(state.inFlightEventual) != 0 {
 		t.Fatalf("inFlightEventual len = %d, want 0", len(state.inFlightEventual))
 	}
-	fb := state.drainEventualFeedback()
+	fb := state.drainEventualFeedbackInto(nil)
 	if len(fb) != 1 || fb[0].Token != 10 || !fb[0].Delivered {
 		t.Fatalf("feedback = %+v, want delivered token 10", fb)
 	}

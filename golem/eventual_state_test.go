@@ -7,6 +7,12 @@ import (
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 )
 
+func (t *eventualStateTracker) applyFeedback(feedback []golemnet.EventualStateDelivery, isLive func(int64) bool) {
+	for _, f := range feedback {
+		t.applySingleFeedback(f, nil, isLive, nil)
+	}
+}
+
 type maskAwareEventualEntity struct {
 	id            int64
 	lastFlushMask uint64
@@ -426,7 +432,8 @@ func TestClearEventualEntitiesLazyRemovalAcrossIDReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Loss of tokOld (sent before removal) must NOT requeue onto the replacement.
-	srv.applyEventualStateFeedback(10, []golemnet.EventualStateDelivery{{Token: tokOld, Delivered: false}})
+	srv.enqueueEventualStateFeedback(&Session{ID: 10}, []golemnet.EventualStateDelivery{{Token: tokOld, Delivered: false}})
+	srv.applyEventualFeedbackInbox()
 	if tracker.hasDirty() {
 		t.Fatalf("lost pre-removal token requeued replacement entity: %+v", tracker.dirtyIDs())
 	}
@@ -434,7 +441,8 @@ func TestClearEventualEntitiesLazyRemovalAcrossIDReuse(t *testing.T) {
 	// A new token sent for the replacement MUST requeue on loss.
 	tokNew := srv.nextEventualStateToken()
 	tracker.markSent(tokNew, []eventualStateChange{{id: 1, mask: 0b010}})
-	srv.applyEventualStateFeedback(10, []golemnet.EventualStateDelivery{{Token: tokNew, Delivered: false}})
+	srv.enqueueEventualStateFeedback(&Session{ID: 10}, []golemnet.EventualStateDelivery{{Token: tokNew, Delivered: false}})
+	srv.applyEventualFeedbackInbox()
 	if got := tracker.dirtyChangesInto(nil); len(got) != 1 || got[0].id != 1 || got[0].mask != 0b010 {
 		t.Fatalf("replacement loss dirty = %+v, want id=1 mask=0b010", got)
 	}

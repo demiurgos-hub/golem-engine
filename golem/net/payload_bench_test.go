@@ -108,23 +108,28 @@ func BenchmarkNextEventualStatePacketLargeQueue(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
 		state := newDatagramProtocolState()
+		var q eventualQueue
 		for token := uint64(1); token <= 128; token++ {
-			if err := state.enqueueEventualState(token, payload, now); err != nil {
-				b.Fatal(err)
+			if ok, _, _ := q.pushOwned(token, payload, now); !ok {
+				b.Fatal("queue full")
 			}
 		}
 		b.StartTimer()
 		for token := uint64(1); token <= 128; token++ {
-			packet, ok, err := state.nextEventualStatePacket(now)
-			if err != nil || !ok {
-				b.Fatalf("nextEventualStatePacket token %d ok=%v err=%v", token, ok, err)
+			item, ok := q.pop()
+			if !ok {
+				b.Fatal("queue empty")
+			}
+			packet, err := state.encodeEventualItemInto(item, now, benchPacket[:0])
+			if err != nil {
+				b.Fatal(err)
 			}
 			benchPacket = packet
 		}
 	}
 }
 
-func BenchmarkNextEventualStatePacketNoPendingManyInFlight(b *testing.B) {
+func BenchmarkEventualStateExpiryManyInFlight(b *testing.B) {
 	now := time.UnixMilli(0)
 	state := newDatagramProtocolState()
 	for packetSeq := uint16(0); packetSeq < 128; packetSeq++ {
@@ -133,13 +138,8 @@ func BenchmarkNextEventualStatePacketNoPendingManyInFlight(b *testing.B) {
 
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		packet, ok, err := state.nextEventualStatePacket(now.Add(time.Millisecond))
-		if err != nil {
+		if err := state.checkEventualStateExpiry(now.Add(time.Millisecond)); err != nil {
 			b.Fatal(err)
 		}
-		if ok {
-			b.Fatal("nextEventualStatePacket returned packet for no pending sends")
-		}
-		benchPacket = packet
 	}
 }

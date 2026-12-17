@@ -169,12 +169,9 @@ func TestDatagramProtocolReliableUnorderedResendAndAck(t *testing.T) {
 func TestDatagramProtocolEventualStateAckFeedback(t *testing.T) {
 	state := newDatagramProtocolState()
 	now := time.UnixMilli(0)
-	if err := state.enqueueEventualState(99, []byte("state"), now); err != nil {
-		t.Fatalf("enqueueEventualState: %v", err)
-	}
-	packet, ok, err := state.nextEventualStatePacket(now)
-	if err != nil || !ok {
-		t.Fatalf("nextEventualStatePacket ok=%v err=%v", ok, err)
+	packet, err := state.encodeEventualItemInto(eventualDatagramItem{token: 99, payload: []byte("state")}, now, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 	decoded, err := decodeDatagramPacket(packet)
 	if err != nil {
@@ -186,7 +183,7 @@ func TestDatagramProtocolEventualStateAckFeedback(t *testing.T) {
 	if _, err := state.applyPeerAcks(decoded.Sequence, ackMask128{}, now.Add(time.Millisecond)); err != nil {
 		t.Fatalf("applyPeerAcks: %v", err)
 	}
-	feedback := state.drainEventualFeedback()
+	feedback := state.drainEventualFeedbackInto(nil)
 	if len(feedback) != 1 || feedback[0].Token != 99 || !feedback[0].Delivered {
 		t.Fatalf("feedback = %+v, want delivered token 99", feedback)
 	}
@@ -195,12 +192,9 @@ func TestDatagramProtocolEventualStateAckFeedback(t *testing.T) {
 func TestDatagramProtocolEventualStateLossFeedback(t *testing.T) {
 	state := newDatagramProtocolState()
 	now := time.UnixMilli(0)
-	if err := state.enqueueEventualState(7, []byte("old"), now); err != nil {
-		t.Fatalf("enqueueEventualState: %v", err)
-	}
-	packet, ok, err := state.nextEventualStatePacket(now)
-	if err != nil || !ok {
-		t.Fatalf("nextEventualStatePacket ok=%v err=%v", ok, err)
+	packet, err := state.encodeEventualItemInto(eventualDatagramItem{token: 7, payload: []byte("old")}, now, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 	decoded, err := decodeDatagramPacket(packet)
 	if err != nil {
@@ -209,84 +203,49 @@ func TestDatagramProtocolEventualStateLossFeedback(t *testing.T) {
 	if _, err := state.applyPeerAcks(decoded.Sequence+1, ackMask128{}, now.Add(time.Millisecond)); err != nil {
 		t.Fatalf("applyPeerAcks: %v", err)
 	}
-	feedback := state.drainEventualFeedback()
+	feedback := state.drainEventualFeedbackInto(nil)
 	if len(feedback) != 1 || feedback[0].Token != 7 || feedback[0].Delivered {
 		t.Fatalf("feedback = %+v, want lost token 7", feedback)
 	}
 }
 
-func TestDatagramProtocolPendingEventualQueueFIFOAndReuse(t *testing.T) {
-	state := newDatagramProtocolState()
+func TestEventualQueueFIFOAndReuse(t *testing.T) {
+	var q eventualQueue
 	now := time.UnixMilli(0)
-
-	for token := uint64(1); token <= 70; token++ {
-		if err := state.enqueueEventualState(token, []byte{byte(token)}, now); err != nil {
-			t.Fatalf("enqueueEventualState %d: %v", token, err)
+	push := func(first, last uint64) {
+		t.Helper()
+		for token := first; token <= last; token++ {
+			if ok, closed, _ := q.pushOwned(token, []byte{byte(token)}, now); !ok || closed {
+				t.Fatalf("rejected token %d", token)
+			}
 		}
 	}
-	for token := uint64(1); token <= 40; token++ {
-		packet, ok, err := state.nextEventualStatePacket(now)
-		if err != nil || !ok {
-			t.Fatalf("nextEventualStatePacket token %d ok=%v err=%v", token, ok, err)
-		}
-		decoded, err := decodeDatagramPacket(packet)
-		if err != nil {
-			t.Fatalf("decodeDatagramPacket token %d: %v", token, err)
-		}
-		if decoded.StateToken != token {
-			t.Fatalf("stateToken = %d, want %d", decoded.StateToken, token)
+	pop := func(first, last uint64) {
+		t.Helper()
+		for token := first; token <= last; token++ {
+			item, ok := q.pop()
+			if !ok || item.token != token || !bytes.Equal(item.payload, []byte{byte(token)}) {
+				t.Fatalf("got token %d payload %v, want token %d", item.token, item.payload, token)
+			}
 		}
 	}
-	if got, want := state.pendingEventualLen(), 30; got != want {
-		t.Fatalf("pendingEventualLen after partial drain = %d, want %d", got, want)
+	push(1, 70)
+	pop(1, 40)
+	if q.len() != 30 {
+		t.Fatalf("length after partial drain = %d", q.len())
 	}
-
-	for token := uint64(71); token <= 110; token++ {
-		if err := state.enqueueEventualState(token, []byte{byte(token)}, now); err != nil {
-			t.Fatalf("enqueueEventualState reused %d: %v", token, err)
-		}
+	push(71, sendBufSize+40) // wrap, then grow with a nonzero head
+	if ok, closed, _ := q.pushOwned(999, nil, now); ok || closed {
+		t.Fatal("full queue should reject before closing")
 	}
-	for token := uint64(41); token <= 110; token++ {
-		packet, ok, err := state.nextEventualStatePacket(now)
-		if err != nil || !ok {
-			t.Fatalf("nextEventualStatePacket reused token %d ok=%v err=%v", token, ok, err)
-		}
-		decoded, err := decodeDatagramPacket(packet)
-		if err != nil {
-			t.Fatalf("decodeDatagramPacket reused token %d: %v", token, err)
-		}
-		if decoded.StateToken != token {
-			t.Fatalf("reused stateToken = %d, want %d", decoded.StateToken, token)
-		}
+	pop(41, 41)
+	push(sendBufSize+41, sendBufSize+41)
+	if q.len() != sendBufSize {
+		t.Fatalf("length after reuse = %d", q.len())
 	}
-	if got := state.pendingEventualLen(); got != 0 {
-		t.Fatalf("pendingEventualLen after full drain = %d, want 0", got)
-	}
-	if state.pendingEventualHead != 0 {
-		t.Fatalf("pendingEventualHead after full drain = %d, want 0", state.pendingEventualHead)
-	}
-}
-
-func TestDatagramProtocolPendingEventualQueueOverflowCountsLiveItems(t *testing.T) {
-	state := newDatagramProtocolState()
-	now := time.UnixMilli(0)
-
-	for token := uint64(1); token <= sendBufSize; token++ {
-		if err := state.enqueueEventualState(token, []byte("x"), now); err != nil {
-			t.Fatalf("enqueueEventualState %d: %v", token, err)
-		}
-	}
-	if err := state.enqueueEventualState(uint64(sendBufSize+1), []byte("overflow"), now); err == nil {
-		t.Fatal("enqueueEventualState overflow returned nil")
-	}
-	if _, ok, err := state.nextEventualStatePacket(now); err != nil || !ok {
-		t.Fatalf("nextEventualStatePacket after full queue ok=%v err=%v", ok, err)
-	}
-	if err := state.enqueueEventualState(uint64(sendBufSize+1), []byte("reused"), now); err != nil {
-		t.Fatalf("enqueueEventualState after one pop: %v", err)
-	}
-	if got, want := state.pendingEventualLen(), sendBufSize; got != want {
-		t.Fatalf("pendingEventualLen after reuse = %d, want %d", got, want)
+	pop(42, sendBufSize+41)
+	if _, ok := q.pop(); ok || q.len() != 0 {
+		t.Fatal("expected empty queue")
 	}
 }
 
@@ -301,7 +260,7 @@ func TestDatagramProtocolEventualStateRefreshesLossPastAckWindow(t *testing.T) {
 	if len(state.inFlightEventual) != 0 {
 		t.Fatalf("inFlightEventual len = %d, want 0", len(state.inFlightEventual))
 	}
-	feedback := state.drainEventualFeedback()
+	feedback := state.drainEventualFeedbackInto(nil)
 	if len(feedback) != 1 || feedback[0].Token != 55 || feedback[0].Delivered {
 		t.Fatalf("feedback = %+v, want lost token 55", feedback)
 	}
@@ -310,21 +269,15 @@ func TestDatagramProtocolEventualStateRefreshesLossPastAckWindow(t *testing.T) {
 func TestDatagramProtocolEventualStateExpiryDeadline(t *testing.T) {
 	state := newDatagramProtocolState()
 	now := time.UnixMilli(0)
-	if err := state.enqueueEventualState(1, []byte("state"), now); err != nil {
-		t.Fatalf("enqueueEventualState: %v", err)
-	}
-	if _, ok, err := state.nextEventualStatePacket(now); err != nil || !ok {
-		t.Fatalf("nextEventualStatePacket ok=%v err=%v", ok, err)
-	}
 
-	beforeExpiry := now.Add(datagramEventualStateTTL - time.Millisecond)
-	if _, ok, err := state.nextEventualStatePacket(beforeExpiry); err != nil || ok {
-		t.Fatalf("before expiry ok=%v err=%v, want no packet and no error", ok, err)
+	if _, err := state.encodeEventualItemInto(eventualDatagramItem{token: 1, payload: []byte("state")}, now, nil); err != nil {
+		t.Fatal(err)
 	}
-
-	afterExpiry := now.Add(datagramEventualStateTTL + time.Millisecond)
-	if _, ok, err := state.nextEventualStatePacket(afterExpiry); !errors.Is(err, errEventualStateDatagramStalled) || ok {
-		t.Fatalf("after expiry ok=%v err=%v, want errEventualStateDatagramStalled", ok, err)
+	if err := state.checkEventualStateExpiry(now.Add(datagramEventualStateTTL - time.Millisecond)); err != nil {
+		t.Fatalf("before expiry: %v", err)
+	}
+	if err := state.checkEventualStateExpiry(now.Add(datagramEventualStateTTL + time.Millisecond)); !errors.Is(err, errEventualStateDatagramStalled) {
+		t.Fatalf("after expiry: %v", err)
 	}
 }
 
