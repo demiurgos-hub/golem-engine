@@ -16,7 +16,7 @@ namespace GolemEngine.Unity.Editor
     }
     internal sealed class NavigationBounds { public NavigationVector Min = new NavigationVector(), Max = new NavigationVector(); }
     internal sealed class NavigationTriangle { public uint[] Indices; public int Area; }
-    internal sealed class NavigationAsset { public string ID; public NavigationVector[] Vertices = Array.Empty<NavigationVector>(); public NavigationTriangle[] Triangles = Array.Empty<NavigationTriangle>(); internal GolemHeightfield Heightfield; }
+    internal sealed class NavigationAsset { public string ID; public NavigationVector[] Vertices = Array.Empty<NavigationVector>(); public NavigationTriangle[] Triangles = Array.Empty<NavigationTriangle>(); internal GolemHeightfield Heightfield; internal bool UnityDiagonal; }
     internal sealed class NavigationGeometryReference { public string Path, SHA256; }
     internal sealed class NavigationInstance { public string ID, AssetID; public ulong Revision; public double[] Transform; public bool Disabled; }
     internal sealed class NavigationVolume

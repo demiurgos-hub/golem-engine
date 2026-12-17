@@ -90,7 +90,7 @@ namespace GolemEngine.Unity.Editor
         private static void WriteNavigation(BinaryWriter writer, NavigationAsset asset)
         {
             WriteString(writer, asset.ID); WriteString(writer, asset.ID);
-            if (asset.Heightfield != null) { WriteHeightfield(writer, asset.Heightfield); return; }
+            if (asset.Heightfield != null) { WriteHeightfield(writer, asset.Heightfield, asset.UnityDiagonal); return; }
             writer.Write((byte)3);
             writer.Write(checked((uint)asset.Vertices.Length)); writer.Write(checked((uint)asset.Triangles.Length));
             foreach (var vertex in asset.Vertices) { writer.Write(vertex.X); writer.Write(vertex.Y); writer.Write(vertex.Z); }
@@ -98,10 +98,10 @@ namespace GolemEngine.Unity.Editor
             { writer.Write(triangle.Indices[0]); writer.Write(triangle.Indices[1]); writer.Write(triangle.Indices[2]); writer.Write(checked((byte)triangle.Area)); }
         }
 
-        private static void WriteHeightfield(BinaryWriter writer, GolemHeightfield heightfield)
+        private static void WriteHeightfield(BinaryWriter writer, GolemHeightfield heightfield, bool unityDiagonal = false)
         {
             heightfield.Validate();
-            writer.Write((byte)2); writer.Write(checked((uint)heightfield.Resolution));
+            writer.Write((byte)(unityDiagonal ? 4 : 2)); writer.Write(checked((uint)heightfield.Resolution));
             writer.Write(heightfield.SizeX); writer.Write(heightfield.SizeY); writer.Write(heightfield.SizeZ);
             writer.Write(checked((uint)heightfield.Samples.Length));
             foreach (var value in heightfield.Samples) writer.Write(value);

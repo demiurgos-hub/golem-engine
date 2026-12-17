@@ -25,6 +25,19 @@ namespace GolemEngine.Unity.Editor.Tests
         }
 
         [Test]
+        public void UnityDiagonalOnlyChangesTheNavigationKind()
+        {
+            var asset = new NavigationAsset { ID = "terrain", Heightfield = Terrain() };
+            var legacy = GolemGeometryDocument.BuildNavigation(new[] { asset });
+            asset.UnityDiagonal = true;
+            var current = GolemGeometryDocument.BuildNavigation(new[] { asset });
+            const int kind = 12 + 2 * (4 + 7);
+            Assert.That(legacy[kind], Is.EqualTo(2));
+            legacy[kind] = 4;
+            Assert.That(current, Is.EqualTo(legacy));
+        }
+
+        [Test]
         public void VersionTwoSourcesMatchSharedGoFixtures()
         {
             var physics = GolemPhysicsDocumentTests.Fixture(); physics.Version = 2; physics.Bodies[0].Kind = "static";

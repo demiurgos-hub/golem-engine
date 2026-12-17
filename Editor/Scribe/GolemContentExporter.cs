@@ -24,7 +24,9 @@ namespace GolemEngine.Unity.Editor
             if (set == null) throw new ArgumentNullException(nameof(set));
             if (!System.Text.RegularExpressions.Regex.IsMatch(set.Namespace ?? "", "^[A-Za-z0-9_][A-Za-z0-9_.-]*$")) throw new InvalidOperationException("Content namespace must be a stable nonempty key.");
             if (string.IsNullOrWhiteSpace(set.Output)) throw new InvalidOperationException("Content output stem is required.");
-            if (set.Roots == null || set.Roots.Count > GolemContentDocument.MaximumDefinitions) throw new InvalidOperationException("Invalid root count.");
+            if (set.Roots == null) throw new InvalidOperationException("Missing content roots.");
+            if (set.Roots.Count > GolemContentDocument.MaximumDefinitions)
+                throw new InvalidOperationException($"Selected {set.Roots.Count} roots, limit {GolemContentDocument.MaximumDefinitions}.");
             var definitions = new List<GolemContentDefinition>();
             var types = new List<GolemContentType>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -121,7 +123,7 @@ namespace GolemEngine.Unity.Editor
                 if (!bindings.TryGetValue(entity, out var path)) throw new InvalidOperationException(entity + ": provide an explicit existing entity schema file in the export set.");
                 if (!GolemScribeArtifacts.TryResolveContainedPath(projectRoot, path, out var absolute, out _, out var error)) throw new InvalidOperationException(error);
                 var file = new FileInfo(absolute);
-                if (!file.Exists || file.Length > GolemContentDocument.MaximumDocumentBytes) throw new InvalidOperationException(entity + ": missing or oversized entity schema " + path);
+                if (!file.Exists || file.Length > 16 * 1024 * 1024) throw new InvalidOperationException(entity + ": missing or oversized entity schema " + path);
                 var declarations = File.ReadAllLines(absolute).Where(l => l.StartsWith("entity:", StringComparison.Ordinal)).ToArray();
                 if (declarations.Length != 1 || !GolemYamlWriter.TryParseScalarToken(declarations[0].Substring(7).Trim(), out var actual) || actual != entity)
                     throw new InvalidOperationException(path + ": expected existing top-level entity: " + entity + ". Full entity validation remains owned by golem-bake.");
