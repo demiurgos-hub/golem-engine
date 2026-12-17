@@ -80,6 +80,7 @@ const (
 	StateUpdateLaneStream StateUpdateLane = "stream"
 	// StateUpdateLaneDatagram sends incremental entity updates over
 	// state-aware WebTransport datagrams that rebase lost fields to current values.
+	// Record order and packet grouping can vary across ticks and recipients.
 	StateUpdateLaneDatagram StateUpdateLane = "datagram"
 )
 

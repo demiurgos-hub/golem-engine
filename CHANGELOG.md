@@ -20,6 +20,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- WebTransport can group incremental entity records differently for each recipient and tick. Custom clients should reconcile changes by entity ID and revision. The record format is unchanged.
+
 - WebTransport datagram replication now reuses encoding and send buffers. Regenerate Go server entities with `golem-bake` to share compact deltas across recipients. Existing clients and the wire format remain compatible.
 - Low-level listeners can use `OnBorrowedEventualStateFeedback` to process ACK and loss feedback without an extra copy. The existing `OnEventualStateFeedback` hook still provides a slice that callers may retain.
 - The integrated WebTransport listener now defaults to four UDP sockets on Linux, capped at `GOMAXPROCS`. Set the count to `1` for the previous behavior, `0` for automatic selection or any positive count to override the cap. Linux startup fails if any requested socket cannot be opened. Other platforms use one socket and warn on explicit requests for more.
@@ -34,6 +36,10 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 - New Unity navigation terrain exports default to the physical a–d diagonal. Select legacy b–c to retain the previous split. Consumers of `NavigationAssets` should handle both meshes and heightfields.
 
 ### Fixed
+
+- WebTransport replication now reuses space left by entities leaving interest and out-of-order acknowledgements. Memory stays bounded by outstanding changes during continuous movement.
+- A rejected state datagram no longer counts toward replication totals or waits for an acknowledgement. The new slab send methods return an error matching `net.ErrSessionNotFound` if a closing or full queue rejects a nonempty batch. Existing byte-slice sends keep their previous behavior.
+- Releasing a rejected datagram buffer can safely call back into the listener. Session shutdown releases queued buffers outside the transport close guard.
 
 - Retained `OnUpdates` batches now keep their original entries across ticks. Replacing entries in a callback no longer changes the updates sent to clients during blind broadcast. Deleting another entity in the callback preserves the current removal IDs and revisions.
 - Filtered broadcast, field-of-interest changes and space transitions now send the deletion revision of the entity the client saw, even when `OnUpdates` reuses its ID. Callbacks receive repeated deletions in order.
