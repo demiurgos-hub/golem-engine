@@ -60,6 +60,60 @@ func TestListenerSlabReleaseReentersShutdown(t *testing.T) {
 	}
 }
 
+func TestConcurrentSlabRejection(t *testing.T) {
+	l := NewListener(nil, Config{Transport: TransportWebTransport})
+	s := newSession(1, &captureReliableChannel{}, &captureDatagramChannel{}, nil)
+	l.addSession(s)
+	const extra = 16
+	var owners [sendBufSize + extra]countingReleaser
+	payload := []byte{1}
+	frames := []SlabFrame{{Len: 1}}
+	send := func(i int) error {
+		if i%2 == 0 {
+			return l.SendEventualSlabOwned(s.ID, uint64(i+1), payload, frames, &owners[i])
+		}
+		var wakes StreamWakes
+		defer wakes.Flush()
+		return wakes.SendEventualSlabPrevalidated(s, uint64(i+1), payload, frames, &owners[i], time.Now())
+	}
+	for i := range sendBufSize {
+		if err := send(i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	results := make(chan error, extra)
+	for i := range extra {
+		go func() { results <- send(sendBufSize + i) }()
+	}
+	timeout := time.After(3 * time.Second)
+	for range extra {
+		select {
+		case err := <-results:
+			if !errors.Is(err, ErrSessionNotFound) {
+				t.Fatalf("rejected send returned %v", err)
+			}
+		case <-timeout:
+			t.Fatal("blocked on concurrent rejection")
+		}
+	}
+	select {
+	case <-s.closeDone:
+	case <-timeout:
+		t.Fatal("session did not close")
+	}
+	for i := range owners {
+		if n := owners[i].releases.Load(); n != 1 {
+			t.Fatalf("owner %d released %d times", i, n)
+		}
+	}
+	if err := l.SendEventualStateOwned(s.ID, 999, payload); err != nil {
+		t.Fatalf("legacy owned send: %v", err)
+	}
+	if err := l.SendEventualState(s.ID, 999, payload); err != nil {
+		t.Fatalf("legacy copied send: %v", err)
+	}
+}
+
 func TestEventualSlabEncodesAndReleasesExactlyOnce(t *testing.T) {
 	reliable := &captureReliableChannel{}
 	datagrams := &captureDatagramChannel{}

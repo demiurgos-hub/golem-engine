@@ -61,9 +61,17 @@ func replicationTestPeerWith(t testing.TB, cfg ServerConfig) (*Server, *webtrans
 	if err := s.WaitReady(readyCtx); err != nil {
 		t.Fatal(err)
 	}
+	peer, stream, sid := dialReplicationPeer(t, s)
+	return s, peer, stream, sid
+}
+
+func dialReplicationPeer(t testing.TB, s *Server) (*webtransport.Session, io.Reader, int64) {
+	t.Helper()
+	readyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	dialer := &webtransport.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	t.Cleanup(func() { _ = dialer.Close() })
-	_, peer, err := dialer.Dial(readyCtx, "https://"+addr+"/wt", nil)
+	_, peer, err := dialer.Dial(readyCtx, "https://"+s.config.Addr+"/wt", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,11 +89,11 @@ func replicationTestPeerWith(t testing.TB, cfg ServerConfig) (*Server, *webtrans
 		if m.kind != msgConnect {
 			t.Fatalf("expected connect, got %v", m.kind)
 		}
-		return s, peer, stream, m.sess.ID
+		return peer, stream, m.sess.ID
 	case <-readyCtx.Done():
 		t.Fatal("session was not admitted")
 	}
-	return nil, nil, nil, 0
+	return nil, nil, 0
 }
 
 func receiveReplicationDatagram(t testing.TB, peer *webtransport.Session) []byte {
@@ -1320,6 +1328,10 @@ type directCompactContractEntity struct {
 }
 
 func (e *directCompactContractEntity) Golem_DirectFlushSelf() any { return e }
+
+func (e *directCompactContractEntity) MarshalDeltaMask(uint64) ([]byte, error) {
+	return e.flush, nil
+}
 
 func (e *directCompactContractEntity) Golem_AppendCompactFlushUpdate(dst []byte, h *DirtyHandle) ([]byte, uint64, error) {
 	m := e.dirtyMask
