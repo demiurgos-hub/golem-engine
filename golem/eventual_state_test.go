@@ -35,6 +35,51 @@ func (e *maskAwareEventualEntity) MarshalDeltaMask(mask uint64) ([]byte, error) 
 	return append([]byte(nil), e.delta...), nil
 }
 
+func TestInFlightStorageUnderInterestChurn(t *testing.T) {
+	for _, mode := range []string{"exit", "partial", "out-of-order", "overwrite"} {
+		t.Run(mode, func(t *testing.T) {
+			var tracker eventualStateTracker
+			anchor := eventualStateChange{id: 1, mask: 1}
+			tracker.markSent(1, []eventualStateChange{anchor})
+			var capacity int
+			for i := uint64(2); i < 100002; i++ {
+				current := eventualStateChange{id: int64(i%2 + 2), mask: 1 << (i % 32)}
+				token := i
+				switch mode {
+				case "exit":
+					tracker.markSent(i, []eventualStateChange{current})
+					tracker.clearEntity(anchor.id)
+					tracker.applySingleFeedback(golemnet.EventualStateDelivery{Token: i - 1, Delivered: i%2 == 0}, nil, nil, nil)
+					anchor = current
+				case "partial":
+					tracker.markSent(i, []eventualStateChange{anchor, current})
+					tracker.clearEntity(current.id)
+					tracker.applySingleFeedback(golemnet.EventualStateDelivery{Token: i, Delivered: true}, nil, nil, nil)
+					token = 1
+				case "out-of-order":
+					tracker.markSent(i, []eventualStateChange{current})
+					tracker.applySingleFeedback(golemnet.EventualStateDelivery{Token: i, Delivered: true}, nil, nil, nil)
+					token = 1
+				case "overwrite":
+					token = 1
+					tracker.markSent(token, []eventualStateChange{current})
+					anchor = current
+				}
+				got, ok := tracker.inFlightChangesForToken(token)
+				if !ok || len(got) != 1 || got[0] != anchor || tracker.inFlightCount() != 1 || tracker.hasDirty() {
+					t.Fatalf("iteration %d: unexpected in-flight changes %v, dirty %v", i, got, tracker.dirtySet)
+				}
+				if i == 64 {
+					capacity = cap(tracker.inFlightBuf)
+				}
+			}
+			if got := cap(tracker.inFlightBuf); got != capacity {
+				t.Fatalf("capacity grew from %d to %d with one surviving change", capacity, got)
+			}
+		})
+	}
+}
+
 func eventualFullChanges(ids ...int64) []eventualStateChange {
 	changes := make([]eventualStateChange, len(ids))
 	for i, id := range ids {

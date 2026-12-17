@@ -15,6 +15,51 @@ type countingReleaser struct {
 
 func (r *countingReleaser) Release() { r.releases.Add(1) }
 
+type releaseCallback func()
+
+func (fn releaseCallback) Release() { fn() }
+
+func TestListenerSlabReleaseReentersShutdown(t *testing.T) {
+	for _, mode := range []string{"empty", "closing", "overflow"} {
+		t.Run(mode, func(t *testing.T) {
+			l := NewListener(nil, Config{Transport: TransportWebTransport})
+			s := newSession(1, &captureReliableChannel{}, &captureDatagramChannel{}, nil)
+			l.addSession(s)
+			frames := []SlabFrame{{Len: 1}}
+			switch mode {
+			case "empty":
+				frames = nil
+			case "closing":
+				s.beginClose("")
+			case "overflow":
+				for i := range sendBufSize {
+					if err := s.SendEventualState(uint64(i+1), []byte("x")); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			var calls atomic.Int32
+			owner := releaseCallback(func() {
+				calls.Add(1)
+				l.CloseSessions()
+			})
+			done := make(chan error, 1)
+			go func() { done <- l.SendEventualSlabOwned(s.ID, 999, []byte("x"), frames, owner) }()
+			select {
+			case err := <-done:
+				if mode == "empty" && err != nil || mode != "empty" && !errors.Is(err, ErrSessionNotFound) {
+					t.Fatalf("unexpected submission result: %v", err)
+				}
+				if calls.Load() != 1 || !s.IsClosing() {
+					t.Fatalf("releases=%d closing=%t", calls.Load(), s.IsClosing())
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("owner could not re-enter listener shutdown")
+			}
+		})
+	}
+}
+
 func TestEventualSlabEncodesAndReleasesExactlyOnce(t *testing.T) {
 	reliable := &captureReliableChannel{}
 	datagrams := &captureDatagramChannel{}
@@ -89,6 +134,9 @@ func TestEventualSlabReleaseOnCloseOverflowAndReject(t *testing.T) {
 		err := wakes.SendEventualSlabPrevalidated(sess, uint64(i+1), slab, frames, owners[i], now)
 		if i < sendBufSize && err != nil {
 			t.Fatalf("enqueue %d: %v", i, err)
+		}
+		if i == sendBufSize && !errors.Is(err, ErrSessionNotFound) {
+			t.Errorf("overflow returned %v, want ErrSessionNotFound", err)
 		}
 	}
 	wakes.Flush()
