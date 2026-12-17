@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
+	b "github.com/demiurgos-hub/box3d-go"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
-	b "github.com/gataengine/box3d-go"
 )
 
 func bindingFixture(t *testing.T, desc p.ShapeDesc) (*World, p.BodyHandle, p.ShapeHandle) {

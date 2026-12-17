@@ -651,6 +651,60 @@ func TestHealthAndMetrics(t *testing.T) {
 	}
 }
 
+type shutdownOnUpgrade struct {
+	http.ResponseWriter
+	http.Hijacker
+	startShutdown func()
+}
+
+func (w shutdownOnUpgrade) WriteHeader(status int) {
+	if status == http.StatusSwitchingProtocols {
+		w.startShutdown()
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func TestShutdownDuringUpgrade(t *testing.T) {
+	for _, role := range []string{"agent", "client"} {
+		t.Run(role, func(t *testing.T) {
+			h := newTestHub(t, nil).hub
+			closed := make(chan error, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				h.Handler().ServeHTTP(shutdownOnUpgrade{w, w.(http.Hijacker), func() {
+					// Stop the hub after admission but before Accept returns the socket.
+					go func() { closed <- h.Close(ctx) }()
+					<-h.stop
+				}}, r)
+			}))
+			defer srv.Close()
+			th := &testHub{t: t, hub: h, server: srv}
+			var p *peer
+			if role == "agent" {
+				var err error
+				p, _, err = th.dialAgent(testToken)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				p = th.browser(nil)
+			}
+			if code := p.closeCode(); code != closeServiceRestart {
+				t.Fatalf("close = %d, want service restart", code)
+			}
+			if err := <-closed; err != nil {
+				t.Fatal(err)
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if h.pending != 0 || len(h.pendingByIP)+len(h.agents)+len(h.clients) != 0 {
+				t.Fatal("shutdown left a registered socket or pending reservation")
+			}
+		})
+	}
+}
+
 func TestShutdownClosesSocketsWithServiceRestart(t *testing.T) {
 	th := newTestHub(t, nil)
 	agent := th.agent("cave-1", nil)

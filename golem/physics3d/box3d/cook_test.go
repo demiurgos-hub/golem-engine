@@ -9,9 +9,9 @@ import (
 	"os"
 	"testing"
 
+	b "github.com/demiurgos-hub/box3d-go"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 	"github.com/demiurgos-hub/golem-engine/golem/physics3d/content"
-	b "github.com/gataengine/box3d-go"
 )
 
 func cookWorld(t *testing.T) *World {

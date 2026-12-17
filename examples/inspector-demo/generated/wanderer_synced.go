@@ -3,6 +3,7 @@ package generated
 
 import (
 	"sync"
+	_atomic "sync/atomic"
 
 	"github.com/demiurgos-hub/golem-engine/golem"
 	"github.com/demiurgos-hub/golem-engine/golem/pb"
@@ -26,20 +27,24 @@ const (
 )
 
 type SyncedWanderer struct {
-	mu            sync.Mutex
-	entityID      int64
-	posX          float32
-	posY          float32
-	posZ          float32
-	name          string
+	mu       sync.Mutex
+	entityID int64
+	posX     float32
+	posY     float32
+	posZ     float32
+	// Keep position reads beside the lock and dirty mask.
+	dirty         uint64
+	lastFlushMask uint64
+	revision      uint64
 	hp            int32
 	gold          uint32
 	tags          []string
 	stats         map[string]int32
 	bag           []Item
-	dirty         uint64
-	lastFlushMask uint64
-	revision      uint64
+	name          string
+	// golem_dirtyHandle tells the registry about the first change since a
+	// flush (see BindDirtyHandle); nil while the registry polls this entity.
+	golem_dirtyHandle *golem.DirtyHandle
 	// srv is a runtime-only back-reference set by CreateEntity; it is not part
 	// of wire or snapshot state.
 	srv *golem.Server
@@ -91,6 +96,29 @@ func (s *SyncedWanderer) Server() *golem.Server {
 	return s.srv
 }
 
+// BindDirtyHandle is called by the registry when the entity is published. It
+// accepts the handle, so the registry calls FlushUpdate only on a tick after
+// a setter changed the entity instead of on every tick. Wrapper types that
+// embed *SyncedWanderer inherit this. A wrapper that overrides FlushUpdate to
+// send or prepare anything the setters do not report must also override
+// BindDirtyHandle to return false, which keeps the registry calling
+// FlushUpdate every tick.
+func (s *SyncedWanderer) BindDirtyHandle(h *golem.DirtyHandle) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.golem_dirtyHandle = h
+	return h != nil
+}
+
+// golem_markDirty records changed fields and tells the registry about the
+// first ones since a flush. The caller holds s.mu.
+func (s *SyncedWanderer) golem_markDirty(mask uint64) {
+	if s.dirty == 0 && s.golem_dirtyHandle != nil {
+		s.golem_dirtyHandle.Mark()
+	}
+	s.dirty |= mask
+}
+
 func (s *SyncedWanderer) TypeName() string { return "Wanderer" }
 
 // StateRevision returns the current entity state revision used to reject stale updates.
@@ -137,12 +165,12 @@ func (s *SyncedWanderer) SetPosition(x, y float32) {
 	changed := false
 	if s.posX != x {
 		s.posX = x
-		s.dirty |= wandererFieldPosX
+		s.golem_markDirty(wandererFieldPosX)
 		changed = true
 	}
 	if s.posY != y {
 		s.posY = y
-		s.dirty |= wandererFieldPosY
+		s.golem_markDirty(wandererFieldPosY)
 		changed = true
 	}
 	if changed {
@@ -157,17 +185,17 @@ func (s *SyncedWanderer) SetPosition3D(x, y, z float32) {
 	changed := false
 	if s.posX != x {
 		s.posX = x
-		s.dirty |= wandererFieldPosX
+		s.golem_markDirty(wandererFieldPosX)
 		changed = true
 	}
 	if s.posY != y {
 		s.posY = y
-		s.dirty |= wandererFieldPosY
+		s.golem_markDirty(wandererFieldPosY)
 		changed = true
 	}
 	if s.posZ != z {
 		s.posZ = z
-		s.dirty |= wandererFieldPosZ
+		s.golem_markDirty(wandererFieldPosZ)
 		changed = true
 	}
 	if changed {
@@ -181,33 +209,29 @@ func (s *SyncedWanderer) SetPosition3D(x, y, z float32) {
 func (s *SyncedWanderer) GetSyncedWanderer() *SyncedWanderer { return s }
 
 func (s *SyncedWanderer) Hp() int32 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.hp
+	return _atomic.LoadInt32(&s.hp)
 }
 
 func (s *SyncedWanderer) SetHp(v int32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.hp != v {
-		s.hp = v
-		s.dirty |= wandererFieldHp
+		_atomic.StoreInt32(&s.hp, v)
+		s.golem_markDirty(wandererFieldHp)
 		s.revision++
 	}
 }
 
 func (s *SyncedWanderer) Gold() uint32 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.gold
+	return _atomic.LoadUint32(&s.gold)
 }
 
 func (s *SyncedWanderer) SetGold(v uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.gold != v {
-		s.gold = v
-		s.dirty |= wandererFieldGold
+		_atomic.StoreUint32(&s.gold, v)
+		s.golem_markDirty(wandererFieldGold)
 		s.revision++
 	}
 }
@@ -222,7 +246,7 @@ func (s *SyncedWanderer) SetTags(v []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tags = v
-	s.dirty |= wandererFieldTags
+	s.golem_markDirty(wandererFieldTags)
 	s.revision++
 }
 
@@ -236,7 +260,7 @@ func (s *SyncedWanderer) SetStats(v map[string]int32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stats = v
-	s.dirty |= wandererFieldStats
+	s.golem_markDirty(wandererFieldStats)
 	s.revision++
 }
 
@@ -250,7 +274,7 @@ func (s *SyncedWanderer) SetBag(v []Item) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.bag = v
-	s.dirty |= wandererFieldBag
+	s.golem_markDirty(wandererFieldBag)
 	s.revision++
 }
 
@@ -337,49 +361,169 @@ func (s *SyncedWanderer) FullState() *WandererState {
 	}
 }
 
+// Golem_DirectFlushSelf returns the concrete *SyncedWanderer pointer so the
+// registry enables direct slab flushing only when this entity is not wrapped
+// by an outer type that may override FlushUpdate.
+func (s *SyncedWanderer) Golem_DirectFlushSelf() any { return s }
+
+// golem_appendDeltaLocked appends an EntityUpdate carrying WandererDelta for
+// mask directly into dst without intermediate delta/envelope allocations.
+// Caller holds s.mu.
+func (s *SyncedWanderer) golem_appendDeltaLocked(_dst []byte, _mask uint64) []byte {
+	_d := s.deltaFromMaskLocked(_mask)
+	var _buf [128]byte
+	_inner := _d.golemAppendMarshal(_buf[:0])
+	return pb.AppendFramedMessage(_dst, _golemEntityTagWandererDelta, _inner)
+}
+
+// Golem_AppendFlushUpdate flushes dirty fields directly into dst and returns
+// the extended slice and flushed field mask (0 if nothing changed).
+// Only the registry may pass its currently dequeued handle.
+func (s *SyncedWanderer) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
+	s.mu.Lock()
+	_mask := s.dirty
+	s.lastFlushMask = _mask
+	s.dirty = 0
+	if _mask == 0 {
+		if _queued != nil && _queued == s.golem_dirtyHandle {
+			_queued.ClearQueued()
+		}
+		s.mu.Unlock()
+		return _dst, 0, nil
+	}
+	_dst = s.golem_appendDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, _mask, nil
+}
+
+// Golem_AppendDeltaMask appends an EntityUpdate delta for the current values
+// selected by mask directly into dst.
+func (s *SyncedWanderer) Golem_AppendDeltaMask(_dst []byte, _mask uint64) ([]byte, error) {
+	if _mask == 0 {
+		return _dst, nil
+	}
+	s.mu.Lock()
+	_dst = s.golem_appendDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, nil
+}
+
 func (s *SyncedWanderer) FlushUpdate() ([]byte, error) {
-	d := s.FlushDelta()
-	if d == nil {
-		return nil, nil
+	var _buf [128]byte
+	_out, _mask, _err := s.Golem_AppendFlushUpdate(_buf[:0], nil)
+	if _err != nil || _mask == 0 {
+		return nil, _err
 	}
-	msg := &EntityUpdate{
-		Payload: &EntityUpdate_WandererDelta{WandererDelta: d},
-	}
-	return msg.Marshal(), nil
+	return append([]byte(nil), _out...), nil
 }
 
 // MarshalDeltaMask returns an EntityUpdate delta for the current values in mask.
 func (s *SyncedWanderer) MarshalDeltaMask(mask uint64) ([]byte, error) {
-	s.mu.Lock()
-	d := s.deltaFromMaskLocked(mask)
-	s.mu.Unlock()
-	if d == nil {
+	if mask == 0 {
 		return nil, nil
 	}
-	msg := &EntityUpdate{
-		Payload: &EntityUpdate_WandererDelta{WandererDelta: d},
+	var _buf [128]byte
+	_out, _err := s.Golem_AppendDeltaMask(_buf[:0], mask)
+	if _err != nil || len(_out) == 0 {
+		return nil, _err
 	}
-	return msg.Marshal(), nil
+	return append([]byte(nil), _out...), nil
+}
+
+// golem_appendCompactDeltaLocked appends a compact datagram record for mask
+// directly into dst without intermediate delta struct or slice allocations.
+// Caller holds s.mu.
+func (s *SyncedWanderer) golem_appendCompactDeltaLocked(_dst []byte, _mask uint64) []byte {
+	_d := s.deltaFromMaskLocked(_mask)
+	_d.EntityId = 0
+	_d.Revision = 0
+	_dst = pb.AppendInt64(_dst, s.entityID)
+	_dst = pb.AppendUint64(_dst, s.revision)
+	_dst = pb.AppendUint64(_dst, _mask)
+	return _d.golemAppendMarshal(_dst)
+}
+
+// Golem_AppendCompactFlushUpdate flushes dirty fields directly into dst as a
+// compact datagram record and returns the extended slice and flushed mask
+// (0 if nothing changed). Only the registry may pass its dequeued handle.
+func (s *SyncedWanderer) Golem_AppendCompactFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
+	s.mu.Lock()
+	_mask := s.dirty
+	s.lastFlushMask = _mask
+	s.dirty = 0
+	if _mask == 0 {
+		if _queued != nil && _queued == s.golem_dirtyHandle {
+			_queued.ClearQueued()
+		}
+		s.mu.Unlock()
+		return _dst, 0, nil
+	}
+	_dst = s.golem_appendCompactDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, _mask, nil
+}
+
+// Golem_AppendCompactDeltaMask appends a compact datagram record for the
+// current values selected by mask directly into dst.
+func (s *SyncedWanderer) Golem_AppendCompactDeltaMask(_dst []byte, _mask uint64) ([]byte, error) {
+	if _mask == 0 {
+		return _dst, nil
+	}
+	s.mu.Lock()
+	_dst = s.golem_appendCompactDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, nil
 }
 
 // MarshalCompactDeltaMask returns a compact datagram record for current values in mask.
 func (s *SyncedWanderer) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
-	s.mu.Lock()
-	d := s.deltaFromMaskLocked(mask)
-	entityID := s.entityID
-	revision := s.revision
-	s.mu.Unlock()
-	if d == nil {
+	if mask == 0 {
 		return nil, nil
 	}
-	d.EntityId = 0
-	d.Revision = 0
-	w := &pb.Writer{}
-	w.Int64(entityID)
-	w.Uint64(revision)
-	w.Uint64(mask)
-	w.Raw(d.Marshal())
-	return w.Finish(), nil
+	var _buf [128]byte
+	_out, _err := s.Golem_AppendCompactDeltaMask(_buf[:0], mask)
+	if _err != nil || len(_out) == 0 {
+		return nil, _err
+	}
+	return append([]byte(nil), _out...), nil
+}
+
+// Golem_AppendFullUpdate appends the requested view to a replication buffer.
+func (s *SyncedWanderer) Golem_AppendFullUpdate(_dst []byte, _public bool) []byte {
+	var st *WandererState
+	s.mu.Lock()
+	if _public {
+		st = &WandererState{
+			EntityId: s.entityID,
+			PosX:     s.posX,
+			PosY:     s.posY,
+			PosZ:     s.posZ,
+			Revision: s.revision,
+			Name:     s.name,
+			Hp:       s.hp,
+			Tags:     s.tags,
+			Stats:    s.stats,
+			Bag:      s.bag,
+		}
+	} else {
+		st = &WandererState{
+			EntityId: s.entityID,
+			PosX:     s.posX,
+			PosY:     s.posY,
+			PosZ:     s.posZ,
+			Revision: s.revision,
+			Name:     s.name,
+			Hp:       s.hp,
+			Gold:     s.gold,
+			Tags:     s.tags,
+			Stats:    s.stats,
+			Bag:      s.bag,
+		}
+	}
+	s.mu.Unlock()
+	_start := len(_dst)
+	_dst = st.golemAppendMarshal(append(_dst, 0, 0))
+	return pb.PatchFramedHeader(_dst, _start, _golemEntityTagWandererState)
 }
 
 func (s *SyncedWanderer) FullUpdate() ([]byte, error) {
@@ -432,8 +576,8 @@ func (s *SyncedWanderer) ApplyState(st *WandererState) {
 	s.posZ = st.PosZ
 	s.revision = st.Revision
 	s.name = st.Name
-	s.hp = st.Hp
-	s.gold = st.Gold
+	_atomic.StoreInt32(&s.hp, st.Hp)
+	_atomic.StoreUint32(&s.gold, st.Gold)
 	s.tags = st.Tags
 	s.stats = st.Stats
 	s.bag = st.Bag

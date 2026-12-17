@@ -21,17 +21,21 @@ const (
 )
 
 type SyncedMerchant struct {
-	mu            sync.Mutex
-	entityID      int64
-	posX          float32
-	posY          float32
-	posZ          float32
-	shop          string
-	mood          string
-	stock         map[string]uint32
+	mu       sync.Mutex
+	entityID int64
+	posX     float32
+	posY     float32
+	posZ     float32
+	// Keep position reads beside the lock and dirty mask.
 	dirty         uint64
 	lastFlushMask uint64
 	revision      uint64
+	mood          string
+	stock         map[string]uint32
+	shop          string
+	// golem_dirtyHandle tells the registry about the first change since a
+	// flush (see BindDirtyHandle); nil while the registry polls this entity.
+	golem_dirtyHandle *golem.DirtyHandle
 	// srv is a runtime-only back-reference set by CreateEntity; it is not part
 	// of wire or snapshot state.
 	srv *golem.Server
@@ -80,6 +84,29 @@ func (s *SyncedMerchant) Server() *golem.Server {
 	return s.srv
 }
 
+// BindDirtyHandle is called by the registry when the entity is published. It
+// accepts the handle, so the registry calls FlushUpdate only on a tick after
+// a setter changed the entity instead of on every tick. Wrapper types that
+// embed *SyncedMerchant inherit this. A wrapper that overrides FlushUpdate to
+// send or prepare anything the setters do not report must also override
+// BindDirtyHandle to return false, which keeps the registry calling
+// FlushUpdate every tick.
+func (s *SyncedMerchant) BindDirtyHandle(h *golem.DirtyHandle) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.golem_dirtyHandle = h
+	return h != nil
+}
+
+// golem_markDirty records changed fields and tells the registry about the
+// first ones since a flush. The caller holds s.mu.
+func (s *SyncedMerchant) golem_markDirty(mask uint64) {
+	if s.dirty == 0 && s.golem_dirtyHandle != nil {
+		s.golem_dirtyHandle.Mark()
+	}
+	s.dirty |= mask
+}
+
 func (s *SyncedMerchant) TypeName() string { return "Merchant" }
 
 // StateRevision returns the current entity state revision used to reject stale updates.
@@ -126,12 +153,12 @@ func (s *SyncedMerchant) SetPosition(x, y float32) {
 	changed := false
 	if s.posX != x {
 		s.posX = x
-		s.dirty |= merchantFieldPosX
+		s.golem_markDirty(merchantFieldPosX)
 		changed = true
 	}
 	if s.posY != y {
 		s.posY = y
-		s.dirty |= merchantFieldPosY
+		s.golem_markDirty(merchantFieldPosY)
 		changed = true
 	}
 	if changed {
@@ -146,17 +173,17 @@ func (s *SyncedMerchant) SetPosition3D(x, y, z float32) {
 	changed := false
 	if s.posX != x {
 		s.posX = x
-		s.dirty |= merchantFieldPosX
+		s.golem_markDirty(merchantFieldPosX)
 		changed = true
 	}
 	if s.posY != y {
 		s.posY = y
-		s.dirty |= merchantFieldPosY
+		s.golem_markDirty(merchantFieldPosY)
 		changed = true
 	}
 	if s.posZ != z {
 		s.posZ = z
-		s.dirty |= merchantFieldPosZ
+		s.golem_markDirty(merchantFieldPosZ)
 		changed = true
 	}
 	if changed {
@@ -180,7 +207,7 @@ func (s *SyncedMerchant) SetMood(v string) {
 	defer s.mu.Unlock()
 	if s.mood != v {
 		s.mood = v
-		s.dirty |= merchantFieldMood
+		s.golem_markDirty(merchantFieldMood)
 		s.revision++
 	}
 }
@@ -195,7 +222,7 @@ func (s *SyncedMerchant) SetStock(v map[string]uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stock = v
-	s.dirty |= merchantFieldStock
+	s.golem_markDirty(merchantFieldStock)
 	s.revision++
 }
 
@@ -266,49 +293,151 @@ func (s *SyncedMerchant) FullState() *MerchantState {
 	}
 }
 
+// Golem_DirectFlushSelf returns the concrete *SyncedMerchant pointer so the
+// registry enables direct slab flushing only when this entity is not wrapped
+// by an outer type that may override FlushUpdate.
+func (s *SyncedMerchant) Golem_DirectFlushSelf() any { return s }
+
+// golem_appendDeltaLocked appends an EntityUpdate carrying MerchantDelta for
+// mask directly into dst without intermediate delta/envelope allocations.
+// Caller holds s.mu.
+func (s *SyncedMerchant) golem_appendDeltaLocked(_dst []byte, _mask uint64) []byte {
+	_d := s.deltaFromMaskLocked(_mask)
+	var _buf [128]byte
+	_inner := _d.golemAppendMarshal(_buf[:0])
+	return pb.AppendFramedMessage(_dst, _golemEntityTagMerchantDelta, _inner)
+}
+
+// Golem_AppendFlushUpdate flushes dirty fields directly into dst and returns
+// the extended slice and flushed field mask (0 if nothing changed).
+// Only the registry may pass its currently dequeued handle.
+func (s *SyncedMerchant) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
+	s.mu.Lock()
+	_mask := s.dirty
+	s.lastFlushMask = _mask
+	s.dirty = 0
+	if _mask == 0 {
+		if _queued != nil && _queued == s.golem_dirtyHandle {
+			_queued.ClearQueued()
+		}
+		s.mu.Unlock()
+		return _dst, 0, nil
+	}
+	_dst = s.golem_appendDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, _mask, nil
+}
+
+// Golem_AppendDeltaMask appends an EntityUpdate delta for the current values
+// selected by mask directly into dst.
+func (s *SyncedMerchant) Golem_AppendDeltaMask(_dst []byte, _mask uint64) ([]byte, error) {
+	if _mask == 0 {
+		return _dst, nil
+	}
+	s.mu.Lock()
+	_dst = s.golem_appendDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, nil
+}
+
 func (s *SyncedMerchant) FlushUpdate() ([]byte, error) {
-	d := s.FlushDelta()
-	if d == nil {
-		return nil, nil
+	var _buf [128]byte
+	_out, _mask, _err := s.Golem_AppendFlushUpdate(_buf[:0], nil)
+	if _err != nil || _mask == 0 {
+		return nil, _err
 	}
-	msg := &EntityUpdate{
-		Payload: &EntityUpdate_MerchantDelta{MerchantDelta: d},
-	}
-	return msg.Marshal(), nil
+	return append([]byte(nil), _out...), nil
 }
 
 // MarshalDeltaMask returns an EntityUpdate delta for the current values in mask.
 func (s *SyncedMerchant) MarshalDeltaMask(mask uint64) ([]byte, error) {
-	s.mu.Lock()
-	d := s.deltaFromMaskLocked(mask)
-	s.mu.Unlock()
-	if d == nil {
+	if mask == 0 {
 		return nil, nil
 	}
-	msg := &EntityUpdate{
-		Payload: &EntityUpdate_MerchantDelta{MerchantDelta: d},
+	var _buf [128]byte
+	_out, _err := s.Golem_AppendDeltaMask(_buf[:0], mask)
+	if _err != nil || len(_out) == 0 {
+		return nil, _err
 	}
-	return msg.Marshal(), nil
+	return append([]byte(nil), _out...), nil
+}
+
+// golem_appendCompactDeltaLocked appends a compact datagram record for mask
+// directly into dst without intermediate delta struct or slice allocations.
+// Caller holds s.mu.
+func (s *SyncedMerchant) golem_appendCompactDeltaLocked(_dst []byte, _mask uint64) []byte {
+	_d := s.deltaFromMaskLocked(_mask)
+	_d.EntityId = 0
+	_d.Revision = 0
+	_dst = pb.AppendInt64(_dst, s.entityID)
+	_dst = pb.AppendUint64(_dst, s.revision)
+	_dst = pb.AppendUint64(_dst, _mask)
+	return _d.golemAppendMarshal(_dst)
+}
+
+// Golem_AppendCompactFlushUpdate flushes dirty fields directly into dst as a
+// compact datagram record and returns the extended slice and flushed mask
+// (0 if nothing changed). Only the registry may pass its dequeued handle.
+func (s *SyncedMerchant) Golem_AppendCompactFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
+	s.mu.Lock()
+	_mask := s.dirty
+	s.lastFlushMask = _mask
+	s.dirty = 0
+	if _mask == 0 {
+		if _queued != nil && _queued == s.golem_dirtyHandle {
+			_queued.ClearQueued()
+		}
+		s.mu.Unlock()
+		return _dst, 0, nil
+	}
+	_dst = s.golem_appendCompactDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, _mask, nil
+}
+
+// Golem_AppendCompactDeltaMask appends a compact datagram record for the
+// current values selected by mask directly into dst.
+func (s *SyncedMerchant) Golem_AppendCompactDeltaMask(_dst []byte, _mask uint64) ([]byte, error) {
+	if _mask == 0 {
+		return _dst, nil
+	}
+	s.mu.Lock()
+	_dst = s.golem_appendCompactDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, nil
 }
 
 // MarshalCompactDeltaMask returns a compact datagram record for current values in mask.
 func (s *SyncedMerchant) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
-	s.mu.Lock()
-	d := s.deltaFromMaskLocked(mask)
-	entityID := s.entityID
-	revision := s.revision
-	s.mu.Unlock()
-	if d == nil {
+	if mask == 0 {
 		return nil, nil
 	}
-	d.EntityId = 0
-	d.Revision = 0
-	w := &pb.Writer{}
-	w.Int64(entityID)
-	w.Uint64(revision)
-	w.Uint64(mask)
-	w.Raw(d.Marshal())
-	return w.Finish(), nil
+	var _buf [128]byte
+	_out, _err := s.Golem_AppendCompactDeltaMask(_buf[:0], mask)
+	if _err != nil || len(_out) == 0 {
+		return nil, _err
+	}
+	return append([]byte(nil), _out...), nil
+}
+
+// Golem_AppendFullUpdate appends the requested view to a replication buffer.
+func (s *SyncedMerchant) Golem_AppendFullUpdate(_dst []byte, _public bool) []byte {
+	var st *MerchantState
+	s.mu.Lock()
+	st = &MerchantState{
+		EntityId: s.entityID,
+		PosX:     s.posX,
+		PosY:     s.posY,
+		PosZ:     s.posZ,
+		Revision: s.revision,
+		Shop:     s.shop,
+		Mood:     s.mood,
+		Stock:    s.stock,
+	}
+	s.mu.Unlock()
+	_start := len(_dst)
+	_dst = st.golemAppendMarshal(append(_dst, 0, 0))
+	return pb.PatchFramedHeader(_dst, _start, _golemEntityTagMerchantState)
 }
 
 func (s *SyncedMerchant) FullUpdate() ([]byte, error) {

@@ -3,6 +3,7 @@ package generated
 
 import (
 	"sync"
+	_atomic "sync/atomic"
 
 	"github.com/demiurgos-hub/golem-engine/golem"
 	"github.com/demiurgos-hub/golem-engine/golem/pb"
@@ -20,16 +21,20 @@ const (
 )
 
 type SyncedMonster struct {
-	mu            sync.Mutex
-	entityID      int64
-	posX          float32
-	posY          float32
-	posZ          float32
-	definitionId  string
-	health        int32
+	mu       sync.Mutex
+	entityID int64
+	posX     float32
+	posY     float32
+	posZ     float32
+	// Keep position reads beside the lock and dirty mask.
 	dirty         uint64
 	lastFlushMask uint64
 	revision      uint64
+	health        int32
+	definitionId  string
+	// golem_dirtyHandle tells the registry about the first change since a
+	// flush (see BindDirtyHandle); nil while the registry polls this entity.
+	golem_dirtyHandle *golem.DirtyHandle
 	// srv is a runtime-only back-reference set by CreateEntity; it is not part
 	// of wire or snapshot state.
 	srv *golem.Server
@@ -75,6 +80,29 @@ func (s *SyncedMonster) BindServer(srv *golem.Server) {
 // inherit this accessor.
 func (s *SyncedMonster) Server() *golem.Server {
 	return s.srv
+}
+
+// BindDirtyHandle is called by the registry when the entity is published. It
+// accepts the handle, so the registry calls FlushUpdate only on a tick after
+// a setter changed the entity instead of on every tick. Wrapper types that
+// embed *SyncedMonster inherit this. A wrapper that overrides FlushUpdate to
+// send or prepare anything the setters do not report must also override
+// BindDirtyHandle to return false, which keeps the registry calling
+// FlushUpdate every tick.
+func (s *SyncedMonster) BindDirtyHandle(h *golem.DirtyHandle) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.golem_dirtyHandle = h
+	return h != nil
+}
+
+// golem_markDirty records changed fields and tells the registry about the
+// first ones since a flush. The caller holds s.mu.
+func (s *SyncedMonster) golem_markDirty(mask uint64) {
+	if s.dirty == 0 && s.golem_dirtyHandle != nil {
+		s.golem_dirtyHandle.Mark()
+	}
+	s.dirty |= mask
 }
 
 func (s *SyncedMonster) TypeName() string { return "Monster" }
@@ -123,12 +151,12 @@ func (s *SyncedMonster) SetPosition(x, y float32) {
 	changed := false
 	if s.posX != x {
 		s.posX = x
-		s.dirty |= monsterFieldPosX
+		s.golem_markDirty(monsterFieldPosX)
 		changed = true
 	}
 	if s.posY != y {
 		s.posY = y
-		s.dirty |= monsterFieldPosY
+		s.golem_markDirty(monsterFieldPosY)
 		changed = true
 	}
 	if changed {
@@ -143,17 +171,17 @@ func (s *SyncedMonster) SetPosition3D(x, y, z float32) {
 	changed := false
 	if s.posX != x {
 		s.posX = x
-		s.dirty |= monsterFieldPosX
+		s.golem_markDirty(monsterFieldPosX)
 		changed = true
 	}
 	if s.posY != y {
 		s.posY = y
-		s.dirty |= monsterFieldPosY
+		s.golem_markDirty(monsterFieldPosY)
 		changed = true
 	}
 	if s.posZ != z {
 		s.posZ = z
-		s.dirty |= monsterFieldPosZ
+		s.golem_markDirty(monsterFieldPosZ)
 		changed = true
 	}
 	if changed {
@@ -167,17 +195,15 @@ func (s *SyncedMonster) SetPosition3D(x, y, z float32) {
 func (s *SyncedMonster) GetSyncedMonster() *SyncedMonster { return s }
 
 func (s *SyncedMonster) Health() int32 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.health
+	return _atomic.LoadInt32(&s.health)
 }
 
 func (s *SyncedMonster) SetHealth(v int32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.health != v {
-		s.health = v
-		s.dirty |= monsterFieldHealth
+		_atomic.StoreInt32(&s.health, v)
+		s.golem_markDirty(monsterFieldHealth)
 		s.revision++
 	}
 }
@@ -241,49 +267,267 @@ func (s *SyncedMonster) FullState() *MonsterState {
 	}
 }
 
+// Golem_DirectFlushSelf returns the concrete *SyncedMonster pointer so the
+// registry enables direct slab flushing only when this entity is not wrapped
+// by an outer type that may override FlushUpdate.
+func (s *SyncedMonster) Golem_DirectFlushSelf() any { return s }
+
+// golem_appendDeltaLocked appends an EntityUpdate carrying MonsterDelta for
+// mask directly into dst without intermediate delta/envelope allocations.
+// Caller holds s.mu.
+func (s *SyncedMonster) golem_appendDeltaLocked(_dst []byte, _mask uint64) []byte {
+	const _max = 69
+	_dst = pb.Grow(_dst, _max)
+	_start := len(_dst)
+	_b := _dst[:_start+_max]
+	_ = _b[_start+_max-1]
+	_p := _start + 2
+	if s.entityID != 0 {
+		_b[_p] = 0x08
+		_p = pb.PutInt64(_b, _p+1, s.entityID)
+	}
+	if _mask&monsterFieldPosX != 0 {
+		_b[_p] = 0x15
+		_p = pb.PutFloat32(_b, _p+1, s.posX)
+	}
+	if _mask&monsterFieldPosY != 0 {
+		_b[_p] = 0x1d
+		_p = pb.PutFloat32(_b, _p+1, s.posY)
+	}
+	if _mask&monsterFieldPosZ != 0 {
+		_b[_p] = 0x25
+		_p = pb.PutFloat32(_b, _p+1, s.posZ)
+	}
+	if s.revision != 0 {
+		_b[_p] = 0xc0
+		_b[_p+1] = 0x3e
+		_p = pb.PutUint64(_b, _p+2, s.revision)
+	}
+	if _mask&monsterFieldHealth != 0 {
+		_b[_p] = 0x30
+		_p = pb.PutInt32(_b, _p+1, s.health)
+	}
+	_n := _p - (_start + 2)
+	if _golemEntityTagMonsterDelta < 16 && _n < 0x80 {
+		_b[_start] = byte((_golemEntityTagMonsterDelta&15)<<3 | 2)
+		_b[_start+1] = byte(_n)
+		_dst = _b[:_p]
+	} else {
+		_dst = pb.PatchFramedHeader(_b[:_p], _start, _golemEntityTagMonsterDelta)
+	}
+	return _dst
+}
+
+// Golem_AppendFlushUpdate flushes dirty fields directly into dst and returns
+// the extended slice and flushed field mask (0 if nothing changed).
+// Only the registry may pass its currently dequeued handle.
+func (s *SyncedMonster) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
+	s.mu.Lock()
+	_mask := s.dirty
+	s.lastFlushMask = _mask
+	s.dirty = 0
+	if _mask == 0 {
+		if _queued != nil && _queued == s.golem_dirtyHandle {
+			_queued.ClearQueued()
+		}
+		s.mu.Unlock()
+		return _dst, 0, nil
+	}
+	const _max = 69
+	_dst = pb.Grow(_dst, _max)
+	_start := len(_dst)
+	_b := _dst[:_start+_max]
+	_ = _b[_start+_max-1]
+	_p := _start + 2
+	if s.entityID != 0 {
+		_b[_p] = 0x08
+		_p = pb.PutInt64(_b, _p+1, s.entityID)
+	}
+	if _mask&monsterFieldPosX != 0 {
+		_b[_p] = 0x15
+		_p = pb.PutFloat32(_b, _p+1, s.posX)
+	}
+	if _mask&monsterFieldPosY != 0 {
+		_b[_p] = 0x1d
+		_p = pb.PutFloat32(_b, _p+1, s.posY)
+	}
+	if _mask&monsterFieldPosZ != 0 {
+		_b[_p] = 0x25
+		_p = pb.PutFloat32(_b, _p+1, s.posZ)
+	}
+	if s.revision != 0 {
+		_b[_p] = 0xc0
+		_b[_p+1] = 0x3e
+		_p = pb.PutUint64(_b, _p+2, s.revision)
+	}
+	if _mask&monsterFieldHealth != 0 {
+		_b[_p] = 0x30
+		_p = pb.PutInt32(_b, _p+1, s.health)
+	}
+	_n := _p - (_start + 2)
+	if _golemEntityTagMonsterDelta < 16 && _n < 0x80 {
+		_b[_start] = byte((_golemEntityTagMonsterDelta&15)<<3 | 2)
+		_b[_start+1] = byte(_n)
+		_dst = _b[:_p]
+	} else {
+		_dst = pb.PatchFramedHeader(_b[:_p], _start, _golemEntityTagMonsterDelta)
+	}
+	s.mu.Unlock()
+	return _dst, _mask, nil
+}
+
+// Golem_AppendDeltaMask appends an EntityUpdate delta for the current values
+// selected by mask directly into dst.
+func (s *SyncedMonster) Golem_AppendDeltaMask(_dst []byte, _mask uint64) ([]byte, error) {
+	if _mask == 0 {
+		return _dst, nil
+	}
+	s.mu.Lock()
+	_dst = s.golem_appendDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, nil
+}
+
 func (s *SyncedMonster) FlushUpdate() ([]byte, error) {
-	d := s.FlushDelta()
-	if d == nil {
-		return nil, nil
+	var _buf [128]byte
+	_out, _mask, _err := s.Golem_AppendFlushUpdate(_buf[:0], nil)
+	if _err != nil || _mask == 0 {
+		return nil, _err
 	}
-	msg := &EntityUpdate{
-		Payload: &EntityUpdate_MonsterDelta{MonsterDelta: d},
-	}
-	return msg.Marshal(), nil
+	return append([]byte(nil), _out...), nil
 }
 
 // MarshalDeltaMask returns an EntityUpdate delta for the current values in mask.
 func (s *SyncedMonster) MarshalDeltaMask(mask uint64) ([]byte, error) {
-	s.mu.Lock()
-	d := s.deltaFromMaskLocked(mask)
-	s.mu.Unlock()
-	if d == nil {
+	if mask == 0 {
 		return nil, nil
 	}
-	msg := &EntityUpdate{
-		Payload: &EntityUpdate_MonsterDelta{MonsterDelta: d},
+	var _buf [128]byte
+	_out, _err := s.Golem_AppendDeltaMask(_buf[:0], mask)
+	if _err != nil || len(_out) == 0 {
+		return nil, _err
 	}
-	return msg.Marshal(), nil
+	return append([]byte(nil), _out...), nil
+}
+
+// golem_appendCompactDeltaLocked appends a compact datagram record for mask
+// directly into dst without intermediate delta struct or slice allocations.
+// Caller holds s.mu.
+func (s *SyncedMonster) golem_appendCompactDeltaLocked(_dst []byte, _mask uint64) []byte {
+	const _max = 56
+	_dst = pb.Grow(_dst, _max)
+	_start := len(_dst)
+	_b := _dst[:_start+_max]
+	_ = _b[_start+_max-1]
+	_p := pb.PutInt64(_b, _start, s.entityID)
+	_p = pb.PutUint64(_b, _p, s.revision)
+	_p = pb.PutUint64(_b, _p, _mask)
+	if _mask&monsterFieldPosX != 0 {
+		_b[_p] = 0x15
+		_p = pb.PutFloat32(_b, _p+1, s.posX)
+	}
+	if _mask&monsterFieldPosY != 0 {
+		_b[_p] = 0x1d
+		_p = pb.PutFloat32(_b, _p+1, s.posY)
+	}
+	if _mask&monsterFieldPosZ != 0 {
+		_b[_p] = 0x25
+		_p = pb.PutFloat32(_b, _p+1, s.posZ)
+	}
+	if _mask&monsterFieldHealth != 0 {
+		_b[_p] = 0x30
+		_p = pb.PutInt32(_b, _p+1, s.health)
+	}
+	_dst = _b[:_p]
+	return _dst
+}
+
+// Golem_AppendCompactFlushUpdate flushes dirty fields directly into dst as a
+// compact datagram record and returns the extended slice and flushed mask
+// (0 if nothing changed). Only the registry may pass its dequeued handle.
+func (s *SyncedMonster) Golem_AppendCompactFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
+	s.mu.Lock()
+	_mask := s.dirty
+	s.lastFlushMask = _mask
+	s.dirty = 0
+	if _mask == 0 {
+		if _queued != nil && _queued == s.golem_dirtyHandle {
+			_queued.ClearQueued()
+		}
+		s.mu.Unlock()
+		return _dst, 0, nil
+	}
+	const _max = 56
+	_dst = pb.Grow(_dst, _max)
+	_start := len(_dst)
+	_b := _dst[:_start+_max]
+	_ = _b[_start+_max-1]
+	_p := pb.PutInt64(_b, _start, s.entityID)
+	_p = pb.PutUint64(_b, _p, s.revision)
+	_p = pb.PutUint64(_b, _p, _mask)
+	if _mask&monsterFieldPosX != 0 {
+		_b[_p] = 0x15
+		_p = pb.PutFloat32(_b, _p+1, s.posX)
+	}
+	if _mask&monsterFieldPosY != 0 {
+		_b[_p] = 0x1d
+		_p = pb.PutFloat32(_b, _p+1, s.posY)
+	}
+	if _mask&monsterFieldPosZ != 0 {
+		_b[_p] = 0x25
+		_p = pb.PutFloat32(_b, _p+1, s.posZ)
+	}
+	if _mask&monsterFieldHealth != 0 {
+		_b[_p] = 0x30
+		_p = pb.PutInt32(_b, _p+1, s.health)
+	}
+	_dst = _b[:_p]
+	s.mu.Unlock()
+	return _dst, _mask, nil
+}
+
+// Golem_AppendCompactDeltaMask appends a compact datagram record for the
+// current values selected by mask directly into dst.
+func (s *SyncedMonster) Golem_AppendCompactDeltaMask(_dst []byte, _mask uint64) ([]byte, error) {
+	if _mask == 0 {
+		return _dst, nil
+	}
+	s.mu.Lock()
+	_dst = s.golem_appendCompactDeltaLocked(_dst, _mask)
+	s.mu.Unlock()
+	return _dst, nil
 }
 
 // MarshalCompactDeltaMask returns a compact datagram record for current values in mask.
 func (s *SyncedMonster) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
-	s.mu.Lock()
-	d := s.deltaFromMaskLocked(mask)
-	entityID := s.entityID
-	revision := s.revision
-	s.mu.Unlock()
-	if d == nil {
+	if mask == 0 {
 		return nil, nil
 	}
-	d.EntityId = 0
-	d.Revision = 0
-	w := &pb.Writer{}
-	w.Int64(entityID)
-	w.Uint64(revision)
-	w.Uint64(mask)
-	w.Raw(d.Marshal())
-	return w.Finish(), nil
+	var _buf [128]byte
+	_out, _err := s.Golem_AppendCompactDeltaMask(_buf[:0], mask)
+	if _err != nil || len(_out) == 0 {
+		return nil, _err
+	}
+	return append([]byte(nil), _out...), nil
+}
+
+// Golem_AppendFullUpdate appends the requested view to a replication buffer.
+func (s *SyncedMonster) Golem_AppendFullUpdate(_dst []byte, _public bool) []byte {
+	var st *MonsterState
+	s.mu.Lock()
+	st = &MonsterState{
+		EntityId:     s.entityID,
+		PosX:         s.posX,
+		PosY:         s.posY,
+		PosZ:         s.posZ,
+		Revision:     s.revision,
+		DefinitionId: s.definitionId,
+		Health:       s.health,
+	}
+	s.mu.Unlock()
+	_start := len(_dst)
+	_dst = st.golemAppendMarshal(append(_dst, 0, 0))
+	return pb.PatchFramedHeader(_dst, _start, _golemEntityTagMonsterState)
 }
 
 func (s *SyncedMonster) FullUpdate() ([]byte, error) {
@@ -305,7 +549,7 @@ func (s *SyncedMonster) ApplyState(st *MonsterState) {
 	s.posZ = st.PosZ
 	s.revision = st.Revision
 	s.definitionId = st.DefinitionId
-	s.health = st.Health
+	_atomic.StoreInt32(&s.health, st.Health)
 	s.dirty = 0
 	s.lastFlushMask = 0
 }

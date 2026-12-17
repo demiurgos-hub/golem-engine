@@ -2,8 +2,8 @@ package box3d
 
 import (
 	"fmt"
+	b "github.com/demiurgos-hub/box3d-go"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
-	b "github.com/gataengine/box3d-go"
 )
 
 // A context belongs to one tick/query worker, including every callback. Its

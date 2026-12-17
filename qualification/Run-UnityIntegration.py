@@ -101,14 +101,15 @@ class SourceStage:
 
 def workspace(run: Path, consumer: Path) -> Path:
     modules = [
-        ("github.com/demiurgos-hub/golem-engine", "v0.4.0", ENGINE),
-        ("github.com/demiurgos-hub/golem-engine/golem/collision", "v0.4.0", ENGINE / "golem/collision"),
-        ("github.com/demiurgos-hub/golem-engine/golem/nav", "v0.4.0", ENGINE / "golem/nav"),
-        ("github.com/demiurgos-hub/golem-engine/golem/nav/navmesh", "v0.1.0", ENGINE / "golem/nav/navmesh"),
-        ("github.com/demiurgos-hub/golem-engine/golem/physics3d", "v0.1.0", ENGINE / "golem/physics3d"),
-        ("github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d", "v0.1.0", ENGINE / "golem/physics3d/box3d"),
-        ("github.com/gataengine/box3d-go", "v0.0.0-20261019212002-2a00e926a8d9", ENGINE.parent / "box3d-go"),
-        ("github.com/demiurgos-hub/navmesh-go", "v0.1.0", ENGINE.parent / "navmesh-go"),
+        ("github.com/demiurgos-hub/golem-engine", "v0.4.1", ENGINE),
+        ("github.com/demiurgos-hub/golem-engine/golem/collision", "v0.4.1", ENGINE / "golem/collision"),
+        ("github.com/demiurgos-hub/golem-engine/golem/nav", "v0.4.1", ENGINE / "golem/nav"),
+        ("github.com/demiurgos-hub/golem-engine/golem/geometry", "v0.1.1", ENGINE / "golem/geometry"),
+        ("github.com/demiurgos-hub/golem-engine/golem/nav/navmesh", "v0.1.1", ENGINE / "golem/nav/navmesh"),
+        ("github.com/demiurgos-hub/golem-engine/golem/physics3d", "v0.1.1", ENGINE / "golem/physics3d"),
+        ("github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d", "v0.1.1", ENGINE / "golem/physics3d/box3d"),
+        ("github.com/demiurgos-hub/box3d-go", "v0.1.0", ENGINE.parent / "box3d-go"),
+        ("github.com/demiurgos-hub/navmesh-go", "v0.1.1", ENGINE.parent / "navmesh-go"),
     ]
     paths = [p for _, _, p in modules] + [consumer]
     # Go's workspace directory-prefix checks need native Windows separators.

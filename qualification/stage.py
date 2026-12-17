@@ -85,7 +85,15 @@ def main():
     manifest = {"created_utc": stamp, "qualification": "unpublished candidate archives; not published dependency qualification", "sources": {}, "modules": []}
     for name, repo in (("navmesh-go", Path(args.library)), ("golem-engine", Path(args.engine))):
         manifest["sources"][name] = stage(repo.resolve(), lane / name)
-    for path, module, version in (("navmesh-go", "github.com/demiurgos-hub/navmesh-go", "v0.1.0"), ("golem-engine/golem/nav", "github.com/demiurgos-hub/golem-engine/golem/nav", "v0.4.0"), ("golem-engine/golem/nav/navmesh", "github.com/demiurgos-hub/golem-engine/golem/nav/navmesh", "v0.1.0"), ("golem-engine", "github.com/demiurgos-hub/golem-engine", "v0.4.0")):
+    for path, module, version in (
+        ("navmesh-go", "github.com/demiurgos-hub/navmesh-go", "v0.1.1"),
+        ("golem-engine/golem/collision", "github.com/demiurgos-hub/golem-engine/golem/collision", "v0.4.1"),
+        ("golem-engine/golem/geometry", "github.com/demiurgos-hub/golem-engine/golem/geometry", "v0.1.1"),
+        ("golem-engine/golem/nav", "github.com/demiurgos-hub/golem-engine/golem/nav", "v0.4.1"),
+        ("golem-engine/golem/nav/navmesh", "github.com/demiurgos-hub/golem-engine/golem/nav/navmesh", "v0.1.1"),
+        ("golem-engine/golem/physics3d", "github.com/demiurgos-hub/golem-engine/golem/physics3d", "v0.1.1"),
+        ("golem-engine", "github.com/demiurgos-hub/golem-engine", "v0.4.1"),
+    ):
         manifest["modules"].append(module_proxy(lane / path, module, version, lane / "proxy", lane / path.split("/")[0]))
     (lane / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     env = {"GOWORK": "off", "CGO_ENABLED": "0", "GOPROXY": (lane / "proxy").as_uri() + ",https://proxy.golang.org", "GONOSUMDB": "github.com/demiurgos-hub/navmesh-go,github.com/demiurgos-hub/golem-engine*", "GOMODCACHE": str(root / "cache" / stamp / "modules"), "GOCACHE": str(root / "cache" / "build"), "GOTMPDIR": str(root / "scratch" / stamp), "TEMP": str(root / "scratch" / stamp), "TMP": str(root / "scratch" / stamp)}

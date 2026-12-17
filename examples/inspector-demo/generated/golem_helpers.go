@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/demiurgos-hub/golem-engine/golem"
+	_pb "github.com/demiurgos-hub/golem-engine/golem/pb"
 	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 )
 
@@ -29,7 +30,7 @@ func NewServer(cfg golem.ServerConfig) (*golem.Server, *Runtime) {
 
 // NewRuntime attaches generated serializers and helpers to srv.
 func NewRuntime(srv *golem.Server) *Runtime {
-	srv.SetRemovalSerializer(MarshalEntityRemoved)
+	srv.SetRemovalAppender(appendEntityRemoved)
 	rt := &Runtime{Server: srv}
 	return rt
 }
@@ -176,6 +177,13 @@ func RegisterMerchantWrapper(fn func(*SyncedMerchant) golem.Entity) {
 // Pass nil to clear the wrapper and restore the default behavior.
 func RegisterWandererWrapper(fn func(*SyncedWanderer) golem.Entity) {
 	restoreWandererWrapper = fn
+}
+
+func appendEntityRemoved(dst []byte, entityID int64, revision uint64) []byte {
+	start := len(dst)
+	msg := EntityRemoved{EntityId: entityID, Revision: revision}
+	dst = msg.golemAppendMarshal(append(dst, 0, 0))
+	return _pb.PatchFramedHeader(dst, start, _golemEntityTagEntityRemoved)
 }
 
 // MarshalEntityRemoved returns a serialized EntityUpdate containing an EntityRemoved payload.

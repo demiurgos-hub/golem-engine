@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"sort"
 
+	b "github.com/demiurgos-hub/box3d-go"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
-	b "github.com/gataengine/box3d-go"
 )
 
 // ContactInterval is one connected contact interval, with exact boundary leaves.

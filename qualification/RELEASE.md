@@ -261,15 +261,15 @@ Unity 2021.3 and hosted execution remain pending until actually executed.
 
 1. Select and review the exact qualified source commits. Confirm the navmesh-go
    repository destination and visibility; this preparation creates no remote.
-2. Publish navmesh-go `v0.1.0` and shared nav `golem/nav/v0.4.0`. They are independent
-   prerequisites. Verify the tagged module archives contain canonical fixtures
+2. Publish navmesh-go `v0.1.1`, `golem/geometry/v0.1.1` and shared nav
+   `golem/nav/v0.4.1`. They are independent prerequisites. Verify the tagged module archives contain canonical fixtures
    as ordinary bytes rather than LFS pointers.
 3. In a clean adapter checkout, remove all candidate proxy/override settings.
    Run `GOWORK=off go mod tidy`, tests and vet against those genuinely published
    versions. Commit the resulting real checksums, then publish
-   `golem/nav/navmesh/v0.1.0`.
-4. Resolve the published shared nav from a clean root checkout. Run ordinary
-   tidy/tests/vet, retain real checksums, then publish engine root `v0.4.0`.
+   `golem/nav/navmesh/v0.1.1`.
+4. Resolve all published dependencies from a clean root checkout. Run ordinary
+   tidy/tests/vet, retain real checksums, then publish engine root `v0.4.1`.
 5. Repeat standalone navigation-server and navigation-stress checks with
    `GOWORK=off`, no local replacements, a fresh module cache and the published
    proxy. Capture `go list -m -json all`, module sums and smoke results. Update

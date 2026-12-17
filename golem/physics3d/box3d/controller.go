@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"math"
 
+	b "github.com/demiurgos-hub/box3d-go"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 	"github.com/demiurgos-hub/golem-engine/golem/physics3d/character"
-	b "github.com/gataengine/box3d-go"
 )
 
 type controllerGeometry struct {

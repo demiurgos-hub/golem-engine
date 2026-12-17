@@ -7,8 +7,8 @@ import (
 	"sort"
 	"sync/atomic"
 
+	b "github.com/demiurgos-hub/box3d-go"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
-	b "github.com/gataengine/box3d-go"
 )
 
 const UpstreamCommit = "2a00e926a8d92ae1d57a2e425aadebc4610b0ed5"

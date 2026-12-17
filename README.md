@@ -56,7 +56,7 @@ vars:
 **2. Generate.** Install the CLI once, then run it from your project root:
 
 ```bash
-go install github.com/demiurgos-hub/golem-engine/cmd/golem-bake@latest
+go install github.com/demiurgos-hub/golem-engine/cmd/golem-bake@v0.4.1
 golem-bake
 ```
 
@@ -83,12 +83,12 @@ Clients connect with the generated code and receive state updates after every ti
 
 | Use | Package | Install |
 | --- | --- | --- |
-| Server runtime | `github.com/demiurgos-hub/golem-engine` | `go get github.com/demiurgos-hub/golem-engine` |
+| Server runtime | `github.com/demiurgos-hub/golem-engine` | `go get github.com/demiurgos-hub/golem-engine@v0.4.1` |
 | Browser (TypeScript) | `golem-engine` | `npm install golem-engine` |
 | Phaser 4 | `golem-phaser` | `npm install golem-phaser` |
 | Svelte / Threlte | `golem-threlte` | `npm install golem-threlte` |
-| Go / Ebiten | `golem-go-client`, `golem-ebiten` | `go get github.com/demiurgos-hub/golem-engine/golem-ebiten` |
-| Unity (C#) | `io.demiurgos.golemengine` | Package Manager git URL `https://github.com/demiurgos-hub/golem-engine.git#upm/v0.4.0`, together with its WebTransport dependency `https://github.com/demiurgos-hub/webtransport-csharp.git#upm/v0.3.1` |
+| Go / Ebiten | `golem-go-client`, `golem-ebiten` | `go get github.com/demiurgos-hub/golem-engine/golem-ebiten@v0.4.1` |
+| Unity (C#) | `io.demiurgos.golemengine` | Package Manager git URL `https://github.com/demiurgos-hub/golem-engine.git#upm/v0.4.1`, together with its WebTransport dependency `https://github.com/demiurgos-hub/webtransport-csharp.git#upm/v0.3.1` |
 
 WebTransport in Unity currently requires Windows x64. See the [Unity client guide](https://golemengine.dev/docs/clients/unity-client/) for setup.
 
@@ -97,7 +97,7 @@ WebTransport in Unity currently requires Windows x64. See the [Unity client guid
 ## Learn more
 
 - **[Documentation](https://golemengine.dev/docs/)**: schemas, the game loop, interest management, [spaces](https://golemengine.dev/docs/server/spaces/), [3D physics](https://golemengine.dev/docs/physics/physics3d/), [surface navigation](https://golemengine.dev/docs/navigation/surface-navigation/), networking, every client stack and [deployment](https://golemengine.dev/docs/deploy/game-integration/).
-- **[Lantern Ring](https://github.com/demiurgos-hub/golem-reference-game)**: a complete reference game built on Golem.
+- **[Sample games](https://golemengine.dev/docs/getting-started/sample-games/)** — play [Sluice Vault](https://github.com/demiurgos-hub/golem-sample-phaser) (Phaser), [Sky Foundry](https://github.com/demiurgos-hub/golem-sample-threlte) (Threlte), [Cloud Roost](https://github.com/demiurgos-hub/golem-sample-unity) (Unity) or [Orbit Yard](https://github.com/demiurgos-hub/golem-sample-ebiten) (Ebiten). To load-test a server with bots and a browser, try [The Wild Frontier](https://github.com/demiurgos-hub/golem-sample-scale).
 - **[Golem Deploy](https://github.com/demiurgos-hub/golem-deploy)**: self-host Golem games on your own Linux server. It builds your repository into an image and runs the game with TLS certificates, saved-world backups and the Inspector, all from a web panel. Early development.
 - **[navmesh-go](https://github.com/demiurgos-hub/navmesh-go)**: the pure-Go navigation mesh library behind 3D navigation.
 - **[box3d-go](https://github.com/demiurgos-hub/box3d-go)**: the pure-Go physics engine behind 3D physics, built for server simulation: continuous collision for fast bodies, sensors that work without stepping, precise casts and queries, mesh cooking and multi-core solving. It grew out of [gataengine/box3d-go](https://github.com/gataengine/box3d-go), a port of Erin Catto's [Box3D](https://github.com/erincatto/box3d).

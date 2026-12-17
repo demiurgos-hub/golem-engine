@@ -5,17 +5,17 @@ go 1.26.0
 require (
 	github.com/alitto/pond/v2 v2.7.1
 	github.com/coder/websocket v1.8.14
-	github.com/demiurgos-hub/golem-engine/golem/collision v0.4.0
-	github.com/demiurgos-hub/golem-engine/golem/nav v0.4.0
-	github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.0
-	github.com/demiurgos-hub/quic-go v0.66.0-golem.1.0.20261216170320-993c8be1acf8
+	github.com/demiurgos-hub/golem-engine/golem/collision v0.4.1
+	github.com/demiurgos-hub/golem-engine/golem/nav v0.4.1
+	github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.1
+	github.com/demiurgos-hub/quic-go v0.66.0-golem.2
 	github.com/demiurgos-hub/webtransport-go v0.14.0-golem.1
 	github.com/hajimehoshi/ebiten/v2 v2.9.9
 	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (
-	github.com/demiurgos-hub/golem-engine/golem/geometry v0.1.0 // indirect
+	github.com/demiurgos-hub/golem-engine/golem/geometry v0.1.1 // indirect
 	github.com/dunglas/httpsfv v1.1.1 // indirect
 	github.com/ebitengine/gomobile v0.0.0-20250923094054-ea854a63cce1 // indirect
 	github.com/ebitengine/hideconsole v1.0.0 // indirect

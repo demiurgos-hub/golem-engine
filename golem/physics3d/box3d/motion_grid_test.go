@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"testing"
 
+	b "github.com/demiurgos-hub/box3d-go"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
-	b "github.com/gataengine/box3d-go"
 )
 
 func TestNativeStepFallingJointedGridMakesBoundedProgress(t *testing.T) {

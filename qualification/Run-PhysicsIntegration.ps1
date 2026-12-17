@@ -44,14 +44,15 @@ $tags = if ($tagNames.Count) { @('-tags',($tagNames -join ',')) } else { @() }
 Remove-Item Env:GOLEM_PHYSICS_CATALOG_DIR,Env:GOLEM_PHYSICS_UNITY_REFERENCE_DIR -ErrorAction SilentlyContinue
 $engine = Join-Path $workspace 'engine'
 $modules = @(
-    @{Name='github.com/demiurgos-hub/golem-engine';Version='v0.4.0';Path=$engine},
-    @{Name='github.com/demiurgos-hub/golem-engine/golem/collision';Version='v0.4.0';Path=(Join-Path $engine 'golem/collision')},
-    @{Name='github.com/demiurgos-hub/golem-engine/golem/nav';Version='v0.4.0';Path=(Join-Path $engine 'golem/nav')},
-    @{Name='github.com/demiurgos-hub/golem-engine/golem/nav/navmesh';Version='v0.1.0';Path=(Join-Path $engine 'golem/nav/navmesh')},
-    @{Name='github.com/demiurgos-hub/golem-engine/golem/physics3d';Version='v0.1.0';Path=(Join-Path $engine 'golem/physics3d')},
-    @{Name='github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d';Version='v0.1.0';Path=(Join-Path $engine 'golem/physics3d/box3d')},
-    @{Name='github.com/gataengine/box3d-go';Version='v0.0.0-20261019212002-2a00e926a8d9';Path=(Join-Path $workspace 'box3d-go')},
-    @{Name='github.com/demiurgos-hub/navmesh-go';Version='v0.1.0';Path=(Join-Path $workspace 'navmesh-go')}
+    @{Name='github.com/demiurgos-hub/golem-engine';Version='v0.4.1';Path=$engine},
+    @{Name='github.com/demiurgos-hub/golem-engine/golem/collision';Version='v0.4.1';Path=(Join-Path $engine 'golem/collision')},
+    @{Name='github.com/demiurgos-hub/golem-engine/golem/nav';Version='v0.4.1';Path=(Join-Path $engine 'golem/nav')},
+    @{Name='github.com/demiurgos-hub/golem-engine/golem/geometry';Version='v0.1.1';Path=(Join-Path $engine 'golem/geometry')},
+    @{Name='github.com/demiurgos-hub/golem-engine/golem/nav/navmesh';Version='v0.1.1';Path=(Join-Path $engine 'golem/nav/navmesh')},
+    @{Name='github.com/demiurgos-hub/golem-engine/golem/physics3d';Version='v0.1.1';Path=(Join-Path $engine 'golem/physics3d')},
+    @{Name='github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d';Version='v0.1.1';Path=(Join-Path $engine 'golem/physics3d/box3d')},
+    @{Name='github.com/demiurgos-hub/box3d-go';Version='v0.1.0';Path=(Join-Path $workspace 'box3d-go')},
+    @{Name='github.com/demiurgos-hub/navmesh-go';Version='v0.1.1';Path=(Join-Path $workspace 'navmesh-go')}
 )
 $testModules = @('golem/collision','golem/collision/cp','golem/collision/resolv','golem/nav','golem/nav/kelindar','golem/nav/pathing','golem/nav/navmesh','golem/physics3d','golem/physics3d/box3d','examples/navigation-server','examples/navigation-stress')
 $allPaths = @($modules | ForEach-Object { $_.Path }) + @($testModules | ForEach-Object { Join-Path $engine $_ }) + @(Join-Path $engine 'examples/physics-stress')

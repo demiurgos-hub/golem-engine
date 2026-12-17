@@ -165,7 +165,11 @@ func (h *Hub) handleAgentSocket(w http.ResponseWriter, r *http.Request) {
 		h.pending++
 		h.pendingByIP[ip]++
 	}
+	// Count the upgrade before Close can start waiting. Accept runs unlocked,
+	// so registration must check for shutdown a second time.
+	h.conns.Add(1)
 	h.mu.Unlock()
+	defer h.conns.Done()
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
@@ -185,12 +189,17 @@ func (h *Hub) handleAgentSocket(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(h.cfg.AgentMaxFrameBytes)
 	a := &agentConn{conn: conn, ip: ip, send: make(chan []byte, 64), pending: true, done: make(chan struct{})}
 	h.mu.Lock()
+	if h.closed {
+		h.unpendLocked(a)
+		h.mu.Unlock()
+		conn.Close(closeServiceRestart, "service_restart")
+		return
+	}
 	h.agents[a] = struct{}{}
 	h.mu.Unlock()
 	h.metrics.inc("connections_total", "role", "agent", "outcome", "accepted")
-	h.conns.Add(2)
+	h.conns.Add(1)
 	go func() { defer h.conns.Done(); a.writeLoop() }()
-	defer h.conns.Done()
 	h.serveAgent(a)
 }
 
@@ -332,25 +341,35 @@ func (h *Hub) handleClientSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.mu.Lock()
-	full := len(h.clients) >= h.cfg.MaxClients || h.closed
+	if h.closed {
+		h.mu.Unlock()
+		writeError(w, http.StatusServiceUnavailable, "shutting_down")
+		return
+	}
+	h.conns.Add(1)
 	h.mu.Unlock()
+	defer h.conns.Done()
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true}) // Origin checked above
 	if err != nil {
 		return
 	}
-	if full {
+	conn.SetReadLimit(64 << 10)
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		conn.Close(closeServiceRestart, "service_restart")
+		return
+	}
+	if len(h.clients) >= h.cfg.MaxClients {
+		h.mu.Unlock()
 		h.metrics.inc("connections_total", "role", "client", "outcome", "connection_limit")
 		conn.Close(closeConnectionsLimit, "connection_limit")
 		return
 	}
-	conn.SetReadLimit(64 << 10)
 	c := &clientConn{conn: conn, sid: sid, queue: make(chan [][]byte, h.cfg.ClientQueueItems), lastMessageAt: time.Now(), done: make(chan struct{})}
-	h.mu.Lock()
 	h.clients[c] = struct{}{}
 	h.mu.Unlock()
 	h.metrics.inc("connections_total", "role", "client", "outcome", "accepted")
-	h.conns.Add(1)
-	defer h.conns.Done()
 	h.serveClient(c)
 }
 

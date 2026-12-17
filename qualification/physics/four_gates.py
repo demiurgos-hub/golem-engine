@@ -179,7 +179,7 @@ def focused_checks(gate, directory, evidence, source, digest, tags, experiment, 
         top = {test for test in passed if "/" not in test}
         check(gate, len(passed) == record.get("passesIncludingSubtests") and len(top) == record.get("topLevelPasses"), f"{name}: pass counts differ from the log")
         check(gate, any(item.get("Action") == "pass" and not item.get("Test") and
-                        item.get("Package") == "github.com/gataengine/box3d-go" for item in events), f"{name}: native package completion is missing")
+                        item.get("Package") == "github.com/demiurgos-hub/box3d-go" for item in events), f"{name}: native package completion is missing")
         if name == "focused":
             check(gate, set(required) <= top and top == set(discovered), "required/captured native tests did not all pass")
             counts = {family: sum(test.startswith(family) for test in top) for family in families}

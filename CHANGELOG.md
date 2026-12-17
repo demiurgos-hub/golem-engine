@@ -4,58 +4,42 @@ All notable user-facing changes to Golem Engine are documented here.
 
 This project follows the changelog categories from Keep a Changelog: Added, Changed, Deprecated, Removed, Fixed, and Security.
 
-## Unreleased
+## [0.4.1] - 2026-12-17
 
 ### Added
 
-- Set `ServerConfig.WebTransportSocketCount` to control how many UDP sockets share the integrated WebTransport port. Self-hosted servers can also use `GOLEM_WT_SOCKET_COUNT` with `ServerConfigFromEnv`. Golem Deploy reserves the `GOLEM_` prefix, so set the field in code there.
-  - On Linux, the listener claims the port before sharing it across its sockets. If another server owns the same address and port, startup fails with `address already in use`.
-  - During upgrades, avoid running earlier multi-socket development builds on the same address and port. They can still join a running server’s socket group and receive some of its traffic.
-  - `Server.WebTransportSocketStats()` reports per-socket traffic and connection assignments. Listener disconnect hooks can read these counters during shutdown.
-- `Registry.PendingRemovalRevision` returns the first queued deletion for an ID without consuming it. `Registry.ExitRevision` resolves that deletion or the current revision for a visibility exit.
-- Golem Inspector’s Workbench adds searchable type filters, one search box for types and IDs, session stars, keyboard shortcuts, camera follow and a density overlay. Customize each type’s color and symbol per project in your browser.
-- Copy an entity’s ID or JSON and download filtered summaries as CSV or JSON, or full decoded state as JSON.
-- Navigation geometry sidecars can mark terrain with the Unity a–d cell diagonal. Upgrade the Go reader before exporting this new geometry kind. Existing sidecars keep their original interpretation.
-- Navigation sources and Object Templates now pass compact heightfields to navmesh-go for baking, cache adoption and incremental updates. `navbuild.DecodeLargeTerrain` explicitly opts into higher compact terrain counts.
+- `Server.OwnedEntity` and `Registry.OwnedEntity` check ownership and look up a published or provisional entity under one read lock. Regenerated Go command routers use this lookup for entity commands and skip handlers when the sender does not own the entity.
+- Custom replication code can reuse storage with `Registry.FlushAllWrappedInto`, `Registry.FlushAllCompactInto`, `FlushResult.Reset` and `Server.SetRemovalAppender`. The `pb` package adds `AppendBytes`, `AppendFramedMessage` and `PatchFramedHeader`.
+- `interest.Manager.ComputeDiffsInto` fills a reusable `DiffArena`. Use `SessionKnows` or `AppendSessionsKnowing` to query membership. `Registry.StructVersion` and `ReadStructEvents` expose changes to the registry. `PendingRemovalRevision` and `ExitRevision` let callers resolve a deletion without consuming it.
+- Set `ServerConfig.WebTransportSocketCount` or `GOLEM_WT_SOCKET_COUNT` with `ServerConfigFromEnv` to choose the UDP socket count. `Server.WebTransportSocketStats()` reports traffic and assignments in bind order, including during disconnect callbacks. Golem Deploy reserves `GOLEM_` variables, so set the field in code there.
+- Golem Inspector adds search by type or ID, session stars, keyboard shortcuts, camera follow and a density overlay. Type `#42` for prefix matches, then press Enter for the exact ID. Set marker colors and symbols per project in your browser.
+- Copy an entity’s ID or decoded JSON. Download filtered summaries as CSV or JSON or export full state as JSON. Inspector schema messages include `registrationId` and `project` when available so custom viewers can distinguish replacement servers and remember project settings.
+- Navigation sources and Object Templates pass compact heightfields with holes and either terrain diagonal to navmesh-go for baking, cache adoption and incremental updates. `navbuild.DecodeLargeTerrain` opts into higher compact terrain limits.
+- Explore [four sample games and a load tester](https://golemengine.dev/docs/getting-started/sample-games/) for Phaser, Threlte, Unity and Ebiten.
 
 ### Changed
 
-- WebTransport can group incremental entity records differently for each recipient and tick. Custom clients should reconcile changes by entity ID and revision. The record format is unchanged.
-
-- WebTransport datagram replication now reuses encoding and send buffers. Regenerate Go server entities with `golem-bake` to share compact deltas across recipients. Existing clients and the wire format remain compatible.
-- Low-level listeners can use `OnBorrowedEventualStateFeedback` to process ACK and loss feedback without an extra copy. The existing `OnEventualStateFeedback` hook still provides a slice that callers may retain.
-- The integrated WebTransport listener now defaults to four UDP sockets on Linux, capped at `GOMAXPROCS`. Set the count to `1` for the previous behavior, `0` for automatic selection or any positive count to override the cap. Linux startup fails if any requested socket cannot be opened. Other platforms use one socket and warn on explicit requests for more.
-- The server and native Go client now use the Golem forks of quic-go v0.66.0 and webtransport-go v0.14.0 by default. QUIC packs multiple datagrams into one packet. To absorb bursts, the Go receiver now buffers up to 256 datagrams per QUIC connection and 256 per HTTP/3 stream. Applications need no module overrides.
-- **Breaking change for custom WebTransport servers** — use `github.com/demiurgos-hub/quic-go`, `github.com/demiurgos-hub/quic-go/http3` and `github.com/demiurgos-hub/webtransport-go` for types passed to or returned by Golem. Set `quic.Config.RequireStreamCreditRelease` to `true` before accepting connections for `ServeQUICConn`. The built-in listener and `webtransport.Server.Serve` handle this automatically.
-- Interest replication reuses visibility results, encoding buffers and queued stream batches. Rebake the Go server to enable direct encoding for generated entities. Older generated entities keep the ordinary serializer path. Wire formats and schema fingerprints are unchanged.
-- Kinematic circle overlap queries can defer Chipmunk body creation until the scene needs the native space.
-
-- Search Inspector entity IDs with `#` to see prefix matches as you type. Press Enter or leave the field to match the exact ID. Follow stays active while the tracked entity matches.
-- Golem Inspector now shows one space at a time. Use the space selector above the entity list for the whole Workbench. Follow switches spaces automatically when the tracked entity moves.
+- Interest replication reuses visibility results, encoding buffers and queued batches. WebTransport shares compact deltas across recipients and reuses datagram buffers. **Run `golem-bake` again** to enable direct encoding. Older generated entities keep the ordinary serializer. The wire format and schema fingerprints are unchanged.
+- WebTransport may group records differently per tick and recipient. Reconcile changes by entity ID and revision. The Go receiver buffers up to 256 datagrams per QUIC connection and per HTTP/3 stream. QUIC can pack several datagrams into one packet.
+- The integrated WebTransport listener uses up to four UDP sockets on Linux by default, capped at `GOMAXPROCS`. Set `1` for single-socket operation, `0` for automatic selection or a positive count to override the cap. Linux claims the port before sharing it between sockets and fails startup if any bind fails. Stop earlier multi-socket development builds before reusing the address. Other platforms use one socket and warn on requests for more.
+- **Breaking change for custom WebTransport servers.** The server and native Go client use `github.com/demiurgos-hub/quic-go` v0.66.0-golem.2 and `github.com/demiurgos-hub/webtransport-go` v0.14.0-golem.1. Use these modules and the fork’s `http3` types at the Golem boundary. When calling `ServeQUICConn` directly, enable `RequireStreamCreditRelease` alongside `EnableDatagrams` and `EnableStreamResetPartialDelivery` before listening. The integrated listener and `webtransport.Server.Serve` handle this automatically.
+- `OnUpdates` may retain the batch across ticks. Treat payload bytes as read-only. Replacing entries does not affect client delivery. Copy slices from `ObserveReplication` and the new low-level `OnBorrowedEventualStateFeedback` before returning if you need them later. `OnEventualStateFeedback` still supplies a slice callers can retain.
+- Golem Inspector shows one space at a time across the map and entity list. Follow switches spaces with the entity. Switching targets clears the Starred only filter and discards unsaved appearance changes with a notice. Resyncing the same target preserves stars, Follow and appearance drafts.
 - Scribe supports 100,000 definitions including imports and 64 MiB content documents. Gameplay lists still stop at 10,000 entries and schemas at 256 types.
-- New Unity navigation terrain exports default to the physical a–d diagonal. Select legacy b–c to retain the previous split. Consumers of `NavigationAssets` should handle both meshes and heightfields.
+- New Unity navigation terrain exports use the physical a–d diagonal. **Upgrade readers before exporting geometry kind 4.** Existing b–c sidecars keep their interpretation and the legacy split remains selectable. Handle both meshes and heightfields in `NavigationAssets`. Rebuild physics preparation caches for version 5 and invalidate dependent navigation caches managed outside Golem.
+- The Box3D adapter now imports [`github.com/demiurgos-hub/box3d-go` v0.1.0](https://github.com/demiurgos-hub/box3d-go/tree/v0.1.0) directly. Remove the `github.com/gataengine/box3d-go` replacement from your game and update any direct imports.
+- Kinematic circle overlap queries can defer Chipmunk body creation until the scene needs the native space.
 
 ### Fixed
 
-- WebTransport replication now reuses space left by entities leaving interest and out-of-order acknowledgements. Memory stays bounded by outstanding changes during continuous movement.
-- A rejected state datagram no longer counts toward replication totals or waits for an acknowledgement. The new slab send methods return an error matching `net.ErrSessionNotFound` if a closing or full queue rejects a nonempty batch. Existing byte-slice sends keep their previous behavior.
-- Releasing a rejected datagram buffer can safely call back into the listener. Session shutdown releases queued buffers outside the transport close guard.
-
-- Retained `OnUpdates` batches now keep their original entries across ticks. Replacing entries in a callback no longer changes the updates sent to clients during blind broadcast. Deleting another entity in the callback preserves the current removal IDs and revisions.
-- Filtered broadcast, field-of-interest changes and space transitions now send the deletion revision of the entity the client saw, even when `OnUpdates` reuses its ID. Callbacks receive repeated deletions in order.
-- Reusing an entity ID and assigning a visibility group to the replacement now keeps that group when the old deletion is processed.
-- Interest replication releases cached session and frame references after delivery and skips unassigned slots when indexing slot tables.
-- `AppendSessionExited` now extends the requested session's exits. `ReadStructEvents` preserves entries already in the destination slice.
-- If a game server disconnects, Golem Inspector keeps its last snapshot available for inspection and Resync while the hub retains the target.
-- Clear filters now works on the first click during an Inspector ID search, even when the prefix has no exact match.
-- Switching Inspector map planes fits the new plane and keeps the followed entity centered. Resizing the map or opening the protocol log preserves pan and zoom.
-- Live entity updates no longer scroll the Inspector list back to an old selection.
-- Switching targets leaves one Inspector Workbench open. Disconnecting or changing servers clears Starred only and discards unsaved appearance edits with a notice. Ordinary resyncs preserve your stars, Follow and appearance draft.
-- Golem Inspector keeps exported and copied data paired with the correct schema when a server is replaced. Slow connections now detect replacements even when both servers reuse the same entity IDs.
-- The 2D `golem/nav/pathing` backend now reaches the correct cell on 57- and 113-step routes, including turns and westbound or northbound searches that could hang.
-- Golem Inspector preserves exact 64-bit entity IDs and lets you scroll through every result beyond the first 1,000 matches.
-- Concurrent cold starts can share an identical navigation cache file when Windows blocks replacement while another worker is reading it.
-- Physics recognizes both float32 encodings of Unity’s height grid and shares immutable cooked height samples. Preparation version 5 invalidates previous conversion fingerprints.
+- `ReplicationStats()` reports reliable chunks submitted across recipients even with logging off. `StreamWireMsgs` excludes tick stamps and does not measure completed writes. Rejected state datagrams no longer count as submissions or wait for acknowledgements.
+- WebTransport reuses space left by interest exits and out-of-order acknowledgements. Nonempty sends through the new slab methods return an error matching `net.ErrSessionNotFound` when a closing or full queue rejects a batch. Byte-slice sends retain their previous behavior. Buffer release callbacks can reenter the listener during rejection or shutdown.
+- Deletion revisions now match the lifetime the client saw across interest changes, filtered broadcasts and space transfers, even when `OnUpdates` deletes another entity or reuses an ID. Callbacks receive repeated deletions in order. A replacement keeps its new visibility group.
+- Interest replication releases cached session and frame references after delivery and skips unassigned slots when indexing slot tables. WebSocket clients joining during a datagram pass no longer disrupt visibility changes.
+- Golem Inspector keeps exact 64-bit IDs, supports scrolling past 1,000 matches and keeps copied and exported data paired with the right schema after a server replacement. The last snapshot remains readable while the hub retains a disconnected target.
+- The Inspector hub closes agent and viewer sockets that finish connecting during shutdown with WebSocket code 1012 (service restart). Previously those sockets could stay open and delay shutdown.
+- The `golem/nav/pathing` backend reaches the correct cell on 57- and 113-step routes, including turns and westbound or northbound searches that could hang. The navmesh adapter picks up a fix for movement to an exact point on a linked tile edge. Existing meshes need no rebake for that fix.
+- Concurrent cold starts can share an identical navigation cache file when Windows blocks replacement while another worker is reading it. Physics recognizes both float32 encodings of Unity’s height grid and shares immutable cooked height samples.
 
 ## [0.4.0] - 2026-12-11
 
