@@ -228,3 +228,31 @@ func TestAnAgentReusesItsCornerSliceForTheNextRoute(t *testing.T) {
 		t.Fatalf("the agent kept corners of its earlier route: %+v", a.corners)
 	}
 }
+
+func TestSteeringKeepsSurfaceAndRoute(t *testing.T) {
+	mesh := &corridor{revision: 1}
+	g, a := walking(t, mesh, Config{})
+	p := surface.Vec3{X: 1}
+	if v := a.DesiredVelocity(p, 3, .1); v != (surface.Vec3{X: 3}) {
+		t.Fatal(v)
+	}
+	for range 60 {
+		if next, _, s := a.StepWithVelocity(p, surface.Vec3{}, .1, .1, .05); s != Waiting || next != p {
+			t.Fatal(s, next)
+		}
+	}
+	p, _, s := a.StepWithVelocity(p, surface.Vec3{Z: 4, Y: 99}, .1, .1, .05)
+	if s != Walking || p.Z != .1 || p.X != 1 || p.Y != 0 || g.Queued() != 0 {
+		t.Fatal(s, p)
+	}
+	for range 1100 {
+		p, _, s = a.StepWithVelocity(p, a.DesiredVelocity(p, 2, .1), .1, .1, .05)
+		if s == Arrived {
+			return
+		}
+		if s != Walking {
+			t.Fatal(s)
+		}
+	}
+	t.Fatal("failed to complete route after detour")
+}

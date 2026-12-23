@@ -4,6 +4,12 @@ All notable user-facing changes to Golem Engine are documented here.
 
 This project follows the changelog categories from Keep a Changelog: Added, Changed, Deprecated, Removed, Fixed, and Security.
 
+## [Unreleased]
+
+### Added
+
+- Use `nav/agent.Agent.DesiredVelocity` and `StepWithVelocity` to steer a follower around moving obstacles or pause on its route. Existing `Step` callers retain their original route following.
+
 ## [0.4.1] - 2026-12-17
 
 ### Added

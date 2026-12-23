@@ -175,7 +175,7 @@ type Agent struct {
 	retry, retried bool
 	queued, failed bool
 	// stuck accumulates the duration of consecutive short steps.
-	stuck float64
+	stuck, drifting float64
 }
 
 // SetDestination asks for a route from the body's position to destination and
@@ -205,6 +205,7 @@ func (a *Agent) SetDestination(from, destination surface.Vec3) bool {
 
 // Stop drops the route and any waiting search.
 func (a *Agent) Stop() {
+	a.drifting = 0
 	a.path, a.corners, a.next = nil, a.corners[:0], 0
 	a.queued, a.retry, a.failed, a.stuck = false, false, false, 0
 }
@@ -217,6 +218,43 @@ func (a *Agent) Stop() {
 // from, or a replaced mesh, makes the agent find the body again and repair its
 // route.
 func (a *Agent) Step(from surface.Vec3, distance, arrive, dt float64) (surface.Vec3, surface.Vec3, Progress) {
+	return a.step(from, distance, arrive, dt, nil)
+}
+
+// DesiredVelocity returns the preferred horizontal velocity toward the next
+// corner without advancing the route. StepWithVelocity still owns relocation,
+// links and arrival, including on a tick with no preferred motion.
+func (a *Agent) DesiredVelocity(from surface.Vec3, speed, arrive float64) surface.Vec3 {
+	if a.path != nil && speed > 0 {
+		for i := a.next; i < len(a.corners); i++ {
+			c := a.corners[i]
+			d := horizontal(c.Position, from)
+			if i == len(a.corners)-1 && d <= arrive {
+				break
+			}
+			if d <= a.group.config.CornerReached {
+				if c.Link != nil {
+					break
+				}
+				continue
+			}
+			return surface.Vec3{X: (c.Position.X - from.X) * speed / d, Z: (c.Position.Z - from.Z) * speed / d}
+		}
+	}
+	return surface.Vec3{}
+}
+
+// StepWithVelocity constrains a horizontal velocity (units per second) to the
+// step budget and surface. Zero velocity yields without abandoning the route.
+// Supply a fresh velocity for the new corner after reaching a turn.
+func (a *Agent) StepWithVelocity(from, velocity surface.Vec3, distance, arrive, dt float64) (surface.Vec3, surface.Vec3, Progress) {
+	if !velocity.Finite() || !(dt > 0) || !(distance >= 0) {
+		return from, surface.Vec3{}, Failed
+	}
+	return a.step(from, distance, arrive, dt, &velocity)
+}
+
+func (a *Agent) step(from surface.Vec3, distance, arrive, dt float64, velocity *surface.Vec3) (surface.Vec3, surface.Vec3, Progress) {
 	c := &a.group.config
 	query, revision, ok := a.group.mesh.Query()
 	if !ok {
@@ -225,6 +263,9 @@ func (a *Agent) Step(from surface.Vec3, distance, arrive, dt float64) (surface.V
 	a.position = from
 	if a.located && (a.at.Revision() != revision || separation(a.at.Position(), from) > c.Displaced) {
 		a.relocate(query, from)
+		if velocity != nil && (velocity.X != 0 || velocity.Z != 0) {
+			velocity = nil
+		} // Keep voluntary holds across a mesh change.
 	}
 	if a.path == nil {
 		switch {
@@ -256,6 +297,7 @@ func (a *Agent) Step(from surface.Vec3, distance, arrive, dt float64) (surface.V
 				}
 			}
 			a.next++
+			a.drifting = 0
 			if a.next == len(a.corners) {
 				return a.arrive(facing)
 			}
@@ -268,6 +310,18 @@ func (a *Agent) Step(from surface.Vec3, distance, arrive, dt float64) (surface.V
 		here := a.at.Position()
 		t := travel / offset
 		target := surface.Vec3{X: here.X + (corner.Position.X-here.X)*t, Y: here.Y + (corner.Position.Y-here.Y)*t, Z: here.Z + (corner.Position.Z-here.Z)*t}
+		if velocity != nil {
+			speed := math.Hypot(velocity.X, velocity.Z)
+			if speed == 0 {
+				a.stuck = 0
+				return here, facing, Waiting
+			}
+			travel = math.Min(travel, speed*dt)
+			target.X = here.X + velocity.X/speed*travel
+			target.Z = here.Z + velocity.Z/speed*travel
+			target.Y = here.Y
+			remaining = travel
+		}
 		if !a.move(query, target) {
 			a.fail()
 			return here, facing, Failed
@@ -283,6 +337,25 @@ func (a *Agent) Step(from surface.Vec3, distance, arrive, dt float64) (surface.V
 		}
 		a.stuck = 0
 		facing = direction(here, reached)
+		// A detour may slide past a corner. Repair only after sustained
+		// movement without progress, never on a single lateral step.
+		if velocity != nil && horizontal(reached, corner.Position) > offset-travel*c.StuckProgress {
+			a.drifting += dt
+			if a.drifting >= math.Max(.75, c.StuckTime) {
+				a.drifting = 0
+				a.position = reached
+				a.relocate(query, reached)
+				if a.failed {
+					return reached, facing, Failed
+				}
+				if a.path == nil {
+					return reached, facing, Waiting
+				}
+				return reached, facing, Walking
+			}
+		} else {
+			a.drifting = 0
+		}
 		remaining -= travel
 	}
 	a.position = a.at.Position()
@@ -324,6 +397,7 @@ func (a *Agent) search(query surface.RouteQuery, revision uint64) {
 }
 
 func (a *Agent) follow(path surface.Route, retry bool) {
+	a.drifting = 0
 	a.path, a.corners, a.next, a.retry, a.failed, a.stuck = path, a.cornersOf(path), 0, retry, false, 0
 	if len(a.corners) == 0 {
 		a.fail()
