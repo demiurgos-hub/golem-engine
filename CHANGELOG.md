@@ -8,6 +8,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Use `nav/avoidance.Solver` to choose speed-limited velocities for nearby moving and stationary discs with configurable priorities and neighbor limits.
+
 - Use `nav/agent.Agent.DesiredVelocity` and `StepWithVelocity` to steer a follower around moving obstacles or pause on its route. Existing `Step` callers retain their original route following.
 
 ## [0.4.1] - 2026-12-17
