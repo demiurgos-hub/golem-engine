@@ -221,6 +221,13 @@ func (a *Agent) Step(from surface.Vec3, distance, arrive, dt float64) (surface.V
 	return a.step(from, distance, arrive, dt, nil)
 }
 
+// cornerState is shared with the non-mutating steering preview. Only a step
+// may traverse a link, consume a corner or complete the route.
+func (a *Agent) cornerState(i int, from surface.Vec3, arrive float64) (offset float64, arrived, reached bool) {
+	offset = horizontal(a.corners[i].Position, from)
+	return offset, i == len(a.corners)-1 && offset <= arrive, offset <= a.group.config.CornerReached
+}
+
 // DesiredVelocity returns the preferred horizontal velocity toward the next
 // corner without advancing the route. StepWithVelocity still owns relocation,
 // links and arrival, including on a tick with no preferred motion.
@@ -228,11 +235,11 @@ func (a *Agent) DesiredVelocity(from surface.Vec3, speed, arrive float64) surfac
 	if a.path != nil && speed > 0 {
 		for i := a.next; i < len(a.corners); i++ {
 			c := a.corners[i]
-			d := horizontal(c.Position, from)
-			if i == len(a.corners)-1 && d <= arrive {
+			d, arrived, reached := a.cornerState(i, from, arrive)
+			if arrived {
 				break
 			}
-			if d <= a.group.config.CornerReached {
+			if reached {
 				if c.Link != nil {
 					break
 				}
@@ -246,6 +253,8 @@ func (a *Agent) DesiredVelocity(from surface.Vec3, speed, arrive float64) surfac
 
 // StepWithVelocity constrains a horizontal velocity (units per second) to the
 // step budget and surface. Zero velocity yields without abandoning the route.
+// After displacement or mesh replacement the repaired route supplies the
+// direction for this step, still capped at the requested horizontal speed.
 // Supply a fresh velocity for the new corner after reaching a turn.
 func (a *Agent) StepWithVelocity(from, velocity surface.Vec3, distance, arrive, dt float64) (surface.Vec3, surface.Vec3, Progress) {
 	if !velocity.Finite() || !(dt > 0) || !(distance >= 0) {
@@ -264,8 +273,9 @@ func (a *Agent) step(from surface.Vec3, distance, arrive, dt float64, velocity *
 	if a.located && (a.at.Revision() != revision || separation(a.at.Position(), from) > c.Displaced) {
 		a.relocate(query, from)
 		if velocity != nil && (velocity.X != 0 || velocity.Z != 0) {
+			distance = math.Min(distance, math.Hypot(velocity.X, velocity.Z)*dt)
 			velocity = nil
-		} // Keep voluntary holds across a mesh change.
+		}
 	}
 	if a.path == nil {
 		switch {
@@ -284,12 +294,11 @@ func (a *Agent) step(from surface.Vec3, distance, arrive, dt float64, velocity *
 	remaining := distance
 	for range c.MaxCornersPerStep {
 		corner := a.corners[a.next]
-		offset := horizontal(corner.Position, a.at.Position())
-		last := a.next == len(a.corners)-1
-		if last && offset <= arrive {
+		offset, arrived, atCorner := a.cornerState(a.next, a.at.Position(), arrive)
+		if arrived {
 			return a.arrive(facing)
 		}
-		if offset <= c.CornerReached {
+		if atCorner {
 			if corner.Link != nil {
 				if !a.traverse(query, corner.Link.To) {
 					a.fail()

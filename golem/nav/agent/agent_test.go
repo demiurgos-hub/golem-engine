@@ -229,6 +229,32 @@ func TestAnAgentReusesItsCornerSliceForTheNextRoute(t *testing.T) {
 	}
 }
 
+func TestSteeringPreservesSpeedAcrossRepair(t *testing.T) {
+	for _, change := range []string{"mesh", "displacement"} {
+		t.Run(change, func(t *testing.T) {
+			mesh := &corridor{revision: 1}
+			g, a := walking(t, mesh, Config{})
+			p := surface.Vec3{X: 1}
+			for _, speed := range []float64{0, .4, 8} {
+				if change == "mesh" {
+					mesh.revision++
+				} else {
+					p.X += .5
+				}
+				got, _, state := a.StepWithVelocity(p, surface.Vec3{Z: speed}, .1, .3, .05)
+				want := Walking
+				if speed == 0 {
+					want = Waiting
+				}
+				if state != want || math.Abs(got.X-p.X-min(.1, speed*.05)) > 1e-8 || got.Z != 0 || g.Queued() != 0 {
+					t.Fatalf("speed %g: %v from %v to %v, queued %d", speed, state, p, got, g.Queued())
+				}
+				p = got
+			}
+		})
+	}
+}
+
 func TestSteeringKeepsSurfaceAndRoute(t *testing.T) {
 	mesh := &corridor{revision: 1}
 	g, a := walking(t, mesh, Config{})

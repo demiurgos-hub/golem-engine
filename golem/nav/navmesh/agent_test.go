@@ -167,6 +167,50 @@ func TestSearchRunsEveryQueuedSearchOnce(t *testing.T) {
 	}
 }
 
+func TestSteeredFollowerOnMesh(t *testing.T) {
+	w := openWorld(t, Options{})
+	group := agentGroup(t, w, agent.Config{})
+	a := group.NewAgent()
+	// The standalone adapter still supports releases predating steering.
+	s, ok := any(a).(interface {
+		StepWithVelocity(surface.Vec3, surface.Vec3, float64, float64, float64) (surface.Vec3, surface.Vec3, agent.Progress)
+		DesiredVelocity(surface.Vec3, float64, float64) surface.Vec3
+	})
+	if !ok {
+		t.Skip("run with the shared navigation workspace")
+	}
+	p, end := surface.Vec3{X: -3, Z: -3}, surface.Vec3{X: -1, Z: 2.5}
+	if !a.SetDestination(p, end) {
+		t.Fatal("no route")
+	}
+	group.Search()
+	for range 30 {
+		next, _, state := s.StepWithVelocity(p, surface.Vec3{}, .2, .1, .05)
+		if state != agent.Waiting || math.Hypot(next.X-p.X, next.Z-p.Z) > 1e-4 {
+			t.Fatal(state, next)
+		}
+		p = next
+	}
+	p.X += .5
+	for i := range 300 {
+		v := s.DesiredVelocity(p, 1, .1)
+		next, _, state := s.StepWithVelocity(p, v, .2, .1, .05)
+		if math.Hypot(next.X-p.X, next.Z-p.Z) > .0501 {
+			t.Fatalf("step %d exceeded speed: %v to %v", i, p, next)
+		}
+		if state == agent.Arrived {
+			return
+		}
+		if state == agent.Waiting {
+			group.Search()
+		} else if state != agent.Walking {
+			t.Fatal(state)
+		}
+		p = next
+	}
+	t.Fatal("did not arrive after hold and displacement")
+}
+
 func TestAnAgentKeepsGoingAfterAPublicationOrADisplacement(t *testing.T) {
 	w := openWorld(t, Options{})
 	group := agentGroup(t, w, agent.Config{})

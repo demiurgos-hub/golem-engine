@@ -12,6 +12,10 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 - Use `nav/agent.Agent.DesiredVelocity` and `StepWithVelocity` to steer a follower around moving obstacles or pause on its route. Existing `Step` callers retain their original route following.
 
+### Fixed
+
+- Steering retains the requested speed limit when the follower repairs its route after displacement or a mesh update.
+
 ## [0.4.1] - 2026-12-17
 
 ### Added
