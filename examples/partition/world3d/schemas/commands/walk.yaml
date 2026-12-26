@@ -1,0 +1,5 @@
+command: Walk
+target: entity
+entity_type: Walker
+fields:
+  direction: float
