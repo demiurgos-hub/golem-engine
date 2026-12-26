@@ -21,6 +21,7 @@ type shape struct {
 	cooked *CookedShape
 }
 type body struct {
+	imported  []p.ShapeHandle
 	id        b.BodyID
 	desc      p.BodyDesc
 	committed p.BodyState
@@ -288,6 +289,11 @@ func (w *World) DestroyBody(h p.BodyHandle, reason p.CleanupReason) error {
 	}
 	for _, c := range append([]p.ColliderHandle(nil), v.colliders...) {
 		if err := w.DestroyCollider(c, reason); err != nil {
+			return err
+		}
+	}
+	for _, shape := range v.imported {
+		if err := w.DestroyShape(shape); err != nil {
 			return err
 		}
 	}

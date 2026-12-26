@@ -1,5 +1,5 @@
 ---
-description: physics3d — independent float32 contracts, native Box3D stepping and targeted CCD, retained controller/support trajectories, staged frame safety, per-space root worlds and attached-body space transfer, recovery/debug captures, Unity dynamics comparisons and actual-server qualification.
+description: physics3d — independent float32 contracts, native Box3D stepping and targeted CCD, retained controller/support trajectories, staged frame safety, per-space root worlds and attached-body space transfer, recovery/debug captures, Unity dynamics comparisons and actual-server qualification and per-Worker body capture and correction.
 globs:
   - golem/physics3d/**/*
   - golem/physics*.go
@@ -8,10 +8,13 @@ globs:
   - qualification/physics_soak.py
   - qualification/*Physics*
   - examples/physics-stress/**/*
+  - golem/worker_physics.go
 alwaysApply: false
 ---
 
 # Physics 3D
+
+Box3D CaptureBody, ImportBody and CorrectBody apply to synchronized unjointed bodies between frames. Capture portable body state and pair colliders and shapes by index. Imported shapes belong to that body. A replica's local physical outcome never writes the entity projection. Landing validation must exclude the prior replica, reject obstruction and preserve the original on rejection.
 
 Scribe source v2 loads canonical binary geometry through `golem/geometry`, with explicit per-collider affine matrices. `content.DecodeFile`/`DecodeWithGeometry` validate sidecar containment/hash and expansion limits before normal source validation. Accumulate each affine coordinate in float64, in row order, then round once to float32 storage; this explicit Scribe/Go contract avoids Mono versus CLR intermediate-precision differences. Preserve reflected winding, exact zero-area normalization provenance and v1 compatibility. Preparation version 5 invalidates old conversion fingerprints. Prepared sources retain resolved canonical assets, compact heightfields and matrices without external sidecar dependencies. `Collider.Placement` is the single geometry decision for validation, bounds and loading: rotation-plus-per-axis-scale matrices without normalization metadata place shared asset vertices through `ShapeDesc.Scale` and a rigid collider pose; static terrain with identity placement whose samples lie within 1.1e-3 step of Unity's k/32766 grid becomes a native `HeightField` split along the physical (x, z)-(x+1, z+1) diagonal. Everything else keeps the exact transformed or expanded mesh, and the replacements agree with it within float32 rounding of grid spacing, step and pose.
 

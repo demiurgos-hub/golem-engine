@@ -1,12 +1,15 @@
 ---
-description: collision and collision3d — typed backends, shared named-layer policy, and backend-local spatial traversal, deferred kinematic circles.
+description: collision and collision3d — typed backends, shared named-layer policy, and backend-local spatial traversal, deferred kinematic circles and Worker-local body migration.
 globs:
   - golem/collision/**/*
   - golem/collision3d/**/*
+  - golem/worker_physics.go
 alwaysApply: false
 ---
 
 # Collision
+
+Worker transfers copy shape, filter and motion into the receiving backend. Use CaptureBody for Chipmunk, ShapeFor for detection backends, and LandingTest for final placement. Serialize Chipmunk body creation around the library's global ID counter. Keep simulation and queries independent.
 
 The root module owns `golem/collision3d`. `golem/collision`, `collision/cp`, and `collision/resolv` are separate Go modules, developed through the ignored local `go.work`. Test each module explicitly; root `go test ./...` does not cover nested modules.
 

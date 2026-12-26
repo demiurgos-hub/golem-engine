@@ -37,6 +37,35 @@ func (b *SimpleBackend) Add(entityID int64, shape Shape, layer, mask uint32, tri
 	b.entries[entityID] = e
 }
 
+// LandingTest captures the current shape and filtering for a teleport query.
+func (b *SimpleBackend) LandingTest(id int64) func(Backend, Vec3, float64) bool {
+	e, ok := b.entries[id]
+	if !ok || e.trigger {
+		return nil
+	}
+	return func(dst Backend, pos Vec3, tolerance float64) bool {
+		d, ok := dst.(*SimpleBackend)
+		if !ok {
+			return false
+		}
+		for other, v := range d.entries {
+			if other == id || v.trigger || v.mask&e.layer == 0 || e.mask&v.layer == 0 {
+				continue
+			}
+			if _, depth, hit := overlap(e.shape, pos, v.shape, v.pos); hit && depth > tolerance {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// ShapeFor returns this body's registration without sharing mutable backend state.
+func (b *SimpleBackend) ShapeFor(id int64) (Shape, uint32, uint32, bool, bool) {
+	e, ok := b.entries[id]
+	return e.shape, e.layer, e.mask, e.trigger, ok
+}
+
 // Remove unregisters entityID.
 func (b *SimpleBackend) Remove(entityID int64) {
 	delete(b.entries, entityID)

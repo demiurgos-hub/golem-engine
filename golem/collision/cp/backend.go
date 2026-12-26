@@ -3,6 +3,7 @@ package collisioncp
 import (
 	"math"
 	"reflect"
+	"sync"
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"github.com/demiurgos-hub/golem-engine/golem/collision/internal/querygeom"
@@ -12,11 +13,12 @@ import (
 // bodyEntry holds a registered entity's cp body, shape, trigger flag, and
 // whether the body is dynamic (physics-simulated) or kinematic (game-driven).
 type bodyEntry struct {
-	circle  *circleItem // only before materializeSpace
-	body    *cp.Body
-	shape   *cp.Shape
-	trigger bool
-	dynamic bool
+	geometry collision.Shape
+	circle   *circleItem // only before materializeSpace
+	body     *cp.Body
+	shape    *cp.Shape
+	trigger  bool
+	dynamic  bool
 }
 
 // CpBackend implements collision.Backend using jakecoffman/cp (Chipmunk2D port).
@@ -40,9 +42,20 @@ type CpBackend struct {
 	dirty map[*cp.Shape]struct{}
 }
 
+// cp v2.4.0 allocates body IDs through a process-wide unsynchronized
+// counter. Only constructors need serialization, including NewSpace's static
+// body. Each Worker still steps its own space independently.
+var bodyConstruction sync.Mutex
+
+func construct[T any](create func() T) T {
+	bodyConstruction.Lock()
+	defer bodyConstruction.Unlock()
+	return create()
+}
+
 // New creates a CpBackend with a zero-gravity space.
 func New() *CpBackend {
-	space := cp.NewSpace()
+	space := construct(cp.NewSpace)
 	return &CpBackend{
 		space:   space,
 		entries: make(map[int64]bodyEntry),
@@ -59,7 +72,7 @@ func (b *CpBackend) materializeSpace() {
 	b.circles.disable()
 	for id, e := range b.entries {
 		c := e.circle
-		body := cp.NewKinematicBody()
+		body := construct(cp.NewKinematicBody)
 		body.SetPosition(cp.Vector{X: c.x, Y: c.y})
 		b.registerBody(id, body, collision.Circle{R: c.radius}, uint32(c.filter.Categories), uint32(c.filter.Mask), e.trigger, false)
 	}
@@ -85,7 +98,7 @@ func (b *CpBackend) Add(entityID int64, shape collision.Shape, layer, mask uint3
 		}
 	}
 	b.materializeSpace()
-	body := cp.NewKinematicBody()
+	body := construct(cp.NewKinematicBody)
 	b.registerBody(entityID, body, shape, layer, mask, trigger, false)
 }
 
@@ -107,7 +120,7 @@ func (b *CpBackend) Add(entityID int64, shape collision.Shape, layer, mask uint3
 // Unrecognised shape types are silently ignored.
 func (b *CpBackend) AddDynamic(entityID int64, shape collision.Shape, layer, mask uint32, trigger bool, mass, moment, x, y float64) {
 	b.materializeSpace()
-	body := cp.NewBody(mass, moment)
+	body := construct(func() *cp.Body { return cp.NewBody(mass, moment) })
 	body.SetPosition(cp.Vector{X: x, Y: y})
 	b.registerBody(entityID, body, shape, layer, mask, trigger, true)
 }
@@ -132,7 +145,7 @@ func (b *CpBackend) registerBody(entityID int64, body *cp.Body, shape collision.
 	b.space.AddBody(body)
 	b.space.AddShape(cpShape)
 
-	b.entries[entityID] = bodyEntry{body: body, shape: cpShape, trigger: trigger, dynamic: dynamic}
+	b.entries[entityID] = bodyEntry{geometry: shape, body: body, shape: cpShape, trigger: trigger, dynamic: dynamic}
 	b.markDirty(cpShape)
 }
 

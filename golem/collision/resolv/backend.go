@@ -55,6 +55,40 @@ func (b *ResolvBackend) Add(entityID int64, shape collision.Shape, layer, mask u
 	b.entries[entityID] = entry{id: entityID, shape: rs, origShape: shape, layer: layer, mask: mask, trigger: trigger}
 }
 
+// LandingTest captures a shape and its filtering for a teleport query.
+func (b *ResolvBackend) LandingTest(id int64) func(collision.Backend, float64, float64, float64) bool {
+	e, ok := b.entries[id]
+	if !ok || e.trigger {
+		return nil
+	}
+	shape, layer, mask := e.origShape, e.layer, e.mask
+	return func(dst collision.Backend, x, y, tolerance float64) bool {
+		d, ok := dst.(*ResolvBackend)
+		if !ok {
+			return false
+		}
+		probe := New()
+		probe.Add(id, shape, layer, mask, false)
+		probe.Update(id, x, y)
+		for other, v := range d.entries {
+			if other == id || v.trigger || v.mask&layer == 0 || mask&v.layer == 0 {
+				continue
+			}
+			hit := probe.entries[id].shape.Intersection(v.shape)
+			if !hit.IsEmpty() && math.Hypot(hit.MTV.X, hit.MTV.Y) > tolerance {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// ShapeFor returns the portable registration for this body's next simulation.
+func (b *ResolvBackend) ShapeFor(id int64) (collision.Shape, uint32, uint32, bool, bool) {
+	e, ok := b.entries[id]
+	return e.origShape, e.layer, e.mask, e.trigger, ok
+}
+
 // Remove unregisters the collision shape for the given entity.
 func (b *ResolvBackend) Remove(entityID int64) {
 	delete(b.entries, entityID)
