@@ -463,12 +463,9 @@ type adminStatsResponse struct {
 
 func (a *adminServer) handleStats(w http.ResponseWriter) {
 	tick := a.server.TickStats()
-	repl := a.server.ReplicationStats()
-	tasks := a.server.TaskStats()
-	writeAdminJSON(w, http.StatusOK, adminStatsResponse{
+	stats := adminStatsResponse{
 		UptimeSeconds: time.Since(a.started).Seconds(),
 		Sessions:      a.server.SessionCount(),
-		Entities:      a.server.Len(),
 		Tick: adminTickStats{
 			Tick:     tick.Tick,
 			Rate:     tick.TickRate,
@@ -477,30 +474,46 @@ func (a *adminServer) handleStats(w http.ResponseWriter) {
 			MaxMs:    durationMs(tick.MaxDuration),
 			Overruns: tick.Overruns,
 		},
-		Replication: adminReplicationStats{
-			LastTick:              repl.LastTick,
-			DeltasFlushed:         repl.DeltasFlushed,
-			StreamBatchedFrames:   repl.StreamBatchedFrames,
-			StreamWireMsgs:        repl.StreamWireMsgs,
-			DatagramBatchedFrames: repl.DatagramBatchedFrames,
-			DatagramWirePayloads:  repl.DatagramWirePayloads,
-		},
-		Tasks: adminTaskStats{
-			QueuedTasks:             tasks.QueuedTasks,
-			RunningTasks:            tasks.RunningTasks,
-			QueuedCompletions:       tasks.QueuedCompletions,
-			QueuedPosts:             tasks.QueuedPosts,
-			TasksAccepted:           tasks.TasksAccepted,
-			TasksFinished:           tasks.TasksFinished,
-			TaskCompletionsExecuted: tasks.TaskCompletionsExecuted,
-			TasksRejectedFull:       tasks.TasksRejectedFull,
-			TasksCancelled:          tasks.TasksCancelled,
-			TaskPanics:              tasks.TaskPanics,
-			PostsAccepted:           tasks.PostsAccepted,
-			PostsExecuted:           tasks.PostsExecuted,
-			PostsRejectedFull:       tasks.PostsRejectedFull,
-		},
-	})
+	}
+	if a.server.Partitioned() && a.server.Worker() == nil {
+		for i, worker := range a.server.Workers() {
+			stats.addLocal(worker.Server, i == 0)
+		}
+	} else {
+		stats.addLocal(a.server, true)
+	}
+	writeAdminJSON(w, http.StatusOK, stats)
+}
+
+// Sample each simulation independently. Len excludes remote replicas. As with
+// TickStats, report the lowest completed tick across independently advancing
+// Workers. A transfer can occur between samples.
+func (s *adminStatsResponse) addLocal(srv *golem.Server, first bool) {
+	s.Entities += srv.Len()
+	r := srv.ReplicationStats()
+	if first || r.LastTick < s.Replication.LastTick {
+		s.Replication.LastTick = r.LastTick
+	}
+	s.Replication.DeltasFlushed += r.DeltasFlushed
+	s.Replication.StreamBatchedFrames += r.StreamBatchedFrames
+	s.Replication.StreamWireMsgs += r.StreamWireMsgs
+	s.Replication.DatagramBatchedFrames += r.DatagramBatchedFrames
+	s.Replication.DatagramWirePayloads += r.DatagramWirePayloads
+
+	t := srv.TaskStats()
+	s.Tasks.QueuedTasks += t.QueuedTasks
+	s.Tasks.RunningTasks += t.RunningTasks
+	s.Tasks.QueuedCompletions += t.QueuedCompletions
+	s.Tasks.QueuedPosts += t.QueuedPosts
+	s.Tasks.TasksAccepted += t.TasksAccepted
+	s.Tasks.TasksFinished += t.TasksFinished
+	s.Tasks.TaskCompletionsExecuted += t.TaskCompletionsExecuted
+	s.Tasks.TasksRejectedFull += t.TasksRejectedFull
+	s.Tasks.TasksCancelled += t.TasksCancelled
+	s.Tasks.TaskPanics += t.TaskPanics
+	s.Tasks.PostsAccepted += t.PostsAccepted
+	s.Tasks.PostsExecuted += t.PostsExecuted
+	s.Tasks.PostsRejectedFull += t.PostsRejectedFull
 }
 
 func durationMs(d time.Duration) float64 {

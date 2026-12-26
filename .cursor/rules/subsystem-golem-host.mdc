@@ -8,6 +8,8 @@ alwaysApply: false
 
 Reject partitioned snapshots and Inspector configuration before invoking restore or starting autosave. Endpoint and listener ownership stays on the parent Server.
 
+Admin `/stats` reads session and tick summaries from the parent. Sum entity counts, replication and task counters from the Worker views, excluding replicas. Sample Workers independently and report the minimum completed replication tick. Do not call local-only methods such as `Len` on a partitioned parent.
+
 **Hosting helpers:** `Run` is optional scaffolding for binaries that run a `golem.Server` plus a caller-owned sidecar `net/http.Server`. It owns signal cancellation, `Server.WaitReady`, first-error propagation, graceful sidecar shutdown, and HTTP TLS cert/key pair validation. The sidecar listener is bound before `/ready` turns true; a bind failure is a component exit, never a ready server without a sidecar. It must not own app policy such as DB setup, auth, route definitions, gameplay systems, collision/nav configuration, or entity spawning.
 
 **Static SPA serving:** `SPAHandler` serves a configured API prefix first, then static assets from either disk or an `fs.FS`, with `index.html` fallback for browser client routes. Disk assets can override embedded assets for local iteration.
