@@ -1,10 +1,15 @@
 ---
-description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and direct replication encoding.
-globs: golem/registry/**/*.go
+description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and direct replication encoding and hook-free Worker withdrawal.
+globs:
+  - golem/registry/**/*.go
+  - golem/handoff.go
+  - golem/replicas.go
 alwaysApply: false
 ---
 
 # `golem/registry`
+
+Use Withdraw for an authority departure or replica expiry. Retire ticker, structural and dirty indexes without OnRemove. When exit is required preserve the last accepted revision for future re-entry. Replicas have no gameplay hooks. Ordinary deletion keeps its next-revision tombstone.
 
 `AddProvisional` reserves a positive ID and optional owner for startup/tick-owned setup. `Get` and `Owner` expose it to attachment APIs; `All`, `Len`, `TickAll`, `SnapshotAll` and `FlushAll` exclude it. Ordinary insertion rejects reserved IDs. `CommitProvisional` validates the complete batch before publishing it under one mutex and queuing full spawn states, without calling hooks. `DiscardProvisional` and deletion of a provisional entity remove identity/ownership without spawn/remove callbacks or replication output. Entity IDs must remain unchanged during setup. `ReplaceWithoutHooks` rejects replacement while provisional setup is pending.
 

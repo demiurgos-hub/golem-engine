@@ -40,6 +40,9 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 	if len(owner) > 1 {
 		return fmt.Errorf("golem: CreateEntityWithSetup expects 0 or 1 owner session ID, got %d", len(owner))
 	}
+	if s.Partitioned() && (s.worker == nil || space != 0) {
+		return ErrPartitioned
+	}
 	if nilSetupEntity(e) {
 		return errors.New("golem: CreateEntityWithSetup requires a non-nil entity")
 	}
@@ -52,6 +55,17 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 			return errors.New("golem: entity has no ID and does not implement EntityIDSetter")
 		}
 		setter.SetEntityID(s.nextID())
+	}
+	if s.Partitioned() {
+		id := e.EntityID()
+		if err = s.worker.claim(id); err != nil {
+			return err
+		}
+		defer func() {
+			if _, ok := s.reg.PublishedSpace(id); !ok {
+				s.gateway.owners.Delete(id)
+			}
+		}()
 	}
 	if binder, ok := e.(ServerBinder); ok {
 		binder.BindServer(s)

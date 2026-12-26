@@ -9,6 +9,8 @@ import "github.com/demiurgos-hub/golem-engine/golem/nav"
 // or on the tick goroutine (not enforced). Panics when b already serves
 // another space: each space needs its own grid.
 func (s *Server) SetNavBackend(b nav.Backend) {
+	s.requireLocal()
+
 	s.mustUnshared("SetNavBackend", "nav backend", 0, b, navBackendOf)
 	s.space0.navBackend = b
 }

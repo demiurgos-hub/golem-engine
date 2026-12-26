@@ -272,6 +272,10 @@ type navigationService struct {
 // configures other spaces; each space has its own backend, path and build
 // worker pools, and a backend already serving another space is rejected.
 func (s *Server) SetSurfaceNavigation(backend surface.Backend, cfg NavigationConfig) error {
+	if s.Partitioned() && s.worker == nil {
+		return ErrPartitioned
+	}
+
 	return s.setSurfaceNavigation(0, backend, cfg)
 }
 

@@ -34,6 +34,7 @@ type NavAgent struct {
 
 	entity navMover
 	path   []NavPoint
+	goal   NavPoint
 	velX   float64
 	velY   float64
 
@@ -94,6 +95,10 @@ func (a *NavAgent) SetDestination(s *Server, toX, toY float64) bool {
 		return false
 	}
 	a.path = path
+	if s.Partitioned() && a.pathEntity > 0 {
+		a.goal = NavPoint{X: toX, Y: toY}
+		s.worker.paths[a.pathEntity] = a
+	}
 	return true
 }
 

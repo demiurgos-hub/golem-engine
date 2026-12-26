@@ -91,6 +91,15 @@ func (m *Manager) LeaveGroup(sessionID int64, group string) {
 	m.bump()
 }
 
+// SessionGroups returns a copy of the session's group names for migration.
+func (m *Manager) SessionGroups(id int64) []string {
+	var groups []string
+	for g := range m.sessionGroups[id] {
+		groups = append(groups, g)
+	}
+	return groups
+}
+
 // RemoveSession clears all group memberships for sessionID.
 func (m *Manager) RemoveSession(sessionID int64) {
 	if _, ok := m.sessionGroups[sessionID]; !ok {

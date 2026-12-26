@@ -1,14 +1,17 @@
 ---
-description: codegen — wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, Go append encoders.
+description: codegen — wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, Go append encoders and generated Worker runtime bindings.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
   - codegen/**/*.go
   - codegen/**/*.tmpl
+  - examples/partition/**/*
 alwaysApply: false
 ---
 
 # `codegen`
+
+Emit `NewWorkerRuntime(*golem.Worker)` in the Go server shared template. Bind the scoped Server to keep existing receiver and command checks working on a new authority. Preserve the generated entity API and wire bytes. Exercise both dimensions in `examples/partition`.
 
 `go_inspector.go` emits go-server `inspector_schema.go` as a `wire.Schema` literal from `EntityData.ProtoWireLayout` and the resolved `EntityUpdate` envelope; bits come from the delta layout (tick vars), never from `AllVars`. The descriptor is validated at bake time and imports `<golem_import>/inspector/wire`.
 

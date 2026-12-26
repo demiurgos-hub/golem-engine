@@ -157,6 +157,10 @@ type taskCompletion struct {
 // Pipeline counters are exposed by TaskStats / Server.TaskStats
 // (PostsAccepted, PostsExecuted, PostsRejectedFull, QueuedPosts).
 func (s *Server) Post(fn func(*Server)) error {
+	if s.Partitioned() && s.worker == nil {
+		return ErrPartitioned
+	}
+
 	if fn == nil {
 		return errors.New("golem: Post requires non-nil callback")
 	}
@@ -217,6 +221,10 @@ func (s *Server) Post(fn func(*Server)) error {
 // executed). Rejected submissions never open the gate and are not counted as
 // accepted.
 func (s *Server) SubmitTask(ctx context.Context, work func(context.Context) error, complete func(*Server, error)) error {
+	if s.Partitioned() && s.worker == nil {
+		return ErrPartitioned
+	}
+
 	if ctx == nil {
 		return errors.New("golem: SubmitTask requires non-nil context")
 	}

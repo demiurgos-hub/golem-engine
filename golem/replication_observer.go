@@ -48,6 +48,8 @@ type replicationObservers struct {
 // the state that was just flushed. fn must not block and must not retain the
 // frame's slices.
 func (s *Server) ObserveReplication(fn func(ReplicationFrame)) (remove func()) {
+	s.requireLocal()
+
 	if fn == nil {
 		return func() {}
 	}

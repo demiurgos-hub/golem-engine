@@ -1,10 +1,14 @@
 ---
-description: golem/interest — dense grid slots, per-space fields of interest, inverse membership and reusable diff storage.
-globs: golem/interest/**/*.go
+description: golem/interest — dense grid slots, per-space fields of interest, inverse membership and reusable diff storage and Worker handoff membership.
+globs:
+  - golem/interest/**/*.go
+  - golem/handoff.go
 alwaysApply: false
 ---
 
 # `golem/interest`
+
+During a Worker handoff export known IDs with RemoveFOI, then RestoreKnown only after the destination grid update, preserving hysteresis and inverse membership. Keep missing prior IDs for exit reconciliation. Grid slots are local to the receiving Manager.
 
 **Spatial interest management:** a `Grid` (spatial hash with configurable cell size, Insert/Remove/Move/Query) and a `Manager` that tracks per-session fields of interest. `FOI` describes a circular area anchored to an entity with a radius and hysteresis margin. `Diff` holds per-session enter/stay/exit entity ID lists computed each tick plus `Space`, the session's space for that tick.
 

@@ -22,6 +22,10 @@ import (
 // accepting clients or starting Run. Physics-configured servers must instead use
 // paired physics checkpoints. The legacy LoadSnapshot contract is unchanged.
 func (s *Server) LoadSnapshotStrict(path, fingerprint string, restore func(snapshot.Record) (Entity, error)) error {
+	if s.Partitioned() {
+		return ErrPartitioned
+	}
+
 	s.lifeMu.Lock()
 	created := s.life == lifecycleCreated
 	s.lifeMu.Unlock()

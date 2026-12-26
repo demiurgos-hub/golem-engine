@@ -33,6 +33,9 @@ func (s *Server) SpawnAvatar(sess *Session, e Entity, opts AvatarOptions) error 
 	if sess == nil {
 		return fmt.Errorf("golem: SpawnAvatar requires a non-nil session")
 	}
+	if err := s.checkFOI(opts.FOIRadius, opts.FOIMargin); err != nil {
+		return err
+	}
 	if opts.FOIRadius < 0 {
 		return fmt.Errorf("golem: SpawnAvatar FOIRadius must be >= 0")
 	}

@@ -41,6 +41,10 @@ var writeSnapshotAsync = snapshot.WriteAsync
 // Before Run, a concurrent Run waits for this capture to finish before its
 // first tick.
 func (s *Server) SaveSnapshot(fingerprint, path string) <-chan error {
+	if s.Partitioned() {
+		return partitionSaveError()
+	}
+
 	if s.enterPreRunCapture() {
 		defer s.preRunCaptureMu.RUnlock()
 	}
@@ -109,6 +113,10 @@ type capturedSnapshot struct {
 // stays empty. The returned channel receives exactly one value: nil on
 // success or a non-nil error; only the file write runs in the background.
 func (s *Server) SaveSnapshotOnTick(fingerprint, path string) <-chan error {
+	if s.Partitioned() {
+		return partitionSaveError()
+	}
+
 	s.lifeMu.Lock()
 	life := s.life
 	var done chan error
@@ -192,6 +200,10 @@ func (s *Server) failSnapshotRequestsLocked() {
 // itself); a caller outside the tick goroutine must wait for Run to return
 // before capturing here, or use CaptureSnapshotOnTick while the server runs.
 func (s *Server) CaptureSnapshot(fingerprint string) ([]byte, error) {
+	if s.Partitioned() {
+		return nil, ErrPartitioned
+	}
+
 	if s.enterPreRunCapture() {
 		defer s.preRunCaptureMu.RUnlock()
 	}
@@ -212,6 +224,10 @@ func (s *Server) CaptureSnapshot(fingerprint string) ([]byte, error) {
 // When ctx ends before the capture it returns ctx.Err(); a queued capture
 // still runs on the tick and its bytes are dropped.
 func (s *Server) CaptureSnapshotOnTick(ctx context.Context, fingerprint string) ([]byte, error) {
+	if s.Partitioned() {
+		return nil, ErrPartitioned
+	}
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -260,6 +276,10 @@ func forwardSnapshotResult(result <-chan error, done chan<- error) {
 // rebuild state from scratch. It does not check for physics: entities are
 // recreated with CreateEntityIn and attach no bodies or navigation.
 func (s *Server) LoadSnapshot(path, fingerprint string, restore func(snapshot.Record) (Entity, error)) error {
+	if s.Partitioned() {
+		return ErrPartitioned
+	}
+
 	records, err := snapshot.Load(path, fingerprint)
 	if err != nil {
 		return err
@@ -284,4 +304,11 @@ func (s *Server) LoadSnapshot(path, fingerprint string, restore func(snapshot.Re
 		s.SetEntityIDCounter(maxID)
 	}
 	return nil
+}
+
+func partitionSaveError() <-chan error {
+	ch := make(chan error, 1)
+	ch <- ErrPartitioned
+	close(ch)
+	return ch
 }

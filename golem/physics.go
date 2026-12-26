@@ -134,6 +134,10 @@ type physicsService struct {
 // collision backends may coexist for other entities.
 // Space(id).SetPhysicsWorld configures other spaces.
 func (s *Server) SetPhysicsWorld(world p.World) error {
+	if s.Partitioned() && s.worker == nil {
+		return ErrPartitioned
+	}
+
 	return s.setPhysicsWorld(0, world)
 }
 
@@ -822,7 +826,9 @@ func (ps *physicsService) step(dt float64) (stepErr error) {
 		n.commitResults(f, accepted)
 	}
 	if ps.onContact != nil && len(result.Events) > 0 {
-		ps.onContact(append([]p.ContactEvent(nil), result.Events...))
+		if events := ps.contacts(result.Events); len(events) > 0 {
+			ps.onContact(events)
+		}
 	}
 	return nil
 }
@@ -866,7 +872,9 @@ func (ps *physicsService) stop() {
 			ps.fault = err
 		}
 		if ps.onContact != nil && len(events) != 0 {
-			ps.onContact(append([]p.ContactEvent(nil), events...))
+			if visible := ps.contacts(events); len(visible) > 0 {
+				ps.onContact(visible)
+			}
 		}
 	} else if err := ps.world.Close(); err != nil {
 		ps.fault = err

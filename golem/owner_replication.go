@@ -235,6 +235,9 @@ func (s *Server) streamDeltaForSession(sessionID, entityID int64, authDelta []by
 		}
 		return wrapped, true, nil
 	}
+	if r, ok := e.(*replica); ok && r.incremental && r.sample.publicDelta != nil {
+		return s.listener.Wrap(r.sample.publicDelta), true, nil
+	}
 	scoped := e.(registry.OwnerScopedEntity)
 	deltaEnt, ok := e.(registry.ReplicationDeltaEntity)
 	if !ok {

@@ -1,5 +1,5 @@
 ---
-description: nav — 2D backends, independent 3D surface/regional safety and corridor-transfer contracts, staged runtime physics navigation with per-space services, navmesh-go adapter, geometry baking and qualification.
+description: nav — 2D backends, independent 3D surface/regional safety and corridor-transfer contracts, staged runtime physics navigation with per-space services, navmesh-go adapter, geometry baking and qualification and Worker navigation intent migration.
 globs:
   - golem/nav/**/*
   - golem/navigation*.go
@@ -9,10 +9,14 @@ globs:
   - examples/navigation-stress/**/*
   - examples/physics-stress/**/*
   - qualification/**/*
+  - golem/worker_physics.go
+  - golem/nav_agent.go
 alwaysApply: false
 ---
 
 # Navigation
+
+When a Worker changes, transfer the destination and request a new route locally. Bind 2D NavAgent paths to the current scoped Server. Invalidate previous routes on teleports. Never migrate a view, path query or backend handle.
 
 `RetargetNavigationDestination` preserves an accepted ordinary route and speed while a replacement is queued/running; `SetNavigationDestination` still stops immediately. Identical active targets are idempotent. Retarget requests coalesce one latest-goal slot behind a bounded in-flight search, including before first admission; frequent changes must not cancel every search and starve turning. Safe intermediate results may become routes while latest Destination/RetargetPending stay explicit; only latest-goal arrival is final. Admission metrics keep the accepted worker generation/destination separate from the coalesced latest goal. Before swapping established support, project the actual current body within support tolerance and repair the candidate corridor using `CorridorQuery`; never accept its captured start after the body moved. First admission retains ordinary bounded projection. Preserve partial policy, regional safety, view ownership and speed. Latest-goal failures stop the retained route; reaching its old endpoint or directed link waits Pending. Stop, reprojection, removal and invalidation cancel both. Standalone TeleportPhysics retains its existing contract; callers use ReprojectNavigation explicitly. Staged frames must retain their normal generation fences.
 

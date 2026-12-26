@@ -442,6 +442,21 @@ func (m *Manager) AssignFOI(sessionID, entityID int64, radius, margin float64) {
 	ss.certValid = false
 }
 
+// RestoreKnown rebuilds the prior subscription by stable IDs after a Worker
+// handoff. Call after UpdateGrid and before computing the first diff.
+func (m *Manager) RestoreKnown(sessionID int64, ids map[int64]struct{}) {
+	ss := m.sessions[sessionID]
+	if ss == nil || len(ss.knownList) != 0 {
+		return
+	}
+	for id := range ids {
+		if slot, ok := m.slotByID[id]; ok {
+			m.addKnown(ss, slot, id)
+		}
+	}
+	ss.certValid = false
+}
+
 // RemoveFOI removes a session's field of interest and clears its known set
 // and space. It returns the cleared known set (nil without an FOI), which the
 // caller now owns: those entities were never exited, so a caller that keeps

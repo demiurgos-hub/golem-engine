@@ -669,6 +669,9 @@ func (s *Server) stepCollision2D(dt float64) {
 	for _, rt := range s.spaceOrder {
 		step(rt)
 	}
+	if s.Partitioned() {
+		merged = slices.DeleteFunc(merged, func(c collision.Contact) bool { return s.worker.replicaPair(c.A, c.B) })
+	}
 	if s.onContact != nil && len(merged) > 0 {
 		s.onContact(merged)
 	}
@@ -724,6 +727,9 @@ func (s *Server) stepCollision3D(dt float64) {
 	step(&s.space0)
 	for _, rt := range s.spaceOrder {
 		step(rt)
+	}
+	if s.Partitioned() {
+		merged = slices.DeleteFunc(merged, func(c collision3d.Contact) bool { return s.worker.replicaPair(c.A, c.B) })
 	}
 	if s.onContact3D != nil && len(merged) > 0 {
 		s.onContact3D(merged)

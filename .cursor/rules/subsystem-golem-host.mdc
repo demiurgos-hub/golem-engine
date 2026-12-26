@@ -1,10 +1,12 @@
 ---
-description: golem/host — optional process, sidecar HTTP, browser SPA, admin listener and deploy-contract (RunGame) hosting helpers.
+description: golem/host — optional process, sidecar HTTP, browser SPA, admin listener and deploy-contract (RunGame) hosting helpers and partitioned host restrictions.
 globs: golem/host/**/*.go
 alwaysApply: false
 ---
 
 # `golem/host`
+
+Reject partitioned snapshots and Inspector configuration before invoking restore or starting autosave. Endpoint and listener ownership stays on the parent Server.
 
 **Hosting helpers:** `Run` is optional scaffolding for binaries that run a `golem.Server` plus a caller-owned sidecar `net/http.Server`. It owns signal cancellation, `Server.WaitReady`, first-error propagation, graceful sidecar shutdown, and HTTP TLS cert/key pair validation. The sidecar listener is bound before `/ready` turns true; a bind failure is a component exit, never a ready server without a sidecar. It must not own app policy such as DB setup, auth, route definitions, gameplay systems, collision/nav configuration, or entity spawning.
 

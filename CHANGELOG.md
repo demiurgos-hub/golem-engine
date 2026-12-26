@@ -8,11 +8,16 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Use `golem.NewPartitionedServer` to divide one continuous map between independently ticking Workers in one process. A shared Gateway keeps players connected across region changes and direct teleports. Set fixed Voronoi sites and a Worker visibility margin in Go. Cross-border physics is approximate. Multi-Worker snapshots, Inspector and transfers between Spaces are unavailable.
+- Bind generated Go command, event and removal helpers to a Worker with `NewWorkerRuntime`. Existing single-Worker games keep their current bindings and wire format.
+
 - Use `nav/avoidance.Solver` to choose speed-limited velocities for nearby moving and stationary discs with configurable priorities and neighbor limits.
 
 - Use `nav/agent.Agent.DesiredVelocity` and `StepWithVelocity` to steer a follower around moving obstacles or pause on its route. Existing `Step` callers retain their original route following.
 
 ### Fixed
+
+- The Go client defers entity cleanup when a disconnect overlaps an inbound update. Concurrent Chipmunk worlds now serialize body allocation to protect the underlying library's ID counter.
 
 - Steering retains the requested speed limit when the follower repairs its route after displacement or a mesh update.
 

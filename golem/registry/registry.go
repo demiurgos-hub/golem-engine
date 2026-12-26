@@ -256,7 +256,13 @@ func (r *Registry) SetOwner(entityID, sessionID int64) bool {
 // space move.
 // If the entity implements Remover, OnRemove is called after deletion. No-op if
 // the ID doesn't exist.
-func (r *Registry) DeleteEntity(id int64) {
+func (r *Registry) DeleteEntity(id int64) { r.remove(id, true, true) }
+
+// Withdraw retires an entry without gameplay hooks. A view exit retains the
+// last accepted revision so re-entry at that same revision stays possible.
+func (r *Registry) Withdraw(id int64, exit bool) { r.remove(id, false, exit) }
+
+func (r *Registry) remove(id int64, deleted, exit bool) {
 	r.mu.Lock()
 	if _, pending := r.provisional[id]; pending {
 		delete(r.provisional, id)
@@ -275,12 +281,26 @@ func (r *Registry) DeleteEntity(id int64) {
 		delete(r.moveGen, id)
 		r.setSpaceLocked(id, 0)
 		r.dropMoveLocked(id)
-		r.despawned = append(r.despawned, id)
-		r.despawnedRevision = append(r.despawnedRevision, removalRevision(e))
+		if !deleted {
+			for i, candidate := range r.spawned {
+				if candidate.EntityID() == id {
+					r.spawned = append(r.spawned[:i], r.spawned[i+1:]...)
+					break
+				}
+			}
+		}
+		if exit {
+			rev := removalRevision(e)
+			if !deleted {
+				rev--
+			}
+			r.despawned = append(r.despawned, id)
+			r.despawnedRevision = append(r.despawnedRevision, rev)
+		}
 	}
 	r.mu.Unlock()
 
-	if exists {
+	if exists && deleted {
 		if rm, ok := e.(Remover); ok {
 			rm.OnRemove()
 		}

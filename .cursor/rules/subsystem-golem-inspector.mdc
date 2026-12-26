@@ -1,5 +1,5 @@
 ---
-description: golem/inspector — agent, wire protocol and fixtures, schema descriptor, hub registration identity and snapshot recovery.
+description: golem/inspector — agent, wire protocol and fixtures, schema descriptor, hub registration identity and snapshot recovery and partitioned attachment restrictions.
 globs:
   - golem/inspector/**/*.go
   - golem/inspector/**/*.proto
@@ -9,6 +9,8 @@ alwaysApply: false
 ---
 
 # `golem/inspector`
+
+An enabled Attach rejects partitioned games with ErrPartitioned. A disabled inspector remains a no-op. Do not combine independent Worker observations into one tick stream.
 
 **Agent (`golem/inspector`):** `Attach(ctx, srv, schema, opts)` dials the hub's `/ws/agent` with a bearer token, registers the generated `InspectorSchema()`, and stays idle until the hub sends `ObserveStart`. It reads entities only inside `Server.ObserveReplication` callbacks on the tick goroutine: a snapshot from `All()`/`FullUpdate()`, then per-entity dirty masks accumulated from `LastFlushMask()` and encoded with `MarshalDeltaMask` at most `RateHz` per second. Every full state carries the entity's space (`EntityState.space`, from `EntitySpace`, omitted for 0); `ReplicationFrame.Moved` entries coalesce per window into `Batch.moves` (latest space), dropped for entities removed in the window or sent as full states; a move whose entity also has a delta is appended right after that delta in the same batch (batch splits never separate them), and only moves without a delta follow the removals. Snapshots and batches are queued as single items; a full queue drops the stream and restarts it with a new epoch. It never blocks the tick loop, never filters by interest, visibility or ownership, and is disabled when `HubURL` is empty. `OptionsFromEnv` logs malformed Inspector settings by name without exposing their values, keeps valid label pairs, and leaves the rate at its default for invalid `GOLEM_INSPECTOR_RATE_HZ` values.
 

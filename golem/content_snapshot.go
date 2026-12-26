@@ -32,6 +32,10 @@ type contentSnapshotManifest struct {
 // Physics-configured hosts must use paired physics recovery and pin their content
 // identity in their enclosing host manifest instead of taking entity-only saves.
 func (s *Server) SaveContentSnapshot(fingerprint, contentHash, manifestPath string) <-chan error {
+	if s.Partitioned() {
+		return partitionSaveError()
+	}
+
 	done := make(chan error, 1)
 	fail := func(err error) <-chan error { done <- err; close(done); return done }
 	if !validContentHash(contentHash) || fingerprint == "" || manifestPath == "" {
@@ -123,6 +127,10 @@ func writeContentSnapshot(path, fingerprint, contentHash string, data []byte) er
 // a matching bundle hash alone cannot establish that those references are valid.
 // It is startup-only and entity-only, like LoadSnapshotStrict.
 func (s *Server) LoadContentSnapshot(manifestPath, fingerprint, contentHash string, restore func(snapshot.Record) (Entity, error)) error {
+	if s.Partitioned() {
+		return ErrPartitioned
+	}
+
 	s.lifeMu.Lock()
 	created := s.life == lifecycleCreated
 	s.lifeMu.Unlock()

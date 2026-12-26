@@ -46,6 +46,12 @@ func NewServer(cfg golem.ServerConfig) (*golem.Server, *Runtime) {
 	return srv, NewRuntime(srv)
 }
 
+// NewWorkerRuntime binds encoders, command checks and events to one Worker.
+// Construct one runtime per Worker before starting the parent Server.
+func NewWorkerRuntime(w *golem.Worker) *Runtime {
+ return NewRuntime(w.Server)
+}
+
 // NewRuntime attaches generated serializers and helpers to srv.
 func NewRuntime(srv *golem.Server) *Runtime {
 	srv.SetRemovalAppender(appendEntityRemoved)

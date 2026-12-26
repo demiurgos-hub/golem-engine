@@ -1,0 +1,230 @@
+package golem
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/demiurgos-hub/golem-engine/golem/nav/surface"
+	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
+)
+
+func testWorkers(t *testing.T) []*Worker {
+	t.Helper()
+	srv, err := NewPartitionedServer(ServerConfig{CellSize: 8}, threeRegions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range srv.Workers() {
+		w.SetRemovalSerializer(func(int64, uint64) ([]byte, error) { return []byte("gone"), nil })
+	}
+	return srv.Workers()
+}
+
+func TestPartitionSurfaceNavigation(t *testing.T) {
+	workers := testWorkers(t)
+	a, b := workers[0], workers[1]
+	for _, w := range []*Worker{a, b} {
+		if err := w.SetSurfaceNavigation(&navigationTestBackend{revision: 1}, NavigationConfig{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := &navigationTestEntity{id: 5, position: surface.Vec3{X: -51}}
+	if err := a.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	cfg := transferNavConfig
+	cfg.StagedPhysics = false
+	if err := a.AttachNavigation(5, cfg); err != nil {
+		t.Fatal(err)
+	}
+	goal := surface.Vec3{X: -40}
+	if err := a.SetNavigationDestination(5, goal); err != nil {
+		t.Fatal(err)
+	}
+	e.SetPosition3D(-49, 0, 0)
+	if err := a.publish(); err != nil {
+		t.Fatal(err)
+	}
+	b.pending[<-b.transfers] = true
+	b.acceptPending()
+	agent := b.navigation.agents[5]
+	if agent == nil || !agent.needsPath || agent.state.Destination != goal || a.navigation.agents[5] != nil {
+		t.Fatal("transfer did not replan on the destination")
+	}
+	c := workers[2]
+	backend := &navigationTestBackend{revision: 1, project: func(pos surface.Vec3) bool { return pos.X >= 100 }}
+	if err := c.SetSurfaceNavigation(backend, NavigationConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	jump := func(x float32) error {
+		result := b.Teleport(5, TeleportTarget{Position: p.Vec3{X: x}})
+		c.pending[<-c.transfers] = true
+		c.acceptPending()
+		return <-result
+	}
+	if err := jump(90); err == nil || e.position.X != -49 || b.navigation.agents[5] != agent || agent.state.Destination != goal {
+		t.Fatal("unsupported landing changed source navigation", err)
+	}
+	if err := jump(100); err != nil {
+		t.Fatal(err)
+	}
+	if arrived := c.navigation.agents[5]; arrived == nil || arrived.state.HasDestination || e.position.X != 100 || backend.releases.Load() != 2 {
+		t.Fatal("teleport retained the previous route or a landing query")
+	}
+}
+
+func TestPartitionDisconnectDuringHandoff(t *testing.T) {
+	workers := testWorkers(t)
+	a, b := workers[0], workers[2]
+	session := &Session{ID: 91}
+	route := &sessionRoute{session: session}
+	a.gateway.routes.Store(91, route)
+	a.routeSession(route)
+	e := person(1, -100)
+	if err := a.SpawnAvatar(session, e, AvatarOptions{FOIRadius: 10}); err != nil {
+		t.Fatal(err)
+	}
+	var events string
+	b.OnMessage(func(_ *Session, buf []byte) { events += string(buf) })
+	b.OnDisconnect(func(session *Session) {
+		if avatar, ok := b.Avatar(session.ID); !ok || avatar != e {
+			t.Error("avatar missing in disconnect")
+		}
+		events += "end"
+	})
+	result := a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 100}})
+	route.queued = []pendingMsg{{kind: msgMessage, sess: session, data: []byte("input")}}
+	route.closed = true
+	driveWorker(t, b)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if events != "inputend" || e.removed != 1 || a.Len()+b.Len() != 0 || a.gateway.route(91) != nil {
+		t.Fatal("lost input or avatar cleanup", events)
+	}
+}
+
+func TestPartitionSlowPeer(t *testing.T) {
+	workers := testWorkers(t)
+	a, b, c := workers[0], workers[1], workers[2]
+	e := person(1, -60)
+	if err := a.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	ch := a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 5}})
+	a.gate.Lock()
+	driveWorker(t, b)
+	driveWorker(t, c)
+	a.gate.Unlock()
+	if c.Tick() != 1 || b.Tick() != 1 || len(a.outgoing) != 1 {
+		t.Fatal("blocked by peer")
+	}
+	driveWorker(t, b)
+	if err := <-ch; err != nil {
+		t.Fatal(err)
+	}
+	if a.Stats().Transfers != 1 || b.Stats().Retries == 0 {
+		t.Fatal("retry not recorded")
+	}
+}
+
+func TestPartitionOppositeCrossings(t *testing.T) {
+	workers := testWorkers(t)
+	a, b := workers[0], workers[1]
+	a.SetNavBackend(&navAgentBackend{reachable: true})
+	b.SetNavBackend(&navAgentBackend{reachable: true})
+	x, y := person(1, -51), person(2, -49)
+	if err := a.CreateEntity(x); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CreateEntity(y); err != nil {
+		t.Fatal(err)
+	}
+	path := &NavAgent{Speed: 5}
+	path.Bind(x)
+	if !path.SetDestination(a.Server, -30, 0) {
+		t.Fatal("no path")
+	}
+	a.JoinVisibilityGroup(17, "party")
+	a.SetEntityVisibilityGroup(1, "party")
+	driveWorker(t, a)
+	driveWorker(t, b)
+	if b.visibility.Allows(17, 1) {
+		t.Fatal("replica leaked across visibility group")
+	}
+	x.SetPosition(-49, 0)
+	y.SetPosition(-51, 0)
+	driveWorker(t, a)
+	driveWorker(t, b)
+	driveWorker(t, a)
+	if x.srv != b.Server || y.srv != a.Server || x.spawned != 1 || y.spawned != 1 || x.removed+y.removed != 0 {
+		t.Fatal("opposite handoff lost identity")
+	}
+	if !path.HasPath() || path.srv != b.Server {
+		t.Fatal("missing route")
+	}
+	if err := <-b.Teleport(1, TeleportTarget{Position: p.Vec3{X: -5}}); err != nil || path.HasPath() {
+		t.Fatal("teleport retained stale path", err)
+	}
+}
+
+func TestPartitionBoundedQueues(t *testing.T) {
+	workers := testWorkers(t)
+	a, b := workers[0], workers[1]
+	e := person(1, -52)
+	if err := a.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4096; i++ {
+		if accepted, _ := b.inbox.offer(update{id: int64(i + 2)}); !accepted {
+			t.Fatal("unexpected refusal")
+		}
+	}
+	driveWorker(t, a)
+	driveWorker(t, b)
+	if a.Stats().Retries == 0 {
+		t.Fatal("saturation ignored")
+	}
+	driveWorker(t, a)
+	e.SetPosition(-54, 0)
+	driveWorker(t, a)
+	driveWorker(t, b)
+	if v, ok := b.Replica(1); !ok || v.Position.X != -54 || a.Stats().Coalesced == 0 {
+		t.Fatal("failed to restore newest state")
+	}
+	for i := 0; i < cap(b.transfers); i++ {
+		b.transfers <- &handoff{source: a}
+	}
+	if err := <-a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 1}}); !errors.Is(err, ErrWorkerBusy) {
+		t.Fatal("offer should fail immediately", err)
+	}
+	if a.AuthorityGeneration(1) == 0 {
+		t.Fatal("lost authority")
+	}
+	for len(b.transfers) != 0 {
+		<-b.transfers
+	}
+	ch := a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 1}})
+	a.DeleteEntity(1)
+	if err := <-ch; !errors.Is(err, ErrAuthority) {
+		t.Fatal("removed entity was transferred", err)
+	}
+	driveWorker(t, b)
+	if b.Len() != 0 || len(b.replicas) > 0 {
+		t.Fatal("stale registration")
+	}
+}
+
+func TestPartitionRejectsSharedBackend(t *testing.T) {
+	workers := testWorkers(t)
+	backend := &navAgentBackend{reachable: true}
+	workers[0].SetNavBackend(backend)
+	workers[1].SetNavBackend(backend)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := workers[0].gateway.root.Run(ctx); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shared service accepted: %v", err)
+	}
+}

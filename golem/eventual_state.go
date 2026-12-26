@@ -632,6 +632,10 @@ func (s *Server) eventualTracker(sessionID int64) *eventualStateTracker {
 }
 
 func (s *Server) nextEventualStateToken() uint64 {
+	if s.Partitioned() {
+		s.nextEventualToken = s.gateway.token.Add(1)
+		return s.nextEventualToken
+	}
 	s.nextEventualToken++
 	return s.nextEventualToken
 }
@@ -670,6 +674,9 @@ func (s *Server) clearEventualEntities(entityIDs []int64) {
 		return
 	}
 	watermark := s.nextEventualToken
+	if s.Partitioned() {
+		watermark = s.gateway.token.Load()
+	}
 	if s.eventualRemoved == nil {
 		s.eventualRemoved = make(map[int64]uint64, len(entityIDs))
 	}

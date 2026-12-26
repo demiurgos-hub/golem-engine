@@ -68,6 +68,9 @@ func Attach(ctx context.Context, srv *golem.Server, schema *wire.Schema, opts Op
 	if srv == nil {
 		return nil, errors.New("inspector: nil server")
 	}
+	if srv.Partitioned() {
+		return nil, golem.ErrPartitioned
+	}
 	if err := schema.Validate(); err != nil {
 		return nil, fmt.Errorf("inspector: %w", err)
 	}

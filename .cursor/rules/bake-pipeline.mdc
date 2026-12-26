@@ -1,5 +1,5 @@
 ---
-description: bake pipeline — schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders.
+description: bake pipeline — schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders and Worker-aware Go server runtimes.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -20,10 +20,13 @@ globs:
   - golem-unity/Editor/Scribe/GolemContent*.cs
   - golem/content/**/*.go
   - golem-unity/Tests/Editor/GolemPhysicsDynamicsFixture.cs
+  - examples/partition/**/*
 alwaysApply: false
 ---
 
 # `bake` pipeline
+
+The generated `NewWorkerRuntime` binds the same encoders, router and event broadcaster to a Worker-scoped Server. The ordinary `NewRuntime` and entity `BindServer` signatures remain compatible. Bake and check the independent 2D and 3D consumers under `examples/partition/` with the local tool. Region settings stay out of schemas and wire fingerprints.
 
 The go-server target also writes `golem_host.go` (`Runtime.Host`, a thin binding to `golem/host.RunGame`) and `inspector_schema.go` (`InspectorSchema()`), built by `codegen/go_inspector.go` from the same resolved wire layout and envelope tags as the codecs, so field tags and dirty bits cannot drift from the encoders. `examples/inspector-demo` checks the baked descriptor against baked encoders.
 

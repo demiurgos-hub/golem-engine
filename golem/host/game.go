@@ -205,6 +205,9 @@ func RunGame(ctx context.Context, srv *golem.Server, b GameBindings, opts GameOp
 	if err != nil {
 		return err
 	}
+	if srv.Partitioned() && (g.snaps.Dir != "" || inspector.OptionsFromEnv().HubURL != "") {
+		return golem.ErrPartitioned
+	}
 	restored, err := g.restore()
 	if err != nil {
 		return err
