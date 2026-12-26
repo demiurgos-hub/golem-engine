@@ -76,6 +76,7 @@ The instructions in this subsection are for Codex only. Cursor already loads `.c
 
 ## Build and Test
 
+- Run tests and benchmarks on Linux. Record the execution environment with the results, including whether Linux ran under WSL2. For comparisons with Frontier's capacity benchmark, use separate native Linux machines for the server and load generator and match the original workload.
 - Go root module: run `go test ./...` from the repo root for changes in the main module.
 - Nested Go modules under `golem/collision/` and `golem/nav/` are developed with a local `go.work`. Do not commit `go.work` or `go.work.sum`.
 - Test `golem/nav/navmesh` and `examples/navigation-server` explicitly; root `./...` excludes them. Standalone release checks use `GOWORK=off` and published dependency versions. External temporary modfiles may qualify unpublished local source, but are not evidence that release dependencies resolve.
