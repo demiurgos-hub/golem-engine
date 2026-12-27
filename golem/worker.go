@@ -12,6 +12,8 @@ import (
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"github.com/demiurgos-hub/golem-engine/golem/collision3d"
+	"github.com/demiurgos-hub/golem-engine/golem/interest"
+	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
@@ -64,6 +66,13 @@ type Worker struct {
 	sessionMu      sync.RWMutex // writers run in the Worker's execution slot
 	localSessions  map[int64]*sessionRoute
 	ordered        []int64
+	orderedRoutes  []*sessionRoute
+	orderedEntries []golemnet.SessionEntry
+	routeScratch   []*sessionRoute
+	routeSpare     []pendingMsg
+	knowersMu      sync.RWMutex
+	knownByEntity  map[int64][]int64
+	hasKnown       atomic.Bool
 	inbox          replicaTransport
 	replicas       map[int64]*replica
 	published      map[int64]*publication
@@ -159,7 +168,8 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 		local.gateway = g
 		local.World = s.World
 		w := &Worker{Server: local, id: WorkerID(id), partition: p,
-			localSessions: make(map[int64]*sessionRoute), inbox: newReplicaQueue(),
+			localSessions: make(map[int64]*sessionRoute), knownByEntity: make(map[int64][]int64),
+			inbox: newReplicaQueue(),
 			replicas: make(map[int64]*replica), published: make(map[int64]*publication),
 			localGen:     make(map[int64]uint64),
 			peerOut:      make([][]pendingPeerUpdate, len(p.regions)),
@@ -451,4 +461,103 @@ func (w *Worker) unclaim(id int64) {
 	}
 	w.gateway.owners.Delete(id)
 	delete(w.localGen, id)
+}
+
+type sessionKnownRestore struct {
+	sid int64
+	ids []int64
+}
+
+func (w *Worker) addKnowerLocked(eid, sid int64) {
+	sids := w.knownByEntity[eid]
+	if !slices.Contains(sids, sid) {
+		w.knownByEntity[eid] = append(sids, sid)
+	}
+}
+
+func (w *Worker) removeKnowerLocked(eid, sid int64) {
+	sids := w.knownByEntity[eid]
+	for i, cur := range sids {
+		if cur == sid {
+			last := len(sids) - 1
+			sids[i] = sids[last]
+			sids = sids[:last]
+			if len(sids) == 0 {
+				delete(w.knownByEntity, eid)
+			} else {
+				w.knownByEntity[eid] = sids
+			}
+			return
+		}
+	}
+}
+
+func (w *Worker) removeSessionKnowers(sid int64, known map[int64]struct{}) {
+	if len(known) == 0 {
+		return
+	}
+	w.knowersMu.Lock()
+	for eid := range known {
+		w.removeKnowerLocked(eid, sid)
+	}
+	w.hasKnown.Store(len(w.knownByEntity) > 0)
+	w.knowersMu.Unlock()
+}
+
+func (w *Worker) applyArenaKnowers(arena *interest.DiffArena, restored []sessionKnownRestore) {
+	if len(restored) == 0 && len(arena.Entered) == 0 && len(arena.Exited) == 0 {
+		return
+	}
+	w.knowersMu.Lock()
+	for _, r := range restored {
+		for _, eid := range r.ids {
+			w.addKnowerLocked(eid, r.sid)
+		}
+	}
+	for i := range arena.Sessions {
+		sp := &arena.Sessions[i]
+		if sp.EnterStart == sp.EnterEnd && sp.ExitStart == sp.ExitEnd {
+			continue
+		}
+		sid := sp.SessionID
+		for _, eid := range arena.Entered[sp.EnterStart:sp.EnterEnd] {
+			w.addKnowerLocked(eid, sid)
+		}
+		for _, eid := range arena.Exited[sp.ExitStart:sp.ExitEnd] {
+			w.removeKnowerLocked(eid, sid)
+		}
+	}
+	w.hasKnown.Store(len(w.knownByEntity) > 0)
+	w.knowersMu.Unlock()
+}
+
+func (w *Worker) applyComputedKnowers(computed map[int64]*interest.Diff, restored []sessionKnownRestore) {
+	hasDelta := len(restored) > 0
+	if !hasDelta {
+		for _, d := range computed {
+			if len(d.Entered) > 0 || len(d.Exited) > 0 {
+				hasDelta = true
+				break
+			}
+		}
+	}
+	if !hasDelta {
+		return
+	}
+	w.knowersMu.Lock()
+	for _, r := range restored {
+		for _, eid := range r.ids {
+			w.addKnowerLocked(eid, r.sid)
+		}
+	}
+	for sid, d := range computed {
+		for _, eid := range d.Entered {
+			w.addKnowerLocked(eid, sid)
+		}
+		for _, eid := range d.Exited {
+			w.removeKnowerLocked(eid, sid)
+		}
+	}
+	w.hasKnown.Store(len(w.knownByEntity) > 0)
+	w.knowersMu.Unlock()
 }

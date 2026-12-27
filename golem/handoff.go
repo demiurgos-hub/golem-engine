@@ -369,6 +369,7 @@ func (w *Worker) moveSession(src *Worker, id int64) {
 	src.interestMu.Lock()
 	foi, has := src.interest.SessionFOI(sid)
 	known := src.interest.RemoveFOI(sid)
+	src.removeSessionKnowers(sid, known)
 	delete(src.restoreKnown, sid)
 	groups := src.visibility.SessionGroups(sid)
 	src.visibility.RemoveSession(sid)

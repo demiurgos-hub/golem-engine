@@ -1399,9 +1399,22 @@ func (s *Server) WaitReady(ctx context.Context) error {
 // SpawnAvatar; guarded by interestMu.
 func (s *Server) SessionsKnowing(entityID int64) []int64 {
 	if s.interest != nil {
-		s.interestMu.Lock()
-		result := s.interest.AppendSessionsKnowing(nil, entityID)
-		s.interestMu.Unlock()
+		var result []int64
+		if s.Partitioned() && s.worker != nil {
+			if !s.worker.hasKnown.Load() {
+				return nil
+			}
+			s.worker.knowersMu.RLock()
+			if ids := s.worker.knownByEntity[entityID]; len(ids) > 0 {
+				result = make([]int64, len(ids))
+				copy(result, ids)
+			}
+			s.worker.knowersMu.RUnlock()
+		} else {
+			s.interestMu.Lock()
+			result = s.interest.AppendSessionsKnowing(nil, entityID)
+			s.interestMu.Unlock()
+		}
 		if len(result) == 0 {
 			return nil
 		}
@@ -1521,6 +1534,9 @@ func (s *Server) removeFOI(sessionID int64, keepOrphans bool) {
 	}
 	s.interestMu.Lock()
 	known := s.interest.RemoveFOI(sessionID)
+	if s.Partitioned() && s.worker != nil {
+		s.worker.removeSessionKnowers(sessionID, known)
+	}
 	pending := s.switchPendingLocked(sessionID)
 	if keepOrphans && len(known) > 0 {
 		s.keepFOIOrphansLocked(sessionID, known)
@@ -1574,6 +1590,56 @@ func (s *Server) takeFOIOrphansLocked(diffs map[int64]*interest.Diff) map[int64]
 			}
 		}
 		slices.Sort(diff.Exited[start:])
+		if taken == nil {
+			taken = make(map[int64]map[int64]uint64)
+		}
+		taken[sid] = orphans
+		delete(s.foiOrphanKnown, sid)
+	}
+	return taken
+}
+
+// takeFOIOrphansArenaLocked is takeFOIOrphansLocked operating directly on a
+// DiffArena so RemoveFOI and Worker-handoff orphan exits keep all other
+// sessions on the arena fast path. Caller holds interestMu.
+func (s *Server) takeFOIOrphansArenaLocked(arena *interest.DiffArena) map[int64]map[int64]uint64 {
+	if len(s.foiOrphanKnown) == 0 {
+		return nil
+	}
+	var taken map[int64]map[int64]uint64
+	for sid, orphans := range s.foiOrphanKnown {
+		span := arena.SessionSpan(sid)
+		if span == nil {
+			continue
+		}
+		stayedSlots := span.StayedDirect
+		if stayedSlots == nil && span.StayStart < span.StayEnd {
+			stayedSlots = arena.StayedSlots[span.StayStart:span.StayEnd]
+		}
+		entered := arena.Entered[span.EnterStart:span.EnterEnd]
+		exited := arena.Exited[span.ExitStart:span.ExitEnd]
+		listed := make(map[int64]struct{}, len(entered)+len(stayedSlots)+len(exited))
+		for _, id := range entered {
+			listed[id] = struct{}{}
+		}
+		for _, slot := range stayedSlots {
+			if id := s.interest.SlotID(slot); id != 0 {
+				listed[id] = struct{}{}
+			}
+		}
+		for _, id := range exited {
+			listed[id] = struct{}{}
+		}
+		var extra []int64
+		for id := range orphans {
+			if _, ok := listed[id]; !ok {
+				extra = append(extra, id)
+			}
+		}
+		if len(extra) > 0 {
+			slices.Sort(extra)
+			arena.AppendSessionExited(sid, extra)
+		}
 		if taken == nil {
 			taken = make(map[int64]map[int64]uint64)
 		}
@@ -2788,9 +2854,13 @@ func (s *Server) runInterestTick() error {
 
 	s.interestMu.Lock()
 	s.interest.UpdateGrid(s.reg)
-	if s.Partitioned() {
+	var restored []sessionKnownRestore
+	if s.Partitioned() && len(s.worker.restoreKnown) > 0 {
 		for sid, known := range s.worker.restoreKnown {
 			s.interest.RestoreKnown(sid, known)
+			if ids := s.interest.AppendSessionKnown(nil, sid); len(ids) > 0 {
+				restored = append(restored, sessionKnownRestore{sid: sid, ids: ids})
+			}
 		}
 	}
 	var allow func(sessionID, entityID int64) bool
@@ -2798,8 +2868,7 @@ func (s *Server) runInterestTick() error {
 		allow = s.visibility.Allows
 	}
 	spacesActive := s.spacesActiveLocked()
-	hasOrphans := len(s.foiOrphanKnown) > 0 || s.Partitioned() && len(s.worker.restoreKnown) > 0
-	if !spacesActive && !hasOrphans {
+	if !spacesActive {
 		ownershipPending := s.snapshotOwnershipRefreshLocked()
 		needStayedIDs := len(ownershipPending) > 0 || len(resyncs) > 0
 		if s.usesDatagramStateUpdates() && (s.onUpdates != nil || s.listener.HasWebSocketSessions()) {
@@ -2807,12 +2876,21 @@ func (s *Server) runInterestTick() error {
 		}
 		s.diffArena.NeedStayedIDs = needStayedIDs
 		s.interest.ComputeDiffsInto(&s.diffArena, allow)
+		if s.Partitioned() {
+			s.worker.applyArenaKnowers(&s.diffArena, restored)
+			for sid := range s.worker.restoreKnown {
+				s.diffArena.PromoteSessionStayedToEntered(sid, s.interest)
+				delete(s.worker.restoreKnown, sid)
+			}
+		}
+		orphanRevisions := s.takeFOIOrphansArenaLocked(&s.diffArena)
 		s.interestMu.Unlock()
-		return s.deliverInterestArenaTick(ownershipPending, resyncs)
+		return s.deliverInterestArenaTickWithOrphans(ownershipPending, resyncs, orphanRevisions)
 	}
 
 	computed := s.interest.ComputeDiffsFiltered(allow)
 	if s.Partitioned() {
+		s.worker.applyComputedKnowers(computed, restored)
 		for sid := range s.worker.restoreKnown {
 			if d := computed[sid]; d != nil {
 				d.Entered = append(d.Entered, d.Stayed...)
@@ -2945,7 +3023,7 @@ func (s *Server) prepareCompactDeltaSlots() (int, uint32, []registry.SlotCompact
 // and WebTransport sessions enqueue pointer-free SlabFrame descriptors via
 // batched StreamWakes without per-session buffer allocations, map lookups, or
 // redundant byte copies.
-func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
+func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}, orphanRevisions map[int64]map[int64]uint64) error {
 	slab := s.acquireTickSlab()
 	defer slab.Release()
 
@@ -3234,11 +3312,15 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		}
 
 		if span.ExitStart < span.ExitEnd {
+			var revs map[int64]uint64
+			if len(orphanRevisions) > 0 {
+				revs = orphanRevisions[sid]
+			}
 			for _, id := range arena.Exited[span.ExitStart:span.ExitEnd] {
 				if isWT {
 					tracker.clearEntity(id)
 				}
-				data, err := s.wrappedExit(tick, id, replicationFOI)
+				data, err := s.wrappedExitWithFallback(tick, id, replicationFOI, revs)
 				if err != nil {
 					return err
 				}
@@ -3510,13 +3592,17 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 // slab and delivers single-space diffs from s.diffArena with zero steady-state
 // heap allocations on both reliable stream and eventual datagram lanes.
 func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
+	return s.deliverInterestArenaTickWithOrphans(ownershipPending, resyncs, nil)
+}
+
+func (s *Server) deliverInterestArenaTickWithOrphans(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}, orphanRevisions map[int64]map[int64]uint64) error {
 	defer s.diffArena.Reset()
 	useDatagrams := s.usesDatagramStateUpdates()
 	// A WebSocket can join after the diff. If it contains only slots, stay
 	// on the compact path, which also handles late stream recipients. The
 	// ordinary path requires Stayed IDs for every existing recipient.
 	if useDatagrams && s.onUpdates == nil && (!s.diffArena.NeedStayedIDs || !s.listener.HasWebSocketSessions()) {
-		return s.deliverInterestDatagramArenaTick(ownershipPending, resyncs)
+		return s.deliverInterestDatagramArenaTick(ownershipPending, resyncs, orphanRevisions)
 	}
 	canPoolSlab := s.onUpdates == nil && !useDatagrams
 	var slab *tickSlab
@@ -3648,7 +3734,11 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				Stayed:  arena.Stayed[span.StayStart:span.StayEnd],
 				Exited:  arena.Exited[span.ExitStart:span.ExitEnd],
 			}
-			sent, disconnected, err := s.deliverReplicationDiff(sid, entries[i].Transport, diff, tick, ownershipPending, replicationFOI, sessionSpacePlan{})
+			var plan sessionSpacePlan
+			if len(orphanRevisions) > 0 {
+				plan.orphanRevisions = orphanRevisions[sid]
+			}
+			sent, disconnected, err := s.deliverReplicationDiff(sid, entries[i].Transport, diff, tick, ownershipPending, replicationFOI, plan)
 			total.add(sent)
 			if err != nil {
 				return err
@@ -3881,8 +3971,12 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		}
 
 		if span.ExitStart < span.ExitEnd {
+			var revs map[int64]uint64
+			if len(orphanRevisions) > 0 {
+				revs = orphanRevisions[sid]
+			}
 			for _, id := range arena.Exited[span.ExitStart:span.ExitEnd] {
-				data, err := s.wrappedExit(tick, id, replicationFOI)
+				data, err := s.wrappedExitWithFallback(tick, id, replicationFOI, revs)
 				if err != nil {
 					return err
 				}

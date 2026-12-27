@@ -22,6 +22,7 @@ type Gateway struct {
 }
 
 type sessionRoute struct {
+	quiet    atomic.Bool // true once drained empty; cleared under mu on enqueue/close
 	mu       sync.Mutex
 	session  *Session
 	queued   []pendingMsg
@@ -112,6 +113,7 @@ func (g *Gateway) install(choose func(*Session) WorkerID) {
 						return
 					}
 					r.queued = append(r.queued, pendingMsg{kind: kind, sess: s, data: slices.Clone(b)})
+					r.quiet.Store(false)
 				}
 				r.mu.Unlock()
 			}
@@ -125,6 +127,7 @@ func (g *Gateway) install(choose func(*Session) WorkerID) {
 		if r := g.route(s.ID); r != nil {
 			r.mu.Lock()
 			r.closed = true
+			r.quiet.Store(false)
 			r.mu.Unlock()
 		}
 	})
@@ -132,6 +135,7 @@ func (g *Gateway) install(choose func(*Session) WorkerID) {
 		if r := g.route(s.ID); r != nil {
 			r.mu.Lock()
 			r.feedback = append(r.feedback, b...)
+			r.quiet.Store(false)
 			r.mu.Unlock()
 		}
 	})
@@ -143,6 +147,7 @@ func (g *Gateway) install(choose func(*Session) WorkerID) {
 			}
 			if len(r.resync) < 4096 {
 				r.resync[id] = struct{}{}
+				r.quiet.Store(false)
 			}
 			r.mu.Unlock()
 		}
@@ -178,23 +183,44 @@ func (g *Gateway) close() {
 }
 
 func (w *Worker) drainRoutes() {
-	for id, r := range w.localSessions {
+	routes := append(w.routeScratch[:0], w.orderedRoutes...)
+	defer func() {
+		clear(routes)
+		w.routeScratch = routes[:0]
+	}()
+	for _, r := range routes {
+		if r.quiet.Load() {
+			continue
+		}
 		r.mu.Lock()
 		batch, feedback, resync, closed := r.queued, r.feedback, r.resync, r.closed
-		r.queued = nil
+		if len(batch) > 0 {
+			r.queued = w.routeSpare[:0]
+			w.routeSpare = nil
+		}
 		r.feedback = nil
 		r.resync = nil
+		r.quiet.Store(true)
 		r.mu.Unlock()
 		for _, m := range batch {
 			w.dispatchSessionEvent(m)
 		}
+		if len(batch) > 0 {
+			clear(batch)
+			if cap(batch) <= 64 {
+				w.routeSpare = batch[:0]
+			}
+		}
+		id := r.session.ID
 		if closed {
 			w.unroute(id)
 			w.gateway.routes.Delete(id)
 			w.dispatchSessionEvent(pendingMsg{kind: msgDisconnect, sess: r.session})
 			continue
 		}
-		w.enqueueEventualStateFeedback(r.session, feedback)
+		if len(feedback) > 0 {
+			w.enqueueEventualStateFeedback(r.session, feedback)
+		}
 		for eid := range resync {
 			w.storeEntityResync(id, eid)
 		}
@@ -205,9 +231,15 @@ func (w *Worker) routeSession(r *sessionRoute) {
 	w.sessionMu.Lock()
 	defer w.sessionMu.Unlock()
 	id := r.session.ID
+	entry := net.SessionEntry{ID: id, Session: r.session, Transport: r.session.TransportKind()}
 	i, found := slices.BinarySearch(w.ordered, id)
 	if !found {
 		w.ordered = slices.Insert(w.ordered, i, id)
+		w.orderedRoutes = slices.Insert(w.orderedRoutes, i, r)
+		w.orderedEntries = slices.Insert(w.orderedEntries, i, entry)
+	} else {
+		w.orderedRoutes[i] = r
+		w.orderedEntries[i] = entry
 	}
 	w.localSessions[id] = r
 }
@@ -217,6 +249,8 @@ func (w *Worker) unroute(id int64) {
 	defer w.sessionMu.Unlock()
 	if i, found := slices.BinarySearch(w.ordered, id); found {
 		w.ordered = slices.Delete(w.ordered, i, i+1)
+		w.orderedRoutes = slices.Delete(w.orderedRoutes, i, i+1)
+		w.orderedEntries = slices.Delete(w.orderedEntries, i, i+1)
 	}
 	delete(w.localSessions, id)
 }
@@ -234,10 +268,5 @@ func (s *Server) appendSessions(dst []net.SessionEntry) []net.SessionEntry {
 	if !s.Partitioned() {
 		return s.listener.AppendSessionEntries(dst)
 	}
-	for _, id := range s.worker.ordered {
-		r := s.worker.localSessions[id]
-		dst = append(dst, net.SessionEntry{ID: id, Session: r.session, Transport: r.session.TransportKind()})
-	}
-
-	return dst
+	return append(dst, s.worker.orderedEntries...)
 }

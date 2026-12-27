@@ -405,3 +405,81 @@ func TestPartitionSafeInteriorAndReplicaDirectFlush(t *testing.T) {
 		t.Fatal("safe interior entity retained stale publication entry")
 	}
 }
+
+func TestPartitionKnowersAndRouteDrain(t *testing.T) {
+	srv, err := NewPartitionedServer(ServerConfig{CellSize: 8}, threeRegions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workers := srv.Workers()
+	a, b := workers[0], workers[1]
+	for _, w := range workers {
+		w.SetRemovalSerializer(func(id int64, rev uint64) ([]byte, error) { return []byte("gone"), nil })
+	}
+
+	// Verify SessionsKnowing matches interest manager across enter, handoff,
+	// exit, and RemoveFOI while not requiring interestMu during read.
+	sess := &Session{ID: 77}
+	route := &sessionRoute{session: sess}
+	a.gateway.routes.Store(77, route)
+	a.routeSession(route)
+	avatar := person(1, -52)
+	nearby := person(2, -51)
+	if err := a.SpawnAvatar(sess, avatar, AvatarOptions{FOIRadius: 10, FOIMargin: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.CreateEntity(nearby); err != nil {
+		t.Fatal(err)
+	}
+	driveWorker(t, a)
+	// Before the listener has a real connection, check the raw knower index directly.
+	a.knowersMu.RLock()
+	gotA1 := slices.Clone(a.knownByEntity[1])
+	gotA2 := slices.Clone(a.knownByEntity[2])
+	a.knowersMu.RUnlock()
+	if !slices.Equal(gotA1, []int64{77}) || !slices.Equal(gotA2, []int64{77}) {
+		t.Fatalf("unexpected knowers on a: %v %v", gotA1, gotA2)
+	}
+	// Verify quiet route skips idle ticks and wakes on new input.
+	var msgs int
+	a.OnMessage(func(_ *Session, _ []byte) { msgs++ })
+	a.drainRoutes()
+	if !route.quiet.Load() {
+		t.Fatal("expected idle route to become quiet after drain")
+	}
+	route.mu.Lock()
+	route.queued = append(route.queued, pendingMsg{kind: msgMessage, sess: sess, data: []byte("hi")})
+	route.quiet.Store(false)
+	route.mu.Unlock()
+	a.drainRoutes()
+	if msgs != 1 || !route.quiet.Load() {
+		t.Fatalf("msgs=%d quiet=%v", msgs, route.quiet.Load())
+	}
+
+	// Transfer avatar across border to b; knowers must move from a to b.
+	driveWorker(t, b)
+	avatar.SetPosition(-48, 0)
+	driveWorker(t, a)
+	driveWorker(t, b)
+	a.knowersMu.RLock()
+	if len(a.knownByEntity[1]) != 0 || len(a.knownByEntity[2]) != 0 {
+		a.knowersMu.RUnlock()
+		t.Fatalf("stale knowers left on source worker a: %v", a.knownByEntity)
+	}
+	a.knowersMu.RUnlock()
+	b.knowersMu.RLock()
+	gotB1 := slices.Clone(b.knownByEntity[1])
+	gotB2 := slices.Clone(b.knownByEntity[2])
+	b.knowersMu.RUnlock()
+	if !slices.Equal(gotB1, []int64{77}) || !slices.Equal(gotB2, []int64{77}) {
+		t.Fatalf("expected knowers on destination worker b: %v %v", gotB1, gotB2)
+	}
+	// RemoveFOI clears knowers on b.
+	b.RemoveFOI(77)
+	b.knowersMu.RLock()
+	if len(b.knownByEntity) != 0 || b.hasKnown.Load() {
+		b.knowersMu.RUnlock()
+		t.Fatalf("RemoveFOI left stale knowers: %v", b.knownByEntity)
+	}
+	b.knowersMu.RUnlock()
+}

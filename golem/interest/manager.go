@@ -67,19 +67,59 @@ func (a *DiffArena) Reset() {
 	a.Exited = a.Exited[:0]
 }
 
+// SessionSpan returns a pointer to sessionID's diff span in the sorted arena,
+// or nil if sessionID is not present.
+func (a *DiffArena) SessionSpan(sessionID int64) *SessionDiffSpan {
+	idx := sort.Search(len(a.Sessions), func(i int) bool {
+		return a.Sessions[i].SessionID >= sessionID
+	})
+	if idx == len(a.Sessions) || a.Sessions[idx].SessionID != sessionID {
+		return nil
+	}
+	return &a.Sessions[idx]
+}
+
+// PromoteSessionStayedToEntered moves sessionID's stayed entities into its
+// Entered span while keeping its known membership intact. Used after a Worker
+// handoff so the migrated session receives full states for carried entities
+// without leaving the arena fast path.
+func (a *DiffArena) PromoteSessionStayedToEntered(sessionID int64, m *Manager) bool {
+	span := a.SessionSpan(sessionID)
+	if span == nil {
+		return false
+	}
+	stayedSlots := span.StayedDirect
+	if stayedSlots == nil && span.StayStart < span.StayEnd {
+		stayedSlots = a.StayedSlots[span.StayStart:span.StayEnd]
+	}
+	if len(stayedSlots) > 0 {
+		newStart := int32(len(a.Entered))
+		if span.EnterStart < span.EnterEnd {
+			a.Entered = append(a.Entered, a.Entered[span.EnterStart:span.EnterEnd]...)
+		}
+		for _, slot := range stayedSlots {
+			if id := m.SlotID(slot); id != 0 {
+				a.Entered = append(a.Entered, id)
+			}
+		}
+		span.EnterStart = newStart
+		span.EnterEnd = int32(len(a.Entered))
+		span.StayedDirect = nil
+		span.StayStart = span.StayEnd
+	}
+	return true
+}
+
 // AppendSessionExited appends extra exit IDs (such as RemoveFOI orphans) to
 // sessionID's Exited slice in the sorted arena. Missing sessions are ignored.
 func (a *DiffArena) AppendSessionExited(sessionID int64, extra []int64) {
 	if len(extra) == 0 {
 		return
 	}
-	idx := sort.Search(len(a.Sessions), func(i int) bool {
-		return a.Sessions[i].SessionID >= sessionID
-	})
-	if idx == len(a.Sessions) || a.Sessions[idx].SessionID != sessionID {
+	span := a.SessionSpan(sessionID)
+	if span == nil {
 		return
 	}
-	span := &a.Sessions[idx]
 	// Copy existing exits + extra to the end of Exited so other spans stay intact.
 	newStart := int32(len(a.Exited))
 	a.Exited = append(a.Exited, a.Exited[span.ExitStart:span.ExitEnd]...)
@@ -556,6 +596,26 @@ func (m *Manager) Known(sessionID int64) map[int64]struct{} {
 		out[entry.id] = struct{}{}
 	}
 	return out
+}
+
+// AppendSessionKnown appends the entity IDs currently known to sessionID to dst.
+func (m *Manager) AppendSessionKnown(dst []int64, sessionID int64) []int64 {
+	ss, ok := m.sessions[sessionID]
+	if !ok {
+		return dst
+	}
+	for _, entry := range ss.knownList {
+		dst = append(dst, entry.id)
+	}
+	return dst
+}
+
+// SlotID returns the entity ID associated with a dense manager slot, or 0 if out of bounds.
+func (m *Manager) SlotID(slot uint32) int64 {
+	if uint(slot) < uint(len(m.entSlots)) {
+		return m.entSlots[slot].id
+	}
+	return 0
 }
 
 // SessionKnows reports whether sessionID currently has entityID in its known set.
