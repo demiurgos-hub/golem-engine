@@ -1,6 +1,11 @@
 package golem
 
-import "sync"
+import (
+	"runtime"
+	"sync"
+
+	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
+)
 
 // A steady stream recipient has one fully validated batch and no other
 // replication sends for this tick. Only the immutable slab and the physical
@@ -16,7 +21,14 @@ type workerStreamPass struct {
 	stats   eventualStateSendStats
 	flushed int
 	done    sync.WaitGroup
-	err     error
+	lanes   [2]submissionLane
+	extra   golemnet.StreamWakes
+}
+
+type submissionLane struct {
+	frames int
+	writes int
+	err    error
 }
 
 func (p *workerStreamPass) add(slab *tickSlab, s *Session, from, to int) {
@@ -37,42 +49,63 @@ func (p *workerStreamPass) reset() {
 	p.jobs, p.slab = p.jobs[:0], nil
 }
 
-func (w *Worker) queueStreams() {
-	p := &w.streamPass
+// Each session has exactly one job. Each lane owns its notifications and
+// counters until the join. Keep the two contiguous ranges on the same slab.
+func (p *workerStreamPass) submit(lane *submissionLane, wakes *golemnet.StreamWakes, jobs []streamJob) {
 	defer p.done.Done()
-	p.err = nil
-	for i, job := range p.jobs {
+	// Keep hot counters local so the helpers never contend on the result cache line.
+	var result submissionLane
+	wakes.UntilFlush = true
+	for i, job := range jobs {
 		batch := p.slab.frames[job.from:job.to]
-		if err := w.streamWakes.SendSlabBatchPrevalidated(job.session, p.slab.buf, batch, p.slab, false); err != nil {
+		if err := wakes.SendSlabBatchPrevalidated(job.session, p.slab.buf, batch, p.slab, false); err != nil {
 			if isDisconnectedSessionSend(err) {
 				continue
 			}
-			p.slab.ReleaseN(int32(len(p.jobs) - i - 1))
-			p.err = err
+			p.slab.ReleaseN(int32(len(jobs) - i - 1))
+			result.err = err
 			break
 		}
-		p.stats.streamBatchedFrames += len(batch)
-		p.stats.streamWireMsgs++
+		result.frames += len(batch)
+		result.writes++
 	}
-	p.reset()
+	*lane = result
 }
 
-// publishWithStreams joins both tasks before releasing the execution slot,
-// measuring the tick or exposing any of the collected writer notifications.
+// publishWithStreams waits for every validated batch to reach its session's
+// FIFO before waking writers, releasing the execution slot or timing the tick.
 func (w *Worker) publishWithStreams() (err error) {
 	p := &w.streamPass
-	if len(p.jobs) == 0 {
+	n := len(p.jobs)
+	if n == 0 {
 		return w.publish()
 	}
-	p.done.Add(1)
-	go w.queueStreams()
+	lanes := 1
+	if n >= 256 && runtime.GOMAXPROCS(0) >= 4 {
+		lanes = 2
+	}
+	p.done.Add(lanes)
+	go p.submit(&p.lanes[0], &w.streamWakes, p.jobs[:n/lanes])
+	if lanes == 2 {
+		go p.submit(&p.lanes[1], &p.extra, p.jobs[n/2:])
+	}
 	defer func() {
 		p.done.Wait()
-		if p.err != nil {
-			err = p.err
-			return
+		p.reset()
+		if lanes == 2 {
+			p.extra.Flush()
 		}
-		w.storeReplicationSnapshot(p.stats.streamBatchedFrames, p.stats.streamWireMsgs, 0, 0, p.flushed)
+		for i := range lanes {
+			lane := &p.lanes[i]
+			p.stats.streamBatchedFrames += lane.frames
+			p.stats.streamWireMsgs += lane.writes
+			if lane.err != nil {
+				err = lane.err
+			}
+		}
+		if err == nil {
+			w.storeReplicationSnapshot(p.stats.streamBatchedFrames, p.stats.streamWireMsgs, 0, 0, p.flushed)
+		}
 	}()
 	return w.publish()
 }
