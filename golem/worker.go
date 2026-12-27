@@ -283,7 +283,10 @@ func (s *Server) runSimulations(ctx context.Context) error {
 
 func (w *Worker) run(ctx context.Context) error {
 	interval := time.Second / time.Duration(w.config.TickRate)
-	ticker := time.NewTicker(interval)
+	// Spread initial ticks across one period to avoid simultaneous network
+	// bursts. Keep accepting handoffs during startup, even at low tick rates.
+	phase := min(interval, 50*time.Millisecond) * time.Duration(w.id) / time.Duration(len(w.gateway.workers))
+	ticker := time.NewTicker(interval + phase)
 	defer ticker.Stop()
 	retry := time.NewTicker(max(time.Nanosecond, interval/3))
 	defer retry.Stop()
@@ -308,6 +311,10 @@ func (w *Worker) run(ctx context.Context) error {
 			w.acceptPending()
 			w.gate.Unlock()
 		case <-ticker.C:
+			if phase != 0 {
+				ticker.Reset(interval)
+				phase = 0
+			}
 			w.gate.Lock()
 			w.acceptPending()
 			err := w.step(interval.Seconds(), interval)
