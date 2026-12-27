@@ -18,4 +18,6 @@ A Worker owns its scoped Server, entity instances, physics and navigation servic
 
 Handoffs are direct, including teleports to non-neighbours without a replica. Reserve control queue capacity, claim the two simulation slots only between frames, and never wait for a busy peer. Prepare destination placement before withdrawal. Move the original Go entity once with no ordinary lifecycle hooks. Do not leave live entity references in the old registry's pending events. Move route ownership, known IDs, group membership and eventual feedback tracking with an avatar. The Gateway keeps the connection and per-session queues. Preserve transfer ordering and client revision floors.
 
+Keep publication state only for current or pending peer subscriptions. Replace the cached generation on adoption. Reconcile migrated stream sessions in the diff arena after restoring prior membership. Refresh the incoming session's visible entities and preserve exit revision floors, including IDs unknown at the destination. Ordinary orphans and datagram trackers retain the general path.
+
 Run the partition tests with the race detector. Exercise the generated examples in their nested module using local source for the root and backends. Measure timing separately from race tests and unrelated workloads. Record workload, cadence, queue pressure and missing measurements.

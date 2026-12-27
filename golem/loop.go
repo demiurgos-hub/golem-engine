@@ -2796,7 +2796,7 @@ func (s *Server) runInterestTick() error {
 	}
 	spacesActive := s.spacesActiveLocked()
 	hasOrphans := len(s.foiOrphanKnown) > 0 || s.Partitioned() && len(s.worker.restoreKnown) > 0
-	if !spacesActive && !hasOrphans {
+	if !spacesActive && (!hasOrphans || s.streamArrivalsOnly()) {
 		ownershipPending := s.snapshotOwnershipRefreshLocked()
 		needStayedIDs := len(ownershipPending) > 0 || len(resyncs) > 0
 		if s.usesDatagramStateUpdates() && (s.onUpdates != nil || s.listener.HasWebSocketSessions()) {
@@ -2804,8 +2804,12 @@ func (s *Server) runInterestTick() error {
 		}
 		s.diffArena.NeedStayedIDs = needStayedIDs
 		s.interest.ComputeDiffsInto(&s.diffArena, allow)
+		var arrivals map[int64]map[int64]uint64
+		if hasOrphans {
+			arrivals = s.reconcileArrivalsLocked()
+		}
 		s.interestMu.Unlock()
-		return s.deliverInterestArenaTick(ownershipPending, resyncs)
+		return s.deliverInterestArenaTick(ownershipPending, resyncs, arrivals)
 	}
 
 	computed := s.interest.ComputeDiffsFiltered(allow)
@@ -3506,7 +3510,7 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 // deliverInterestArenaTick flushes dirty entities into a refcounted contiguous
 // slab and delivers single-space diffs from s.diffArena with zero steady-state
 // heap allocations on both reliable stream and eventual datagram lanes.
-func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
+func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}, arrivals map[int64]map[int64]uint64) error {
 	defer s.diffArena.Reset()
 	useDatagrams := s.usesDatagramStateUpdates()
 	// A WebSocket can join after the diff. If it contains only slots, stay
@@ -3879,7 +3883,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 
 		if span.ExitStart < span.ExitEnd {
 			for _, id := range arena.Exited[span.ExitStart:span.ExitEnd] {
-				data, err := s.wrappedExit(tick, id, replicationFOI)
+				data, err := s.wrappedExitWithFallback(tick, id, replicationFOI, arrivals[sid])
 				if err != nil {
 					return err
 				}

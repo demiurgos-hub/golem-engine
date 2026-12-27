@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-
+	"sort"
 	"time"
 
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
@@ -392,4 +392,59 @@ func (w *Worker) moveSession(src *Worker, id int64) {
 		src.unroute(sid)
 		w.routeSession(r)
 	}
+}
+
+// streamArrivalsOnly is called with interestMu held. Ordinary RemoveFOI
+// orphans and datagram trackers still use the general reconciliation path.
+func (s *Server) streamArrivalsOnly() bool {
+	if !s.Partitioned() || s.usesDatagramStateUpdates() || len(s.worker.restoreKnown) == 0 ||
+		len(s.worker.restoreKnown) != len(s.foiOrphanKnown) {
+		return false
+	}
+	for sid := range s.foiOrphanKnown {
+		if _, ok := s.worker.restoreKnown[sid]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// reconcileArrivalsLocked refreshes just the transferred sessions. Their
+// restored known sets already contributed to hysteresis in ComputeDiffsInto.
+func (s *Server) reconcileArrivalsLocked() map[int64]map[int64]uint64 {
+	a := &s.diffArena
+	revisions := make(map[int64]map[int64]uint64, len(s.worker.restoreKnown))
+	for sid := range s.worker.restoreKnown {
+		delete(s.worker.restoreKnown, sid)
+		i := sort.Search(len(a.Sessions), func(i int) bool { return a.Sessions[i].SessionID >= sid })
+		if i == len(a.Sessions) || a.Sessions[i].SessionID != sid {
+			continue
+		}
+		span := &a.Sessions[i]
+		known := s.interest.Known(sid)
+		span.EnterStart = int32(len(a.Entered))
+		for id := range known {
+			a.Entered = append(a.Entered, id)
+		}
+		span.EnterEnd = int32(len(a.Entered))
+		slices.Sort(a.Entered[span.EnterStart:])
+		span.StayedDirect = nil
+		span.StayEnd = span.StayStart
+		// Old surroundings can be entirely unknown on the destination.
+		for _, id := range a.Exited[span.ExitStart:span.ExitEnd] {
+			known[id] = struct{}{}
+		}
+		rev := s.foiOrphanKnown[sid]
+		var extra []int64
+		for id := range rev {
+			if _, listed := known[id]; !listed {
+				extra = append(extra, id)
+			}
+		}
+		slices.Sort(extra)
+		a.AppendSessionExited(sid, extra)
+		revisions[sid] = rev
+		delete(s.foiOrphanKnown, sid)
+	}
+	return revisions
 }

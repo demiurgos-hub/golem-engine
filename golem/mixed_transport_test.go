@@ -63,7 +63,7 @@ func TestWebSocketJoinAfterInterestDiffKeepsWebTransportDelta(t *testing.T) {
 	ws := mustDialGameClient(t, "ws"+wsHTTP.URL[4:])
 	defer ws.CloseNow()
 	waitForSessionIDs(t, s, 2)
-	if err := s.deliverInterestArenaTick(nil, nil); err != nil {
+	if err := s.deliverInterestArenaTick(nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.ReplicationStats().DatagramBatchedFrames; got != 1 {

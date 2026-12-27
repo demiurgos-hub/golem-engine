@@ -3,6 +3,7 @@ package golem
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -246,6 +247,47 @@ func TestPartitionInteriorPublication(t *testing.T) {
 	driveWorker(t, a)
 	if r, ok := a.Replica(67); !ok || r.Generation != b.AuthorityGeneration(67) {
 		t.Fatal("adoption reused an earlier generation")
+	}
+}
+
+func TestPartitionRefreshOnlyIncomingSession(t *testing.T) {
+	w := testWorkers(t)[0]
+	w.config.StateUpdateLane = StateUpdateLaneStream
+	for _, e := range []*walkingEntity{person(1, -100), person(2, -89), person(3, -114)} {
+		if err := w.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sid := range []int64{11, 12} {
+		if err := w.AssignFOI(sid, 1, 10, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.interest.UpdateGrid(w.reg)
+	w.interest.ComputeDiffsInto(&w.diffArena, nil)
+	w.diffArena.Reset()
+	w.interest.RemoveFOI(12)
+	if err := w.AssignFOI(12, 1, 10, 2); err != nil {
+		t.Fatal(err)
+	}
+	w.restoreKnown[12] = map[int64]struct{}{1: {}, 2: {}, 3: {}, 99: {}}
+	w.foiOrphanKnown[12] = map[int64]uint64{1: 5, 2: 6, 3: 7, 99: 8}
+	if !w.streamArrivalsOnly() {
+		t.Fatal("stream arrival would disable arena delivery")
+	}
+	w.interest.UpdateGrid(w.reg)
+	w.interest.RestoreKnown(12, w.restoreKnown[12])
+	a := &w.diffArena
+	w.interest.ComputeDiffsInto(a, nil)
+	revs := w.reconcileArrivalsLocked()
+	regular, arrived := a.Sessions[0], a.Sessions[1]
+	if regular.EnterStart != regular.EnterEnd || len(regular.StayedDirect)+int(regular.StayEnd-regular.StayStart) != 1 {
+		t.Fatal("ordinary session refreshed")
+	}
+	if !slices.Equal(a.Entered[arrived.EnterStart:arrived.EnterEnd], []int64{1, 2}) ||
+		!slices.Equal(a.Exited[arrived.ExitStart:arrived.ExitEnd], []int64{3, 99}) ||
+		len(arrived.StayedDirect) != 0 || arrived.StayStart != arrived.StayEnd || revs[12][99] != 8 {
+		t.Fatal("bad arrival refresh", a, revs)
 	}
 }
 
