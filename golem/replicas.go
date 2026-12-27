@@ -58,6 +58,7 @@ func (r *replica) Position() (float32, float32) {
 	return float32(r.sample.Position.X), float32(r.sample.Position.Y)
 }
 func (r *replica) IsGlobal() bool                        { return r.sample.global }
+func (r *replica) FixedGlobal()                          {}
 func (r *replica) StateRevision() uint64                 { return r.sample.Revision }
 func (r *replica) FullUpdate() ([]byte, error)           { return r.sample.full, nil }
 func (r *replica) PublicFullUpdate() ([]byte, error)     { return r.sample.State, nil }
@@ -129,6 +130,36 @@ func (q *replicaQueue) recycle(m map[int64]update) {
 	q.mu.Unlock()
 }
 
+// sampleChunk bounds how much one long-lived sample can keep alive.
+const sampleChunk = 4096
+
+// retain appends one immutable encoding to storage shared by this Worker's
+// samples. A full chunk is abandoned to the samples that still refer to it.
+func (w *Worker) retain(encode func([]byte) []byte) []byte {
+	if cap(w.samples)-len(w.samples) < 256 {
+		w.samples = make([]byte, 0, sampleChunk)
+	}
+	start := len(w.samples)
+	b := encode(w.samples)
+	if cap(b) == cap(w.samples) {
+		w.samples = b
+	}
+	return b[start:len(b):len(b)]
+}
+
+func (w *Worker) encodeDelta(e Entity, d registry.ReplicationDeltaEntity, mask uint64) ([]byte, error) {
+	if a, ok := e.(registry.DirectFlushEntity); ok && a.Golem_DirectFlushSelf() == any(e) {
+		var err error
+		data := w.retain(func(b []byte) []byte {
+			b, err = a.Golem_AppendDeltaMask(b, mask)
+			return b
+		})
+		return data, err
+	}
+	data, err := d.MarshalDeltaMask(mask)
+	return slices.Clone(data), err
+}
+
 func (w *Worker) capture(e Entity, cell *authorityCell, gen uint64, prev *sample) (*sample, error) {
 	id := e.EntityID()
 	s := &sample{cell: cell, ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
@@ -143,37 +174,51 @@ func (w *Worker) capture(e Entity, cell *authorityCell, gen uint64, prev *sample
 	s.group = w.visibility.EntityGroup(id)
 	s.owner, _ = w.reg.Owner(id)
 	w.interestMu.Unlock()
-	data, err := e.FullUpdate()
-	if err != nil {
-		return nil, err
-	}
-	s.full = slices.Clone(data)
-	s.State = s.full
 	scoped, private := e.(registry.OwnerScopedEntity)
-	if private {
-		data, err = scoped.PublicFullUpdate()
+	d, tracked := e.(registry.ReplicationDeltaEntity)
+	// Each message includes a shared immutable recovery baseline. A slow peer
+	// that missed any intermediate mask can immediately resume from it.
+	var mask, public uint64
+	if tracked && prev != nil && prev.owner == s.owner && prev.Generation == gen && prev.Sequence+1 == s.Sequence {
+		if mask = d.LastFlushMask(); mask != 0 {
+			s.base = prev.Revision
+			public = mask
+			if private {
+				public = scoped.PublicReplicationMask(mask)
+			}
+		}
+	}
+	var err error
+	// Generated entities append to shared storage. Wrappers that override an
+	// encoder keep using their own methods.
+	if a, ok := e.(fullAppender); ok && a.Golem_DirectFlushSelf() == any(e) {
+		s.full = w.retain(func(b []byte) []byte { return a.Golem_AppendFullUpdate(b, bool(authoritativeView)) })
+		s.State = s.full
+		if private {
+			s.State = w.retain(func(b []byte) []byte { return a.Golem_AppendFullUpdate(b, bool(publicView)) })
+		}
+	} else {
+		data, err := e.FullUpdate()
 		if err != nil {
 			return nil, err
 		}
-		s.State = slices.Clone(data)
-	}
-	// Each message includes a shared immutable recovery baseline. A slow peer
-	// that missed any intermediate mask can immediately resume from it.
-	if d, ok := e.(registry.ReplicationDeltaEntity); ok && prev != nil && prev.owner == s.owner && prev.Generation == gen && prev.Sequence+1 == s.Sequence {
-		if mask := d.LastFlushMask(); mask != 0 {
-			s.base = prev.Revision
-			data, err = d.MarshalDeltaMask(mask)
-			if err != nil {
+		s.full = slices.Clone(data)
+		s.State = s.full
+		if private {
+			if data, err = scoped.PublicFullUpdate(); err != nil {
 				return nil, err
 			}
-			s.delta = slices.Clone(data)
-			s.publicDelta = s.delta
-			if private {
-				data, err = d.MarshalDeltaMask(scoped.PublicReplicationMask(mask))
-				if err != nil {
-					return nil, err
-				}
-				s.publicDelta = slices.Clone(data)
+			s.State = slices.Clone(data)
+		}
+	}
+	if mask != 0 {
+		if s.delta, err = w.encodeDelta(e, d, mask); err != nil {
+			return nil, err
+		}
+		s.publicDelta = s.delta
+		if public != mask {
+			if s.publicDelta, err = w.encodeDelta(e, d, public); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -366,9 +411,20 @@ func (w *Worker) receiveReplicas() error {
 	return nil
 }
 
+func (s *sample) supersededBy(next *sample) bool {
+	return s.Generation < next.Generation || s.Generation == next.Generation && s.Sequence < next.Sequence
+}
+
 func (w *Worker) acceptSample(s *sample) error {
 	id := s.ID
 	r := w.replicas[id]
+	if r != nil && r.sample.global != s.global && r.sample.supersededBy(s) {
+		// Publish again, so the registry sees a fixed kind per publication.
+		if err := w.dropReplica(id, false); err != nil {
+			return err
+		}
+		r = nil
+	}
 	fresh := r == nil
 	var owner int64
 	if fresh {
@@ -379,7 +435,7 @@ func (w *Worker) acceptSample(s *sample) error {
 		w.replicas[id] = r
 	} else {
 		prev := r.sample
-		if prev.Generation > s.Generation || prev.Generation == s.Generation && prev.Sequence >= s.Sequence {
+		if !prev.supersededBy(s) {
 			return nil
 		}
 		r.incremental = prev.Generation == s.Generation && prev.Revision == s.base && s.delta != nil && !r.dirty

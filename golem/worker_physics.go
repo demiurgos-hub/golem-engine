@@ -50,6 +50,9 @@ func (w *Worker) capturePhysical(e Entity) (*physicalCopy, error) {
 	if err != nil {
 		return nil, err
 	}
+	if w.space0.collision == nil && w.space0.collision3D == nil && w.physics == nil && !legacy.add2D && !legacy.add3D {
+		return nil, nil
+	}
 	var c physicalCopy
 	c.legacy = legacy
 	if b, ok := w.space0.collision.(interface {

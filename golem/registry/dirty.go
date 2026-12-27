@@ -310,7 +310,9 @@ func (r *Registry) trackPublishedLocked(id int64, e Entity) {
 			return
 		}
 	}
-	r.nonDirectCount.Add(1)
+	if _, fixed := e.(FixedGlobalEntity); !fixed {
+		r.nonDirectCount.Add(1)
+	}
 	if r.polled != nil {
 		r.polled[id] = e
 	}
@@ -321,7 +323,9 @@ func (r *Registry) trackPublishedLocked(id int64, e Entity) {
 func (r *Registry) untrackPublishedLocked(id int64) {
 	ver := r.structVer.Add(1)
 	r.recordStructEventLocked(ver, StructEvent{Kind: StructRemoved, ID: id})
+	var removed Entity
 	if idx, ok := r.publishedIdx[id]; ok {
+		removed = r.published[idx]
 		last := len(r.published) - 1
 		if idx != last {
 			moved := r.published[last]
@@ -334,13 +338,14 @@ func (r *Registry) untrackPublishedLocked(id int64) {
 	}
 	delete(r.tickers, id)
 	delete(r.polled, id)
+	_, fixed := removed.(FixedGlobalEntity)
 	if h := r.reporters[id]; h != nil {
 		if !h.isDirect {
 			r.nonDirectCount.Add(-1)
 		}
 		r.dirty.retire(h)
 		delete(r.reporters, id)
-	} else {
+	} else if !fixed {
 		r.nonDirectCount.Add(-1)
 	}
 }

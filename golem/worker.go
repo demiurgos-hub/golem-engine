@@ -72,6 +72,7 @@ type Worker struct {
 	inbox          replicaTransport
 	replicas       map[int64]*replica
 	published      map[int64]*publication
+	samples        []byte // tail of the current chunk of published encodings
 	transfers      chan *handoff
 	pending        map[*handoff]bool
 	outgoing       map[int64]*handoff
@@ -174,6 +175,7 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 			reach:        p.reach(WorkerID(id)),
 		}
 		local.worker = w
+		local.interest.TrackPresence()
 		g.workers = append(g.workers, w)
 	}
 	g.attach(c.Connect)

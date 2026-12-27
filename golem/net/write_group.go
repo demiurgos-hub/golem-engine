@@ -5,6 +5,7 @@ import (
 	"log"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +22,60 @@ type writeGroup struct {
 	head                   int
 	rescue                 *time.Timer
 	armed                  bool
+	// Senders leave ready sessions here instead of waiting for mu. Everyone
+	// using mu counts in users. The last one out collects what is left.
+	users    atomic.Int32
+	incoming atomic.Pointer[wakeBatch]
+}
+
+const wakeBatchSize = 64
+
+type wakeBatch struct {
+	next *wakeBatch
+	jobs [wakeBatchSize]*sessionWriter
+	n    int
+}
+
+var wakeBatches = sync.Pool{New: func() any { return new(wakeBatch) }}
+
+// Signalling a parked writer costs the sender. It wakes a few, and each
+// writer that starts wakes more while work remains.
+const wakeFanout = 2
+
+// Lock and Unlock implement sync.Locker for the condition variable.
+func (g *writeGroup) Lock() {
+	g.users.Add(1)
+	g.mu.Lock()
+}
+
+func (g *writeGroup) Unlock() {
+	for {
+		g.collectLocked()
+		g.mu.Unlock()
+		if g.users.Add(-1) != 0 || g.incoming.Load() == nil {
+			return
+		}
+		g.Lock()
+	}
+}
+
+func (g *writeGroup) collectLocked() {
+	if g.incoming.Load() == nil {
+		return
+	}
+	var first *wakeBatch
+	for b := g.incoming.Swap(nil); b != nil; {
+		b.next, first, b = first, b, b.next // restore arrival order
+	}
+	for b := first; b != nil; {
+		g.appendLocked(b.jobs[:b.n])
+		next := b.next
+		clear(b.jobs[:b.n])
+		b.next, b.n = nil, 0
+		wakeBatches.Put(b)
+		b = next
+	}
+	g.wakeLocked()
 }
 
 const (
@@ -44,9 +99,9 @@ func (g *writeGroup) serve(ctx context.Context, s *Session) {
 	w := &sessionWriter{group: g, session: s, ctx: ctx}
 	s.writerState.Store(writerReady)
 	w.cancelWake = context.AfterFunc(ctx, s.signalWake)
-	g.mu.Lock()
+	g.Lock()
 	if g.ready.L == nil {
-		g.ready.L = &g.mu
+		g.ready.L = g
 		g.limit = max(2, runtime.GOMAXPROCS(0))
 	}
 	g.workers++
@@ -69,21 +124,41 @@ func (g *writeGroup) serve(ctx context.Context, s *Session) {
 				g.armed = false
 			}
 		}
-		g.mu.Unlock()
+		if g.active < g.limit {
+			g.wakeLocked()
+		}
+		g.Unlock()
 		retired := job.drain()
-		g.mu.Lock()
+		g.Lock()
 		if retired {
 			g.workers--
 			g.active--
 			g.wakeLocked()
-			g.mu.Unlock()
+			g.Unlock()
 			return
 		}
 	}
 }
 
+// enqueue makes up to wakeBatchSize sessions runnable. A simulation calls it
+// while writers contend for mu, so it hands the batch to a current user of the
+// lock when there is one.
 func (g *writeGroup) enqueue(jobs []*sessionWriter) {
-	g.mu.Lock()
+	b := wakeBatches.Get().(*wakeBatch)
+	b.n = copy(b.jobs[:], jobs)
+	for {
+		b.next = g.incoming.Load()
+		if g.incoming.CompareAndSwap(b.next, b) {
+			break
+		}
+	}
+	if g.users.Load() == 0 {
+		g.Lock()
+		g.Unlock()
+	}
+}
+
+func (g *writeGroup) appendLocked(jobs []*sessionWriter) {
 	if g.head > 0 && len(g.list)+len(jobs) > cap(g.list) {
 		n := copy(g.list, g.list[g.head:])
 		clear(g.list[n:])
@@ -91,8 +166,6 @@ func (g *writeGroup) enqueue(jobs []*sessionWriter) {
 		g.head = 0
 	}
 	g.list = append(g.list, jobs...)
-	g.wakeLocked()
-	g.mu.Unlock()
 }
 
 func (g *writeGroup) wakeLocked() {
@@ -100,7 +173,7 @@ func (g *writeGroup) wakeLocked() {
 	if n == 0 {
 		return
 	}
-	for i := min(n, min(g.limit, g.workers)-g.active); i > 0; i-- {
+	for i := min(n, min(g.limit, g.workers)-g.active, wakeFanout); i > 0; i-- {
 		g.active++
 		g.ready.Signal()
 	}
@@ -115,13 +188,13 @@ func (g *writeGroup) wakeLocked() {
 }
 
 func (g *writeGroup) unblock() {
-	g.mu.Lock()
+	g.Lock()
 	g.armed = false
 	for i := min(len(g.list)-g.head, g.workers-g.active); i > 0; i-- {
 		g.active++
 		g.ready.Signal()
 	}
-	g.mu.Unlock()
+	g.Unlock()
 }
 
 // claimWriter makes the sender responsible for scheduling an idle writer. When
@@ -177,7 +250,7 @@ func (w *sessionWriter) drain() bool {
 // StreamWakes collects ready writers during one synchronous send loop.
 // Its zero value is usable. Call Flush on all return paths.
 type StreamWakes struct {
-	jobs [64]*sessionWriter
+	jobs [wakeBatchSize]*sessionWriter
 	n    int
 }
 

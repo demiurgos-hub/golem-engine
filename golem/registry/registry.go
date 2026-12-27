@@ -82,7 +82,7 @@ type Registry struct {
 	structVer      atomic.Uint64 // incremented on every published add/delete/replace/space-move
 	structLogBase  uint64        // structVer immediately before structLog[0]
 	structLog      []StructEvent // bounded incremental structural change log
-	nonDirectCount atomic.Int64  // published entities that are NOT bare DirectFlushEntity reporters
+	nonDirectCount atomic.Int64  // published entities that may change IsGlobal: neither bare DirectFlushEntity reporters nor FixedGlobalEntity
 	// tickers holds the published entities that implement Ticker, kept with
 	// entities so TickAll visits only them.
 	tickers map[int64]Ticker
@@ -343,7 +343,8 @@ func (r *Registry) StructVersion() uint64 {
 }
 
 // AllDirectReporters reports whether every currently published entity is a
-// concrete generated DirectFlushEntity reporter. Lock-free.
+// concrete generated DirectFlushEntity reporter or a FixedGlobalEntity, so
+// none can change its IsGlobal result. Lock-free.
 func (r *Registry) AllDirectReporters() bool {
 	return r.nonDirectCount.Load() == 0
 }

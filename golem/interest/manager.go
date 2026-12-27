@@ -254,6 +254,7 @@ type Manager struct {
 	eventRing       [interestEventRingSize]interestEvent
 	eventSeq        uint64
 	fullInvalidSeq  uint64
+	presence        *presence
 }
 
 // NewManager creates a Manager backed by spatial hash grids with the given cell size.
@@ -320,9 +321,11 @@ func (m *Manager) allocSlot(id int64) uint32 {
 	if n := len(m.freeSlots); n > 0 {
 		slot := m.freeSlots[n-1]
 		m.freeSlots = m.freeSlots[:n-1]
+		m.presence.add(id, 1)
 		return slot
 	}
 	slot := uint32(len(m.entSlots))
+	m.presence.add(id, 1)
 	m.entSlots = append(m.entSlots, managerEntitySlot{liveIdx: -1})
 	m.candGen = append(m.candGen, 0)
 	m.aliveGen = append(m.aliveGen, 0)
@@ -337,6 +340,7 @@ func (m *Manager) maybeFreeDeadSlot(slot uint32) {
 	if m.retiredSlotByID != nil {
 		delete(m.retiredSlotByID, es.id)
 	}
+	m.presence.add(es.id, -1)
 	es.entity = nil
 	es.id = 0
 	es.knowers = es.knowers[:0]
@@ -689,6 +693,7 @@ func (m *Manager) deleteEntitySlot(slot uint32) {
 	es.freshAtUpdate = 0
 	es.entity = nil
 	if len(es.knowers) == 0 {
+		m.presence.add(es.id, -1)
 		es.id = 0
 		m.freeSlots = append(m.freeSlots, slot)
 	} else {

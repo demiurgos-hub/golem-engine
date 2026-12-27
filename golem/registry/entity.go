@@ -93,6 +93,13 @@ type PositionWriter interface {
 	SetPosition(x, y float32)
 }
 
+// FixedGlobalEntity marks an entity whose IsGlobal result cannot change while
+// it is published. Position scans can then skip that check, as they do for
+// generated entities.
+type FixedGlobalEntity interface {
+	FixedGlobal()
+}
+
 // Spatial3DEntity is optionally implemented by entities that expose a 3D
 // position. Generated 3D Synced* types implement it automatically. The Y axis
 // is vertical; systems that need a horizontal projection use X/Z.
