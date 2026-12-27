@@ -1395,17 +1395,28 @@ func (s *Server) WaitReady(ctx context.Context) error {
 // consults raw visibility-group membership — a session that just joined a
 // group is not returned until the next replication pass queues full state.
 // Safe to call concurrently with AssignFOI / RemoveFOI / visibility APIs /
-// SpawnAvatar; guarded by interestMu.
+// SpawnAvatar. A concurrent grid pass exposes the complete pre-pass audience.
 func (s *Server) SessionsKnowing(entityID int64) []int64 {
 	if s.interest != nil {
-		// Avoid waiting on a different Worker's grid update for an entity
-		// that has never been near its region or has already left.
-		if !s.interest.MayHaveSlot(entityID) {
-			return nil
+		var result []int64
+		var frozen bool
+		if s.Partitioned() && s.worker != nil {
+			w := s.worker
+			w.audienceMu.RLock()
+			frozen = w.updatingGrid
+			if frozen {
+				result = slices.Clone(w.audiences[entityID])
+			}
+			w.audienceMu.RUnlock()
 		}
-		s.interestMu.Lock()
-		result := s.interest.AppendSessionsKnowing(nil, entityID)
-		s.interestMu.Unlock()
+		if !frozen {
+			if !s.interest.MayHaveSlot(entityID) {
+				return nil
+			}
+			s.interestMu.Lock()
+			result = s.interest.AppendSessionsKnowing(nil, entityID)
+			s.interestMu.Unlock()
+		}
 		if len(result) == 0 {
 			return nil
 		}
@@ -2780,6 +2791,30 @@ func (s *Server) snapshotInterestDiffs(in map[int64]*interest.Diff) map[int64]*i
 	return s.tickDiffs
 }
 
+// A neighbouring Worker can ask about an event audience mid-pass. Give it
+// the complete pre-pass known set instead of making it wait for the grid
+// scan. Session changes outside the pass still use the live inverse index.
+func (s *Server) beginInterestPass() {
+	s.interestMu.Lock()
+	if s.Partitioned() {
+		w := s.worker
+		w.audienceMu.Lock()
+		s.interest.RefreshAudiences(w.audiences)
+		w.updatingGrid = true
+		w.audienceMu.Unlock()
+	}
+}
+
+func (s *Server) endInterestPass() {
+	if s.Partitioned() {
+		w := s.worker
+		w.audienceMu.Lock()
+		w.updatingGrid = false
+		w.audienceMu.Unlock()
+	}
+	s.interestMu.Unlock()
+}
+
 // runInterestTick performs per-session interest-filtered sends.
 func (s *Server) runInterestTick() error {
 	// Registered first so it runs last, after the replication observers.
@@ -2788,7 +2823,7 @@ func (s *Server) runInterestTick() error {
 	// no later than this pass's known-set decision.
 	resyncs := s.takeEntityResyncs()
 
-	s.interestMu.Lock()
+	s.beginInterestPass()
 	s.interest.UpdateGrid(s.reg)
 	if s.Partitioned() {
 		for sid, known := range s.worker.restoreKnown {
@@ -2813,7 +2848,7 @@ func (s *Server) runInterestTick() error {
 		if hasOrphans {
 			arrivals = s.reconcileArrivalsLocked()
 		}
-		s.interestMu.Unlock()
+		s.endInterestPass()
 		return s.deliverInterestArenaTick(ownershipPending, resyncs, arrivals)
 	}
 
@@ -2837,7 +2872,7 @@ func (s *Server) runInterestTick() error {
 	// Sessions with an FOI again exit what they kept from a removed FOI.
 	orphanRevisions := s.takeFOIOrphansLocked(diffs)
 	ownershipPending := s.snapshotOwnershipRefreshLocked()
-	s.interestMu.Unlock()
+	s.endInterestPass()
 	// Before onUpdates can send events: switching sessions hold their events
 	// until their transition frames are queued.
 	s.beginSpaceTransitionEvents(spacePlans)

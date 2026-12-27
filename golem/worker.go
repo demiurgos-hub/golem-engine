@@ -66,6 +66,9 @@ type Worker struct {
 	// Transfers claim both execution slots between frames. Never wait on a peer.
 	gate           sync.Mutex
 	sessionMu      sync.RWMutex // writers run in the Worker's execution slot
+	audienceMu     sync.RWMutex
+	audiences      map[int64][]int64
+	updatingGrid   bool
 	localSessions  map[int64]*sessionRoute
 	ordered        []*sessionRoute
 	inbox          replicaTransport
@@ -165,6 +168,7 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 		local.World = s.World
 		w := &Worker{Server: local, id: WorkerID(id), partition: p,
 			streamWakes:   golemnet.StreamWakes{UntilFlush: true},
+			audiences:     make(map[int64][]int64),
 			localSessions: make(map[int64]*sessionRoute), inbox: newReplicaQueue(),
 			replicas: make(map[int64]*replica), published: make(map[int64]*publication),
 			transfers:    make(chan *handoff, 1024),

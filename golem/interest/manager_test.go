@@ -79,6 +79,41 @@ func TestSlotFilterIncludesRetiredIDsUntilLastExit(t *testing.T) {
 	}
 }
 
+func TestAudienceSnapshotDoesNotAliasKnownSets(t *testing.T) {
+	reg := registry.NewRegistry()
+	m := NewManager(2)
+	for id := int64(1); id <= 2; id++ {
+		if err := reg.Add(&testEntity{id: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.UpdateGrid(reg)
+	m.AssignFOI(10, 1, 5, 0)
+	m.AssignFOI(20, 1, 5, 0)
+	m.ComputeDiffs()
+	m.EnableSlotFilter()
+	snapshot := make(map[int64][]int64)
+	m.RefreshAudiences(snapshot)
+	m.RemoveFOI(10)
+	reg.DeleteEntity(2)
+	m.UpdateGrid(reg)
+	m.ComputeDiffs()
+	for _, id := range []int64{1, 2} {
+		if !slices.Equal(sortedIDs(snapshot[id]), []int64{10, 20}) {
+			t.Fatalf("snapshot changed during next pass: %v", snapshot)
+		}
+	}
+	m.RefreshAudiences(snapshot)
+	if len(snapshot) != 1 || !slices.Equal(snapshot[1], []int64{20}) {
+		t.Fatal("snapshot retained old viewers", snapshot)
+	}
+	m.RemoveFOI(20)
+	m.RefreshAudiences(snapshot)
+	if len(snapshot) != 0 {
+		t.Fatal("snapshot retained disconnected session", snapshot)
+	}
+}
+
 func TestComputeDiffsReusesScratchWithoutLeakingState(t *testing.T) {
 	reg := registry.NewRegistry()
 	anchor := &testEntity{id: 1, x: 0, y: 0}

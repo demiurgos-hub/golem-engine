@@ -190,6 +190,8 @@ func (ss *sessionState) clearBit(slot uint32) {
 //
 // Only MayHaveSlot supports concurrent reads. Call other methods from the game tick.
 type Manager struct {
+	changedAudiences map[int64]struct{}
+
 	slotCounts     *[1 << 14]atomic.Uint32
 	grid           *Grid                                 // space 0 grid
 	grids          map[registry.SpaceID]*Grid            // grids of spaces other than 0, created on demand
@@ -355,6 +357,9 @@ func (m *Manager) addKnown(ss *sessionState, slot uint32, id int64) {
 	ss.knownList = append(ss.knownList, knownEntry{slot: slot, id: id})
 	ss.knownSlots = append(ss.knownSlots, slot)
 	m.entSlots[slot].knowers = append(m.entSlots[slot].knowers, ss.sessionID)
+	if m.changedAudiences != nil {
+		m.changedAudiences[id] = struct{}{}
+	}
 }
 
 func (m *Manager) removeKnower(slot uint32, sessionID int64) {
@@ -365,6 +370,9 @@ func (m *Manager) removeKnower(slot uint32, sessionID int64) {
 			last := len(ks) - 1
 			ks[i] = ks[last]
 			es.knowers = ks[:last]
+			if m.changedAudiences != nil {
+				m.changedAudiences[es.id] = struct{}{}
+			}
 			break
 		}
 	}
@@ -603,6 +611,29 @@ func (m *Manager) SessionKnows(sessionID, entityID int64) bool {
 		}
 	}
 	return false
+}
+
+// RefreshAudiences copies changes in the inverse index into a reusable map
+// before the next interest pass. Supply an empty map on the first call and
+// keep using that map for each subsequent pass. Only changed entries are copied.
+func (m *Manager) RefreshAudiences(dst map[int64][]int64) {
+	if m.changedAudiences == nil {
+		m.changedAudiences = make(map[int64]struct{})
+		for i := range m.entSlots {
+			if e := &m.entSlots[i]; len(e.knowers) != 0 {
+				dst[e.id] = append([]int64(nil), e.knowers...)
+			}
+		}
+		return
+	}
+	for id := range m.changedAudiences {
+		if ids := m.AppendSessionsKnowing(dst[id][:0], id); len(ids) != 0 {
+			dst[id] = ids
+		} else {
+			delete(dst, id)
+		}
+	}
+	clear(m.changedAudiences)
 }
 
 // AppendSessionsKnowing appends to dst the IDs of all FOI sessions that
