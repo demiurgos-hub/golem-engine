@@ -73,6 +73,8 @@ type Worker struct {
 	replicas       map[int64]*replica
 	published      map[int64]*publication
 	samples        []byte // tail of the current chunk of published encodings
+	stateWakes     net.StreamWakes
+	eventWakes     net.TickWakes
 	transfers      chan *handoff
 	pending        map[*handoff]bool
 	outgoing       map[int64]*handoff
@@ -324,8 +326,13 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	s.tick++
 	if w.partition == nil {
 		s.beginServerTick()
-	} else if err := w.receiveReplicas(); err != nil {
-		return err
+	} else {
+		w.stateWakes.Hold = true
+		w.eventWakes.Begin()
+		defer w.releaseWriters() // On errors and panics.
+		if err := w.receiveReplicas(); err != nil {
+			return err
+		}
 	}
 	for _, fn := range s.onTickStart {
 		fn(s.tick)
@@ -369,6 +376,9 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		return err
 	}
 	s.drainSnapshotRequests()
+	if w.partition != nil {
+		w.releaseWriters()
+	}
 
 	wall := time.Since(start)
 	s.tickStats.record(s.tick, wall, interval, s.config.TickRate)
@@ -376,6 +386,13 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		fn(s.tick, wall)
 	}
 	return nil
+}
+
+// releaseWriters starts the network writers this tick made ready. Parked until
+// here, they stay clear of the simulations of all aligned Workers.
+func (w *Worker) releaseWriters() {
+	w.stateWakes.Flush()
+	w.eventWakes.End()
 }
 
 func entityPoint(e Entity) Point {

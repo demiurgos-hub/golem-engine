@@ -25,6 +25,7 @@ type Session struct {
 	// Keep scheduling state beside the queue lock for idle-to-ready sends.
 	ID          int64
 	writer      atomic.Pointer[sessionWriter]
+	writers     *writeGroup // writer's group, set before writer
 	writerState atomic.Uint32
 	streamQ     streamQueue
 	eventualQ   eventualQueue
@@ -966,7 +967,7 @@ func (s *Session) queueStreamInto(frames [][]byte, owner Releaser, wakes *Stream
 	}
 }
 
-func (s *Session) queueStreamCopy(data []byte) {
+func (s *Session) queueStreamCopy(data []byte, wakes *TickWakes) {
 	if s.isClosing() {
 		return
 	}
@@ -979,7 +980,7 @@ func (s *Session) queueStreamCopy(data []byte) {
 			return
 		}
 		if wasEmpty {
-			s.signalWake()
+			wakes.add(s)
 		}
 		return
 	}
@@ -994,7 +995,7 @@ func (s *Session) queueStreamCopy(data []byte) {
 		return
 	}
 	if wasEmpty {
-		s.signalWake()
+		wakes.add(s)
 	}
 }
 

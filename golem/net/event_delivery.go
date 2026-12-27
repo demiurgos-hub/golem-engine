@@ -64,6 +64,12 @@ func (l *Listener) SendEvent(sessionID int64, delivery EventDelivery, event, str
 // field 3 and queues it on the reliable stream without heap allocation for
 // small events when the session is not holding events.
 func (l *Listener) SendStreamServerEvent(sessionID int64, event []byte) error {
+	return l.SendStreamServerEventIn(nil, sessionID, event)
+}
+
+// SendStreamServerEventIn is SendStreamServerEvent joining tick's writer wakes.
+// A nil tick wakes the writer immediately.
+func (l *Listener) SendStreamServerEventIn(tick *TickWakes, sessionID int64, event []byte) error {
 	const serverMessageEventField = 3
 	frameLen := 1 + pb.SizeUvarint(uint64(len(event))) + len(event)
 	if frameLen > maxReliableMessageBytes {
@@ -78,7 +84,7 @@ func (l *Listener) SendStreamServerEvent(sessionID int64, event []byte) error {
 	if !s.eventHolding.Load() && frameLen <= 256 {
 		var stackBuf [256]byte
 		frame := pb.AppendFramedMessage(stackBuf[:0], serverMessageEventField, event)
-		s.queueStreamCopy(frame)
+		s.queueStreamCopy(frame, tick)
 		l.mu.RUnlock()
 		return nil
 	}

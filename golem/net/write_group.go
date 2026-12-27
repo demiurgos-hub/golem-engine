@@ -14,6 +14,7 @@ import (
 // No worker owns a connection while idle. The scheduler never holds its lock
 // during transport I/O. If ready work stalls behind blocked transports, all
 // pending sessions can run independently, just as with dedicated pumps.
+// A long burst that keeps moving stays within the concurrency limit.
 type writeGroup struct {
 	mu                     sync.Mutex
 	ready                  sync.Cond
@@ -22,6 +23,10 @@ type writeGroup struct {
 	head                   int
 	rescue                 *time.Timer
 	armed                  bool
+	// busy writers hold a job, and fresh ones took it since the last rescue
+	// check. The others may be blocked in a transport.
+	epoch       uint64
+	busy, fresh int
 	// Senders leave ready sessions here instead of waiting for mu. Everyone
 	// using mu counts in users. The last one out collects what is left.
 	users    atomic.Int32
@@ -106,6 +111,7 @@ func (g *writeGroup) serve(ctx context.Context, s *Session) {
 	}
 	g.workers++
 	g.active++
+	s.writers = g
 	s.writer.Store(w)
 	g.list = append(g.list, w)
 	for {
@@ -127,9 +133,16 @@ func (g *writeGroup) serve(ctx context.Context, s *Session) {
 		if g.active < g.limit {
 			g.wakeLocked()
 		}
+		epoch := g.epoch
+		g.busy++
+		g.fresh++
 		g.Unlock()
 		retired := job.drain()
 		g.Lock()
+		g.busy--
+		if g.epoch == epoch {
+			g.fresh--
+		}
 		if retired {
 			g.workers--
 			g.active--
@@ -140,15 +153,23 @@ func (g *writeGroup) serve(ctx context.Context, s *Session) {
 	}
 }
 
-// enqueue makes up to wakeBatchSize sessions runnable. A simulation calls it
-// while writers contend for mu, so it hands the batch to a current user of the
-// lock when there is one.
+// enqueue makes at least one session runnable. A simulation calls it while
+// writers contend for mu, so it hands the jobs to a current user of the lock
+// when there is one.
 func (g *writeGroup) enqueue(jobs []*sessionWriter) {
-	b := wakeBatches.Get().(*wakeBatch)
-	b.n = copy(b.jobs[:], jobs)
+	var newest, oldest *wakeBatch
+	for len(jobs) > 0 {
+		b := wakeBatches.Get().(*wakeBatch)
+		b.n = copy(b.jobs[:], jobs)
+		jobs = jobs[b.n:]
+		b.next, newest = newest, b
+		if oldest == nil {
+			oldest = b
+		}
+	}
 	for {
-		b.next = g.incoming.Load()
-		if g.incoming.CompareAndSwap(b.next, b) {
+		oldest.next = g.incoming.Load()
+		if g.incoming.CompareAndSwap(oldest.next, newest) {
 			break
 		}
 	}
@@ -177,22 +198,36 @@ func (g *writeGroup) wakeLocked() {
 		g.active++
 		g.ready.Signal()
 	}
-	if g.active < g.workers && !g.armed {
-		g.armed = true
-		if g.rescue == nil {
-			g.rescue = time.AfterFunc(time.Millisecond, g.unblock)
-		} else {
-			g.rescue.Reset(time.Millisecond)
-		}
+	g.armLocked()
+}
+
+func (g *writeGroup) armLocked() {
+	if g.active >= g.workers || g.armed {
+		return
+	}
+	g.armed = true
+	g.epoch++
+	g.fresh = 0
+	if g.rescue == nil {
+		g.rescue = time.AfterFunc(time.Millisecond, g.unblock)
+	} else {
+		g.rescue.Reset(time.Millisecond)
 	}
 }
 
+// unblock replaces every writer that spent the whole interval on one session.
+// The replacements double while transports keep blocking, so a stalled group
+// reaches full independence within a few intervals.
 func (g *writeGroup) unblock() {
 	g.Lock()
 	g.armed = false
-	for i := min(len(g.list)-g.head, g.workers-g.active); i > 0; i-- {
+	pending := len(g.list) - g.head
+	for i := min(pending, g.workers-g.active, g.busy-g.fresh); i > 0; i-- {
 		g.active++
 		g.ready.Signal()
+	}
+	if pending > 0 {
+		g.armLocked()
 	}
 	g.Unlock()
 }
@@ -250,8 +285,14 @@ func (w *sessionWriter) drain() bool {
 // StreamWakes collects ready writers during one synchronous send loop.
 // Its zero value is usable. Call Flush on all return paths.
 type StreamWakes struct {
-	jobs [wakeBatchSize]*sessionWriter
-	n    int
+	// Hold keeps every writer parked until Flush. Otherwise a full batch is
+	// released at once. Writers that start during a loop compete with it for
+	// queue locks and memory.
+	Hold  bool
+	jobs  [wakeBatchSize]*sessionWriter
+	n     int
+	held  []*sessionWriter
+	group *writeGroup
 }
 
 func (b *StreamWakes) add(s *Session) {
@@ -263,22 +304,75 @@ func (b *StreamWakes) add(s *Session) {
 	if !s.claimWriter() {
 		return
 	}
-	if b.n > 0 && b.jobs[0].group != w.group {
+	if b.group != s.writers {
 		b.Flush()
+		b.group = s.writers
 	}
 	b.jobs[b.n] = w
 	b.n++
 	if b.n == len(b.jobs) {
-		b.Flush()
+		if b.Hold {
+			b.held = append(b.held, b.jobs[:]...)
+			b.n = 0
+		} else {
+			b.Flush()
+		}
 	}
 }
 
 // Flush makes every collected session runnable and resets the batch.
 func (b *StreamWakes) Flush() {
+	if len(b.held) > 0 {
+		b.group.enqueue(b.held)
+		clear(b.held)
+		b.held = b.held[:0]
+	}
 	if b.n == 0 {
 		return
 	}
-	b.jobs[0].group.enqueue(b.jobs[:b.n])
+	b.group.enqueue(b.jobs[:b.n])
 	clear(b.jobs[:b.n])
 	b.n = 0
+}
+
+// TickWakes holds the writers readied by a simulation's stream events until
+// its tick ends, so they send events and state in one pass. Sends from other
+// goroutines may join a tick in progress. Outside a tick they wake writers
+// immediately.
+type TickWakes struct {
+	mu     sync.Mutex
+	inTick bool
+	wakes  StreamWakes
+}
+
+// Begin starts holding writers. The caller must reach End on every path.
+func (t *TickWakes) Begin() {
+	t.mu.Lock()
+	t.inTick = true
+	t.wakes.Hold = true
+	t.mu.Unlock()
+}
+
+// End releases the held writers. It is a no-op outside a tick.
+func (t *TickWakes) End() {
+	t.mu.Lock()
+	t.inTick = false
+	t.wakes.Flush()
+	t.mu.Unlock()
+}
+
+func (t *TickWakes) add(s *Session) {
+	// Datagram sessions also schedule acknowledgements through their writer.
+	if t == nil || s.protocol != nil {
+		s.signalWake()
+		return
+	}
+	t.mu.Lock()
+	if t.inTick {
+		t.wakes.add(s)
+		t.mu.Unlock()
+		return
+	}
+	t.mu.Unlock()
+	s.signalWake()
 }

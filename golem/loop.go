@@ -1293,6 +1293,9 @@ func (s *Server) BroadcastEvent(data []byte) error {
 // arrive whatever space the session is in.
 func (s *Server) SendServerEvent(sessionID int64, delivery EventDelivery, event []byte) error {
 	if delivery == EventStream {
+		if s.Partitioned() && s.worker != nil {
+			return s.listener.SendStreamServerEventIn(&s.worker.eventWakes, sessionID, event)
+		}
 		return s.listener.SendStreamServerEvent(sessionID, event)
 	}
 	return s.listener.SendEvent(sessionID, delivery, event, WrapServerEvent(event))
@@ -3733,15 +3736,19 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	arena := &s.diffArena
 	sessions := arena.Sessions
 	hasOwnership := len(ownershipPending) > 0
-	var wakes golemnet.StreamWakes
-	defer wakes.Flush()
-	checkStamp := s.config.SendServerTicks
-	spawnGen := s.spawnGen
 	var arrived map[int64]map[int64]uint64
+	var local golemnet.StreamWakes
+	wakes := &local
 	if s.Partitioned() {
+		// Worker.step flushes after its last phase.
+		wakes = &s.worker.stateWakes
 		arrived = s.worker.arrivedExits
 		s.worker.arrivedExits = nil
+	} else {
+		defer wakes.Flush()
 	}
+	checkStamp := s.config.SendServerTicks
+	spawnGen := s.spawnGen
 	var total eventualStateSendStats
 	streamFrames := scratch.streamFrames[:0]
 	slabFrames := slab.frames[:0]

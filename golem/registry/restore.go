@@ -54,6 +54,7 @@ func (r *Registry) ReplaceWithoutHooks(entries []RestoreEntry) error {
 		}
 	}
 	r.entities, r.owners, r.spawned = entities, owners, spawned
+	r.ownerVer.Add(1)
 	r.resetPublishedIndexesLocked()
 	for id, e := range entities {
 		r.trackPublishedLocked(id, e)

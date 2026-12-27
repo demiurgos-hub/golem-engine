@@ -30,6 +30,7 @@ func (r *Registry) AddProvisionalIn(space SpaceID, e Entity, owner ...int64) err
 	r.provisional[id] = e
 	if len(owner) == 1 {
 		r.owners[id] = owner[0]
+		r.ownerVer.Add(1)
 	}
 	r.setSpaceLocked(id, space)
 	r.assignIncarnationLocked(id)
@@ -68,7 +69,7 @@ func (r *Registry) DiscardProvisional(id int64) {
 	defer r.mu.Unlock()
 	if _, ok := r.provisional[id]; ok {
 		delete(r.provisional, id)
-		delete(r.owners, id)
+		r.dropOwnerLocked(id)
 		delete(r.incarnation, id)
 		r.setSpaceLocked(id, 0)
 	}

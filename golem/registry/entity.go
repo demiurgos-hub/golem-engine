@@ -68,6 +68,13 @@ type OwnerScopedEntity interface {
 	PublicReplicationMask(mask uint64) uint64
 }
 
+// PublicFlushEntity is an OwnerScopedEntity that keeps both encodings of its
+// last FlushUpdate result. Recipients share one frame when they are equal. An
+// empty result means that nothing public changed.
+type PublicFlushEntity interface {
+	PublicFlushUpdate() []byte
+}
+
 // Ticker is optionally implemented by entities that need per-tick update logic.
 // The registry dispatches Tick for every Ticker before the user's OnTick callback.
 type Ticker interface {

@@ -41,6 +41,7 @@ type sample struct {
 	base                     uint64
 	physical                 *physicalCopy
 	cell                     *authorityCell
+	authority                *authority // cell's value for Generation
 }
 
 // A replica is a read-only registry projection, with no simulation interfaces.
@@ -49,7 +50,8 @@ type replica struct {
 	sample             *sample
 	dirty, incremental bool
 	local              localBody
-	seen               *authority // last directory value that kept this copy
+	cell               *authorityCell // sample.cell
+	seen               *authority     // last directory value that kept this copy
 }
 
 func (r *replica) EntityID() int64  { return r.sample.ID }
@@ -73,14 +75,22 @@ func (r *replica) FlushUpdate() ([]byte, error) {
 	}
 	return r.FullUpdate()
 }
+func (r *replica) PublicFlushUpdate() []byte {
+	if r.incremental {
+		return r.sample.publicDelta
+	}
+	return r.sample.State
+}
 
 // A publication exists while an entity is within reach of another Worker, or
 // until every former subscriber was told that it left.
 type publication struct {
 	last  *sample
 	cell  *authorityCell
+	owned *authority // cell's value while this Worker owns the entity
 	peers map[WorkerID]bool
 	tick  uint64 // last publish pass that found the entity within reach
+	owner uint64 // registry.OwnerVersion that last.owner was read at
 	retry bool
 }
 type update struct {
@@ -130,6 +140,17 @@ func (q *replicaQueue) recycle(m map[int64]update) {
 	q.mu.Unlock()
 }
 
+// ownerOf returns prev's owner without a lookup while no owner changed.
+func (pub *publication) ownerOf(reg *registry.Registry, id int64, prev *sample) int64 {
+	version := reg.OwnerVersion()
+	if prev != nil && pub.owner == version {
+		return prev.owner
+	}
+	owner, _ := reg.Owner(id)
+	pub.owner = version
+	return owner
+}
+
 // sampleChunk bounds how much one long-lived sample can keep alive.
 const sampleChunk = 4096
 
@@ -160,9 +181,10 @@ func (w *Worker) encodeDelta(e Entity, d registry.ReplicationDeltaEntity, mask u
 	return slices.Clone(data), err
 }
 
-func (w *Worker) capture(e Entity, cell *authorityCell, gen uint64, prev *sample) (*sample, error) {
+func (w *Worker) capture(e Entity, pub *publication, prev *sample) (*sample, error) {
 	id := e.EntityID()
-	s := &sample{cell: cell, ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
+	gen := pub.owned.generation
+	s := &sample{cell: pub.cell, authority: pub.owned, ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
 	if spatial, ok := e.(registry.Spatial3DEntity); ok {
 		_, y, _ := spatial.Position3D()
 		s.Elevation = float64(y)
@@ -172,7 +194,7 @@ func (w *Worker) capture(e Entity, cell *authorityCell, gen uint64, prev *sample
 	}
 	w.interestMu.Lock()
 	s.group = w.visibility.EntityGroup(id)
-	s.owner, _ = w.reg.Owner(id)
+	s.owner = pub.ownerOf(w.reg, id, prev)
 	w.interestMu.Unlock()
 	scoped, private := e.(registry.OwnerScopedEntity)
 	d, tracked := e.(registry.ReplicationDeltaEntity)
@@ -215,8 +237,9 @@ func (w *Worker) capture(e Entity, cell *authorityCell, gen uint64, prev *sample
 		if s.delta, err = w.encodeDelta(e, d, mask); err != nil {
 			return nil, err
 		}
-		s.publicDelta = s.delta
-		if public != mask {
+		if public == mask {
+			s.publicDelta = s.delta
+		} else if public != 0 {
 			if s.publicDelta, err = w.encodeDelta(e, d, public); err != nil {
 				return nil, err
 			}
@@ -286,7 +309,7 @@ func (w *Worker) publishEntity(e Entity) error {
 		if cell == nil {
 			return nil // Deleted within this pass. Its cell told the peers.
 		}
-		pub = &publication{cell: cell, peers: make(map[WorkerID]bool, 1)}
+		pub = &publication{cell: cell, owned: cell.Load(), peers: make(map[WorkerID]bool, 1)}
 		w.published[id] = pub
 	}
 	pub.tick = w.tick
@@ -296,7 +319,7 @@ func (w *Worker) publishEntity(e Entity) error {
 		if v, ok := e.(registry.StateRevisioner); ok && old.Revision == v.StateRevision() {
 			w.interestMu.Lock()
 			group := w.visibility.EntityGroup(id)
-			owner, _ := w.reg.Owner(id)
+			owner := pub.ownerOf(w.reg, id, old)
 			w.interestMu.Unlock()
 			if old.owner == owner && old.group == group {
 				return nil
@@ -304,11 +327,10 @@ func (w *Worker) publishEntity(e Entity) error {
 		}
 	}
 	pub.retry = false
+	// The value cannot change here. A handoff builds a new publication and a
+	// deletion drops this one.
 	var snapshot *sample
-	var gen uint64
-	if a := pub.cell.Load(); a.worker == w {
-		gen = a.generation
-	}
+	gen := pub.owned.generation
 	for _, peer := range w.gateway.workers {
 		if peer == w {
 			continue
@@ -321,7 +343,7 @@ func (w *Worker) publishEntity(e Entity) error {
 		if visible {
 			if snapshot == nil {
 				var err error
-				snapshot, err = w.capture(e, pub.cell, gen, old)
+				snapshot, err = w.capture(e, pub, old)
 				if err != nil {
 					return fmt.Errorf("publish entity %d: %w", id, err)
 				}
@@ -365,17 +387,20 @@ func (w *Worker) receiveReplicas() error {
 	defer w.inbox.recycle(batch)
 	for id, u := range batch {
 		r := w.replicas[id]
-		var cell *authorityCell
 		if u.value != nil {
-			cell = u.value.cell
-		} else if r != nil {
-			cell = r.sample.cell
+			// The publisher's authority is still the current one. Any transfer,
+			// deletion or reuse of the ID stores or leaves another value.
+			if u.value.cell.Load() != u.value.authority {
+				continue
+			}
 		} else {
-			continue
-		}
-		a := cell.Load()
-		if a.worker == nil || a.worker == w || a.generation != u.generation {
-			continue
+			if r == nil {
+				continue
+			}
+			a := r.cell.Load()
+			if a.worker == nil || a.worker == w || a.generation != u.generation {
+				continue
+			}
 		}
 		if r != nil && r.sample.Generation == u.generation && r.sample.Sequence >= u.seq {
 			continue
@@ -394,7 +419,7 @@ func (w *Worker) receiveReplicas() error {
 		}
 	}
 	for id, r := range w.replicas {
-		a := r.sample.cell.Load()
+		a := r.cell.Load()
 		if a == r.seen {
 			continue // Accepting a newer sample cannot invalidate this decision.
 		}
@@ -428,7 +453,7 @@ func (w *Worker) acceptSample(s *sample) error {
 	fresh := r == nil
 	var owner int64
 	if fresh {
-		r = &replica{sample: s}
+		r = &replica{sample: s, cell: s.cell}
 		if err := w.reg.AddWithoutSpawn(r); err != nil {
 			return err
 		}
@@ -440,7 +465,7 @@ func (w *Worker) acceptSample(s *sample) error {
 		}
 		r.incremental = prev.Generation == s.Generation && prev.Revision == s.base && s.delta != nil && !r.dirty
 		r.dirty = r.dirty || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
-		r.sample = s
+		r.sample, r.cell = s, s.cell
 		owner = prev.owner
 	}
 	w.interestMu.Lock()

@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"bytes"
 	"encoding/binary"
 	"sync"
 	"sync/atomic"
@@ -683,8 +684,16 @@ func (r *Registry) preparePolledDeltaLocked(
 	}
 	deltaEnt, hasDelta := e.(ReplicationDeltaEntity)
 	if !hasDelta {
-		pubRaw, err := scoped.PublicFullUpdate()
-		if err != nil {
+		var pubRaw []byte
+		if prepared, ok := e.(PublicFlushEntity); ok {
+			pubRaw = prepared.PublicFlushUpdate()
+			if len(pubRaw) == 0 {
+				return slab, authOff, authLen, 0, 0, true, false, nil
+			}
+			if bytes.Equal(pubRaw, rawDelta) {
+				return slab, authOff, authLen, authOff, authLen, false, true, nil
+			}
+		} else if pubRaw, err = scoped.PublicFullUpdate(); err != nil {
 			return slab, 0, 0, 0, 0, false, false, err
 		}
 		pStart := len(slab)

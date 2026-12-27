@@ -311,12 +311,13 @@ func (w *Worker) adopt(h *handoff) error {
 	if pub == nil {
 		pub = &publication{cell: cell, peers: make(map[WorkerID]bool)}
 	}
+	pub.owned = &a
 	delete(pub.peers, w.id)
 	pub.last = nil
 	pub.retry = true
 	w.published[id] = pub
 	if e.IsGlobal() || w.partition.sees(src.id, q) {
-		snap, err := w.capture(e, cell, a.generation, nil)
+		snap, err := w.capture(e, pub, nil)
 		if err == nil {
 			err = src.acceptSample(snap)
 		}

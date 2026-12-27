@@ -95,6 +95,7 @@ type Registry struct {
 	dirty             dirtyQueue
 	provisional       map[int64]Entity
 	owners            map[int64]int64   // entityID → ownerSessionID
+	ownerVer          atomic.Uint64     // incremented on every change to owners
 	spaces            map[int64]SpaceID // entityID → space; non-zero entries only
 	spaceCount        atomic.Int64      // len(spaces), readable without the mutex
 	moves             []SpaceMove       // pending moves since the last flush
@@ -189,6 +190,7 @@ func (r *Registry) insert(space SpaceID, e Entity, ownerSessionID int64, hasOwne
 	r.trackPublishedLocked(id, e)
 	if hasOwner {
 		r.owners[id] = ownerSessionID
+		r.ownerVer.Add(1)
 	}
 	r.setSpaceLocked(id, space)
 	r.assignIncarnationLocked(id)
@@ -233,6 +235,18 @@ func (r *Registry) Owner(entityID int64) (sessionID int64, owned bool) {
 	return sid, ok
 }
 
+// OwnerVersion changes whenever any entity may have gained, lost or changed
+// its owner. Callers can keep a looked-up owner while it stays the same.
+// Lock-free.
+func (r *Registry) OwnerVersion() uint64 { return r.ownerVer.Load() }
+
+func (r *Registry) dropOwnerLocked(id int64) {
+	if _, owned := r.owners[id]; owned {
+		delete(r.owners, id)
+		r.ownerVer.Add(1)
+	}
+}
+
 // SetOwner updates the owning session of an existing entity. Useful for
 // transferring command authority on reconnect (new session ID for the same
 // character). sessionID 0 clears ownership (entity becomes unowned).
@@ -243,6 +257,7 @@ func (r *Registry) SetOwner(entityID, sessionID int64) bool {
 	if r.entities[entityID] == nil && r.provisional[entityID] == nil {
 		return false
 	}
+	r.ownerVer.Add(1)
 	if sessionID == 0 {
 		delete(r.owners, entityID)
 	} else {
@@ -266,7 +281,7 @@ func (r *Registry) remove(id int64, deleted, exit bool) {
 	r.mu.Lock()
 	if _, pending := r.provisional[id]; pending {
 		delete(r.provisional, id)
-		delete(r.owners, id)
+		r.dropOwnerLocked(id)
 		delete(r.incarnation, id)
 		r.setSpaceLocked(id, 0)
 		r.mu.Unlock()
@@ -276,7 +291,7 @@ func (r *Registry) remove(id int64, deleted, exit bool) {
 	if exists {
 		delete(r.entities, id)
 		r.untrackPublishedLocked(id)
-		delete(r.owners, id)
+		r.dropOwnerLocked(id)
 		delete(r.incarnation, id)
 		delete(r.moveGen, id)
 		r.setSpaceLocked(id, 0)
