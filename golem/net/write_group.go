@@ -123,6 +123,7 @@ var writerBatches = sync.Pool{New: func() any { return new(writerBatch) }}
 // inside Cond.Wait when the last active writer parks.
 func (g *writeGroup) Lock() { g.mu.Lock() }
 
+// Unlock releases the scheduling lock and collects any racing notifications.
 func (g *writeGroup) Unlock() {
 	g.mu.Unlock()
 	// A producer publishes before trying the mutex again. Checking after

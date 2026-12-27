@@ -85,12 +85,19 @@ func (r *replica) PublicFullUpdate() ([]byte, error) { return r.sample.State, ni
 const replicaPublic uint64 = 1
 const replicaPrivate uint64 = 2
 
+// PublicReplicationMask selects the public view of the current update.
 func (r *replica) PublicReplicationMask(m uint64) uint64 { return m & replicaPublic }
+
+// BindDirtyHandle connects accepted updates to the local dirty queue.
 func (r *replica) BindDirtyHandle(h *registry.DirtyHandle) bool {
 	r.handle = h
 	return true
 }
+
+// Golem_DirectFlushSelf identifies the registered replica for direct encoding.
 func (r *replica) Golem_DirectFlushSelf() any { return r }
+
+// Golem_AppendFullUpdate appends the requested immutable full view.
 func (r *replica) Golem_AppendFullUpdate(dst []byte, public bool) []byte {
 	if public {
 		return append(dst, r.sample.State...)
@@ -98,6 +105,7 @@ func (r *replica) Golem_AppendFullUpdate(dst []byte, public bool) []byte {
 	return append(dst, r.sample.full...)
 }
 
+// Golem_AppendFlushUpdate appends the current change and returns its view mask.
 func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHandle) ([]byte, uint64, error) {
 	if !r.dirty {
 		queued.ClearQueued()
@@ -118,6 +126,7 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 	return append(dst, full...), mask, nil
 }
 
+// Golem_AppendDeltaMask appends the public counterpart of a direct flush.
 func (r *replica) Golem_AppendDeltaMask(dst []byte, mask uint64) ([]byte, error) {
 	if mask&replicaPublic == 0 {
 		return dst, nil

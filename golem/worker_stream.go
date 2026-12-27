@@ -115,6 +115,7 @@ func (w *Worker) publishWithStreams() (err error) {
 // This helper takes over the interest lock and releases it after the diff.
 // The join must precede all reads of the spans, even on a failed flush.
 type workerDiffPass struct {
+	slots    int
 	ready    sync.WaitGroup
 	arrivals map[int64]map[int64]uint64
 }

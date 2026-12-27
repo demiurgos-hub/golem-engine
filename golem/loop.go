@@ -2860,12 +2860,14 @@ func (s *Server) runInterestTick() error {
 			!s.usesDatagramStateUpdates() && s.onUpdates == nil && !s.hasReplicationObservers() &&
 			len(w.ordered) >= 256 && s.reg.AllDirectReporters() {
 			pass = &w.diffPass
+			pass.slots = s.interest.SlotCapacity()
 			pass.ready.Add(1)
 			go w.computeStreamDiff(hasOrphans)
 		} else {
 			s.interest.ComputeDiffsInto(&s.diffArena, allow)
 			if hasOrphans {
 				pass = &s.worker.diffPass
+				pass.slots = s.interest.SlotCapacity()
 				pass.arrivals = s.reconcileArrivalsLocked()
 			}
 			s.endInterestPass()
@@ -2965,8 +2967,7 @@ func (s *Server) finishInterestPass(result *registry.FlushResult, total eventual
 
 // prepareDeltaSlots starts a new stream pass. Default wrapping needs the
 // tables before flushing, custom wrapping fills them after building frames.
-func (s *Server) prepareDeltaSlots() (int, uint32, []registry.SlotDeltaHot, []registry.SlotDeltaOwner) {
-	slotCap := s.interest.SlotCapacity()
+func (s *Server) prepareDeltaSlots(slotCap int) (uint32, []registry.SlotDeltaHot, []registry.SlotDeltaOwner) {
 	if len(s.slotHot) < slotCap {
 		s.spawnGen = make([]uint32, slotCap)
 		s.slotHot = make([]registry.SlotDeltaHot, slotCap)
@@ -2978,7 +2979,7 @@ func (s *Server) prepareDeltaSlots() (int, uint32, []registry.SlotDeltaHot, []re
 		s.deltaTickGen = 1
 	}
 	clear(s.slotHot)
-	return slotCap, s.deltaTickGen, s.slotHot, s.slotOwner
+	return s.deltaTickGen, s.slotHot, s.slotOwner
 }
 
 // prepareCompactDeltaSlots advances the compact slot generation counter and
@@ -3607,7 +3608,13 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	)
 	directSlots := defaultWrap && !useDatagrams
 	if directSlots {
-		slotCap, tickGen, slotHot, slotOwner = s.prepareDeltaSlots()
+		if diff != nil {
+			// Only the diff helper may read the manager before the join.
+			slotCap = diff.slots
+		} else {
+			slotCap = s.interest.SlotCapacity()
+		}
+		tickGen, slotHot, slotOwner = s.prepareDeltaSlots(slotCap)
 	}
 
 	var (
@@ -3734,7 +3741,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	// Stream-lane fast path: index any remaining flushed deltas into dense slot
 	// tables so delivery avoids hash maps, registry locks, and redundant marshaling.
 	if !directSlots {
-		slotCap, tickGen, slotHot, slotOwner = s.prepareDeltaSlots()
+		slotCap = s.interest.SlotCapacity()
+		tickGen, slotHot, slotOwner = s.prepareDeltaSlots(slotCap)
 	}
 	slabBuf := slab.buf
 	if !defaultWrap {
