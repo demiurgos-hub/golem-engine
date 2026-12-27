@@ -2872,6 +2872,9 @@ func (s *Server) runInterestTick() error {
 			}
 			s.endInterestPass()
 		}
+		if s.worker != nil {
+			s.worker.frontierMark(4)
+		}
 		return s.deliverInterestArenaTick(ownershipPending, resyncs, pass)
 	}
 

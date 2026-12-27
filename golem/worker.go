@@ -57,6 +57,7 @@ type workerSimulation struct {
 // Worker owns one tick loop. Its Server is a compatibility view scoped to
 // this Worker. Use the parent Server for Run, endpoint and lifecycle operations.
 type Worker struct {
+	frontier frontierDiagnostic
 	*Server
 	scratch    []Entity
 	replicaBuf []byte
@@ -291,6 +292,7 @@ func (s *Server) runSimulations(ctx context.Context) error {
 }
 
 func (w *Worker) run(ctx context.Context) error {
+	defer w.frontierThread()()
 	interval := time.Second / time.Duration(w.config.TickRate)
 	// Spread initial ticks across one period to avoid simultaneous network
 	// bursts. Keep accepting handoffs during startup, even at low tick rates.
@@ -348,6 +350,7 @@ func (w *Worker) finishEventWakes() {
 
 func (w *Worker) step(dt float64, interval time.Duration) error {
 	s := w.Server
+	w.frontierMark(0)
 	start := time.Now()
 	if w.fault != nil {
 		return w.fault
@@ -375,7 +378,9 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	}
 
 	s.drainAsyncCallbacks()
+	w.frontierMark(1)
 	s.drainMessages()
+	w.frontierMark(2)
 	if w.partition != nil {
 		w.drainRequests()
 	}
@@ -393,6 +398,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	s.stepCollision(dt)
 
 	s.reconcileNavigation()
+	w.frontierMark(3)
 	if s.interest != nil {
 		if err := s.runInterestTick(); err != nil {
 			return err
@@ -403,6 +409,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		}
 	}
 
+	w.frontierMark(5)
 	if w.partition == nil {
 		s.sendServerTickHeartbeats()
 	} else {
@@ -418,6 +425,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	s.drainSnapshotRequests()
 
 	wall := time.Since(start)
+	w.frontierPublish(wall)
 	s.tickStats.record(s.tick, wall, interval, s.config.TickRate)
 	for _, fn := range s.onTickEnd {
 		fn(s.tick, wall)

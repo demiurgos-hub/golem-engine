@@ -40,8 +40,10 @@ func (p *datagramProtocolState) handleIncomingInto(now time.Time, data []byte, d
 		return dst, true, nil
 	case datagramLaneReliableUnordered:
 		if !p.recvReliableMsgs.Accept(packet.MessageID) {
+			frontierDuplicate.Add(1)
 			return dst, true, nil
 		}
+		frontierNew.Add(1)
 		dst = append(dst, datagramDelivery{lane: datagramLaneReliableUnordered, data: append([]byte(nil), packet.Payload...)})
 		return dst, true, nil
 	case datagramLaneReliableOrdered:
