@@ -242,6 +242,22 @@ func TestReplicaDirectViews(t *testing.T) {
 	}
 }
 
+func TestReplicaPrivateChangeDoesNotResendPublicState(t *testing.T) {
+	r := &replica{dirty: true, incremental: true, sample: &sample{
+		ReplicaView: ReplicaView{State: []byte("public")},
+		full:        []byte("private"), delta: []byte("secret"),
+	}}
+	dst, mask, err := r.Golem_AppendFlushUpdate(nil, nil)
+	if err != nil || string(dst) != "secret" || r.PublicReplicationMask(mask) != 0 {
+		t.Fatalf("private delta: %q, mask %d, err %v", dst, mask, err)
+	}
+	for pub, want := range map[bool]string{true: "public", false: "private"} {
+		if got := string(r.Golem_AppendFullUpdate([]byte("+"), pub)); got != "+"+want {
+			t.Errorf("public %t: %q", pub, got)
+		}
+	}
+}
+
 func TestReplicaPageOwnership(t *testing.T) {
 	var w Worker
 	// Simulate retained updates across page boundaries and a large message.

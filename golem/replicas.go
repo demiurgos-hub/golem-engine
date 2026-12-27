@@ -92,6 +92,13 @@ func (r *replica) BindDirtyHandle(h *registry.DirtyHandle) bool {
 	return true
 }
 func (r *replica) Golem_DirectFlushSelf() any { return r }
+func (r *replica) Golem_AppendFullUpdate(dst []byte, public bool) []byte {
+	if public {
+		return append(dst, r.sample.State...)
+	}
+	return append(dst, r.sample.full...)
+}
+
 func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHandle) ([]byte, uint64, error) {
 	if !r.dirty {
 		queued.ClearQueued()
@@ -101,6 +108,9 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 	full, public := r.sample.full, r.sample.State
 	if r.incremental {
 		full, public = r.sample.delta, r.sample.publicDelta
+		if len(public) == 0 {
+			return append(dst, full...), replicaPrivate, nil
+		}
 	}
 	mask := replicaPublic
 	if !slices.Equal(full, public) {
@@ -113,7 +123,7 @@ func (r *replica) Golem_AppendDeltaMask(dst []byte, mask uint64) ([]byte, error)
 	if mask&replicaPublic == 0 {
 		return dst, nil
 	}
-	if r.incremental && len(r.sample.publicDelta) > 0 {
+	if r.incremental {
 		return append(dst, r.sample.publicDelta...), nil
 	}
 	return append(dst, r.sample.State...), nil
@@ -259,7 +269,9 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 			}
 			s.publicDelta = s.delta
 			if private {
-				if public := scoped.PublicReplicationMask(mask); public != mask {
+				if public := scoped.PublicReplicationMask(mask); public == 0 {
+					s.publicDelta = nil
+				} else if public != mask {
 					if s.publicDelta, err = w.replicaDelta(d, public); err != nil {
 						return nil, err
 					}
