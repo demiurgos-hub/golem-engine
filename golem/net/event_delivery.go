@@ -64,6 +64,13 @@ func (l *Listener) SendEvent(sessionID int64, delivery EventDelivery, event, str
 // field 3 and queues it on the reliable stream without heap allocation for
 // small events when the session is not holding events.
 func (l *Listener) SendStreamServerEvent(sessionID int64, event []byte) error {
+	return (*StreamWakes)(nil).SendStreamServerEvent(l, sessionID, event)
+}
+
+// SendStreamServerEvent queues a ServerEvent immediately and collects the
+// writer wake for a small stream event. Sessions with a datagram protocol
+// still wake immediately so acknowledgements are never held for the tick.
+func (b *StreamWakes) SendStreamServerEvent(l *Listener, sessionID int64, event []byte) error {
 	const serverMessageEventField = 3
 	frameLen := 1 + pb.SizeUvarint(uint64(len(event))) + len(event)
 	if frameLen > maxReliableMessageBytes {
@@ -71,21 +78,21 @@ func (l *Listener) SendStreamServerEvent(sessionID int64, event []byte) error {
 	}
 	l.mu.RLock()
 	s, ok := l.sessions[sessionID]
+	l.mu.RUnlock()
 	if !ok {
-		l.mu.RUnlock()
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
 	}
 	if !s.eventHolding.Load() && frameLen <= 256 {
 		var stackBuf [256]byte
 		frame := pb.AppendFramedMessage(stackBuf[:0], serverMessageEventField, event)
-		s.queueStreamCopy(frame)
-		l.mu.RUnlock()
+		if s.protocol != nil {
+			b = nil
+		}
+		s.queueStreamCopy(frame, b)
 		return nil
 	}
 	frame := pb.AppendFramedMessage(make([]byte, 0, frameLen), serverMessageEventField, event)
-	err := s.sendEvent(EventStream, event, nil, frame)
-	l.mu.RUnlock()
-	return err
+	return s.sendEvent(EventStream, event, nil, frame)
 }
 
 // BroadcastEvent queues one marshalled ServerEvent for every connected

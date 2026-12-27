@@ -1291,8 +1291,20 @@ func (s *Server) BroadcastEvent(data []byte) error {
 // in flight when the client switches; the client then drops it, also on the
 // reliable lanes (see EventDelivery). Use EventStream for events that must
 // arrive whatever space the session is in.
+//
+// During a Worker tick, a stream event for a local session is queued in
+// order immediately. Its writer may wake at tick end with the state batch.
+// Datagram acknowledgements and other Workers do not wait for this tick.
 func (s *Server) SendServerEvent(sessionID int64, delivery EventDelivery, event []byte) error {
 	if delivery == EventStream {
+		if w := s.worker; w != nil && w.partition != nil {
+			w.sessionMu.Lock()
+			if w.collectEvents && w.localSessions[sessionID] != nil {
+				defer w.sessionMu.Unlock()
+				return w.eventWakes.SendStreamServerEvent(s.listener, sessionID, event)
+			}
+			w.sessionMu.Unlock()
+		}
 		return s.listener.SendStreamServerEvent(sessionID, event)
 	}
 	return s.listener.SendEvent(sessionID, delivery, event, WrapServerEvent(event))

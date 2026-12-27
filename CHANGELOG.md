@@ -18,6 +18,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- Network writers drain separate session queues. During a Worker tick, local stream events can share a writer wake with that tick’s state updates. Event ordering is unchanged.
 - Partitioned servers skip publication work for entities outside peer visibility, reconcile arriving stream clients individually and batch writer wakeups until the Worker finishes replication.
 
 ### Fixed

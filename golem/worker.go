@@ -87,6 +87,8 @@ type Worker struct {
 	counters       workerCounters
 	streamWakes    golemnet.StreamWakes
 	streamPass     workerStreamPass
+	eventWakes     golemnet.StreamWakes // sessionMu
+	collectEvents  bool
 }
 
 // WorkerStats reports cumulative inter-Worker traffic and authority changes.
@@ -326,6 +328,17 @@ func (w *Worker) run(ctx context.Context) error {
 	}
 }
 
+// Only local sessions can join this tick's event wakes. Traffic for a
+// neighbouring Worker must progress even if this Worker stalls.
+func (w *Worker) finishEventWakes() {
+	w.sessionMu.Lock()
+	if w.collectEvents {
+		w.collectEvents = false
+		w.eventWakes.Flush()
+	}
+	w.sessionMu.Unlock()
+}
+
 func (w *Worker) step(dt float64, interval time.Duration) error {
 	s := w.Server
 	start := time.Now()
@@ -338,6 +351,11 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	} else {
 		defer w.streamWakes.Flush() // error and panic paths
 		defer w.streamPass.cancel()
+		w.sessionMu.Lock()
+		w.eventWakes.UntilFlush = true
+		w.collectEvents = true
+		w.sessionMu.Unlock()
+		defer w.finishEventWakes()
 		if err := w.receiveReplicas(); err != nil {
 			return err
 		}
@@ -384,6 +402,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		// Commit queue entries synchronously, but let publication finish
 		// before waking network writers to compete with other simulations.
 		err := w.publishWithStreams()
+		w.finishEventWakes()
 		w.streamWakes.Flush()
 		if err != nil {
 			return err

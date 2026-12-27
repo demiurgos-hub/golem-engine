@@ -205,3 +205,31 @@ func TestStreamWakesRoutesEachGroup(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamEventWakeRespectsDatagramProgress(t *testing.T) {
+	l := NewListener(nil, Config{})
+	for _, datagrams := range []bool{false, true} {
+		var d datagramChannel
+		if datagrams {
+			d = &captureDatagramChannel{}
+		}
+		s := newSession(1, &captureReliableChannel{}, d, nil)
+		l.sessions[1] = s
+		g := &writeGroup{}
+		s.writer.Store(&sessionWriter{group: g, session: s})
+		var batch StreamWakes
+		if err := batch.SendStreamServerEvent(l, 1, []byte{42}); err != nil {
+			t.Fatal(err)
+		}
+		if (len(g.list) != 0) != datagrams || s.streamQ.len() != 1 {
+			t.Fatalf("datagrams=%v: %d scheduled, %d events", datagrams, len(g.list), s.streamQ.len())
+		}
+		if err := batch.SendStreamServerEvent(l, 1, []byte{43}); err != nil {
+			t.Fatal(err)
+		}
+		batch.Flush()
+		if len(g.list) != 1 || s.streamQ.len() != 2 {
+			t.Fatal("duplicate wake or lost event")
+		}
+	}
+}

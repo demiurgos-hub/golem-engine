@@ -966,7 +966,7 @@ func (s *Session) queueStreamWithWakes(frames [][]byte, owner Releaser, wakes *S
 	}
 }
 
-func (s *Session) queueStreamCopy(data []byte) {
+func (s *Session) queueStreamCopy(data []byte, wakes *StreamWakes) {
 	if s.isClosing() {
 		return
 	}
@@ -979,7 +979,7 @@ func (s *Session) queueStreamCopy(data []byte) {
 			return
 		}
 		if wasEmpty {
-			s.signalWake()
+			wakes.add(s)
 		}
 		return
 	}
@@ -994,7 +994,7 @@ func (s *Session) queueStreamCopy(data []byte) {
 		return
 	}
 	if wasEmpty {
-		s.signalWake()
+		wakes.add(s)
 	}
 }
 
