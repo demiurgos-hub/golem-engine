@@ -180,7 +180,7 @@ func TestPartitionBoundedQueues(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 4096; i++ {
-		if accepted, _ := b.inbox.offer(update{id: int64(i + 2)}); !accepted {
+		if refused, _ := b.inbox.offerBatch([]update{{id: int64(i + 2)}}); refused != 0 {
 			t.Fatal("unexpected refusal")
 		}
 	}
@@ -356,7 +356,7 @@ func TestPartitionReplicaRevocationAndReuse(t *testing.T) {
 	}
 	driveWorker(t, a)
 	driveWorker(t, b)
-	b.inbox.offer(update{id: id, generation: old.Generation, seq: old.Sequence + 1000, value: old})
+	b.inbox.offerBatch([]update{{id: id, generation: old.Generation, seq: old.Sequence + 1000, value: old}})
 	driveWorker(t, b)
 	if r, ok := b.Replica(id); !ok || r.Position.X != -58 || r.Generation <= old.Generation {
 		t.Fatal("late packet replaced a new lifetime")
@@ -480,5 +480,57 @@ func TestPartitionRejectsSharedBackend(t *testing.T) {
 	defer cancel()
 	if err := workers[0].gateway.root.Run(ctx); err == nil || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("shared service accepted: %v", err)
+	}
+}
+
+func TestReplicaBatchOrderingAndPressure(t *testing.T) {
+	q := newReplicaQueue()
+	var batch [replicaBatchSize]update
+	for first := range replicaLimit / replicaBatchSize {
+		for i := range batch {
+			batch[i] = update{id: int64(first*replicaBatchSize + i), generation: 1, seq: 10}
+		}
+		if refused, merged := q.offerBatch(batch[:]); refused|merged != 0 {
+			t.Fatal("refusal or coalescing before capacity")
+		}
+	}
+	for i := range batch {
+		batch[i] = update{id: int64(i), generation: 2, seq: 1}
+	}
+	batch[0].generation = 1 // obsolete
+	batch[1].id = replicaLimit
+	batch[63].id = replicaLimit + 1
+	want := uint64(1<<63 | 2)
+	if refused, merged := q.offerBatch(batch[:]); refused != want || merged != ^want {
+		t.Fatalf("refused %x, merged %x", refused, merged)
+	}
+	first := q.drain()
+	if len(first) != replicaLimit || first[0].seq != 10 || first[2].generation != 2 || first[2].seq != 1 {
+		t.Fatal("did not preserve the newest authority at capacity")
+	}
+	if refused, merged := q.offerBatch(batch[:]); refused|merged != 0 || first[1].id != 1 {
+		t.Fatal("reuse corrupted the previous drain")
+	}
+	q.recycle(first)
+	next := q.drain()
+	if len(next) != replicaBatchSize || next[1].id != replicaLimit {
+		t.Fatal("invalid drain after recycle")
+	}
+	q.recycle(next)
+}
+
+func TestReplicaPeerSetOverflow(t *testing.T) {
+	var peers peerSet
+	for _, id := range []WorkerID{0, 63, 64, 128} {
+		peers.set(id, true)
+	}
+	for _, id := range []WorkerID{64, 0, 128, 63} {
+		if !peers.has(id) || peers.empty() {
+			t.Fatal("lost peer", id)
+		}
+		peers.set(id, false)
+	}
+	if !peers.empty() {
+		t.Fatal("retained old peers")
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"iter"
 	"slices"
-	"sync"
 	"sync/atomic"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
@@ -144,54 +143,14 @@ type publication struct {
 	visited    uint64
 	generation uint64
 	last       *sample
-	peers      map[WorkerID]bool
+	peers      peerSet
+	pending    int
 	retry      bool
 }
 type update struct {
 	id              int64
 	generation, seq uint64
 	value           *sample // nil ends a subscription
-}
-
-type replicaTransport interface {
-	offer(update) (bool, bool)
-	drain() map[int64]update
-	recycle(map[int64]update)
-}
-type replicaQueue struct {
-	mu           sync.Mutex
-	items, spare map[int64]update
-}
-
-func newReplicaQueue() *replicaQueue { return &replicaQueue{items: make(map[int64]update)} }
-func (q *replicaQueue) offer(u update) (bool, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	old, found := q.items[u.id]
-	if found && (old.generation > u.generation || old.generation == u.generation && old.seq > u.seq) {
-		return true, true
-	}
-	if !found && len(q.items) >= 4096 {
-		return false, false
-	}
-	q.items[u.id] = u
-	return true, found
-}
-func (q *replicaQueue) drain() map[int64]update {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	items := q.items
-	q.items, q.spare = q.spare, nil
-	if q.items == nil {
-		q.items = make(map[int64]update)
-	}
-	return items
-}
-func (q *replicaQueue) recycle(m map[int64]update) {
-	clear(m)
-	q.mu.Lock()
-	q.spare = m
-	q.mu.Unlock()
 }
 
 // Generated encoders append to unused tails. Once published, those bytes
@@ -284,6 +243,7 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 }
 
 func (w *Worker) publish() error {
+	defer w.flushOutboxes()
 	// Only bare direct reporters have stable positions after the grid pass.
 	// Callbacks and structural changes require a fresh registry snapshot.
 	indexed := false
@@ -351,13 +311,13 @@ func (w *Worker) publishEntity(e Entity) error {
 			continue
 		}
 		visible := e.IsGlobal() || w.partition.sees(peer.id, q)
-		if !visible && (pub == nil || !pub.peers[peer.id]) {
+		if !visible && (pub == nil || !pub.peers.has(peer.id)) {
 			continue
 		}
 		// Interior entities need neither publication state nor a shared
 		// authority lookup. Adoption replaces this generation before reuse.
 		if pub == nil {
-			pub = &publication{visited: w.tick, generation: w.AuthorityGeneration(id), peers: make(map[WorkerID]bool)}
+			pub = &publication{visited: w.tick, generation: w.AuthorityGeneration(id)}
 			w.published[id] = pub
 		}
 		u := update{id: id, generation: pub.generation, seq: w.tick}
@@ -371,25 +331,11 @@ func (w *Worker) publishEntity(e Entity) error {
 			}
 			u.value = snapshot
 		}
-		ok, merged := peer.inbox.offer(u)
-		if !ok {
-			pub.retry = true
-			w.counters.retries.Add(1)
-			continue
-		}
-		if merged {
-			w.counters.coalesced.Add(1)
-		}
-		w.counters.updates.Add(1)
-		if visible {
-			pub.peers[peer.id] = true
-		} else {
-			delete(pub.peers, peer.id)
-		}
+		w.queueReplica(peer, u, pub)
 	}
 	if pub != nil {
 		pub.last = snapshot
-		if !pub.retry && len(pub.peers) == 0 {
+		if pub.pending == 0 && !pub.retry && pub.peers.empty() {
 			delete(w.published, id)
 		}
 	}
@@ -413,7 +359,8 @@ func (w *Worker) forget(id int64) {
 func (w *Worker) receiveReplicas() error {
 	batch := w.inbox.drain()
 	defer w.inbox.recycle(batch)
-	for id, u := range batch {
+	for _, u := range batch {
+		id := u.id
 		r := w.replicas[id]
 		var revoked *atomic.Bool
 		if r != nil && r.sample.Generation == u.generation {

@@ -165,7 +165,7 @@ func TestPartitionCrossings(t *testing.T) {
 	if err := <-back; err != nil {
 		t.Fatal(err)
 	}
-	b.inbox.offer(update{1, old.Generation, 999, old})
+	b.inbox.offerBatch([]update{{1, old.Generation, 999, old}})
 	driveWorker(t, b)
 	if _, ok := b.Replica(1); ok {
 		t.Error("stale ghost")

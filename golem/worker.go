@@ -72,6 +72,7 @@ type Worker struct {
 	localSessions  map[int64]*sessionRoute
 	ordered        []*sessionRoute
 	inbox          replicaTransport
+	outboxes       []replicaOutbox
 	replicas       map[int64]*replica
 	published      map[int64]*publication
 	transfers      chan *handoff
@@ -172,6 +173,7 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 			streamWakes:   golemnet.StreamWakes{UntilFlush: true},
 			audiences:     make(map[int64][]int64),
 			localSessions: make(map[int64]*sessionRoute), inbox: newReplicaQueue(),
+			outboxes: make([]replicaOutbox, len(p.regions)),
 			replicas: make(map[int64]*replica), published: make(map[int64]*publication),
 			transfers:    make(chan *handoff, 1024),
 			pending:      make(map[*handoff]bool),
