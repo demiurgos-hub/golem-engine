@@ -12,6 +12,7 @@ import (
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"github.com/demiurgos-hub/golem-engine/golem/collision3d"
+	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
@@ -78,6 +79,7 @@ type Worker struct {
 	retryRequests  []*request
 	arrive, depart func(Entity, WorkerID)
 	counters       workerCounters
+	streamWakes    golemnet.StreamWakes
 }
 
 // WorkerStats reports cumulative inter-Worker traffic and authority changes.
@@ -157,6 +159,7 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 		local.gateway = g
 		local.World = s.World
 		w := &Worker{Server: local, id: WorkerID(id), partition: p,
+			streamWakes:   golemnet.StreamWakes{UntilFlush: true},
 			localSessions: make(map[int64]*sessionRoute), inbox: newReplicaQueue(),
 			replicas: make(map[int64]*replica), published: make(map[int64]*publication),
 			transfers:    make(chan *handoff, 1024),
@@ -315,8 +318,11 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	s.tick++
 	if w.partition == nil {
 		s.beginServerTick()
-	} else if err := w.receiveReplicas(); err != nil {
-		return err
+	} else {
+		defer w.streamWakes.Flush() // error and panic paths
+		if err := w.receiveReplicas(); err != nil {
+			return err
+		}
 	}
 	for _, fn := range s.onTickStart {
 		fn(s.tick)
@@ -356,8 +362,14 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 
 	if w.partition == nil {
 		s.sendServerTickHeartbeats()
-	} else if err := w.publish(); err != nil {
-		return err
+	} else {
+		// Commit queue entries synchronously, but let publication finish
+		// before waking network writers to compete with other simulations.
+		err := w.publish()
+		w.streamWakes.Flush()
+		if err != nil {
+			return err
+		}
 	}
 	s.drainSnapshotRequests()
 

@@ -15,6 +15,10 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 - Use `nav/agent.Agent.DesiredVelocity` and `StepWithVelocity` to steer a follower around moving obstacles or pause on its route. Existing `Step` callers retain their original route following.
 
+### Changed
+
+- Partitioned servers skip publication work for entities outside peer visibility, reconcile arriving stream clients individually and batch writer wakeups until the Worker finishes replication.
+
 ### Fixed
 
 - The admin `/stats` endpoint works on partitioned servers. Golem Deploy can read authoritative entity counts, replication activity and task counters across Workers.

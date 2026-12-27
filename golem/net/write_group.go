@@ -179,6 +179,10 @@ func (w *sessionWriter) drain() bool {
 type StreamWakes struct {
 	jobs [64]*sessionWriter
 	n    int
+	// UntilFlush collects one simulation pass in reusable storage. Enable
+	// only with a bounded number of recipients, before the first send.
+	UntilFlush bool
+	pending    []*sessionWriter
 }
 
 func (b *StreamWakes) add(s *Session) {
@@ -188,6 +192,13 @@ func (b *StreamWakes) add(s *Session) {
 		return
 	}
 	if !s.claimWriter() {
+		return
+	}
+	if b.UntilFlush {
+		if len(b.pending) != 0 && b.pending[0].group != w.group {
+			b.Flush()
+		}
+		b.pending = append(b.pending, w)
 		return
 	}
 	if b.n > 0 && b.jobs[0].group != w.group {
@@ -202,6 +213,11 @@ func (b *StreamWakes) add(s *Session) {
 
 // Flush makes every collected session runnable and resets the batch.
 func (b *StreamWakes) Flush() {
+	if len(b.pending) != 0 {
+		b.pending[0].group.enqueue(b.pending)
+		clear(b.pending)
+		b.pending = b.pending[:0]
+	}
 	if b.n == 0 {
 		return
 	}

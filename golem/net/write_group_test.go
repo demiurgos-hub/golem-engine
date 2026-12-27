@@ -24,6 +24,11 @@ func (c *stalledSink) WriteBatch(ctx context.Context, frames [][]byte) error {
 }
 
 func TestWriteGroupIsolationAndOrdering(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testWriteGroup(t, false) })
+	t.Run("deferred", func(t *testing.T) { testWriteGroup(t, true) })
+}
+
+func testWriteGroup(t *testing.T, deferred bool) {
 	var g writeGroup
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(context.Background())
@@ -53,12 +58,21 @@ func TestWriteGroupIsolationAndOrdering(t *testing.T) {
 		case <-time.After(time.Millisecond):
 		}
 	}
-	var b StreamWakes
+	b := StreamWakes{UntilFlush: deferred}
 	for j := range 5 {
-		for _, s := range sessions {
-			if err := b.SendSlabBatchPrevalidated(s, []byte{byte(j)}, []SlabFrame{{Len: 1}}, nil, false); err != nil {
+		for i, s := range sessions {
+			var err error
+			if deferred && i%2 == 1 {
+				err = b.SendBatchOwnedPrevalidated(s, [][]byte{{byte(j)}}, nil)
+			} else {
+				err = b.SendSlabBatchPrevalidated(s, []byte{byte(j)}, []SlabFrame{{Len: 1}}, nil, false)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
+		}
+		if j == 0 && deferred && len(b.pending) != n {
+			t.Fatalf("queued %d writers before Flush, want %d", len(b.pending), n)
 		}
 		b.Flush()
 	}

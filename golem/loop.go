@@ -3726,8 +3726,13 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	arena := &s.diffArena
 	sessions := arena.Sessions
 	hasOwnership := len(ownershipPending) > 0
-	var wakes golemnet.StreamWakes
-	defer wakes.Flush()
+	var localWakes golemnet.StreamWakes
+	wakes := &localWakes
+	if s.Partitioned() {
+		wakes = &s.worker.streamWakes
+	} else {
+		defer localWakes.Flush()
+	}
 	checkStamp := s.config.SendServerTicks
 	spawnGen := s.spawnGen
 	var total eventualStateSendStats
@@ -3909,7 +3914,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				retainedUsed++
 				owner = slab
 			}
-			if err := entry.Session.SendBatchOwnedPrevalidated(streamFrames, owner); err != nil {
+			if err := wakes.SendBatchOwnedPrevalidated(entry.Session, streamFrames, owner); err != nil {
 				if isDisconnectedSessionSend(err) {
 					continue
 				}
