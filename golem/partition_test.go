@@ -325,3 +325,35 @@ func TestPartitionRealClients(t *testing.T) {
 		})
 	}
 }
+
+func TestPartitionReachConservative(t *testing.T) {
+	for _, margin := range []float64{0, 3, 40} {
+		p, err := newPartitioner(PartitionConfig{
+			Bounds:    Bounds{Point{-30, -30}, Point{30, 30}},
+			Sites:     []Point{{-11, -9}, {15, -9}, {-17, 8}, {7, 11}, {2, 0}},
+			WorkerFOI: margin,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, region := range p.regions {
+			reach := p.reach(region.ID)
+			for x := -30.; x <= 30; x++ {
+				for y := -30.; y <= 30; y++ {
+					if reach.Within(x, y) {
+						continue
+					}
+					q := Point{x, y}
+					if dst, ok := p.Locate(q); !ok || dst != region.ID {
+						t.Fatalf("missed crossing at %v", q)
+					}
+					for _, peer := range p.regions {
+						if region.ID != peer.ID && p.sees(peer.ID, q) {
+							t.Fatalf("missed subscription at %v", q)
+						}
+					}
+				}
+			}
+		}
+	}
+}

@@ -113,6 +113,7 @@ func (r *replica) FlushUpdate() ([]byte, error) {
 }
 
 type publication struct {
+	visited    uint64
 	generation uint64
 	last       *sample
 	peers      map[WorkerID]bool
@@ -253,85 +254,113 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 }
 
 func (w *Worker) publish() error {
-	w.scratch = w.reg.AppendAll(w.scratch[:0])
+	// Only bare direct reporters have stable positions after the grid pass.
+	// Callbacks and structural changes require a fresh registry snapshot.
+	indexed := false
+	if w.onUpdates == nil && !w.hasReplicationObservers() {
+		w.scratch, indexed = w.interest.AppendWithinReach(w.scratch[:0], w.reg, &w.reach)
+	}
+	if !indexed {
+		w.scratch = w.reg.AppendAll(w.scratch[:0])
+	}
 	defer clear(w.scratch)
 	for _, e := range w.scratch {
 		if _, remote := e.(*replica); remote {
 			continue
 		}
-		id := e.EntityID()
-		q := entityPoint(e)
-		dst, inside := w.partition.Locate(q)
-		if inside && dst != w.id && w.outgoing[id] == nil {
-			w.offerMove(id, dst, nil, nil)
+		if err := w.publishEntity(e); err != nil {
+			return err
 		}
-		pub := w.published[id]
-		var old *sample
-		if pub != nil {
-			old = pub.last
-		}
-		if old != nil && !pub.retry && old.physical == nil && w.physics == nil &&
-			w.space0.collision == nil && w.space0.collision3D == nil && old.Position == q && old.global == e.IsGlobal() {
-			if v, ok := e.(registry.StateRevisioner); ok && old.Revision == v.StateRevision() {
-				w.interestMu.Lock()
-				group := w.visibility.EntityGroup(id)
-				owner, _ := w.reg.Owner(id)
-				w.interestMu.Unlock()
-				if old.owner == owner && old.group == group {
-					continue
-				}
-			}
-		}
-		if pub != nil {
-			pub.retry = false
-		}
-		var snapshot *sample
-		for _, peer := range w.gateway.workers {
-			if peer == w {
-				continue
-			}
-			visible := e.IsGlobal() || w.partition.sees(peer.id, q)
-			if !visible && (pub == nil || !pub.peers[peer.id]) {
-				continue
-			}
-			// Interior entities need neither publication state nor a shared
-			// authority lookup. Adoption replaces this generation before reuse.
-			if pub == nil {
-				pub = &publication{generation: w.AuthorityGeneration(id), peers: make(map[WorkerID]bool)}
-				w.published[id] = pub
-			}
-			u := update{id: id, generation: pub.generation, seq: w.tick}
-			if visible {
-				if snapshot == nil {
-					var err error
-					snapshot, err = w.capture(e, pub.generation, old)
-					if err != nil {
-						return fmt.Errorf("publish entity %d: %w", id, err)
+	}
+	if indexed {
+		// A previous peer must receive an exit on a move into the interior.
+		for id, pub := range w.published {
+			if pub.visited != w.tick {
+				if e, ok := w.Get(id); ok {
+					if err := w.publishEntity(e); err != nil {
+						return err
 					}
 				}
-				u.value = snapshot
-			}
-			ok, merged := peer.inbox.offer(u)
-			if !ok {
-				pub.retry = true
-				w.counters.retries.Add(1)
-				continue
-			}
-			if merged {
-				w.counters.coalesced.Add(1)
-			}
-			w.counters.updates.Add(1)
-			if visible {
-				pub.peers[peer.id] = true
-			} else {
-				delete(pub.peers, peer.id)
 			}
 		}
-		if pub != nil {
-			pub.last = snapshot
-			if !pub.retry && len(pub.peers) == 0 {
-				delete(w.published, id)
+	}
+	return nil
+}
+
+func (w *Worker) publishEntity(e Entity) error {
+	id := e.EntityID()
+	q := entityPoint(e)
+	dst, inside := w.partition.Locate(q)
+	if inside && dst != w.id && w.outgoing[id] == nil {
+		w.offerMove(id, dst, nil, nil)
+	}
+	pub := w.published[id]
+	var old *sample
+	if pub != nil {
+		pub.visited = w.tick
+		old = pub.last
+	}
+	if old != nil && !pub.retry && old.physical == nil && w.physics == nil &&
+		w.space0.collision == nil && w.space0.collision3D == nil && old.Position == q && old.global == e.IsGlobal() {
+		if v, ok := e.(registry.StateRevisioner); ok && old.Revision == v.StateRevision() {
+			w.interestMu.Lock()
+			group := w.visibility.EntityGroup(id)
+			owner, _ := w.reg.Owner(id)
+			w.interestMu.Unlock()
+			if old.owner == owner && old.group == group {
+				return nil
 			}
+		}
+	}
+	if pub != nil {
+		pub.retry = false
+	}
+	var snapshot *sample
+	for _, peer := range w.gateway.workers {
+		if peer == w {
+			continue
+		}
+		visible := e.IsGlobal() || w.partition.sees(peer.id, q)
+		if !visible && (pub == nil || !pub.peers[peer.id]) {
+			continue
+		}
+		// Interior entities need neither publication state nor a shared
+		// authority lookup. Adoption replaces this generation before reuse.
+		if pub == nil {
+			pub = &publication{visited: w.tick, generation: w.AuthorityGeneration(id), peers: make(map[WorkerID]bool)}
+			w.published[id] = pub
+		}
+		u := update{id: id, generation: pub.generation, seq: w.tick}
+		if visible {
+			if snapshot == nil {
+				var err error
+				snapshot, err = w.capture(e, pub.generation, old)
+				if err != nil {
+					return fmt.Errorf("publish entity %d: %w", id, err)
+				}
+			}
+			u.value = snapshot
+		}
+		ok, merged := peer.inbox.offer(u)
+		if !ok {
+			pub.retry = true
+			w.counters.retries.Add(1)
+			continue
+		}
+		if merged {
+			w.counters.coalesced.Add(1)
+		}
+		w.counters.updates.Add(1)
+		if visible {
+			pub.peers[peer.id] = true
+		} else {
+			delete(pub.peers, peer.id)
+		}
+	}
+	if pub != nil {
+		pub.last = snapshot
+		if !pub.retry && len(pub.peers) == 0 {
+			delete(w.published, id)
 		}
 	}
 	return nil

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"slices"
+
+	"github.com/demiurgos-hub/golem-engine/golem/interest"
 )
 
 // Point is a horizontal world coordinate (XY in 2D and XZ in 3D).
@@ -113,6 +115,24 @@ func newPartitioner(c PartitionConfig) (*Partitioner, error) {
 		p.regions = append(p.regions, r)
 	}
 	return p, nil
+}
+
+// reach builds conservative bounds for the grid scan. The exact region and
+// distance tests still decide every candidate. Round outward near clipped edges.
+func (p *Partitioner) reach(id WorkerID) interest.Reach {
+	b := p.extents[id]
+	r := interest.Reach{Own: interest.Rect{MinX: b.Min.X, MinY: b.Min.Y, MaxX: b.Max.X, MaxY: b.Max.Y}}
+	pad := p.margin + 1e-9*(p.margin+math.Abs(p.bounds.Min.X)+math.Abs(p.bounds.Min.Y)+math.Abs(p.bounds.Max.X)+math.Abs(p.bounds.Max.Y))
+	for i, peer := range p.extents {
+		if WorkerID(i) == id {
+			continue
+		}
+		v := interest.Rect{MinX: peer.Min.X - pad, MinY: peer.Min.Y - pad, MaxX: peer.Max.X + pad, MaxY: peer.Max.Y + pad}
+		if v.MinX <= b.Max.X && v.MaxX >= b.Min.X && v.MinY <= b.Max.Y && v.MaxY >= b.Min.Y {
+			r.Peers = append(r.Peers, v)
+		}
+	}
+	return r
 }
 
 // Locate returns the nearest site, preferring the lower ID on an exact tie.

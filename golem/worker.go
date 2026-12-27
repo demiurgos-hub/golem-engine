@@ -12,6 +12,7 @@ import (
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"github.com/demiurgos-hub/golem-engine/golem/collision3d"
+	"github.com/demiurgos-hub/golem-engine/golem/interest"
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
@@ -61,6 +62,7 @@ type Worker struct {
 	replicaBuf []byte
 	id         WorkerID
 	partition  *Partitioner
+	reach      interest.Reach
 	// Transfers claim both execution slots between frames. Never wait on a peer.
 	gate           sync.Mutex
 	sessionMu      sync.RWMutex // writers run in the Worker's execution slot
@@ -171,6 +173,7 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 			restoreKnown: make(map[int64]map[int64]struct{}),
 			requests:     make(chan *request, 4096),
 		}
+		w.reach = p.reach(w.id)
 		local.worker = w
 		g.workers = append(g.workers, w)
 	}
