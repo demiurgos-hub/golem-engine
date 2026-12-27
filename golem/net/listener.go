@@ -23,12 +23,21 @@ import (
 	"github.com/demiurgos-hub/webtransport-go"
 )
 
+const sessionShardCount = 64
+
+type sessionMapShard struct {
+	mu sync.RWMutex
+	m  map[int64]*Session
+	_  [64]byte
+}
+
 // Listener manages client sessions and bridges the game-loop deltas to the
 // configured primary transport plus any explicitly mounted fallback handler.
 type Listener struct {
-	writers      writeGroup
-	writerShards []writeGroup
-	registry     *registry.Registry
+	writers       writeGroup
+	writerShards  []writeGroup
+	sessionShards [sessionShardCount]sessionMapShard
+	registry      *registry.Registry
 	config   Config
 
 	mu              sync.RWMutex
@@ -440,11 +449,28 @@ func (l *Listener) AppendSessionEntries(dst []SessionEntry) []SessionEntry {
 	return dst
 }
 
-// FilterConnectedSessions filters ids in-place under a single read lock,
-// keeping only session IDs that are currently connected.
+func (l *Listener) sessionByID(sessionID int64) (*Session, bool) {
+	sh := &l.sessionShards[uint64(sessionID)&(sessionShardCount-1)]
+	sh.mu.RLock()
+	s, ok := sh.m[sessionID]
+	sh.mu.RUnlock()
+	return s, ok
+}
+
+// FilterConnectedSessions filters ids in-place, keeping only session IDs that
+// are currently connected.
 func (l *Listener) FilterConnectedSessions(ids []int64) []int64 {
 	if len(ids) == 0 {
 		return ids
+	}
+	if len(ids) <= 32 {
+		out := ids[:0]
+		for _, id := range ids {
+			if _, ok := l.sessionByID(id); ok {
+				out = append(out, id)
+			}
+		}
+		return out
 	}
 	l.mu.RLock()
 	out := ids[:0]
@@ -465,9 +491,7 @@ func (l *Listener) HasWebSocketSessions() bool {
 
 // SessionTransport returns the transport used by a connected session.
 func (l *Listener) SessionTransport(sessionID int64) (Transport, bool) {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	s, ok := l.sessions[sessionID]
+	s, ok := l.sessionByID(sessionID)
 	if !ok {
 		return "", false
 	}
@@ -577,9 +601,7 @@ func (l *Listener) SendBatch(sessionID int64, frames [][]byte) error {
 	if err := validateReliableMessageSizes(frames); err != nil {
 		return err
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	s, ok := l.sessions[sessionID]
+	s, ok := l.sessionByID(sessionID)
 	if !ok {
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
 	}
@@ -1221,6 +1243,13 @@ func (l *Listener) addSession(s *Session) bool {
 	}
 	prev, exists := l.sessions[s.ID]
 	l.sessions[s.ID] = s
+	sh := &l.sessionShards[uint64(s.ID)&(sessionShardCount-1)]
+	sh.mu.Lock()
+	if sh.m == nil {
+		sh.m = make(map[int64]*Session, 8)
+	}
+	sh.m[s.ID] = s
+	sh.mu.Unlock()
 	if exists && prev.TransportKind() != TransportWebTransport {
 		l.wsSessions.Add(-1)
 	}
@@ -1256,6 +1285,10 @@ func (l *Listener) removeSession(s *Session) {
 	delete(l.pendingSessions, s)
 	if cur, ok := l.sessions[s.ID]; ok && cur == s {
 		delete(l.sessions, s.ID)
+		sh := &l.sessionShards[uint64(s.ID)&(sessionShardCount-1)]
+		sh.mu.Lock()
+		delete(sh.m, s.ID)
+		sh.mu.Unlock()
 		if cur.TransportKind() != TransportWebTransport {
 			l.wsSessions.Add(-1)
 		}

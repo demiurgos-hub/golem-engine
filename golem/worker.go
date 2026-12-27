@@ -73,19 +73,25 @@ type Worker struct {
 	knowersMu      sync.RWMutex
 	knownByEntity  map[int64][]int64
 	hasKnown       atomic.Bool
-	inbox          replicaTransport
-	replicas       map[int64]*replica
-	published      map[int64]*publication
-	pubCount       [4096]uint16
-	borderScratch  []interest.GridEntityPos
-	gridUpdatedAt  uint64
-	seenAuthVer    uint64
-	authChangeBuf  []int64
-	localGen       map[int64]uint64
-	peerOut        [][]pendingPeerUpdate
-	tickWakes      golemnet.StreamWakes
-	inStep         bool
-	transfers      chan *handoff
+	inbox            replicaTransport
+	replicas         map[int64]*replica
+	published        map[int64]*publication
+	pubBySlot        []*publication
+	pubCount         [4096]uint16
+	borderScratch    []interest.GridEntityPos
+	gridUpdatedAt    uint64
+	tickSlab         *tickSlab
+	tickSlabTick     uint64
+	seenAuthVer      uint64
+	authChangeBuf    []int64
+	localGen         map[int64]uint64
+	peerOut          [][]pendingPeerUpdate
+	tickWakes        golemnet.StreamWakes
+	eventWakesMu     sync.Mutex
+	eventWakes       []*Session
+	eventWakesActive bool
+	inStep           bool
+	transfers        chan *handoff
 	pending        map[*handoff]bool
 	outgoing       map[int64]*handoff
 	paths          map[int64]*NavAgent
@@ -369,6 +375,33 @@ func (w *Worker) run(ctx context.Context) error {
 	}
 }
 
+func (w *Worker) releaseTickSlab() {
+	if w.tickSlab != nil {
+		w.tickSlab.Release()
+		w.tickSlab = nil
+	}
+}
+
+func (w *Worker) flushStepWakes() {
+	w.eventWakesMu.Lock()
+	w.eventWakesActive = false
+	pending := w.eventWakes
+	w.eventWakes = nil
+	w.eventWakesMu.Unlock()
+	for _, sess := range pending {
+		w.tickWakes.Add(sess)
+	}
+	if len(pending) > 0 {
+		clear(pending)
+		w.eventWakesMu.Lock()
+		if w.eventWakes == nil && cap(pending) <= 512 {
+			w.eventWakes = pending[:0]
+		}
+		w.eventWakesMu.Unlock()
+	}
+	w.tickWakes.Flush()
+}
+
 func (w *Worker) step(dt float64, interval time.Duration) error {
 	s := w.Server
 	start := time.Now()
@@ -377,9 +410,13 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	}
 	if w.partition != nil {
 		w.inStep = true
+		w.eventWakesMu.Lock()
+		w.eventWakesActive = true
+		w.eventWakesMu.Unlock()
 		defer func() {
 			w.inStep = false
-			w.tickWakes.Flush()
+			w.releaseTickSlab()
+			w.flushStepWakes()
 		}()
 	}
 	s.tick++
@@ -427,10 +464,12 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	if w.partition == nil {
 		s.sendServerTickHeartbeats()
 	} else {
-		if err := w.publish(); err != nil {
+		err := w.publish()
+		w.releaseTickSlab()
+		if err != nil {
 			return err
 		}
-		w.tickWakes.Flush()
+		w.flushStepWakes()
 	}
 	s.drainSnapshotRequests()
 

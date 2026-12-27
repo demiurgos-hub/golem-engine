@@ -330,7 +330,7 @@ func (w *Worker) adopt(h *handoff) error {
 	pub.retry = true
 	w.setPublished(id, pub)
 	if e.IsGlobal() || w.partition.sees(src.id, q) {
-		snap, err := w.capture(e, id, q, e.IsGlobal(), a.generation, pub, nil, false, w.reg.OwnerVersion())
+		snap, err := w.capture(e, id, q, e.IsGlobal(), a.generation, pub, nil, false, w.reg.OwnerVersion(), nil, nil, false, false)
 		if err == nil {
 			err = src.acceptSample(snap, slot)
 		}

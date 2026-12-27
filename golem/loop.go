@@ -281,6 +281,7 @@ type Server struct {
 	eventualFeedbackQueued atomic.Bool
 
 	// Reused tick-only interest replication scratch (zero allocations per tick).
+	streamWakes        golemnet.StreamWakes
 	diffArena          interest.DiffArena
 	tickDiffs          map[int64]*interest.Diff
 	flushResult        registry.FlushResult
@@ -1294,6 +1295,24 @@ func (s *Server) BroadcastEvent(data []byte) error {
 // arrive whatever space the session is in.
 func (s *Server) SendServerEvent(sessionID int64, delivery EventDelivery, event []byte) error {
 	if delivery == EventStream {
+		if s.Partitioned() && s.worker != nil {
+			sess, needWake, err := s.listener.SendStreamServerEventDeferred(sessionID, event)
+			if err != nil {
+				return err
+			}
+			if needWake {
+				w := s.worker
+				w.eventWakesMu.Lock()
+				if w.eventWakesActive {
+					w.eventWakes = append(w.eventWakes, sess)
+					w.eventWakesMu.Unlock()
+				} else {
+					w.eventWakesMu.Unlock()
+					sess.SignalWake()
+				}
+			}
+			return nil
+		}
 		return s.listener.SendStreamServerEvent(sessionID, event)
 	}
 	return s.listener.SendEvent(sessionID, delivery, event, WrapServerEvent(event))
@@ -3140,8 +3159,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 	spawnGen := s.spawnGen
 	now := time.Now()
 
-	var localWakes golemnet.StreamWakes
-	wakes := &localWakes
+	wakes := &s.streamWakes
 	if s.Partitioned() && s.worker != nil && s.worker.inStep {
 		wakes = &s.worker.tickWakes
 	} else {
@@ -3827,8 +3845,7 @@ func (s *Server) deliverInterestArenaTickWithOrphans(ownershipPending map[int64]
 	arena := &s.diffArena
 	sessions := arena.Sessions
 	hasOwnership := len(ownershipPending) > 0
-	var localWakes golemnet.StreamWakes
-	wakes := &localWakes
+	wakes := &s.streamWakes
 	if s.Partitioned() && s.worker != nil && s.worker.inStep {
 		wakes = &s.worker.tickWakes
 	} else {
@@ -4048,6 +4065,11 @@ func (s *Server) deliverInterestArenaTickWithOrphans(ownershipPending map[int64]
 		}
 	}
 
+	if s.Partitioned() && s.worker != nil && s.worker.inStep && canPoolSlab && defaultWrap && directSlots {
+		slab.Retain()
+		s.worker.tickSlab = slab
+		s.worker.tickSlabTick = s.tick
+	}
 	s.finishInterestPass(&result, total, deltasFlushed)
 	return nil
 }

@@ -1,6 +1,7 @@
 package golem
 
 import (
+	"encoding/binary"
 	"fmt"
 	"slices"
 	"sync"
@@ -139,6 +140,8 @@ func (r *replica) FlushUpdate() ([]byte, error) {
 }
 
 type publication struct {
+	id        int64
+	slot      uint32
 	last      *sample
 	peersMask uint64
 	peers     map[WorkerID]bool // overflow for WorkerID >= 64
@@ -210,17 +213,53 @@ func (p *publication) hasAnyPeer() bool {
 }
 
 func (w *Worker) setPublished(id int64, pub *publication) {
+	pub.id = id
 	if _, existed := w.published[id]; !existed {
 		w.pubCount[uint64(id)&4095]++
+		pub.slot = ^uint32(0)
 	}
 	w.published[id] = pub
 }
 
+func (w *Worker) cachePubSlot(slot uint32, pub *publication) {
+	if slot == ^uint32(0) {
+		return
+	}
+	if int(slot) >= len(w.pubBySlot) {
+		grown := make([]*publication, int(slot)+64)
+		copy(grown, w.pubBySlot)
+		w.pubBySlot = grown
+	}
+	if pub.slot != slot && uint(pub.slot) < uint(len(w.pubBySlot)) && w.pubBySlot[pub.slot] == pub {
+		w.pubBySlot[pub.slot] = nil
+	}
+	pub.slot = slot
+	w.pubBySlot[slot] = pub
+}
+
 func (w *Worker) deletePublished(id int64) {
-	if _, existed := w.published[id]; existed {
+	if pub, existed := w.published[id]; existed {
+		if uint(pub.slot) < uint(len(w.pubBySlot)) && w.pubBySlot[pub.slot] == pub {
+			w.pubBySlot[pub.slot] = nil
+		}
+		pub.slot = ^uint32(0)
 		delete(w.published, id)
 		w.pubCount[uint64(id)&4095]--
 	}
+}
+
+func unwrapEntityFrame(frame []byte) []byte {
+	if len(frame) < 2 {
+		return nil
+	}
+	if frame[1] < 0x80 {
+		return frame[2:]
+	}
+	_, n := binary.Uvarint(frame[1:])
+	if n <= 0 || 1+n > len(frame) {
+		return nil
+	}
+	return frame[1+n:]
 }
 
 type update struct {
@@ -348,7 +387,7 @@ func (q *replicaQueue) recycle(items []update) {
 	q.mu.Unlock()
 }
 
-func (w *Worker) capture(e Entity, id int64, q Point, isGlobal bool, gen uint64, pub *publication, prev *sample, consecutive bool, ownerVer uint64) (*sample, error) {
+func (w *Worker) capture(e Entity, id int64, q Point, isGlobal bool, gen uint64, pub *publication, prev *sample, consecutive bool, ownerVer uint64, preDelta, prePubDelta []byte, preOwnerDiff, hasPreDelta bool) (*sample, error) {
 	pub.bindEntity(e, gen)
 	s := &sample{ReplicaView: ReplicaView{ID: id, Type: pub.typeName, Position: q, Generation: gen, Sequence: w.tick, Authority: w.id}, global: isGlobal, private: pub.private}
 	if pub.spatial3D != nil {
@@ -408,7 +447,24 @@ func (w *Worker) capture(e Entity, id int64, q Point, isGlobal bool, gen uint64,
 	// Each message includes a shared immutable recovery baseline. A slow peer
 	// that missed any intermediate mask can immediately resume from it.
 	if pub.deltaEnt != nil && prev != nil && prev.owner == s.owner && prev.Generation == gen && consecutive {
-		if mask := pub.deltaEnt.LastFlushMask(); mask != 0 {
+		if hasPreDelta {
+			if len(preDelta) > 0 {
+				s.base = prev.Revision
+				deltaStart = len(buf)
+				buf = append(buf, preDelta...)
+				deltaEnd = len(buf)
+				if !preOwnerDiff {
+					pubDeltaStart, pubDeltaEnd = deltaStart, deltaEnd
+				} else {
+					s.deltaHasOwnerDiff = true
+					if len(prePubDelta) > 0 {
+						pubDeltaStart = len(buf)
+						buf = append(buf, prePubDelta...)
+						pubDeltaEnd = len(buf)
+					}
+				}
+			}
+		} else if mask := pub.deltaEnt.LastFlushMask(); mask != 0 {
 			s.base = prev.Revision
 			var err error
 			if pub.df != nil {
@@ -493,7 +549,7 @@ func (w *Worker) capture(e Entity, id int64, q Point, isGlobal bool, gen uint64,
 	return s, err
 }
 
-func (w *Worker) publishEntity(e Entity, id int64, q Point, isGlobal, safeInterior, noPhysical, hasGrouped bool, ownerVer uint64) error {
+func (w *Worker) publishEntity(e Entity, id int64, q Point, isGlobal, safeInterior, noPhysical, hasGrouped bool, ownerVer uint64, slot uint32, tickSlabBuf []byte) error {
 	part := w.partition
 	wid := w.id
 	workers := w.gateway.workers
@@ -506,11 +562,45 @@ func (w *Worker) publishEntity(e Entity, id int64, q Point, isGlobal, safeInteri
 	}
 
 	var pub *publication
-	if w.pubCount[uint64(id)&4095] != 0 {
+	if uint(slot) < uint(len(w.pubBySlot)) {
+		if p := w.pubBySlot[slot]; p != nil && p.id == id {
+			pub = p
+		}
+	}
+	if pub == nil && w.pubCount[uint64(id)&4095] != 0 {
 		pub = w.published[id]
+		if pub != nil {
+			w.cachePubSlot(slot, pub)
+		}
 	}
 	if safeInterior && pub == nil {
 		return nil
+	}
+
+	var preDelta, prePubDelta []byte
+	var preOwnerDiff, hasPreDelta bool
+	if tickSlabBuf != nil && uint(slot) < uint(len(w.slotHot)) {
+		sh := w.slotHot[slot]
+		if sh.AuthLenFlags == 0 {
+			// DirectFlushEntity entities with zero flushed delta on this tick
+			// did not mutate state; skip without taking the entity mutex.
+			if pub != nil && pub.df != nil && pub.last != nil && !pub.retry && pub.last.physical == nil &&
+				noPhysical && pub.last.Position == q && pub.last.global == isGlobal && !hasGrouped && pub.ownerVer == ownerVer {
+				pub.lastSeq = w.tick
+				return nil
+			}
+		} else if pub != nil && pub.df != nil {
+			authLen := sh.AuthLenFlags & registry.SlotDeltaLenMask
+			preDelta = unwrapEntityFrame(tickSlabBuf[sh.AuthOff : sh.AuthOff+authLen])
+			preOwnerDiff = sh.AuthLenFlags&registry.SlotDeltaHasOwnerDiff != 0
+			if !preOwnerDiff {
+				prePubDelta = preDelta
+			} else if sh.AuthLenFlags&registry.SlotDeltaHasPub != 0 {
+				so := w.slotOwner[slot]
+				prePubDelta = unwrapEntityFrame(tickSlabBuf[so.PubOff : so.PubOff+so.PubLen])
+			}
+			hasPreDelta = true
+		}
 	}
 
 	var old *sample
@@ -562,12 +652,13 @@ func (w *Worker) publishEntity(e Entity, id int64, q Point, isGlobal, safeInteri
 		if pub == nil {
 			pub = &publication{}
 			w.setPublished(id, pub)
+			w.cachePubSlot(slot, pub)
 		}
 		u := update{id: id, generation: gen, seq: w.tick}
 		if visible {
 			if snapshot == nil {
 				var err error
-				snapshot, err = w.capture(e, id, q, isGlobal, gen, pub, old, consecutive, ownerVer)
+				snapshot, err = w.capture(e, id, q, isGlobal, gen, pub, old, consecutive, ownerVer, preDelta, prePubDelta, preOwnerDiff, hasPreDelta)
 				if err != nil {
 					return fmt.Errorf("publish entity %d: %w", id, err)
 				}
@@ -609,6 +700,11 @@ func (w *Worker) publish() error {
 	wid := w.id
 	workers := w.gateway.workers
 
+	var tickSlabBuf []byte
+	if w.tickSlab != nil && w.tickSlabTick == w.tick && w.onUpdates == nil {
+		tickSlabBuf = w.tickSlab.buf
+	}
+
 	usedGrid := false
 	if w.gridUpdatedAt == w.tick && w.onUpdates == nil && w.interest != nil {
 		hasSafe := part.hasSafe[wid]
@@ -628,7 +724,7 @@ func (w *Worker) publish() error {
 				}
 				q := Point{X: ge.X, Y: ge.Y}
 				safeInterior := hasSafe && q.X >= sb.Min.X && q.X <= sb.Max.X && q.Y >= sb.Min.Y && q.Y <= sb.Max.Y
-				if err := w.publishEntity(ge.Entity, ge.ID, q, false, safeInterior, noPhysical, hasGrouped, ownerVer); err != nil {
+				if err := w.publishEntity(ge.Entity, ge.ID, q, false, safeInterior, noPhysical, hasGrouped, ownerVer, ge.Slot, tickSlabBuf); err != nil {
 					return err
 				}
 			}
@@ -649,7 +745,7 @@ func (w *Worker) publish() error {
 			if safeInterior && w.pubCount[uint64(id)&4095] == 0 {
 				continue
 			}
-			if err := w.publishEntity(e, id, q, isGlobal, safeInterior, noPhysical, hasGrouped, ownerVer); err != nil {
+			if err := w.publishEntity(e, id, q, isGlobal, safeInterior, noPhysical, hasGrouped, ownerVer, ^uint32(0), nil); err != nil {
 				return err
 			}
 		}

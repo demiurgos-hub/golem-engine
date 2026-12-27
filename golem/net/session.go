@@ -36,10 +36,8 @@ type Session struct {
 	// Changing it does not alter runtime routing or transport capabilities.
 	Transport Transport
 
-	closeState atomic.Pointer[sessionCloseState]
-	tickStamps *listenerTickStamps
-	streamPump streamPumpScratch
-
+	closeState      atomic.Pointer[sessionCloseState]
+	tickStamps      *listenerTickStamps
 	actualTransport Transport
 	reliable        reliableMessageChannel
 	datagrams       datagramChannel
@@ -51,7 +49,6 @@ type Session struct {
 	lastStamp       *tickStamp
 	unreliableSend  chan []byte
 	rawStateSend    chan []byte
-	packetScratch   []byte
 
 	done      chan struct{}
 	closeDone chan struct{}
@@ -74,7 +71,11 @@ type Session struct {
 	eventHoldMu  sync.Mutex
 	eventHeld    []heldEvent
 
-	// Cumulative successful writes (for LogReplicationStats deltas).
+	// Keep writePump-exclusive scratch and counters off the read-mostly/producer
+	// cache lines to avoid cross-core false sharing during multi-Worker sends.
+	_              [64]byte
+	streamPump     streamPumpScratch
+	packetScratch  []byte
 	wireDatagramOK atomic.Uint64
 	streamBatchOK  atomic.Uint64
 }
@@ -377,6 +378,11 @@ func (s *Session) tryRecvRawState() ([]byte, bool) {
 	default:
 		return nil, false
 	}
+}
+
+// SignalWake schedules this session's outbound writer when idle.
+func (s *Session) SignalWake() {
+	s.signalWake()
 }
 
 func (s *Session) signalWake() {
@@ -989,8 +995,14 @@ func (s *Session) queueStreamWithOwnerWake(frames [][]byte, owner Releaser, wake
 }
 
 func (s *Session) queueStreamCopy(data []byte) {
+	if s.queueStreamCopyDeferred(data) {
+		s.signalWake()
+	}
+}
+
+func (s *Session) queueStreamCopyDeferred(data []byte) bool {
 	if s.isClosing() {
-		return
+		return false
 	}
 	if s.tickStamps == nil || s.tickStamps.Load() == nil {
 		ok, closed, wasEmpty := s.streamQ.pushCopy(data, nil)
@@ -998,12 +1010,9 @@ func (s *Session) queueStreamCopy(data []byte) {
 			if !closed {
 				s.closeOnQueueFailure("reliable batch", sendBufSize)
 			}
-			return
+			return false
 		}
-		if wasEmpty {
-			s.signalWake()
-		}
-		return
+		return wasEmpty
 	}
 	s.streamMu.Lock()
 	prepend := s.takeStampLocked()
@@ -1013,11 +1022,9 @@ func (s *Session) queueStreamCopy(data []byte) {
 		if !closed {
 			s.closeOnQueueFailure("reliable batch", sendBufSize)
 		}
-		return
+		return false
 	}
-	if wasEmpty {
-		s.signalWake()
-	}
+	return wasEmpty
 }
 
 func (s *Session) queueUnreliable(data []byte) {

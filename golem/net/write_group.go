@@ -230,6 +230,11 @@ type StreamWakes struct {
 	used   uint8
 }
 
+// Add schedules s's writer in the batched wake set. Call Flush before returning.
+func (b *StreamWakes) Add(s *Session) {
+	b.add(s)
+}
+
 func (b *StreamWakes) add(s *Session) {
 	w := s.writer.Load()
 	if w == nil || b == nil {

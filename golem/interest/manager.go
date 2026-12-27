@@ -1915,6 +1915,7 @@ func (m *Manager) appendGlobalsFiltered(
 type GridEntityPos struct {
 	Entity registry.Entity
 	ID     int64
+	Slot   uint32
 	X, Y   float64
 }
 
@@ -1939,7 +1940,7 @@ func (m *Manager) AppendOutsideBox(dst []GridEntityPos, minX, maxX, minY, maxY f
 				continue
 			}
 		}
-		dst = append(dst, GridEntityPos{Entity: gm.source, ID: gm.id, X: gs.x, Y: gs.y})
+		dst = append(dst, GridEntityPos{Entity: gm.source, ID: gm.id, Slot: gm.mSlot, X: gs.x, Y: gs.y})
 	}
 	return dst, true
 }

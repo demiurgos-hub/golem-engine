@@ -51,9 +51,7 @@ func (l *Listener) SendEvent(sessionID int64, delivery EventDelivery, event, str
 	if err != nil {
 		return err
 	}
-	l.mu.RLock()
-	s, ok := l.sessions[sessionID]
-	l.mu.RUnlock()
+	s, ok := l.sessionByID(sessionID)
 	if !ok {
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
 	}
@@ -64,25 +62,37 @@ func (l *Listener) SendEvent(sessionID int64, delivery EventDelivery, event, str
 // field 3 and queues it on the reliable stream without heap allocation for
 // small events when the session is not holding events.
 func (l *Listener) SendStreamServerEvent(sessionID int64, event []byte) error {
+	s, needWake, err := l.SendStreamServerEventDeferred(sessionID, event)
+	if err != nil {
+		return err
+	}
+	if needWake {
+		s.signalWake()
+	}
+	return nil
+}
+
+// SendStreamServerEventDeferred queues one stream ServerEvent like
+// SendStreamServerEvent, returning (session, true, nil) when the caller must
+// schedule the session's writer wake (either immediately via Session.SignalWake
+// or batched via StreamWakes.Add).
+func (l *Listener) SendStreamServerEventDeferred(sessionID int64, event []byte) (*Session, bool, error) {
 	const serverMessageEventField = 3
 	frameLen := 1 + pb.SizeUvarint(uint64(len(event))) + len(event)
 	if frameLen > maxReliableMessageBytes {
-		return fmt.Errorf("golem/net: reliable message size %d exceeds max reliable message %d", frameLen, maxReliableMessageBytes)
+		return nil, false, fmt.Errorf("golem/net: reliable message size %d exceeds max reliable message %d", frameLen, maxReliableMessageBytes)
 	}
-	l.mu.RLock()
-	s, ok := l.sessions[sessionID]
-	l.mu.RUnlock()
+	s, ok := l.sessionByID(sessionID)
 	if !ok {
-		return fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
+		return nil, false, fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
 	}
 	if !s.eventHolding.Load() && frameLen <= 256 {
 		var stackBuf [256]byte
 		frame := pb.AppendFramedMessage(stackBuf[:0], serverMessageEventField, event)
-		s.queueStreamCopy(frame)
-		return nil
+		return s, s.queueStreamCopyDeferred(frame), nil
 	}
 	frame := pb.AppendFramedMessage(make([]byte, 0, frameLen), serverMessageEventField, event)
-	return s.sendEvent(EventStream, event, nil, frame)
+	return nil, false, s.sendEvent(EventStream, event, nil, frame)
 }
 
 // BroadcastEvent queues one marshalled ServerEvent for every connected
