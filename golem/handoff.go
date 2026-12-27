@@ -409,5 +409,12 @@ func (w *Worker) moveSession(src *Worker, id int64) {
 	if r := src.localSessions[sid]; r != nil {
 		src.unroute(sid)
 		w.routeSession(r)
+		// If sid also owns any non-avatar border entity still on src, force a
+		// fresh publication carrying its authoritative full state.
+		for _, pub := range src.published {
+			if pub.owner == sid {
+				pub.retry = true
+			}
+		}
 	}
 }

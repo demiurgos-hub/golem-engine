@@ -47,7 +47,7 @@ type sample struct {
 	full, delta, publicDelta           []byte
 	base                               uint64
 	physical                           *physicalCopy
-	inline                             [104]byte
+	inline                             [72]byte
 }
 
 // A replica is a read-only registry projection, with no simulation interfaces.
@@ -409,6 +409,10 @@ func (w *Worker) capture(e Entity, id int64, q Point, isGlobal bool, gen uint64,
 	s.owner = pub.owner
 
 	scoped, private := pub.scoped, pub.private
+	// When the owning session lives on this Worker, no remote peer has a local
+	// owner for this replica, so peers only ever read the public view (s.State).
+	// moveSession marks pub.retry=true if that session ever leaves this Worker.
+	publicOnly := private && s.owner != 0 && w.localSessions[s.owner] != nil
 
 	buf := s.inline[:0]
 	fullStart, fullEnd := 0, 0
@@ -417,30 +421,46 @@ func (w *Worker) capture(e Entity, id int64, q Point, isGlobal bool, gen uint64,
 	pubDeltaStart, pubDeltaEnd := -1, -1
 
 	if pub.fa != nil {
-		fullStart = len(buf)
-		buf = pub.fa.Golem_AppendFullUpdate(buf, false)
-		fullEnd = len(buf)
-		if private {
-			pubStart = len(buf)
+		if publicOnly {
+			fullStart = len(buf)
 			buf = pub.fa.Golem_AppendFullUpdate(buf, true)
-			pubEnd = len(buf)
+			fullEnd = len(buf)
+		} else {
+			fullStart = len(buf)
+			buf = pub.fa.Golem_AppendFullUpdate(buf, false)
+			fullEnd = len(buf)
+			if private {
+				pubStart = len(buf)
+				buf = pub.fa.Golem_AppendFullUpdate(buf, true)
+				pubEnd = len(buf)
+			}
 		}
 	} else {
-		data, err := e.FullUpdate()
-		if err != nil {
-			return nil, err
-		}
-		fullStart = len(buf)
-		buf = append(buf, data...)
-		fullEnd = len(buf)
-		if private {
-			data, err = scoped.PublicFullUpdate()
+		if publicOnly {
+			data, err := scoped.PublicFullUpdate()
 			if err != nil {
 				return nil, err
 			}
-			pubStart = len(buf)
+			fullStart = len(buf)
 			buf = append(buf, data...)
-			pubEnd = len(buf)
+			fullEnd = len(buf)
+		} else {
+			data, err := e.FullUpdate()
+			if err != nil {
+				return nil, err
+			}
+			fullStart = len(buf)
+			buf = append(buf, data...)
+			fullEnd = len(buf)
+			if private {
+				data, err = scoped.PublicFullUpdate()
+				if err != nil {
+					return nil, err
+				}
+				pubStart = len(buf)
+				buf = append(buf, data...)
+				pubEnd = len(buf)
+			}
 		}
 	}
 
@@ -608,7 +628,7 @@ func (w *Worker) publishEntity(e Entity, id int64, q Point, isGlobal, safeInteri
 	if pub != nil {
 		old = pub.last
 		consecutive = pub.lastSeq+1 == w.tick
-		if old != nil && !pub.retry && old.physical == nil && noPhysical && old.Position == q && old.global == isGlobal {
+		if !hasPreDelta && old != nil && !pub.retry && old.physical == nil && noPhysical && old.Position == q && old.global == isGlobal {
 			if pub.revReader != nil && old.Revision == pub.revReader.StateRevision() {
 				group := ""
 				if hasGrouped {

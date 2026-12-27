@@ -219,7 +219,7 @@ func (w *sessionWriter) drain() bool {
 
 type wakeShard struct {
 	group *writeGroup
-	jobs  [128]*sessionWriter
+	jobs  [256]*sessionWriter
 	n     int
 }
 
