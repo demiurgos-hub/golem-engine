@@ -52,8 +52,8 @@ func (l *Listener) SendEvent(sessionID int64, delivery EventDelivery, event, str
 		return err
 	}
 	l.mu.RLock()
-	defer l.mu.RUnlock()
 	s, ok := l.sessions[sessionID]
+	l.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
 	}
@@ -71,21 +71,18 @@ func (l *Listener) SendStreamServerEvent(sessionID int64, event []byte) error {
 	}
 	l.mu.RLock()
 	s, ok := l.sessions[sessionID]
+	l.mu.RUnlock()
 	if !ok {
-		l.mu.RUnlock()
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
 	}
 	if !s.eventHolding.Load() && frameLen <= 256 {
 		var stackBuf [256]byte
 		frame := pb.AppendFramedMessage(stackBuf[:0], serverMessageEventField, event)
 		s.queueStreamCopy(frame)
-		l.mu.RUnlock()
 		return nil
 	}
 	frame := pb.AppendFramedMessage(make([]byte, 0, frameLen), serverMessageEventField, event)
-	err := s.sendEvent(EventStream, event, nil, frame)
-	l.mu.RUnlock()
-	return err
+	return s.sendEvent(EventStream, event, nil, frame)
 }
 
 // BroadcastEvent queues one marshalled ServerEvent for every connected

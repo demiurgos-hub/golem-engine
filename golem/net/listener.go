@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -25,8 +26,9 @@ import (
 // Listener manages client sessions and bridges the game-loop deltas to the
 // configured primary transport plus any explicitly mounted fallback handler.
 type Listener struct {
-	writers  writeGroup
-	registry *registry.Registry
+	writers      writeGroup
+	writerShards []writeGroup
+	registry     *registry.Registry
 	config   Config
 
 	mu              sync.RWMutex
@@ -98,7 +100,23 @@ func NewListener(reg *registry.Registry, cfg Config) *Listener {
 			cfg.Path = "/ws"
 		}
 	}
+	procs := runtime.GOMAXPROCS(0)
+	nShards := 1
+	if procs >= 16 {
+		nShards = 8
+	} else if procs >= 8 {
+		nShards = 4
+	} else if procs >= 4 {
+		nShards = 2
+	}
+	shards := make([]writeGroup, nShards)
+	perShard := max(2, (procs+nShards-1)/nShards)
+	for i := range shards {
+		shards[i].limit = perShard
+		shards[i].shard = uint8(i)
+	}
 	return &Listener{
+		writerShards:    shards,
 		registry:        reg,
 		config:          cfg,
 		sessions:        make(map[int64]*Session),
@@ -1367,7 +1385,11 @@ func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *h
 	if l.onConnect != nil {
 		l.onConnect(sess)
 	}
-	go l.writers.serve(ctx, sess)
+	wg := &l.writers
+	if len(l.writerShards) > 0 {
+		wg = &l.writerShards[uint64(sess.ID)%uint64(len(l.writerShards))]
+	}
+	go wg.serve(ctx, sess)
 	sess.readPump(ctx, l.onMessage, l.onDatagram, l.onReliableUnordered, l.onReliableOrdered, l.onEventualStateFeedback, l.onSpaceAck, l.onEntityResync)
 	log.Printf("golem/net: session %d disconnected remote=%q transport=%q", sess.ID, sess.RemoteAddr, sess.TransportKind())
 	if l.onDisconnect != nil {

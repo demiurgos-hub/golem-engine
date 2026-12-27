@@ -284,6 +284,18 @@ func (s *Server) runSimulations(ctx context.Context) error {
 
 func (w *Worker) run(ctx context.Context) error {
 	interval := time.Second / time.Duration(w.config.TickRate)
+	if n := len(w.gateway.workers); n > 1 && w.id > 0 {
+		offset := min(interval*time.Duration(w.id)/time.Duration(n), 50*time.Millisecond)
+		if offset > 0 {
+			timer := time.NewTimer(offset)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	retry := time.NewTicker(max(time.Nanosecond, interval/3))

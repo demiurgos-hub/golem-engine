@@ -3349,7 +3349,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				return err
 			}
 			owner := takeSlabRef()
-			if err := entry.Session.SendBatchOwnedPrevalidated(streamFrames, owner); err != nil {
+			if err := wakes.SendBatchOwnedPrevalidated(entry.Session, streamFrames, owner); err != nil {
 				if isDisconnectedSessionSend(err) {
 					continue
 				}
@@ -4002,7 +4002,7 @@ func (s *Server) deliverInterestArenaTickWithOrphans(ownershipPending map[int64]
 				retainedUsed++
 				owner = slab
 			}
-			if err := entry.Session.SendBatchOwnedPrevalidated(streamFrames, owner); err != nil {
+			if err := wakes.SendBatchOwnedPrevalidated(entry.Session, streamFrames, owner); err != nil {
 				if isDisconnectedSessionSend(err) {
 					continue
 				}
