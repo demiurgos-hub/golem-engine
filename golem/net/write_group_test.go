@@ -109,6 +109,23 @@ func testWriteGroup(t *testing.T, deferred bool) {
 	}
 }
 
+func TestLargeWriterBurstRescuesOnlyWhenProgressStalls(t *testing.T) {
+	g := writeGroup{
+		limit: 4, active: 4, workers: 100, armed: true, largeBatch: true,
+		list: make([]*sessionWriter, 96), drained: 15, rescue: time.NewTimer(time.Hour),
+	}
+	g.ready.L = &g.mu
+	defer g.rescue.Stop()
+	g.unblock()
+	if g.active != 4 || !g.armed {
+		t.Fatal("scheduler woke all parked writers during progress")
+	}
+	g.unblock()
+	if g.active != g.workers || g.armed {
+		t.Fatal("no rescue after progress stopped")
+	}
+}
+
 func TestIdleReliablePollAllocations(t *testing.T) {
 	s := newSession(1, &captureReliableChannel{}, &captureDatagramChannel{}, nil)
 	now := time.Now()

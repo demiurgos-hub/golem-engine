@@ -21,6 +21,8 @@ type writeGroup struct {
 	head                   int
 	rescue                 *time.Timer
 	armed                  bool
+	largeBatch             bool
+	drained                int
 }
 
 const (
@@ -61,7 +63,9 @@ func (g *writeGroup) serve(ctx context.Context, s *Session) {
 		job := g.list[g.head]
 		g.list[g.head] = nil
 		g.head++
+		g.drained++
 		if g.head == len(g.list) {
+			g.largeBatch = false
 			g.head = 0
 			g.list = g.list[:0]
 			if g.armed {
@@ -91,6 +95,11 @@ func (g *writeGroup) enqueue(jobs []*sessionWriter) {
 		g.head = 0
 	}
 	g.list = append(g.list, jobs...)
+	// A complete Worker pass can make thousands of sessions ready at
+	// once. Sustained throughput is different from a stalled transport.
+	if len(jobs) > 64 {
+		g.largeBatch = true
+	}
 	g.wakeLocked()
 	g.mu.Unlock()
 }
@@ -106,6 +115,7 @@ func (g *writeGroup) wakeLocked() {
 	}
 	if g.active < g.workers && !g.armed {
 		g.armed = true
+		g.drained = 0
 		if g.rescue == nil {
 			g.rescue = time.AfterFunc(time.Millisecond, g.unblock)
 		} else {
@@ -116,6 +126,14 @@ func (g *writeGroup) wakeLocked() {
 
 func (g *writeGroup) unblock() {
 	g.mu.Lock()
+	// Keep the normal concurrency limit while a burst is draining. If
+	// progress stalls, preserve the independent-writer rescue below.
+	if g.armed && g.largeBatch && g.drained >= g.limit {
+		g.drained = 0
+		g.rescue.Reset(time.Millisecond)
+		g.mu.Unlock()
+		return
+	}
 	g.armed = false
 	for i := min(len(g.list)-g.head, g.workers-g.active); i > 0; i-- {
 		g.active++
