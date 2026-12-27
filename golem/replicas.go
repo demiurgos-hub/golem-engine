@@ -72,9 +72,10 @@ func (r *replica) FlushUpdate() ([]byte, error) {
 }
 
 type publication struct {
-	last  *sample
-	peers map[WorkerID]bool
-	retry bool
+	generation uint64
+	last       *sample
+	peers      map[WorkerID]bool
+	retry      bool
 }
 type update struct {
 	id              int64
@@ -189,11 +190,10 @@ func (w *Worker) publish() error {
 			w.offerMove(id, dst, nil, nil)
 		}
 		pub := w.published[id]
-		if pub == nil {
-			pub = &publication{peers: make(map[WorkerID]bool)}
-			w.published[id] = pub
+		var old *sample
+		if pub != nil {
+			old = pub.last
 		}
-		old := pub.last
 		if old != nil && !pub.retry && old.physical == nil && w.physics == nil &&
 			w.space0.collision == nil && w.space0.collision3D == nil && old.Position == q && old.global == e.IsGlobal() {
 			if v, ok := e.(registry.StateRevisioner); ok && old.Revision == v.StateRevision() {
@@ -206,22 +206,29 @@ func (w *Worker) publish() error {
 				}
 			}
 		}
-		pub.retry = false
+		if pub != nil {
+			pub.retry = false
+		}
 		var snapshot *sample
-		gen := w.AuthorityGeneration(id)
 		for _, peer := range w.gateway.workers {
 			if peer == w {
 				continue
 			}
 			visible := e.IsGlobal() || w.partition.sees(peer.id, q)
-			if !visible && !pub.peers[peer.id] {
+			if !visible && (pub == nil || !pub.peers[peer.id]) {
 				continue
 			}
-			u := update{id: id, generation: gen, seq: w.tick}
+			// Interior entities need neither publication state nor a shared
+			// authority lookup. Adoption replaces this generation before reuse.
+			if pub == nil {
+				pub = &publication{generation: w.AuthorityGeneration(id), peers: make(map[WorkerID]bool)}
+				w.published[id] = pub
+			}
+			u := update{id: id, generation: pub.generation, seq: w.tick}
 			if visible {
 				if snapshot == nil {
 					var err error
-					snapshot, err = w.capture(e, gen, old)
+					snapshot, err = w.capture(e, pub.generation, old)
 					if err != nil {
 						return fmt.Errorf("publish entity %d: %w", id, err)
 					}
@@ -244,7 +251,12 @@ func (w *Worker) publish() error {
 				delete(pub.peers, peer.id)
 			}
 		}
-		pub.last = snapshot
+		if pub != nil {
+			pub.last = snapshot
+			if !pub.retry && len(pub.peers) == 0 {
+				delete(w.published, id)
+			}
+		}
 	}
 	return nil
 }

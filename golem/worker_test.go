@@ -217,6 +217,38 @@ func TestPartitionBoundedQueues(t *testing.T) {
 	}
 }
 
+func TestPartitionInteriorPublication(t *testing.T) {
+	workers := testWorkers(t)
+	a, b := workers[0], workers[1]
+	e := person(67, -100)
+	if err := a.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	driveWorker(t, a)
+	if a.published[67] != nil {
+		t.Fatal("allocated publication for an interior entity")
+	}
+	e.SetPosition(-65, 0)
+	driveWorker(t, a)
+	driveWorker(t, b)
+	if r, ok := b.Replica(67); !ok || r.Generation != a.AuthorityGeneration(67) {
+		t.Fatal("missed boundary subscription")
+	}
+	e.SetPosition(-100, 0)
+	driveWorker(t, a)
+	driveWorker(t, b)
+	if _, ok := b.Replica(67); ok || a.published[67] != nil {
+		t.Fatal("departure retained subscription")
+	}
+	e.SetPosition(-49, 0)
+	driveWorker(t, a)
+	driveWorker(t, b)
+	driveWorker(t, a)
+	if r, ok := a.Replica(67); !ok || r.Generation != b.AuthorityGeneration(67) {
+		t.Fatal("adoption reused an earlier generation")
+	}
+}
+
 func TestPartitionRejectsSharedBackend(t *testing.T) {
 	workers := testWorkers(t)
 	backend := &navAgentBackend{reachable: true}

@@ -308,6 +308,7 @@ func (w *Worker) adopt(h *handoff) error {
 		pub = &publication{peers: make(map[WorkerID]bool)}
 	}
 	delete(pub.peers, w.id)
+	pub.generation = a.generation
 	pub.last = nil
 	pub.retry = true
 	w.published[id] = pub

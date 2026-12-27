@@ -38,6 +38,7 @@ type Region struct {
 type Partitioner struct {
 	bounds  Bounds
 	regions []Region
+	extents []Bounds // broad phase for the exact polygon distance test
 	margin  float64
 }
 
@@ -103,6 +104,12 @@ func newPartitioner(c PartitionConfig) (*Partitioner, error) {
 				}
 			}
 		}
+		extent := Bounds{Min: r.Polygon[0], Max: r.Polygon[0]}
+		for _, v := range r.Polygon[1:] {
+			extent.Min = Point{min(extent.Min.X, v.X), min(extent.Min.Y, v.Y)}
+			extent.Max = Point{max(extent.Max.X, v.X), max(extent.Max.Y, v.Y)}
+		}
+		p.extents = append(p.extents, extent)
 		p.regions = append(p.regions, r)
 	}
 	return p, nil
@@ -144,6 +151,11 @@ func (w *Worker) Region() Region {
 }
 
 func (p *Partitioner) sees(id WorkerID, q Point) bool {
+	b := p.extents[id]
+	if b.Min.X-q.X > p.margin || q.X-b.Max.X > p.margin ||
+		b.Min.Y-q.Y > p.margin || q.Y-b.Max.Y > p.margin {
+		return false
+	}
 	poly := p.regions[id].Polygon
 	inside := true
 	for i, a := range poly {
