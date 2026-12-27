@@ -120,6 +120,17 @@ type workerDiffPass struct {
 	arrivals map[int64]map[int64]uint64
 }
 
+// takeArrivals joins a concurrent stream diff or consumes a synchronous diff.
+func (p *workerDiffPass) takeArrivals() map[int64]map[int64]uint64 {
+	if p == nil {
+		return nil
+	}
+	p.ready.Wait()
+	arrivals := p.arrivals
+	p.arrivals = nil
+	return arrivals
+}
+
 func (w *Worker) computeStreamDiff(hasArrivals bool) {
 	defer w.diffPass.ready.Done()
 	defer w.endInterestPass()

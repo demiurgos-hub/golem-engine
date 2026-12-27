@@ -397,10 +397,10 @@ func (w *Worker) moveSession(src *Worker, id int64) {
 	}
 }
 
-// streamArrivalsOnly is called with interestMu held. Ordinary RemoveFOI
-// orphans and datagram trackers still use the general reconciliation path.
-func (s *Server) streamArrivalsOnly() bool {
-	if !s.Partitioned() || s.usesDatagramStateUpdates() || len(s.worker.restoreKnown) == 0 ||
+// onlyWorkerArrivals is called with interestMu held. Ordinary RemoveFOI
+// orphans still need the general reconciliation path.
+func (s *Server) onlyWorkerArrivals() bool {
+	if !s.Partitioned() || len(s.worker.restoreKnown) == 0 ||
 		len(s.worker.restoreKnown) != len(s.foiOrphanKnown) {
 		return false
 	}
@@ -414,6 +414,8 @@ func (s *Server) streamArrivalsOnly() bool {
 
 // reconcileArrivalsLocked refreshes just the transferred sessions. Their
 // restored known sets already contributed to hysteresis in ComputeDiffsInto.
+// On the datagram lane, the resulting enters and exits also retire any
+// pre-handoff loss and in-flight state superseded by this reliable refresh.
 func (s *Server) reconcileArrivalsLocked() map[int64]map[int64]uint64 {
 	a := &s.diffArena
 	revisions := make(map[int64]map[int64]uint64, len(s.worker.restoreKnown))

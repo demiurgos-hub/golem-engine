@@ -3,6 +3,7 @@ package golem
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/demiurgos-hub/golem-engine/golem/nav/surface"
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
+	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
 
 func testWorkers(t *testing.T) []*Worker {
@@ -417,9 +419,18 @@ func TestPartitionRefreshOnlyIncomingSession(t *testing.T) {
 	}
 	w.restoreKnown[12] = map[int64]struct{}{1: {}, 2: {}, 3: {}, 99: {}}
 	w.foiOrphanKnown[12] = map[int64]uint64{1: 5, 2: 6, 3: 7, 99: 8}
-	if !w.streamArrivalsOnly() {
+	if !w.onlyWorkerArrivals() {
 		t.Fatal("stream arrival would disable arena delivery")
 	}
+	w.config.StateUpdateLane = StateUpdateLaneDatagram
+	if !w.onlyWorkerArrivals() {
+		t.Fatal("datagram arrival would disable arena delivery")
+	}
+	w.foiOrphanKnown[11] = map[int64]uint64{1: 5}
+	if w.onlyWorkerArrivals() {
+		t.Fatal("ordinary FOI removal mistaken for an arrival")
+	}
+	delete(w.foiOrphanKnown, 11)
 	w.interest.UpdateGrid(w.reg)
 	w.interest.RestoreKnown(12, w.restoreKnown[12])
 	a := &w.diffArena
@@ -433,6 +444,116 @@ func TestPartitionRefreshOnlyIncomingSession(t *testing.T) {
 		!slices.Equal(a.Exited[arrived.ExitStart:arrived.ExitEnd], []int64{3, 99}) ||
 		len(arrived.StayedDirect) != 0 || arrived.StayStart != arrived.StayEnd || revs[12][99] != 8 {
 		t.Fatal("bad arrival refresh", a, revs)
+	}
+}
+
+func TestPartitionDatagramArrival(t *testing.T) {
+	for _, callback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("callback=%t", callback), func(t *testing.T) {
+			cfg := ServerConfig{Addr: freeUDPAddr(t), DevSelfSignedCert: true, CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram}
+			srv, err := NewPartitionedServer(cfg, threeRegions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			startReplicationListener(t, srv)
+			src, dst := srv.Workers()[0], srv.Workers()[1]
+			if callback {
+				dst.OnUpdates(func([][]byte) {})
+			}
+			dst.SetRemovalSerializer(func(id int64, rev uint64) ([]byte, error) {
+				return []byte(fmt.Sprintf("removed:%d:%d", id, rev)), nil
+			})
+
+			// The listener assigns the two peers to consecutive Workers. The
+			// test dialer consumes the connect messages so route them here.
+			peer, stream, sid := dialReplicationPeer(t, src.Server)
+			local, localStream, localID := dialReplicationPeer(t, dst.Server)
+			r := srv.gateway.route(sid)
+			src.routeSession(r)
+			dst.routeSession(srv.gateway.route(localID))
+			avatar, old, resident := person(1, -100), person(2, -101), person(3, 25)
+			if err := src.SpawnAvatar(r.session, avatar, AvatarOptions{FOIRadius: 10}); err != nil {
+				t.Fatal(err)
+			}
+			if err := src.CreateEntity(old); err != nil {
+				t.Fatal(err)
+			}
+			if err := dst.CreateEntity(resident); err != nil {
+				t.Fatal(err)
+			}
+			if err := dst.AssignFOI(localID, 3, 10, 0); err != nil {
+				t.Fatal(err)
+			}
+			driveWorker(t, src)
+			driveWorker(t, dst)
+			_ = mustReadReliableFrame(t, stream)
+			_ = mustReadReliableFrame(t, stream)
+			_ = mustReadReliableFrame(t, localStream)
+
+			avatar.bump()
+			old.bump()
+			driveWorker(t, src)
+			before, err := netwire.DecodePacket(receiveReplicationDatagram(t, peer))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tracker := src.eventualTrackers[sid]
+			if tracker == nil || tracker.inFlightCount() == 0 {
+				t.Fatal("expected outstanding pre-transfer data")
+			}
+			generation := dst.compactTickGen
+			resident.bump()
+			result := src.Teleport(1, TeleportTarget{Position: p.Vec3{X: 0}})
+			driveWorker(t, dst)
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+			if !callback && dst.compactTickGen != generation+1 {
+				t.Fatal("arrival bypassed compact replication for the whole Worker")
+			}
+			if len(dst.restoreKnown) != 0 || len(dst.foiOrphanKnown) != 0 || dst.diffPass.arrivals != nil {
+				t.Fatal("retained arrival data")
+			}
+			if dst.eventualTrackers[sid] != tracker || tracker.inFlightCount() != 0 || tracker.hasDirty() {
+				t.Fatal("refresh did not supersede the transferred datagrams")
+			}
+			full, _ := avatar.FullUpdate()
+			want := []string{string(full), "removed:2:2"}
+			for _, token := range want {
+				if got := decodeServerTokens(t, mustReadReliableFrame(t, stream)); !slices.Equal(got, []string{token}) {
+					t.Fatalf("arriving session got %q, want %q", got, token)
+				}
+			}
+			if got := dst.ReplicationStats(); got.StreamBatchedFrames != 2 || got.DatagramBatchedFrames != 1 {
+				t.Fatalf("unexpected delivery on handoff: %+v", got)
+			}
+			_ = receiveReplicationDatagram(t, local)
+
+			// A loss reported after the refresh cannot revive the old view.
+			// Loss of a newer delta must still cause a retry at the destination.
+			avatar.bump()
+			driveWorker(t, dst)
+			after, err := netwire.DecodePacket(receiveReplicationDatagram(t, peer))
+			if err != nil || after.StateToken <= before.StateToken {
+				t.Fatalf("bad post-transfer token: %v, %v", after.StateToken, err)
+			}
+			dst.enqueueEventualStateFeedback(r.session, []golemnet.EventualStateDelivery{{Token: before.StateToken}})
+			driveWorker(t, dst)
+			if tracker.inFlightCount() != 1 || dst.ReplicationStats().DatagramBatchedFrames != 0 {
+				t.Fatal("stale loss disturbed the current session")
+			}
+			dst.enqueueEventualStateFeedback(r.session, []golemnet.EventualStateDelivery{{Token: after.StateToken}})
+			driveWorker(t, dst)
+			retry, err := netwire.DecodePacket(receiveReplicationDatagram(t, peer))
+			if err != nil || retry.StateToken <= after.StateToken || !slices.Equal(retry.Payload, after.Payload) {
+				t.Fatalf("post-transfer loss did not retry the delta: %v, %v", retry, err)
+			}
+			dst.enqueueEventualStateFeedback(r.session, []golemnet.EventualStateDelivery{{Token: retry.StateToken, Delivered: true}})
+			driveWorker(t, dst)
+			if tracker.inFlightCount() != 0 || tracker.hasDirty() {
+				t.Fatal("post-transfer ACK did not retire retry")
+			}
+		})
 	}
 }
 

@@ -42,6 +42,13 @@ func replicationTestPeerWith(t testing.TB, cfg ServerConfig) (*Server, *webtrans
 	_ = pc.Close()
 	cfg.Addr, cfg.DevSelfSignedCert = addr, true
 	s := NewServer(cfg)
+	startReplicationListener(t, s)
+	peer, stream, sid := dialReplicationPeer(t, s)
+	return s, peer, stream, sid
+}
+
+func startReplicationListener(t testing.TB, s *Server) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.listener.ListenAndServe(ctx) }()
@@ -61,8 +68,6 @@ func replicationTestPeerWith(t testing.TB, cfg ServerConfig) (*Server, *webtrans
 	if err := s.WaitReady(readyCtx); err != nil {
 		t.Fatal(err)
 	}
-	peer, stream, sid := dialReplicationPeer(t, s)
-	return s, peer, stream, sid
 }
 
 func dialReplicationPeer(t testing.TB, s *Server) (*webtransport.Session, io.Reader, int64) {

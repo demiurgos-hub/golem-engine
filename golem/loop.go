@@ -2848,7 +2848,7 @@ func (s *Server) runInterestTick() error {
 	}
 	spacesActive := s.spacesActiveLocked()
 	hasOrphans := len(s.foiOrphanKnown) > 0 || s.Partitioned() && len(s.worker.restoreKnown) > 0
-	if !spacesActive && (!hasOrphans || s.streamArrivalsOnly()) {
+	if !spacesActive && (!hasOrphans || s.onlyWorkerArrivals()) {
 		ownershipPending := s.snapshotOwnershipRefreshLocked()
 		needStayedIDs := len(ownershipPending) > 0 || len(resyncs) > 0
 		if s.usesDatagramStateUpdates() && (s.onUpdates != nil || s.listener.HasWebSocketSessions()) {
@@ -3008,7 +3008,7 @@ func (s *Server) prepareCompactDeltaSlots() (int, uint32, []registry.SlotCompact
 // and WebTransport sessions enqueue pointer-free SlabFrame descriptors via
 // batched StreamWakes without per-session buffer allocations, map lookups, or
 // redundant byte copies.
-func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
+func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}, arrivals map[int64]map[int64]uint64) error {
 	slab := s.acquireTickSlab()
 	defer slab.Release()
 
@@ -3301,7 +3301,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				if isWT {
 					tracker.clearEntity(id)
 				}
-				data, err := s.wrappedExit(tick, id, replicationFOI)
+				data, err := s.wrappedExitWithFallback(tick, id, replicationFOI, arrivals[sid])
 				if err != nil {
 					return err
 				}
@@ -3582,7 +3582,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	// on the compact path, which also handles late stream recipients. The
 	// ordinary path requires Stayed IDs for every existing recipient.
 	if useDatagrams && s.onUpdates == nil && (!s.diffArena.NeedStayedIDs || !s.listener.HasWebSocketSessions()) {
-		return s.deliverInterestDatagramArenaTick(ownershipPending, resyncs)
+		return s.deliverInterestDatagramArenaTick(ownershipPending, resyncs, diff.takeArrivals())
 	}
 	canPoolSlab := s.onUpdates == nil && !useDatagrams
 	var slab *tickSlab
@@ -3625,11 +3625,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		&s.flushResult, slab.buf, wrapField, populateDeltas,
 		slotHot, slotOwner, s.flushedMeta[:0],
 	)
-	var arrivals map[int64]map[int64]uint64
-	if diff != nil {
-		diff.ready.Wait()
-		arrivals, diff.arrivals = diff.arrivals, nil
-	}
+	arrivals := diff.takeArrivals()
 	if err != nil {
 		s.flushResult.Reset()
 		s.flushedMeta = s.flushedMeta[:0]
@@ -3725,7 +3721,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				Stayed:  arena.Stayed[span.StayStart:span.StayEnd],
 				Exited:  arena.Exited[span.ExitStart:span.ExitEnd],
 			}
-			sent, disconnected, err := s.deliverReplicationDiff(sid, entries[i].Transport, diff, tick, ownershipPending, replicationFOI, sessionSpacePlan{})
+			plan := sessionSpacePlan{orphanRevisions: arrivals[sid]}
+			sent, disconnected, err := s.deliverReplicationDiff(sid, entries[i].Transport, diff, tick, ownershipPending, replicationFOI, plan)
 			total.add(sent)
 			if err != nil {
 				return err
