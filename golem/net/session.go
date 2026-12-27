@@ -708,6 +708,12 @@ func (s *Session) SendBatchOwned(frames [][]byte, owner Releaser) error {
 // SendBatchOwnedPrevalidated queues already-size-validated pre-wrapped frames
 // on the reliable stream lane, releasing owner once written or discarded.
 func (s *Session) SendBatchOwnedPrevalidated(frames [][]byte, owner Releaser) error {
+	return (*StreamWakes)(nil).SendBatchOwnedPrevalidated(s, frames, owner)
+}
+
+// SendBatchOwnedPrevalidated is Session.SendBatchOwnedPrevalidated collecting
+// the writer wake in b. A nil b wakes the writer immediately.
+func (b *StreamWakes) SendBatchOwnedPrevalidated(s *Session, frames [][]byte, owner Releaser) error {
 	if len(frames) == 0 {
 		if owner != nil {
 			owner.Release()
@@ -720,7 +726,7 @@ func (s *Session) SendBatchOwnedPrevalidated(frames [][]byte, owner Releaser) er
 		}
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
 	}
-	s.queueStreamWithOwner(frames, owner)
+	s.queueStreamInto(frames, owner, b)
 	return nil
 }
 
@@ -916,6 +922,10 @@ func (s *Session) queueStream(frames [][]byte) {
 }
 
 func (s *Session) queueStreamWithOwner(frames [][]byte, owner Releaser) {
+	s.queueStreamInto(frames, owner, nil)
+}
+
+func (s *Session) queueStreamInto(frames [][]byte, owner Releaser, wakes *StreamWakes) {
 	if s.isClosing() {
 		if owner != nil {
 			owner.Release()
@@ -934,7 +944,7 @@ func (s *Session) queueStreamWithOwner(frames [][]byte, owner Releaser) {
 			return
 		}
 		if wasEmpty {
-			s.signalWake()
+			wakes.add(s)
 		}
 		return
 	}
@@ -952,7 +962,7 @@ func (s *Session) queueStreamWithOwner(frames [][]byte, owner Releaser) {
 		return
 	}
 	if wasEmpty {
-		s.signalWake()
+		wakes.add(s)
 	}
 }
 

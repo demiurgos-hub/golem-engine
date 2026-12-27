@@ -12,6 +12,8 @@ import (
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"github.com/demiurgos-hub/golem-engine/golem/collision3d"
+	"github.com/demiurgos-hub/golem-engine/golem/interest"
+	net "github.com/demiurgos-hub/golem-engine/golem/net"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
@@ -63,7 +65,10 @@ type Worker struct {
 	gate           sync.Mutex
 	sessionMu      sync.RWMutex // writers run in the Worker's execution slot
 	localSessions  map[int64]*sessionRoute
-	ordered        []int64
+	ordered        []net.SessionEntry // localSessions by ascending session ID
+	readyMu        sync.Mutex
+	ready, drained []*sessionRoute // routes with undelivered ingress
+	reach          interest.Reach  // positions that concern this Worker alone
 	inbox          replicaTransport
 	replicas       map[int64]*replica
 	published      map[int64]*publication
@@ -72,6 +77,7 @@ type Worker struct {
 	outgoing       map[int64]*handoff
 	paths          map[int64]*NavAgent
 	restoreKnown   map[int64]map[int64]struct{}
+	arrivedExits   map[int64]map[int64]uint64 // this pass's arrivals: exit revisions by entity
 	admission      func(int64, Point) error
 	fault          error
 	requests       chan *request
@@ -165,6 +171,7 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 			paths:        make(map[int64]*NavAgent),
 			restoreKnown: make(map[int64]map[int64]struct{}),
 			requests:     make(chan *request, 4096),
+			reach:        p.reach(WorkerID(id)),
 		}
 		local.worker = w
 		g.workers = append(g.workers, w)
@@ -384,6 +391,14 @@ type authority struct {
 	landing              Point
 }
 
+// authorityCell is the directory entry of one entity lifetime. Publishers and
+// replicas keep the cell, so following an entity takes no directory lookup.
+// Each stored value is immutable. Deletion leaves a value without a Worker,
+// and a reused ID gets another cell.
+type authorityCell struct{ atomic.Pointer[authority] }
+
+var retiredAuthority authority
+
 // AuthorityGeneration captures a fence for asynchronous work on an entity.
 // A zero generation means this Worker has no current authority.
 func (w *Worker) AuthorityGeneration(id int64) uint64 {
@@ -398,11 +413,25 @@ func (w *Worker) AuthorityGeneration(id int64) uint64 {
 }
 
 func (g *Gateway) authority(id int64) authority {
-	a, _ := g.owners.Load(id)
-	if a == nil {
-		return authority{}
+	if c := g.authorityCell(id); c != nil {
+		return *c.Load()
 	}
-	return a.(authority)
+	return authority{}
+}
+
+func (g *Gateway) authorityCell(id int64) *authorityCell {
+	c, _ := g.owners.Load(id)
+	if c == nil {
+		return nil
+	}
+	return c.(*authorityCell)
+}
+
+// release ends an entity's lifetime for every holder of its cell.
+func (g *Gateway) release(id int64) {
+	if c, ok := g.owners.LoadAndDelete(id); ok {
+		c.(*authorityCell).Store(&retiredAuthority)
+	}
 }
 
 func (w *Worker) claim(id int64) error {
@@ -414,7 +443,9 @@ func (w *Worker) claim(id int64) error {
 		return fmt.Errorf("golem: entity ID %d is already present", id)
 	}
 	v := g.version.Add(1)
-	if _, exists := g.owners.LoadOrStore(id, authority{worker: w, generation: v, lifetime: v}); exists {
+	cell := &authorityCell{}
+	cell.Store(&authority{worker: w, generation: v, lifetime: v})
+	if _, exists := g.owners.LoadOrStore(id, cell); exists {
 		return fmt.Errorf("golem: duplicate entity ID %d", id)
 	}
 	for n := atomic.LoadInt64(&g.root.idCounter); id > n && !atomic.CompareAndSwapInt64(&g.root.idCounter, n, id); n = atomic.LoadInt64(&g.root.idCounter) {

@@ -40,6 +40,7 @@ type sample struct {
 	full, delta, publicDelta []byte
 	base                     uint64
 	physical                 *physicalCopy
+	cell                     *authorityCell
 }
 
 // A replica is a read-only registry projection, with no simulation interfaces.
@@ -48,6 +49,7 @@ type replica struct {
 	sample             *sample
 	dirty, incremental bool
 	local              localBody
+	seen               *authority // last directory value that kept this copy
 }
 
 func (r *replica) EntityID() int64  { return r.sample.ID }
@@ -71,9 +73,13 @@ func (r *replica) FlushUpdate() ([]byte, error) {
 	return r.FullUpdate()
 }
 
+// A publication exists while an entity is within reach of another Worker, or
+// until every former subscriber was told that it left.
 type publication struct {
 	last  *sample
+	cell  *authorityCell
 	peers map[WorkerID]bool
+	tick  uint64 // last publish pass that found the entity within reach
 	retry bool
 }
 type update struct {
@@ -123,9 +129,9 @@ func (q *replicaQueue) recycle(m map[int64]update) {
 	q.mu.Unlock()
 }
 
-func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
+func (w *Worker) capture(e Entity, cell *authorityCell, gen uint64, prev *sample) (*sample, error) {
 	id := e.EntityID()
-	s := &sample{ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
+	s := &sample{cell: cell, ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
 	if spatial, ok := e.(registry.Spatial3DEntity); ok {
 		_, y, _ := spatial.Position3D()
 		s.Elevation = float64(y)
@@ -175,82 +181,130 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 	return s, err
 }
 
+// publish offers changed entities to the Workers that can see them and starts
+// handoffs of entities beyond the border. The interest pass has just indexed
+// every position, so entities deep inside the region need no visit of their own.
 func (w *Worker) publish() error {
-	w.scratch = w.reg.AppendAll(w.scratch[:0])
-	defer clear(w.scratch)
+	nearby := false
+	if w.onUpdates == nil && !w.hasReplicationObservers() {
+		w.scratch, nearby = w.interest.AppendWithinReach(w.scratch[:0], w.reg, &w.reach)
+	}
+	if !nearby {
+		// Something may have moved or been created since the interest pass.
+		w.scratch = w.reg.AppendAll(w.scratch[:0])
+	}
+	defer func() { clear(w.scratch) }()
 	for _, e := range w.scratch {
 		if _, remote := e.(*replica); remote {
 			continue
 		}
-		id := e.EntityID()
-		q := entityPoint(e)
-		dst, inside := w.partition.Locate(q)
-		if inside && dst != w.id && w.outgoing[id] == nil {
-			w.offerMove(id, dst, nil, nil)
+		if err := w.publishEntity(e); err != nil {
+			return err
 		}
-		pub := w.published[id]
-		if pub == nil {
-			pub = &publication{peers: make(map[WorkerID]bool)}
-			w.published[id] = pub
+	}
+	for id, pub := range w.published {
+		if pub.tick == w.tick {
+			continue
 		}
-		old := pub.last
-		if old != nil && !pub.retry && old.physical == nil && w.physics == nil &&
-			w.space0.collision == nil && w.space0.collision3D == nil && old.Position == q && old.global == e.IsGlobal() {
-			if v, ok := e.(registry.StateRevisioner); ok && old.Revision == v.StateRevision() {
-				w.interestMu.Lock()
-				group := w.visibility.EntityGroup(id)
-				owner, _ := w.reg.Owner(id)
-				w.interestMu.Unlock()
-				if old.owner == owner && old.group == group {
-					continue
-				}
-			}
+		e, ok := w.reg.Get(id)
+		if !ok {
+			delete(w.published, id)
+			continue
 		}
-		pub.retry = false
-		var snapshot *sample
-		gen := w.AuthorityGeneration(id)
-		for _, peer := range w.gateway.workers {
-			if peer == w {
-				continue
-			}
-			visible := e.IsGlobal() || w.partition.sees(peer.id, q)
-			if !visible && !pub.peers[peer.id] {
-				continue
-			}
-			u := update{id: id, generation: gen, seq: w.tick}
-			if visible {
-				if snapshot == nil {
-					var err error
-					snapshot, err = w.capture(e, gen, old)
-					if err != nil {
-						return fmt.Errorf("publish entity %d: %w", id, err)
-					}
-				}
-				u.value = snapshot
-			}
-			ok, merged := peer.inbox.offer(u)
-			if !ok {
-				pub.retry = true
-				w.counters.retries.Add(1)
-				continue
-			}
-			if merged {
-				w.counters.coalesced.Add(1)
-			}
-			w.counters.updates.Add(1)
-			if visible {
-				pub.peers[peer.id] = true
-			} else {
-				delete(pub.peers, peer.id)
-			}
+		if err := w.publishEntity(e); err != nil {
+			return err
 		}
-		pub.last = snapshot
 	}
 	return nil
 }
 
+func (w *Worker) publishEntity(e Entity) error {
+	q := entityPoint(e)
+	global := e.IsGlobal()
+	id := e.EntityID()
+	pub := w.published[id]
+	if !global && !w.reach.Within(q.X, q.Y) {
+		if pub == nil {
+			return nil
+		}
+		if len(pub.peers) == 0 {
+			delete(w.published, id)
+			return nil
+		}
+	}
+	dst, inside := w.partition.Locate(q)
+	if inside && dst != w.id && w.outgoing[id] == nil {
+		w.offerMove(id, dst, nil, nil)
+	}
+	if pub == nil {
+		cell := w.gateway.authorityCell(id)
+		if cell == nil {
+			return nil // Deleted within this pass. Its cell told the peers.
+		}
+		pub = &publication{cell: cell, peers: make(map[WorkerID]bool, 1)}
+		w.published[id] = pub
+	}
+	pub.tick = w.tick
+	old := pub.last
+	if old != nil && !pub.retry && old.physical == nil && w.physics == nil &&
+		w.space0.collision == nil && w.space0.collision3D == nil && old.Position == q && old.global == global {
+		if v, ok := e.(registry.StateRevisioner); ok && old.Revision == v.StateRevision() {
+			w.interestMu.Lock()
+			group := w.visibility.EntityGroup(id)
+			owner, _ := w.reg.Owner(id)
+			w.interestMu.Unlock()
+			if old.owner == owner && old.group == group {
+				return nil
+			}
+		}
+	}
+	pub.retry = false
+	var snapshot *sample
+	var gen uint64
+	if a := pub.cell.Load(); a.worker == w {
+		gen = a.generation
+	}
+	for _, peer := range w.gateway.workers {
+		if peer == w {
+			continue
+		}
+		visible := global || w.partition.sees(peer.id, q)
+		if !visible && !pub.peers[peer.id] {
+			continue
+		}
+		u := update{id: id, generation: gen, seq: w.tick}
+		if visible {
+			if snapshot == nil {
+				var err error
+				snapshot, err = w.capture(e, pub.cell, gen, old)
+				if err != nil {
+					return fmt.Errorf("publish entity %d: %w", id, err)
+				}
+			}
+			u.value = snapshot
+		}
+		ok, merged := peer.inbox.offer(u)
+		if !ok {
+			pub.retry = true
+			w.counters.retries.Add(1)
+			continue
+		}
+		if merged {
+			w.counters.coalesced.Add(1)
+		}
+		w.counters.updates.Add(1)
+		if visible {
+			pub.peers[peer.id] = true
+		} else {
+			delete(pub.peers, peer.id)
+		}
+	}
+	pub.last = snapshot
+	return nil
+}
+
 func (w *Worker) forget(id int64) {
-	w.gateway.owners.Delete(id)
+	w.gateway.release(id)
 	delete(w.published, id)
 	delete(w.paths, id)
 	if h := w.outgoing[id]; h != nil {
@@ -265,11 +319,19 @@ func (w *Worker) receiveReplicas() error {
 	batch := w.inbox.drain()
 	defer w.inbox.recycle(batch)
 	for id, u := range batch {
-		a := w.gateway.authority(id)
+		r := w.replicas[id]
+		var cell *authorityCell
+		if u.value != nil {
+			cell = u.value.cell
+		} else if r != nil {
+			cell = r.sample.cell
+		} else {
+			continue
+		}
+		a := cell.Load()
 		if a.worker == nil || a.worker == w || a.generation != u.generation {
 			continue
 		}
-		r := w.replicas[id]
 		if r != nil && r.sample.Generation == u.generation && r.sample.Sequence >= u.seq {
 			continue
 		}
@@ -287,14 +349,19 @@ func (w *Worker) receiveReplicas() error {
 		}
 	}
 	for id, r := range w.replicas {
-		a := w.gateway.authority(id)
+		a := r.sample.cell.Load()
+		if a == r.seen {
+			continue // Accepting a newer sample cannot invalidate this decision.
+		}
 		// A transfer can overtake a pending exit from the previous authority.
 		if a.worker == nil || a.lifetime > r.sample.Generation ||
 			a.generation > r.sample.Generation && !r.sample.global && !w.partition.sees(w.id, a.landing) {
 			if err := w.dropReplica(id, true); err != nil {
 				return err
 			}
+			continue
 		}
+		r.seen = a
 	}
 	return nil
 }
@@ -302,7 +369,9 @@ func (w *Worker) receiveReplicas() error {
 func (w *Worker) acceptSample(s *sample) error {
 	id := s.ID
 	r := w.replicas[id]
-	if r == nil {
+	fresh := r == nil
+	var owner int64
+	if fresh {
 		r = &replica{sample: s}
 		if err := w.reg.AddWithoutSpawn(r); err != nil {
 			return err
@@ -316,10 +385,15 @@ func (w *Worker) acceptSample(s *sample) error {
 		r.incremental = prev.Generation == s.Generation && prev.Revision == s.base && s.delta != nil && !r.dirty
 		r.dirty = r.dirty || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
 		r.sample = s
+		owner = prev.owner
 	}
 	w.interestMu.Lock()
-	w.reg.SetOwner(id, s.owner)
-	w.visibility.SetEntityGroup(id, s.group)
+	if fresh || owner != s.owner {
+		w.reg.SetOwner(id, s.owner)
+	}
+	if fresh || w.visibility.EntityGroup(id) != s.group {
+		w.visibility.SetEntityGroup(id, s.group)
+	}
 	w.interestMu.Unlock()
 	return w.correctBody(r)
 }

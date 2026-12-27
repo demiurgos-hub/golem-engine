@@ -88,6 +88,29 @@ func (a *DiffArena) AppendSessionExited(sessionID int64, extra []int64) {
 	span.ExitEnd = int32(len(a.Exited))
 }
 
+// EnterStayed reports everything sessionID kept in this pass as entered, for a
+// recipient that needs new baselines. Its known set does not change. The
+// returned lists alias the arena. Call it before the arena is consumed.
+func (m *Manager) EnterStayed(a *DiffArena, sessionID int64) (entered, exited []int64) {
+	idx := sort.Search(len(a.Sessions), func(i int) bool { return a.Sessions[i].SessionID >= sessionID })
+	if idx == len(a.Sessions) || a.Sessions[idx].SessionID != sessionID {
+		return nil, nil
+	}
+	span := &a.Sessions[idx]
+	stayed := span.StayedDirect
+	if stayed == nil {
+		stayed = a.StayedSlots[span.StayStart:span.StayEnd]
+	}
+	start := int32(len(a.Entered))
+	a.Entered = append(a.Entered, a.Entered[span.EnterStart:span.EnterEnd]...)
+	for _, slot := range stayed {
+		a.Entered = append(a.Entered, m.entSlots[slot].id)
+	}
+	span.EnterStart, span.EnterEnd = start, int32(len(a.Entered))
+	span.StayedDirect, span.StayEnd = nil, span.StayStart
+	return a.Entered[start:], a.Exited[span.ExitStart:span.ExitEnd]
+}
+
 type managerEntitySlot struct {
 	entity        registry.Entity
 	id            int64

@@ -241,7 +241,11 @@ func (w *Worker) acceptPending() {
 
 func (w *Worker) adopt(h *handoff) error {
 	src, id := h.source, h.id
-	a := w.gateway.authority(id)
+	cell := w.gateway.authorityCell(id)
+	if cell == nil {
+		return ErrAuthority
+	}
+	a := *cell.Load()
 	if a.worker != src || a.generation != h.gen {
 		return ErrAuthority
 	}
@@ -301,18 +305,18 @@ func (w *Worker) adopt(h *handoff) error {
 	a.worker = w
 	a.landing = q
 	a.generation = w.gateway.version.Add(1)
-	w.gateway.owners.Store(id, a)
+	cell.Store(&a)
 	pub := src.published[id]
 	delete(src.published, id)
 	if pub == nil {
-		pub = &publication{peers: make(map[WorkerID]bool)}
+		pub = &publication{cell: cell, peers: make(map[WorkerID]bool)}
 	}
 	delete(pub.peers, w.id)
 	pub.last = nil
 	pub.retry = true
 	w.published[id] = pub
 	if e.IsGlobal() || w.partition.sees(src.id, q) {
-		snap, err := w.capture(e, a.generation, nil)
+		snap, err := w.capture(e, cell, a.generation, nil)
 		if err == nil {
 			err = src.acceptSample(snap)
 		}
@@ -326,6 +330,48 @@ func (w *Worker) adopt(h *handoff) error {
 		w.arrive(e, src.id)
 	}
 	return nil
+}
+
+// onlyArrivalsLocked reports whether every session with outstanding known-set
+// work arrived through a handoff. The arena path can then reconcile them alone,
+// leaving the other sessions' memberships and certificates intact.
+func (s *Server) onlyArrivalsLocked() bool {
+	if !s.Partitioned() || s.usesDatagramStateUpdates() || len(s.foiOrphanKnown) != len(s.worker.restoreKnown) {
+		return false
+	}
+	for sid := range s.worker.restoreKnown {
+		if s.foiOrphanKnown[sid] == nil || !s.interest.HasFOI(sid) {
+			return false
+		}
+	}
+	return true
+}
+
+// baselineArrivalsLocked gives arrived sessions a full state of everything
+// they keep, and an exit for whatever this Worker cannot show them.
+func (w *Worker) baselineArrivalsLocked() {
+	w.arrivedExits = make(map[int64]map[int64]uint64, len(w.restoreKnown))
+	for sid := range w.restoreKnown {
+		listed := make(map[int64]struct{})
+		entered, exited := w.interest.EnterStayed(&w.diffArena, sid)
+		for _, ids := range [][]int64{entered, exited} {
+			for _, id := range ids {
+				listed[id] = struct{}{}
+			}
+		}
+		orphans := w.foiOrphanKnown[sid]
+		var gone []int64
+		for id := range orphans {
+			if _, ok := listed[id]; !ok {
+				gone = append(gone, id)
+			}
+		}
+		slices.Sort(gone)
+		w.diffArena.AppendSessionExited(sid, gone)
+		w.arrivedExits[sid] = orphans
+		delete(w.foiOrphanKnown, sid)
+		delete(w.restoreKnown, sid)
+	}
 }
 
 func mustAdopt(err error) {

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"slices"
+
+	"github.com/demiurgos-hub/golem-engine/golem/interest"
 )
 
 // Point is a horizontal world coordinate (XY in 2D and XZ in 3D).
@@ -38,6 +40,7 @@ type Region struct {
 type Partitioner struct {
 	bounds  Bounds
 	regions []Region
+	views   []interest.Rect // each region's extent plus margin, rounded outwards
 	margin  float64
 }
 
@@ -105,7 +108,35 @@ func newPartitioner(c PartitionConfig) (*Partitioner, error) {
 		}
 		p.regions = append(p.regions, r)
 	}
+	pad := c.WorkerFOI + 1e-9*(c.WorkerFOI+math.Abs(b.Min.X)+math.Abs(b.Min.Y)+math.Abs(b.Max.X)+math.Abs(b.Max.Y))
+	for _, r := range p.regions {
+		v := r.extent()
+		p.views = append(p.views, interest.Rect{MinX: v.MinX - pad, MinY: v.MinY - pad, MaxX: v.MaxX + pad, MaxY: v.MaxY + pad})
+	}
 	return p, nil
+}
+
+func (r Region) extent() interest.Rect {
+	v := interest.Rect{MinX: r.Site.X, MinY: r.Site.Y, MaxX: r.Site.X, MaxY: r.Site.Y}
+	for _, q := range r.Polygon {
+		v.MinX, v.MaxX = min(v.MinX, q.X), max(v.MaxX, q.X)
+		v.MinY, v.MaxY = min(v.MinY, q.Y), max(v.MaxY, q.Y)
+	}
+	return v
+}
+
+// reach returns the positions that need no other Worker. A point inside the
+// region's extent and outside every peer's view has this region as its nearest
+// site. The remainder is conservative and needs the exact tests.
+func (p *Partitioner) reach(id WorkerID) interest.Reach {
+	own := p.regions[id].extent()
+	r := interest.Reach{Own: own}
+	for i, v := range p.views {
+		if WorkerID(i) != id && v.MinX <= own.MaxX && v.MaxX >= own.MinX && v.MinY <= own.MaxY && v.MaxY >= own.MinY {
+			r.Peers = append(r.Peers, v)
+		}
+	}
+	return r
 }
 
 // Locate returns the nearest site, preferring the lower ID on an exact tie.
@@ -144,6 +175,9 @@ func (w *Worker) Region() Region {
 }
 
 func (p *Partitioner) sees(id WorkerID, q Point) bool {
+	if v := &p.views[id]; q.X < v.MinX || q.X > v.MaxX || q.Y < v.MinY || q.Y > v.MaxY {
+		return false
+	}
 	poly := p.regions[id].Polygon
 	inside := true
 	for i, a := range poly {

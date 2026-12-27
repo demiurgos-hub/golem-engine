@@ -109,6 +109,9 @@ const (
 	// SlotCompactFallback marks compact deltas that must resolve via fallback
 	// (oversized, non-direct, or custom entities).
 	SlotCompactFallback uint32 = 1 << 29
+	// SlotDeltaRespawned marks a slot whose entity was published again while
+	// sessions kept it. Those sessions need its full state.
+	SlotDeltaRespawned uint32 = 1 << 29
 	// SlotDeltaHasOwnerDiff marks deltas whose non-owner view differs from authoritative.
 	SlotDeltaHasOwnerDiff uint32 = 1 << 30
 	// SlotDeltaHasPub marks a separate public frame on an owner-specific delta.

@@ -63,7 +63,7 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 		}
 		defer func() {
 			if _, ok := s.reg.PublishedSpace(id); !ok {
-				s.gateway.owners.Delete(id)
+				s.gateway.release(id)
 			}
 		}()
 	}

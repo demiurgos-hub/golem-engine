@@ -2796,7 +2796,8 @@ func (s *Server) runInterestTick() error {
 	}
 	spacesActive := s.spacesActiveLocked()
 	hasOrphans := len(s.foiOrphanKnown) > 0 || s.Partitioned() && len(s.worker.restoreKnown) > 0
-	if !spacesActive && !hasOrphans {
+	arrivals := !spacesActive && hasOrphans && s.onlyArrivalsLocked()
+	if !spacesActive && (!hasOrphans || arrivals) {
 		ownershipPending := s.snapshotOwnershipRefreshLocked()
 		needStayedIDs := len(ownershipPending) > 0 || len(resyncs) > 0
 		if s.usesDatagramStateUpdates() && (s.onUpdates != nil || s.listener.HasWebSocketSessions()) {
@@ -2804,6 +2805,9 @@ func (s *Server) runInterestTick() error {
 		}
 		s.diffArena.NeedStayedIDs = needStayedIDs
 		s.interest.ComputeDiffsInto(&s.diffArena, allow)
+		if arrivals {
+			s.worker.baselineArrivalsLocked()
+		}
 		s.interestMu.Unlock()
 		return s.deliverInterestArenaTick(ownershipPending, resyncs)
 	}
@@ -3706,6 +3710,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			if slot, ok := s.interest.LookupSlot(id); ok {
 				if !s.interest.IsFreshThisTick(slot) {
 					spawnGen[slot] = tickGen
+					// Only sessions that kept this entity leave the compact path.
+					slotHot[slot].AuthLenFlags |= registry.SlotDeltaRespawned
 					hasStayedSpawns = true
 				}
 			}
@@ -3726,6 +3732,11 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	defer wakes.Flush()
 	checkStamp := s.config.SendServerTicks
 	spawnGen := s.spawnGen
+	var arrived map[int64]map[int64]uint64
+	if s.Partitioned() {
+		arrived = s.worker.arrivedExits
+		s.worker.arrivedExits = nil
+	}
 	var total eventualStateSendStats
 	streamFrames := scratch.streamFrames[:0]
 	slabFrames := slab.frames[:0]
@@ -3777,7 +3788,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			// A conservative size bound proves the entire batch fits one write.
 			// The top bits redirect owner-only or mixed deltas to the general
 			// recipient-aware path, as do spawns and larger batches.
-			if maxSize := golemnet.SingleChunkFrameBudget(len(stayedSlots)); !hasStayedSpawns && maxSize > 0 {
+			if maxSize := golemnet.SingleChunkFrameBudget(len(stayedSlots)); maxSize > 0 {
 				if cap(slabFrames)-fStart < len(stayedSlots) {
 					slabFrames = slices.Grow(slabFrames, len(stayedSlots))
 				}
@@ -3836,8 +3847,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		if len(stayedSlots) > 0 {
 			for _, slot := range stayedSlots {
 				sh := &slotHot[slot]
-				if sh.AuthLenFlags != 0 {
-					flags := sh.AuthLenFlags
+				if flags := sh.AuthLenFlags &^ registry.SlotDeltaRespawned; flags != 0 {
 					if defaultWrap {
 						if flags&registry.SlotDeltaHasOwnerDiff == 0 {
 							fLen := flags & registry.SlotDeltaLenMask
@@ -3878,8 +3888,12 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		}
 
 		if span.ExitStart < span.ExitEnd {
+			var revisions map[int64]uint64
+			if arrived != nil {
+				revisions = arrived[sid]
+			}
 			for _, id := range arena.Exited[span.ExitStart:span.ExitEnd] {
-				data, err := s.wrappedExit(tick, id, replicationFOI)
+				data, err := s.wrappedExitWithFallback(tick, id, replicationFOI, revisions)
 				if err != nil {
 					return err
 				}
@@ -3905,7 +3919,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				retainedUsed++
 				owner = slab
 			}
-			if err := entry.Session.SendBatchOwnedPrevalidated(streamFrames, owner); err != nil {
+			if err := wakes.SendBatchOwnedPrevalidated(entry.Session, streamFrames, owner); err != nil {
 				if isDisconnectedSessionSend(err) {
 					continue
 				}
