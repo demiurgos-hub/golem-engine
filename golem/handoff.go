@@ -314,19 +314,23 @@ func (w *Worker) adopt(h *handoff) error {
 	a.landing = q
 	a.generation = w.gateway.version.Add(1)
 	slot.state.Store(&a)
+	w.gateway.recordAuthChange(id)
 	delete(src.localGen, id)
 	w.localGen[id] = a.generation
 	pub := src.published[id]
-	delete(src.published, id)
+	src.deletePublished(id)
 	if pub == nil {
 		pub = &publication{}
 	}
 	pub.removePeer(w.id)
 	pub.last = nil
+	pub.lastSeq = 0
+	pub.cachedGen = 0
+	pub.ownerVer = 0
 	pub.retry = true
-	w.published[id] = pub
+	w.setPublished(id, pub)
 	if e.IsGlobal() || w.partition.sees(src.id, q) {
-		snap, err := w.capture(e, a.generation, nil)
+		snap, err := w.capture(e, id, q, e.IsGlobal(), a.generation, pub, nil, false, w.reg.OwnerVersion())
 		if err == nil {
 			err = src.acceptSample(snap, slot)
 		}

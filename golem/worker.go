@@ -76,8 +76,15 @@ type Worker struct {
 	inbox          replicaTransport
 	replicas       map[int64]*replica
 	published      map[int64]*publication
+	pubCount       [4096]uint16
+	borderScratch  []interest.GridEntityPos
+	gridUpdatedAt  uint64
+	seenAuthVer    uint64
+	authChangeBuf  []int64
 	localGen       map[int64]uint64
 	peerOut        [][]pendingPeerUpdate
+	tickWakes      golemnet.StreamWakes
+	inStep         bool
 	transfers      chan *handoff
 	pending        map[*handoff]bool
 	outgoing       map[int64]*handoff
@@ -298,20 +305,48 @@ func (w *Worker) run(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	retry := time.NewTicker(max(time.Nanosecond, interval/3))
-	defer retry.Stop()
+	retryInterval := max(time.Nanosecond, interval/3)
+	var retry *time.Timer
+	var retryC <-chan time.Time
+	armRetry := func() {
+		if len(w.pending) > 0 {
+			if retryC == nil {
+				if retry == nil {
+					retry = time.NewTimer(retryInterval)
+				} else {
+					retry.Reset(retryInterval)
+				}
+				retryC = retry.C
+			}
+		} else if retryC != nil {
+			if !retry.Stop() {
+				select {
+				case <-retry.C:
+				default:
+				}
+			}
+			retryC = nil
+		}
+	}
+	defer func() {
+		if retry != nil {
+			retry.Stop()
+		}
+	}()
 	for {
 		var offers <-chan *handoff
 		if len(w.pending) < cap(w.transfers) {
 			offers = w.transfers
 		}
 		select {
-		case <-retry.C:
+		case <-retryC:
+			retryC = nil
 			if len(w.pending) > 0 {
 				w.gate.Lock()
 				w.acceptPending()
 				w.gate.Unlock()
 			}
+			armRetry()
 		case <-ctx.Done():
 			return ctx.Err()
 		case h := <-offers:
@@ -320,6 +355,7 @@ func (w *Worker) run(ctx context.Context) error {
 			w.counters.waiting.Store(int64(len(w.pending)))
 			w.acceptPending()
 			w.gate.Unlock()
+			armRetry()
 		case <-ticker.C:
 			w.gate.Lock()
 			w.acceptPending()
@@ -328,6 +364,7 @@ func (w *Worker) run(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			armRetry()
 		}
 	}
 }
@@ -337,6 +374,13 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	start := time.Now()
 	if w.fault != nil {
 		return w.fault
+	}
+	if w.partition != nil {
+		w.inStep = true
+		defer func() {
+			w.inStep = false
+			w.tickWakes.Flush()
+		}()
 	}
 	s.tick++
 	if w.partition == nil {
@@ -382,8 +426,11 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 
 	if w.partition == nil {
 		s.sendServerTickHeartbeats()
-	} else if err := w.publish(); err != nil {
-		return err
+	} else {
+		if err := w.publish(); err != nil {
+			return err
+		}
+		w.tickWakes.Flush()
 	}
 	s.drainSnapshotRequests()
 
@@ -472,6 +519,7 @@ func (w *Worker) unclaim(id int64) {
 		slot.state.Store(nil)
 	}
 	w.gateway.owners.Delete(id)
+	w.gateway.recordAuthChange(id)
 	delete(w.localGen, id)
 }
 

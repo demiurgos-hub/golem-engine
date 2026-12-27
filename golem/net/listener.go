@@ -101,18 +101,22 @@ func NewListener(reg *registry.Registry, cfg Config) *Listener {
 		}
 	}
 	procs := runtime.GOMAXPROCS(0)
-	nShards := 1
-	if procs >= 16 {
-		nShards = 8
-	} else if procs >= 8 {
-		nShards = 4
-	} else if procs >= 4 {
-		nShards = 2
+	totalWriters := max(2, procs)
+	if procs >= 4 {
+		// Reserve CPU headroom for simulation ticks and read pumps so writer
+		// bursts do not preempt tick goroutines on multi-core hosts.
+		totalWriters = max(2, procs-max(1, procs/4))
 	}
+	nShards := min(maxWriteShards, totalWriters)
 	shards := make([]writeGroup, nShards)
-	perShard := max(2, (procs+nShards-1)/nShards)
+	base := totalWriters / nShards
+	rem := totalWriters % nShards
 	for i := range shards {
-		shards[i].limit = perShard
+		lim := base
+		if i < rem {
+			lim++
+		}
+		shards[i].limit = max(1, lim)
 		shards[i].shard = uint8(i)
 	}
 	return &Listener{

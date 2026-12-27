@@ -2854,6 +2854,9 @@ func (s *Server) runInterestTick() error {
 
 	s.interestMu.Lock()
 	s.interest.UpdateGrid(s.reg)
+	if s.Partitioned() && s.worker != nil {
+		s.worker.gridUpdatedAt = s.tick
+	}
 	var restored []sessionKnownRestore
 	if s.Partitioned() && len(s.worker.restoreKnown) > 0 {
 		for sid, known := range s.worker.restoreKnown {
@@ -3137,8 +3140,13 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 	spawnGen := s.spawnGen
 	now := time.Now()
 
-	var wakes golemnet.StreamWakes
-	defer wakes.Flush()
+	var localWakes golemnet.StreamWakes
+	wakes := &localWakes
+	if s.Partitioned() && s.worker != nil && s.worker.inStep {
+		wakes = &s.worker.tickWakes
+	} else {
+		defer wakes.Flush()
+	}
 
 	var total eventualStateSendStats
 	streamFrames := scratch.streamFrames[:0]
@@ -3201,7 +3209,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		// Zero-copy pointer-free SlabFrame fast path for steady-state WebTransport
 		// sessions with only stayed compact deltas and no requeued loss state.
 		if isWT && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd &&
-			!hasOwnership && !hasResyncs && !hasStayedSpawns && !tracker.hasDirty() {
+			!hasOwnership && !hasResyncs && !tracker.hasDirty() {
 			if len(stayedSlots) == 0 {
 				continue
 			}
@@ -3215,6 +3223,10 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			pendingBytes := 0
 			needGeneral := false
 			for _, slot := range stayedSlots {
+				if hasStayedSpawns && spawnGen[slot] == tickGen {
+					needGeneral = true
+					break
+				}
 				sh := &slotHot[slot]
 				if sh.Gen != tickGen {
 					continue
@@ -3815,8 +3827,13 @@ func (s *Server) deliverInterestArenaTickWithOrphans(ownershipPending map[int64]
 	arena := &s.diffArena
 	sessions := arena.Sessions
 	hasOwnership := len(ownershipPending) > 0
-	var wakes golemnet.StreamWakes
-	defer wakes.Flush()
+	var localWakes golemnet.StreamWakes
+	wakes := &localWakes
+	if s.Partitioned() && s.worker != nil && s.worker.inStep {
+		wakes = &s.worker.tickWakes
+	} else {
+		defer wakes.Flush()
+	}
 	checkStamp := s.config.SendServerTicks
 	spawnGen := s.spawnGen
 	var total eventualStateSendStats
@@ -3869,22 +3886,40 @@ func (s *Server) deliverInterestArenaTickWithOrphans(ownershipPending map[int64]
 			fStart := len(slabFrames)
 			// A conservative size bound proves the entire batch fits one write.
 			// The top bits redirect owner-only or mixed deltas to the general
-			// recipient-aware path, as do spawns and larger batches.
-			if maxSize := golemnet.SingleChunkFrameBudget(len(stayedSlots)); !hasStayedSpawns && maxSize > 0 {
+			// recipient-aware path, as do stayed spawns on this session and larger batches.
+			if maxSize := golemnet.SingleChunkFrameBudget(len(stayedSlots)); maxSize > 0 {
 				if cap(slabFrames)-fStart < len(stayedSlots) {
 					slabFrames = slices.Grow(slabFrames, len(stayedSlots))
 				}
 				dst := slabFrames[fStart : fStart+len(stayedSlots)]
 				nFrames := 0
-				for _, slot := range stayedSlots {
-					sh := slotHot[slot]
-					if sh.AuthLenFlags > maxSize {
-						nFrames = -1
-						break
+				if !hasStayedSpawns {
+					for _, slot := range stayedSlots {
+						sh := slotHot[slot]
+						if sh.AuthLenFlags > maxSize {
+							nFrames = -1
+							break
+						}
+						if sh.AuthLenFlags != 0 {
+							dst[nFrames] = golemnet.SlabFrame{Off: sh.AuthOff, Len: sh.AuthLenFlags}
+							nFrames++
+						}
 					}
-					if sh.AuthLenFlags != 0 {
-						dst[nFrames] = golemnet.SlabFrame{Off: sh.AuthOff, Len: sh.AuthLenFlags}
-						nFrames++
+				} else {
+					for _, slot := range stayedSlots {
+						if spawnGen[slot] == tickGen {
+							nFrames = -1
+							break
+						}
+						sh := slotHot[slot]
+						if sh.AuthLenFlags > maxSize {
+							nFrames = -1
+							break
+						}
+						if sh.AuthLenFlags != 0 {
+							dst[nFrames] = golemnet.SlabFrame{Off: sh.AuthOff, Len: sh.AuthLenFlags}
+							nFrames++
+						}
 					}
 				}
 				if nFrames == 0 {

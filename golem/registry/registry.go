@@ -95,6 +95,7 @@ type Registry struct {
 	dirty             dirtyQueue
 	provisional       map[int64]Entity
 	owners            map[int64]int64   // entityID → ownerSessionID
+	ownerVer          atomic.Uint64     // bumped on every ownership mutation
 	spaces            map[int64]SpaceID // entityID → space; non-zero entries only
 	spaceCount        atomic.Int64      // len(spaces), readable without the mutex
 	moves             []SpaceMove       // pending moves since the last flush
@@ -189,6 +190,7 @@ func (r *Registry) insert(space SpaceID, e Entity, ownerSessionID int64, hasOwne
 	r.trackPublishedLocked(id, e)
 	if hasOwner {
 		r.owners[id] = ownerSessionID
+		r.ownerVer.Add(1)
 	}
 	r.setSpaceLocked(id, space)
 	r.assignIncarnationLocked(id)
@@ -224,6 +226,12 @@ func NotifySpawn(e Entity) {
 	}
 }
 
+// OwnerVersion returns a non-zero monotonic counter that advances whenever any
+// entity's ownership changes. Safe to call lock-free.
+func (r *Registry) OwnerVersion() uint64 {
+	return r.ownerVer.Load() + 1
+}
+
 // Owner returns the session ID that owns the given entity.
 // Returns (0, false) if the entity doesn't exist or has no owner.
 func (r *Registry) Owner(entityID int64) (sessionID int64, owned bool) {
@@ -244,9 +252,13 @@ func (r *Registry) SetOwner(entityID, sessionID int64) bool {
 		return false
 	}
 	if sessionID == 0 {
-		delete(r.owners, entityID)
-	} else {
+		if _, had := r.owners[entityID]; had {
+			delete(r.owners, entityID)
+			r.ownerVer.Add(1)
+		}
+	} else if cur, had := r.owners[entityID]; !had || cur != sessionID {
 		r.owners[entityID] = sessionID
+		r.ownerVer.Add(1)
 	}
 	return true
 }
@@ -266,7 +278,10 @@ func (r *Registry) remove(id int64, deleted, exit bool) {
 	r.mu.Lock()
 	if _, pending := r.provisional[id]; pending {
 		delete(r.provisional, id)
-		delete(r.owners, id)
+		if _, had := r.owners[id]; had {
+			delete(r.owners, id)
+			r.ownerVer.Add(1)
+		}
 		delete(r.incarnation, id)
 		r.setSpaceLocked(id, 0)
 		r.mu.Unlock()
@@ -276,7 +291,10 @@ func (r *Registry) remove(id int64, deleted, exit bool) {
 	if exists {
 		delete(r.entities, id)
 		r.untrackPublishedLocked(id)
-		delete(r.owners, id)
+		if _, had := r.owners[id]; had {
+			delete(r.owners, id)
+			r.ownerVer.Add(1)
+		}
 		delete(r.incarnation, id)
 		delete(r.moveGen, id)
 		r.setSpaceLocked(id, 0)

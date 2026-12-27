@@ -20,6 +20,18 @@ type fullFrameCache struct {
 }
 
 func (s *Server) viewForSession(sessionID int64, e Entity) recipientView {
+	if r, ok := e.(*replica); ok {
+		if !r.sample.private {
+			return authoritativeView
+		}
+		if r.sample.owner == 0 || (r.w != nil && r.w.localSessions[r.sample.owner] == nil) {
+			return publicView
+		}
+		if r.sample.owner == sessionID {
+			return authoritativeView
+		}
+		return publicView
+	}
 	return recipientView(entityIsOwnerScoped(e) && !s.sessionOwnsEntity(sessionID, e.EntityID()))
 }
 

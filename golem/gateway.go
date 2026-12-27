@@ -8,6 +8,13 @@ import (
 	net "github.com/demiurgos-hub/golem-engine/golem/net"
 )
 
+const authChangeRingSize = 256
+
+type authChangeEvent struct {
+	ver uint64
+	id  int64
+}
+
 // Gateway owns admission and the session routes for a single listener.
 // Connections keep their transport queues for their entire lifetime.
 type Gateway struct {
@@ -17,8 +24,49 @@ type Gateway struct {
 	partition      *Partitioner
 	workers        []*Worker
 	routes         sync.Map // session ID -> *sessionRoute
-	owners         sync.Map // entity ID -> authority
+	owners         sync.Map // entity ID -> *authoritySlot
 	version, token atomic.Uint64
+	authChangeMu   sync.Mutex
+	authChangeVer  atomic.Uint64
+	authChanges    [authChangeRingSize]authChangeEvent
+}
+
+func (g *Gateway) recordAuthChange(id int64) {
+	g.authChangeMu.Lock()
+	v := g.authChangeVer.Load() + 1
+	g.authChanges[v&(authChangeRingSize-1)] = authChangeEvent{ver: v, id: id}
+	g.authChangeVer.Store(v)
+	g.authChangeMu.Unlock()
+}
+
+// readAuthChanges appends entity IDs whose authority changed (transferred or
+// deleted) strictly after since. Returns covered=false if more than
+// authChangeRingSize changes occurred.
+func (g *Gateway) readAuthChanges(since uint64, dst []int64) ([]int64, uint64, bool) {
+	cur := g.authChangeVer.Load()
+	if cur == since {
+		return dst, cur, true
+	}
+	g.authChangeMu.Lock()
+	cur = g.authChangeVer.Load()
+	if cur == since {
+		g.authChangeMu.Unlock()
+		return dst, cur, true
+	}
+	if cur-since > authChangeRingSize {
+		g.authChangeMu.Unlock()
+		return dst, cur, false
+	}
+	for v := since + 1; v <= cur; v++ {
+		ev := g.authChanges[v&(authChangeRingSize-1)]
+		if ev.ver != v {
+			g.authChangeMu.Unlock()
+			return dst, cur, false
+		}
+		dst = append(dst, ev.id)
+	}
+	g.authChangeMu.Unlock()
+	return dst, cur, true
 }
 
 type sessionRoute struct {

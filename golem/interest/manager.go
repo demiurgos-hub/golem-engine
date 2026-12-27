@@ -1911,6 +1911,39 @@ func (m *Manager) appendGlobalsFiltered(
 	}
 }
 
+// GridEntityPos is one live space-0 entity and its horizontal grid position.
+type GridEntityPos struct {
+	Entity registry.Entity
+	ID     int64
+	X, Y   float64
+}
+
+// AppendOutsideBox appends every live space-0 grid entity whose position lies
+// outside [minX, maxX] x [minY, maxY] or whose hashed bucket in extraCount is
+// non-zero. Returns ok=false when spaces or global entities are active or the
+// grid has not been synchronized on the fast single-space path.
+func (m *Manager) AppendOutsideBox(dst []GridEntityPos, minX, maxX, minY, maxY float64, hasBox bool, extraCount *[4096]uint16) ([]GridEntityPos, bool) {
+	if m.spaced || len(m.globalSlots) > 0 || len(m.removedGlobals) > 0 || m.lastReg == nil {
+		return dst, false
+	}
+	meta := m.grid.meta
+	slots := m.grid.slots
+	for i := range meta {
+		gm := &meta[i]
+		if !gm.alive {
+			continue
+		}
+		gs := &slots[i]
+		if hasBox && gs.x >= minX && gs.x <= maxX && gs.y >= minY && gs.y <= maxY {
+			if extraCount == nil || extraCount[uint64(gm.id)&4095] == 0 {
+				continue
+			}
+		}
+		dst = append(dst, GridEntityPos{Entity: gm.source, ID: gm.id, X: gs.x, Y: gs.y})
+	}
+	return dst, true
+}
+
 // IsGlobal reports whether the given entity ID is flagged as global in any space.
 func (m *Manager) IsGlobal(entityID int64) bool {
 	slot, ok := m.slotByID[entityID]

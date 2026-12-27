@@ -41,17 +41,18 @@ type sample struct {
 	ReplicaView
 	owner int64
 
-	group                             string
+	group                              string
 	global, private, deltaHasOwnerDiff bool
-	full, delta, publicDelta          []byte
-	base                              uint64
-	physical                          *physicalCopy
-	inline                            [160]byte
+	full, delta, publicDelta           []byte
+	base                               uint64
+	physical                           *physicalCopy
+	inline                             [104]byte
 }
 
 // A replica is a read-only registry projection, with no simulation interfaces.
 // The backend's predicted pose never overwrites the accepted network sample.
 type replica struct {
+	w                  *Worker
 	sample             *sample
 	auth               *authoritySlot
 	dirtyHandle        *registry.DirtyHandle
@@ -88,10 +89,19 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 	}
 	r.dirty = false
 	s := r.sample
+	ownerLocal := s.owner != 0 && r.w != nil && r.w.localSessions[s.owner] != nil
 	if r.incremental {
 		if !s.deltaHasOwnerDiff {
 			r.lastPublic = nil
 			return append(dst, s.delta...), replicaMaskSame, nil
+		}
+		if !ownerLocal {
+			r.lastPublic = nil
+			if len(s.publicDelta) == 0 {
+				queued.ClearQueued()
+				return dst, 0, nil
+			}
+			return append(dst, s.publicDelta...), replicaMaskSame, nil
 		}
 		if len(s.publicDelta) == 0 {
 			r.lastPublic = nil
@@ -103,6 +113,10 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 	if !s.private {
 		r.lastPublic = nil
 		return append(dst, s.full...), replicaMaskSame, nil
+	}
+	if !ownerLocal {
+		r.lastPublic = nil
+		return append(dst, s.State...), replicaMaskSame, nil
 	}
 	r.lastPublic = s.State
 	return append(dst, s.full...), replicaMaskDiff, nil
@@ -129,6 +143,40 @@ type publication struct {
 	peersMask uint64
 	peers     map[WorkerID]bool // overflow for WorkerID >= 64
 	retry     bool
+	lastSeq   uint64
+	cachedGen uint64
+	owner     int64
+	ownerVer  uint64
+	typeName  string
+	spatial3D registry.Spatial3DEntity
+	revReader registry.StateRevisioner
+	scoped    registry.OwnerScopedEntity
+	fa        fullAppender
+	df        registry.DirectFlushEntity
+	deltaEnt  registry.ReplicationDeltaEntity
+	private   bool
+}
+
+func (p *publication) bindEntity(e Entity, gen uint64) {
+	if p.cachedGen == gen {
+		return
+	}
+	p.cachedGen = gen
+	p.typeName = e.TypeName()
+	p.spatial3D, _ = e.(registry.Spatial3DEntity)
+	p.revReader, _ = e.(registry.StateRevisioner)
+	p.scoped, p.private = e.(registry.OwnerScopedEntity)
+	if fa, ok := e.(fullAppender); ok && fa.Golem_DirectFlushSelf() == any(e) {
+		p.fa = fa
+	} else {
+		p.fa = nil
+	}
+	if df, ok := e.(registry.DirectFlushEntity); ok && df.Golem_DirectFlushSelf() == any(e) {
+		p.df = df
+	} else {
+		p.df = nil
+	}
+	p.deltaEnt, _ = e.(registry.ReplicationDeltaEntity)
 }
 
 func (p *publication) hasPeer(id WorkerID) bool {
@@ -161,6 +209,20 @@ func (p *publication) hasAnyPeer() bool {
 	return p.peersMask != 0 || len(p.peers) > 0
 }
 
+func (w *Worker) setPublished(id int64, pub *publication) {
+	if _, existed := w.published[id]; !existed {
+		w.pubCount[uint64(id)&4095]++
+	}
+	w.published[id] = pub
+}
+
+func (w *Worker) deletePublished(id int64) {
+	if _, existed := w.published[id]; existed {
+		delete(w.published, id)
+		w.pubCount[uint64(id)&4095]--
+	}
+}
+
 type update struct {
 	id              int64
 	generation, seq uint64
@@ -179,86 +241,135 @@ type pendingPeerUpdate struct {
 type replicaTransport interface {
 	offer(update) (bool, bool)
 	offerBatch([]pendingPeerUpdate)
-	drain() map[int64]update
-	recycle(map[int64]update)
+	drain() []update
+	recycle([]update)
 }
 type replicaQueue struct {
-	mu           sync.Mutex
-	items, spare map[int64]update
+	mu    sync.Mutex
+	list  []update
+	spare []update
+	byID  map[int64]int // populated lazily only when multiple offers overlap before drain
 }
 
-func newReplicaQueue() *replicaQueue { return &replicaQueue{items: make(map[int64]update)} }
+func newReplicaQueue() *replicaQueue { return &replicaQueue{} }
+
+func (q *replicaQueue) ensureIndexLocked(extra int) {
+	if q.byID == nil {
+		q.byID = make(map[int64]int, len(q.list)+extra)
+	}
+	if len(q.byID) == 0 && len(q.list) > 0 {
+		for i := range q.list {
+			q.byID[q.list[i].id] = i
+		}
+	}
+}
+
 func (q *replicaQueue) offer(u update) (bool, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	old, found := q.items[u.id]
-	if found && (old.generation > u.generation || old.generation == u.generation && old.seq > u.seq) {
+	if len(q.list) == 0 {
+		q.list = append(q.list, u)
+		return true, false
+	}
+	q.ensureIndexLocked(1)
+	if idx, found := q.byID[u.id]; found {
+		old := q.list[idx]
+		if old.generation > u.generation || old.generation == u.generation && old.seq > u.seq {
+			return true, true
+		}
+		q.list[idx] = u
 		return true, true
 	}
-	if !found && len(q.items) >= 4096 {
+	if len(q.list) >= 4096 {
 		return false, false
 	}
-	q.items[u.id] = u
-	return true, found
+	q.byID[u.id] = len(q.list)
+	q.list = append(q.list, u)
+	return true, false
 }
 func (q *replicaQueue) offerBatch(batch []pendingPeerUpdate) {
 	q.mu.Lock()
-	items := q.items
+	if len(q.list) == 0 && len(batch) <= 4096 {
+		// Common case: inbox was drained before this batch (unique IDs from one publisher).
+		if cap(q.list) < len(batch) {
+			q.list = make([]update, 0, len(batch))
+		}
+		for i := range batch {
+			q.list = append(q.list, batch[i].u)
+			batch[i].accepted = true
+			batch[i].merged = false
+		}
+		q.mu.Unlock()
+		return
+	}
+	q.ensureIndexLocked(len(batch))
 	for i := range batch {
 		u := batch[i].u
-		old, found := items[u.id]
-		if found && (old.generation > u.generation || old.generation == u.generation && old.seq > u.seq) {
+		if idx, found := q.byID[u.id]; found {
+			old := q.list[idx]
+			if old.generation > u.generation || old.generation == u.generation && old.seq > u.seq {
+				batch[i].accepted = true
+				batch[i].merged = true
+				continue
+			}
+			q.list[idx] = u
 			batch[i].accepted = true
 			batch[i].merged = true
 			continue
 		}
-		if !found && len(items) >= 4096 {
+		if len(q.list) >= 4096 {
 			batch[i].accepted = false
 			batch[i].merged = false
 			continue
 		}
-		items[u.id] = u
+		q.byID[u.id] = len(q.list)
+		q.list = append(q.list, u)
 		batch[i].accepted = true
-		batch[i].merged = found
+		batch[i].merged = false
 	}
 	q.mu.Unlock()
 }
-func (q *replicaQueue) drain() map[int64]update {
+func (q *replicaQueue) drain() []update {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	items := q.items
-	q.items, q.spare = q.spare, nil
-	if q.items == nil {
-		q.items = make(map[int64]update)
+	items := q.list
+	q.list, q.spare = q.spare[:0], nil
+	if len(q.byID) > 0 {
+		clear(q.byID)
 	}
+	q.mu.Unlock()
 	return items
 }
-func (q *replicaQueue) recycle(m map[int64]update) {
-	clear(m)
+func (q *replicaQueue) recycle(items []update) {
+	clear(items)
 	q.mu.Lock()
-	q.spare = m
+	if cap(items) <= 4096 {
+		q.spare = items[:0]
+	}
 	q.mu.Unlock()
 }
 
-func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
-	id := e.EntityID()
-	s := &sample{ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
-	if spatial, ok := e.(registry.Spatial3DEntity); ok {
-		_, y, _ := spatial.Position3D()
+func (w *Worker) capture(e Entity, id int64, q Point, isGlobal bool, gen uint64, pub *publication, prev *sample, consecutive bool, ownerVer uint64) (*sample, error) {
+	pub.bindEntity(e, gen)
+	s := &sample{ReplicaView: ReplicaView{ID: id, Type: pub.typeName, Position: q, Generation: gen, Sequence: w.tick, Authority: w.id}, global: isGlobal, private: pub.private}
+	if pub.spatial3D != nil {
+		_, y, _ := pub.spatial3D.Position3D()
 		s.Elevation = float64(y)
 	}
-	if r, ok := e.(registry.StateRevisioner); ok {
-		s.Revision = r.StateRevision()
+	if pub.revReader != nil {
+		s.Revision = pub.revReader.StateRevision()
 	}
 	if w.hasGroupedEntities.Load() {
 		w.interestMu.Lock()
 		s.group = w.visibility.EntityGroup(id)
 		w.interestMu.Unlock()
 	}
-	s.owner, _ = w.reg.Owner(id)
+	if pub.ownerVer != ownerVer {
+		pub.owner, _ = w.reg.Owner(id)
+		pub.ownerVer = ownerVer
+	}
+	s.owner = pub.owner
 
-	scoped, private := e.(registry.OwnerScopedEntity)
-	s.private = private
+	scoped, private := pub.scoped, pub.private
 
 	buf := s.inline[:0]
 	fullStart, fullEnd := 0, 0
@@ -266,13 +377,13 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 	deltaStart, deltaEnd := -1, -1
 	pubDeltaStart, pubDeltaEnd := -1, -1
 
-	if fa, ok := e.(fullAppender); ok && fa.Golem_DirectFlushSelf() == any(e) {
+	if pub.fa != nil {
 		fullStart = len(buf)
-		buf = fa.Golem_AppendFullUpdate(buf, false)
+		buf = pub.fa.Golem_AppendFullUpdate(buf, false)
 		fullEnd = len(buf)
 		if private {
 			pubStart = len(buf)
-			buf = fa.Golem_AppendFullUpdate(buf, true)
+			buf = pub.fa.Golem_AppendFullUpdate(buf, true)
 			pubEnd = len(buf)
 		}
 	} else {
@@ -296,13 +407,13 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 
 	// Each message includes a shared immutable recovery baseline. A slow peer
 	// that missed any intermediate mask can immediately resume from it.
-	if d, ok := e.(registry.ReplicationDeltaEntity); ok && prev != nil && prev.owner == s.owner && prev.Generation == gen && prev.Sequence+1 == s.Sequence {
-		if mask := d.LastFlushMask(); mask != 0 {
+	if pub.deltaEnt != nil && prev != nil && prev.owner == s.owner && prev.Generation == gen && consecutive {
+		if mask := pub.deltaEnt.LastFlushMask(); mask != 0 {
 			s.base = prev.Revision
 			var err error
-			if df, ok := e.(registry.DirectFlushEntity); ok && df.Golem_DirectFlushSelf() == any(e) {
+			if pub.df != nil {
 				start := len(buf)
-				buf, err = df.Golem_AppendDeltaMask(buf, mask)
+				buf, err = pub.df.Golem_AppendDeltaMask(buf, mask)
 				if err != nil {
 					return nil, err
 				}
@@ -317,7 +428,7 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 						s.deltaHasOwnerDiff = true
 						if pubMask != 0 {
 							pStart := len(buf)
-							buf, err = df.Golem_AppendDeltaMask(buf, pubMask)
+							buf, err = pub.df.Golem_AppendDeltaMask(buf, pubMask)
 							if err != nil {
 								return nil, err
 							}
@@ -331,7 +442,7 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 				}
 			} else {
 				var data []byte
-				data, err = d.MarshalDeltaMask(mask)
+				data, err = pub.deltaEnt.MarshalDeltaMask(mask)
 				if err != nil {
 					return nil, err
 				}
@@ -347,7 +458,7 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 					} else {
 						s.deltaHasOwnerDiff = true
 						if pubMask != 0 {
-							data, err = d.MarshalDeltaMask(pubMask)
+							data, err = pub.deltaEnt.MarshalDeltaMask(pubMask)
 							if err != nil {
 								return nil, err
 							}
@@ -382,9 +493,105 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 	return s, err
 }
 
+func (w *Worker) publishEntity(e Entity, id int64, q Point, isGlobal, safeInterior, noPhysical, hasGrouped bool, ownerVer uint64) error {
+	part := w.partition
+	wid := w.id
+	workers := w.gateway.workers
+
+	if !safeInterior {
+		dst, inside := part.Locate(q)
+		if inside && dst != wid && w.outgoing[id] == nil {
+			w.offerMove(id, dst, nil, nil)
+		}
+	}
+
+	var pub *publication
+	if w.pubCount[uint64(id)&4095] != 0 {
+		pub = w.published[id]
+	}
+	if safeInterior && pub == nil {
+		return nil
+	}
+
+	var old *sample
+	var consecutive bool
+	if pub != nil {
+		old = pub.last
+		consecutive = pub.lastSeq+1 == w.tick
+		if old != nil && !pub.retry && old.physical == nil && noPhysical && old.Position == q && old.global == isGlobal {
+			if pub.revReader != nil && old.Revision == pub.revReader.StateRevision() {
+				group := ""
+				if hasGrouped {
+					w.interestMu.Lock()
+					group = w.visibility.EntityGroup(id)
+					w.interestMu.Unlock()
+				}
+				if pub.ownerVer != ownerVer {
+					pub.owner, _ = w.reg.Owner(id)
+					pub.ownerVer = ownerVer
+				}
+				if old.owner == pub.owner && old.group == group {
+					pub.lastSeq = w.tick
+					return nil
+				}
+			}
+		}
+		pub.retry = false
+	}
+
+	var snapshot *sample
+	var gen uint64
+	if pub != nil {
+		gen = pub.cachedGen
+	}
+	queuedAny := false
+	for pi, peer := range workers {
+		if peer == w {
+			continue
+		}
+		visible := !safeInterior && (isGlobal || part.sees(peer.id, q))
+		if !visible && (pub == nil || !pub.hasPeer(peer.id)) {
+			continue
+		}
+		if gen == 0 {
+			gen = w.localGen[id]
+			if gen == 0 {
+				gen = w.AuthorityGeneration(id)
+			}
+		}
+		if pub == nil {
+			pub = &publication{}
+			w.setPublished(id, pub)
+		}
+		u := update{id: id, generation: gen, seq: w.tick}
+		if visible {
+			if snapshot == nil {
+				var err error
+				snapshot, err = w.capture(e, id, q, isGlobal, gen, pub, old, consecutive, ownerVer)
+				if err != nil {
+					return fmt.Errorf("publish entity %d: %w", id, err)
+				}
+			}
+			u.value = snapshot
+		}
+		w.peerOut[pi] = append(w.peerOut[pi], pendingPeerUpdate{pub: pub, id: id, u: u, visible: visible})
+		queuedAny = true
+	}
+	if pub != nil {
+		pub.last = snapshot
+		if snapshot != nil {
+			pub.lastSeq = w.tick
+		} else {
+			pub.lastSeq = 0
+		}
+		if !queuedAny && !pub.hasAnyPeer() {
+			w.deletePublished(id)
+		}
+	}
+	return nil
+}
+
 func (w *Worker) publish() error {
-	w.scratch = w.reg.AppendAll(w.scratch[:0])
-	defer clear(w.scratch)
 	for i := range w.peerOut {
 		w.peerOut[i] = w.peerOut[i][:0]
 	}
@@ -397,89 +604,53 @@ func (w *Worker) publish() error {
 
 	noPhysical := w.physics == nil && w.space0.collision == nil && w.space0.collision3D == nil
 	hasGrouped := w.hasGroupedEntities.Load()
+	ownerVer := w.reg.OwnerVersion()
 	part := w.partition
 	wid := w.id
 	workers := w.gateway.workers
 
-	for _, e := range w.scratch {
-		if _, remote := e.(*replica); remote {
-			continue
-		}
-		id := e.EntityID()
-		q := entityPoint(e)
-		isGlobal := e.IsGlobal()
-		pub := w.published[id]
-		safeInterior := !isGlobal && part.isSafeInterior(wid, q)
-		if safeInterior {
-			if pub == nil {
-				continue
+	usedGrid := false
+	if w.gridUpdatedAt == w.tick && w.onUpdates == nil && w.interest != nil {
+		hasSafe := part.hasSafe[wid]
+		sb := part.safeInterior[wid]
+		var ok bool
+		w.borderScratch, ok = w.interest.AppendOutsideBox(w.borderScratch[:0], sb.Min.X, sb.Max.X, sb.Min.Y, sb.Max.Y, hasSafe, &w.pubCount)
+		if ok {
+			usedGrid = true
+			defer func() {
+				clear(w.borderScratch)
+				w.borderScratch = w.borderScratch[:0]
+			}()
+			for i := range w.borderScratch {
+				ge := &w.borderScratch[i]
+				if _, remote := ge.Entity.(*replica); remote {
+					continue
+				}
+				q := Point{X: ge.X, Y: ge.Y}
+				safeInterior := hasSafe && q.X >= sb.Min.X && q.X <= sb.Max.X && q.Y >= sb.Min.Y && q.Y <= sb.Max.Y
+				if err := w.publishEntity(ge.Entity, ge.ID, q, false, safeInterior, noPhysical, hasGrouped, ownerVer); err != nil {
+					return err
+				}
 			}
-		} else {
-			dst, inside := part.Locate(q)
-			if inside && dst != wid && w.outgoing[id] == nil {
-				w.offerMove(id, dst, nil, nil)
-			}
 		}
+	}
 
-		var old *sample
-		if pub != nil {
-			old = pub.last
-			if old != nil && !pub.retry && old.physical == nil && noPhysical && old.Position == q && old.global == isGlobal {
-				if v, ok := e.(registry.StateRevisioner); ok && old.Revision == v.StateRevision() {
-					group := ""
-					if hasGrouped {
-						w.interestMu.Lock()
-						group = w.visibility.EntityGroup(id)
-						w.interestMu.Unlock()
-					}
-					owner, _ := w.reg.Owner(id)
-					if old.owner == owner && old.group == group {
-						continue
-					}
-				}
-			}
-			pub.retry = false
-		}
-
-		var snapshot *sample
-		var gen uint64
-		queuedAny := false
-		for pi, peer := range workers {
-			if peer == w {
+	if !usedGrid {
+		w.scratch = w.reg.AppendAll(w.scratch[:0])
+		defer clear(w.scratch)
+		for _, e := range w.scratch {
+			if _, remote := e.(*replica); remote {
 				continue
 			}
-			visible := !safeInterior && (isGlobal || part.sees(peer.id, q))
-			if !visible && (pub == nil || !pub.hasPeer(peer.id)) {
+			id := e.EntityID()
+			q := entityPoint(e)
+			isGlobal := e.IsGlobal()
+			safeInterior := !isGlobal && part.isSafeInterior(wid, q)
+			if safeInterior && w.pubCount[uint64(id)&4095] == 0 {
 				continue
 			}
-			if gen == 0 {
-				gen = w.localGen[id]
-				if gen == 0 {
-					gen = w.AuthorityGeneration(id)
-				}
-			}
-			if pub == nil {
-				pub = &publication{}
-				w.published[id] = pub
-			}
-			u := update{id: id, generation: gen, seq: w.tick}
-			if visible {
-				if snapshot == nil {
-					var err error
-					snapshot, err = w.capture(e, gen, old)
-					if err != nil {
-						return fmt.Errorf("publish entity %d: %w", id, err)
-					}
-				}
-				u.value = snapshot
-			}
-			w.peerOut[pi] = append(w.peerOut[pi], pendingPeerUpdate{pub: pub, id: id, u: u, visible: visible})
-			queuedAny = true
-		}
-		if pub != nil {
-			pub.last = snapshot
-			if !queuedAny && !pub.hasAnyPeer() {
-				delete(w.published, id)
+			if err := w.publishEntity(e, id, q, isGlobal, safeInterior, noPhysical, hasGrouped, ownerVer); err != nil {
+				return err
 			}
 		}
 	}
@@ -508,7 +679,7 @@ func (w *Worker) publish() error {
 			} else {
 				item.pub.removePeer(peerID)
 				if !item.pub.retry && !item.pub.hasAnyPeer() {
-					delete(w.published, item.id)
+					w.deletePublished(item.id)
 				}
 			}
 		}
@@ -530,8 +701,9 @@ func (w *Worker) forget(id int64) {
 		slot.state.Store(nil)
 	}
 	w.gateway.owners.Delete(id)
+	w.gateway.recordAuthChange(id)
 	delete(w.localGen, id)
-	delete(w.published, id)
+	w.deletePublished(id)
 	delete(w.paths, id)
 	if h := w.outgoing[id]; h != nil {
 		h.complete(ErrAuthority)
@@ -544,22 +716,23 @@ func (w *Worker) forget(id int64) {
 func (w *Worker) receiveReplicas() error {
 	batch := w.inbox.drain()
 	defer w.inbox.recycle(batch)
-	for id, u := range batch {
+	changes, curVer, covered := w.gateway.readAuthChanges(w.seenAuthVer, w.authChangeBuf[:0])
+	w.authChangeBuf = changes[:0]
+	hasChanges := len(changes) > 0
+
+	for i := range batch {
+		u := batch[i]
+		id := u.id
 		r := w.replicas[id]
 		var slot *authoritySlot
-		var ap *authority
-		if r != nil && r.auth != nil {
-			if cur := r.auth.state.Load(); cur != nil && cur.worker != w && cur.generation == u.generation {
-				slot = r.auth
-				ap = cur
-			}
-		}
-		if ap == nil {
+		if covered && r != nil && r.sample.Generation == u.generation && (!hasChanges || !slices.Contains(changes, id)) {
+			slot = r.auth
+		} else {
 			slot = w.gateway.authoritySlot(id)
 			if slot == nil {
 				continue
 			}
-			ap = slot.state.Load()
+			ap := slot.state.Load()
 			if ap == nil || ap.worker == nil || ap.worker == w || ap.generation != u.generation {
 				continue
 			}
@@ -580,28 +753,34 @@ func (w *Worker) receiveReplicas() error {
 			return err
 		}
 	}
-	for id, r := range w.replicas {
-		var ap *authority
-		if r.auth != nil {
-			ap = r.auth.state.Load()
-		}
-		if ap == nil {
-			if err := w.dropReplica(id, true); err != nil {
-				return err
+	if covered {
+		for _, id := range changes {
+			r := w.replicas[id]
+			if r == nil {
+				continue
 			}
-			continue
+			a := w.gateway.authority(id)
+			// A transfer can overtake a pending exit from the previous authority.
+			if a.worker == nil || a.lifetime > r.sample.Generation ||
+				a.generation > r.sample.Generation && !r.sample.global && !w.partition.sees(w.id, a.landing) {
+				if err := w.dropReplica(id, true); err != nil {
+					return err
+				}
+			}
 		}
-		if ap.generation == r.sample.Generation && ap.worker != nil {
-			continue
-		}
-		// A transfer can overtake a pending exit from the previous authority.
-		if ap.worker == nil || ap.lifetime > r.sample.Generation ||
-			ap.generation > r.sample.Generation && !r.sample.global && !w.partition.sees(w.id, ap.landing) {
-			if err := w.dropReplica(id, true); err != nil {
-				return err
+	} else {
+		for id, r := range w.replicas {
+			a := w.gateway.authority(id)
+			// A transfer can overtake a pending exit from the previous authority.
+			if a.worker == nil || a.lifetime > r.sample.Generation ||
+				a.generation > r.sample.Generation && !r.sample.global && !w.partition.sees(w.id, a.landing) {
+				if err := w.dropReplica(id, true); err != nil {
+					return err
+				}
 			}
 		}
 	}
+	w.seenAuthVer = curVer
 	return nil
 }
 
@@ -610,7 +789,7 @@ func (w *Worker) acceptSample(s *sample, slot *authoritySlot) error {
 	r := w.replicas[id]
 	var prev *sample
 	if r == nil {
-		r = &replica{sample: s, auth: slot}
+		r = &replica{w: w, sample: s, auth: slot}
 		if err := w.reg.AddWithoutSpawn(r); err != nil {
 			return err
 		}
