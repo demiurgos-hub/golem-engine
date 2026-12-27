@@ -22,8 +22,8 @@ type writeGroup struct {
 	head                   int
 	rescue                 *time.Timer
 	armed                  bool
-	largeBatch             bool
-	drained                int
+	epoch                  uint64
+	busy, fresh            int // in I/O, and those that started since the last check
 	incoming               atomic.Pointer[writerBatch]
 }
 
@@ -65,9 +65,7 @@ func (g *writeGroup) serve(ctx context.Context, s *Session) {
 		job := g.list[g.head]
 		g.list[g.head] = nil
 		g.head++
-		g.drained++
 		if g.head == len(g.list) {
-			g.largeBatch = false
 			g.head = 0
 			g.list = g.list[:0]
 			if g.armed {
@@ -75,9 +73,16 @@ func (g *writeGroup) serve(ctx context.Context, s *Session) {
 				g.armed = false
 			}
 		}
+		epoch := g.epoch
+		g.busy++
+		g.fresh++
 		g.Unlock()
 		retired := job.drain()
 		g.mu.Lock()
+		g.busy--
+		if epoch == g.epoch {
+			g.fresh--
+		}
 		if retired {
 			g.workers--
 			g.active--
@@ -157,11 +162,6 @@ func (g *writeGroup) appendLocked(jobs []*sessionWriter) {
 		g.head = 0
 	}
 	g.list = append(g.list, jobs...)
-	// A complete Worker pass can make thousands of sessions ready at
-	// once. Sustained throughput is different from a stalled transport.
-	if len(jobs) > 64 {
-		g.largeBatch = true
-	}
 	g.wakeLocked()
 }
 
@@ -174,9 +174,14 @@ func (g *writeGroup) wakeLocked() {
 		g.active++
 		g.ready.Signal()
 	}
+	g.armLocked()
+}
+
+func (g *writeGroup) armLocked() {
 	if g.active < g.workers && !g.armed {
 		g.armed = true
-		g.drained = 0
+		g.epoch++
+		g.fresh = 0
 		if g.rescue == nil {
 			g.rescue = time.AfterFunc(time.Millisecond, g.unblock)
 		} else {
@@ -187,20 +192,31 @@ func (g *writeGroup) wakeLocked() {
 
 func (g *writeGroup) unblock() {
 	g.mu.Lock()
-	// Keep the normal concurrency limit while a burst is draining. If
-	// progress stalls, preserve the independent-writer rescue below.
-	if g.armed && g.largeBatch && g.drained >= g.limit {
-		g.drained = 0
-		g.rescue.Reset(time.Millisecond)
+	if !g.armed {
 		g.Unlock()
 		return
 	}
 	g.armed = false
-	for i := min(len(g.list)-g.head, g.workers-g.active); i > 0; i-- {
+	for range g.replacementsLocked() {
 		g.active++
 		g.ready.Signal()
 	}
+	if len(g.list) != g.head {
+		g.armLocked()
+	}
 	g.Unlock()
+}
+
+func (g *writeGroup) replacementsLocked() int {
+	// Replace only writers still draining the very same session after a
+	// whole interval. Double capacity if every active writer is blocked.
+	pending := len(g.list) - g.head
+	blocked := g.busy - g.fresh
+	replace := blocked
+	if blocked < g.active {
+		replace = min(replace, g.limit-(g.active-blocked))
+	}
+	return max(0, min(pending, g.workers-g.active, replace))
 }
 
 // claimWriter makes the sender responsible for scheduling an idle writer. When

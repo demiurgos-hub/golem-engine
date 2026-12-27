@@ -109,20 +109,22 @@ func testWriteGroup(t *testing.T, deferred bool) {
 	}
 }
 
-func TestLargeWriterBurstRescuesOnlyWhenProgressStalls(t *testing.T) {
+func TestWriterRescueReplacesOnlyBlockedTransports(t *testing.T) {
 	g := writeGroup{
-		limit: 4, active: 4, workers: 100, armed: true, largeBatch: true,
-		list: make([]*sessionWriter, 96), drained: 15, rescue: time.NewTimer(time.Hour),
+		limit: 4, active: 4, workers: 100, armed: true,
+		list: make([]*sessionWriter, 96), busy: 4, fresh: 4,
 	}
-	g.ready.L = &g
-	defer g.rescue.Stop()
-	g.unblock()
-	if g.active != 4 || !g.armed {
-		t.Fatal("scheduler woke all parked writers during progress")
-	}
-	g.unblock()
-	if g.active != g.workers || g.armed {
-		t.Fatal("no rescue after progress stopped")
+	for _, tc := range []struct{ active, busy, fresh, expect int }{
+		{4, 4, 4, 4},     // ordinary burst
+		{4, 4, 3, 5},     // one stuck writer
+		{5, 5, 4, 5},     // its replacement is making progress
+		{5, 5, 0, 10},    // all stuck
+		{64, 64, 0, 100}, // at most one worker per connection
+	} {
+		g.active, g.busy, g.fresh = tc.active, tc.busy, tc.fresh
+		if got := tc.active + g.replacementsLocked(); got != tc.expect {
+			t.Fatalf("busy %d, fresh %d: woke %d, want %d", tc.busy, tc.fresh, got, tc.expect)
+		}
 	}
 }
 
@@ -138,7 +140,6 @@ func TestIdleReliablePollAllocations(t *testing.T) {
 		t.Fatalf("empty poll allocated %v times", got)
 	}
 }
-
 
 func TestWriterNotificationsDuringContention(t *testing.T) {
 	var g writeGroup
@@ -167,7 +168,7 @@ func TestWriterNotificationsDuringContention(t *testing.T) {
 		t.Fatal("sender waited for the writer lock")
 	}
 	g.Unlock()
-	if g.incoming.Load() != nil || len(g.list) != n || !g.largeBatch {
+	if g.incoming.Load() != nil || len(g.list) != n {
 		t.Fatalf("lost writer notifications, collected %d", len(g.list))
 	}
 	for i, w := range g.list {
