@@ -48,7 +48,7 @@ func testWriteGroup(t *testing.T, deferred bool) {
 		if ready {
 			g.limit = 2
 		}
-		g.mu.Unlock()
+		g.Unlock()
 		if ready {
 			break
 		}
@@ -114,7 +114,7 @@ func TestLargeWriterBurstRescuesOnlyWhenProgressStalls(t *testing.T) {
 		limit: 4, active: 4, workers: 100, armed: true, largeBatch: true,
 		list: make([]*sessionWriter, 96), drained: 15, rescue: time.NewTimer(time.Hour),
 	}
-	g.ready.L = &g.mu
+	g.ready.L = &g
 	defer g.rescue.Stop()
 	g.unblock()
 	if g.active != 4 || !g.armed {
@@ -136,5 +136,43 @@ func TestIdleReliablePollAllocations(t *testing.T) {
 		}
 	}); got != 0 {
 		t.Fatalf("empty poll allocated %v times", got)
+	}
+}
+
+
+func TestWriterNotificationsDuringContention(t *testing.T) {
+	var g writeGroup
+	g.ready.L = &g
+	g.Lock()
+	// Make both sends collide with a writer holding the scheduler lock.
+	// Reuse the producer's memory as StreamWakes.Flush does.
+	const n = 2049
+	input := make([]*sessionWriter, n)
+	want := make([]*sessionWriter, n)
+	for i := range input {
+		input[i] = &sessionWriter{}
+	}
+	copy(want, input)
+	done := make(chan struct{})
+	go func() {
+		g.enqueue(input[:n-1])
+		g.enqueue(input[n-1:])
+		clear(input)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		g.Unlock()
+		t.Fatal("sender waited for the writer lock")
+	}
+	g.Unlock()
+	if g.incoming.Load() != nil || len(g.list) != n || !g.largeBatch {
+		t.Fatalf("lost writer notifications, collected %d", len(g.list))
+	}
+	for i, w := range g.list {
+		if w != want[i] {
+			t.Fatalf("writer %d missing or reordered", i)
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"log"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +24,7 @@ type writeGroup struct {
 	armed                  bool
 	largeBatch             bool
 	drained                int
+	incoming               atomic.Pointer[writerBatch]
 }
 
 const (
@@ -48,7 +50,7 @@ func (g *writeGroup) serve(ctx context.Context, s *Session) {
 	w.cancelWake = context.AfterFunc(ctx, s.signalWake)
 	g.mu.Lock()
 	if g.ready.L == nil {
-		g.ready.L = &g.mu
+		g.ready.L = g
 		g.limit = max(2, runtime.GOMAXPROCS(0))
 	}
 	g.workers++
@@ -73,21 +75,81 @@ func (g *writeGroup) serve(ctx context.Context, s *Session) {
 				g.armed = false
 			}
 		}
-		g.mu.Unlock()
+		g.Unlock()
 		retired := job.drain()
 		g.mu.Lock()
 		if retired {
 			g.workers--
 			g.active--
 			g.wakeLocked()
-			g.mu.Unlock()
+			g.Unlock()
+			return
+		}
+	}
+}
+
+type writerBatch struct {
+	next *writerBatch
+	jobs []*sessionWriter
+}
+
+var writerBatches = sync.Pool{New: func() any { return new(writerBatch) }}
+
+// Lock and Unlock implement sync.Locker for ready, including the unlock
+// inside Cond.Wait when the last active writer parks.
+func (g *writeGroup) Lock() { g.mu.Lock() }
+
+func (g *writeGroup) Unlock() {
+	g.mu.Unlock()
+	// A producer publishes before trying the mutex again. Checking after
+	// unlock closes the race with a producer that found it still held.
+	if g.incoming.Load() != nil {
+		g.collect()
+	}
+}
+
+func (g *writeGroup) collect() {
+	for g.mu.TryLock() {
+		var fifo *writerBatch
+		for b := g.incoming.Swap(nil); b != nil; {
+			b.next, fifo, b = fifo, b, b.next
+		}
+		for fifo != nil {
+			b := fifo
+			fifo = b.next
+			g.appendLocked(b.jobs)
+			clear(b.jobs)
+			b.jobs, b.next = b.jobs[:0], nil
+			writerBatches.Put(b)
+		}
+		g.mu.Unlock()
+		if g.incoming.Load() == nil {
 			return
 		}
 	}
 }
 
 func (g *writeGroup) enqueue(jobs []*sessionWriter) {
-	g.mu.Lock()
+	if g.mu.TryLock() {
+		g.appendLocked(jobs)
+		g.Unlock()
+		return
+	}
+	// The stream data and ownership are already in each session's FIFO.
+	// Only the ready notifications move here. At most one per live writer
+	// can be outstanding, even if a transport stops draining entirely.
+	b := writerBatches.Get().(*writerBatch)
+	b.jobs = append(b.jobs[:0], jobs...)
+	for {
+		b.next = g.incoming.Load()
+		if g.incoming.CompareAndSwap(b.next, b) {
+			break
+		}
+	}
+	g.collect()
+}
+
+func (g *writeGroup) appendLocked(jobs []*sessionWriter) {
 	if g.head > 0 && len(g.list)+len(jobs) > cap(g.list) {
 		n := copy(g.list, g.list[g.head:])
 		clear(g.list[n:])
@@ -101,7 +163,6 @@ func (g *writeGroup) enqueue(jobs []*sessionWriter) {
 		g.largeBatch = true
 	}
 	g.wakeLocked()
-	g.mu.Unlock()
 }
 
 func (g *writeGroup) wakeLocked() {
@@ -131,7 +192,7 @@ func (g *writeGroup) unblock() {
 	if g.armed && g.largeBatch && g.drained >= g.limit {
 		g.drained = 0
 		g.rescue.Reset(time.Millisecond)
-		g.mu.Unlock()
+		g.Unlock()
 		return
 	}
 	g.armed = false
@@ -139,7 +200,7 @@ func (g *writeGroup) unblock() {
 		g.active++
 		g.ready.Signal()
 	}
-	g.mu.Unlock()
+	g.Unlock()
 }
 
 // claimWriter makes the sender responsible for scheduling an idle writer. When
