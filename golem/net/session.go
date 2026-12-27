@@ -71,9 +71,8 @@ type Session struct {
 	eventHoldMu  sync.Mutex
 	eventHeld    []heldEvent
 
-	// Keep writePump-exclusive scratch and counters off the read-mostly/producer
-	// cache lines to avoid cross-core false sharing during multi-Worker sends.
-	_              [64]byte
+	// Keep writePump-exclusive scratch and counters at the tail of Session,
+	// separated from read-mostly and producer fields without growing Session.
 	streamPump     streamPumpScratch
 	packetScratch  []byte
 	wireDatagramOK atomic.Uint64
@@ -378,11 +377,6 @@ func (s *Session) tryRecvRawState() ([]byte, bool) {
 	default:
 		return nil, false
 	}
-}
-
-// SignalWake schedules this session's outbound writer when idle.
-func (s *Session) SignalWake() {
-	s.signalWake()
 }
 
 func (s *Session) signalWake() {
@@ -995,14 +989,8 @@ func (s *Session) queueStreamWithOwnerWake(frames [][]byte, owner Releaser, wake
 }
 
 func (s *Session) queueStreamCopy(data []byte) {
-	if s.queueStreamCopyDeferred(data) {
-		s.signalWake()
-	}
-}
-
-func (s *Session) queueStreamCopyDeferred(data []byte) bool {
 	if s.isClosing() {
-		return false
+		return
 	}
 	if s.tickStamps == nil || s.tickStamps.Load() == nil {
 		ok, closed, wasEmpty := s.streamQ.pushCopy(data, nil)
@@ -1010,9 +998,12 @@ func (s *Session) queueStreamCopyDeferred(data []byte) bool {
 			if !closed {
 				s.closeOnQueueFailure("reliable batch", sendBufSize)
 			}
-			return false
+			return
 		}
-		return wasEmpty
+		if wasEmpty {
+			s.signalWake()
+		}
+		return
 	}
 	s.streamMu.Lock()
 	prepend := s.takeStampLocked()
@@ -1022,9 +1013,11 @@ func (s *Session) queueStreamCopyDeferred(data []byte) bool {
 		if !closed {
 			s.closeOnQueueFailure("reliable batch", sendBufSize)
 		}
-		return false
+		return
 	}
-	return wasEmpty
+	if wasEmpty {
+		s.signalWake()
+	}
 }
 
 func (s *Session) queueUnreliable(data []byte) {

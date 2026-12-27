@@ -1295,24 +1295,6 @@ func (s *Server) BroadcastEvent(data []byte) error {
 // arrive whatever space the session is in.
 func (s *Server) SendServerEvent(sessionID int64, delivery EventDelivery, event []byte) error {
 	if delivery == EventStream {
-		if s.Partitioned() && s.worker != nil {
-			sess, needWake, err := s.listener.SendStreamServerEventDeferred(sessionID, event)
-			if err != nil {
-				return err
-			}
-			if needWake {
-				w := s.worker
-				w.eventWakesMu.Lock()
-				if w.eventWakesActive {
-					w.eventWakes = append(w.eventWakes, sess)
-					w.eventWakesMu.Unlock()
-				} else {
-					w.eventWakesMu.Unlock()
-					sess.SignalWake()
-				}
-			}
-			return nil
-		}
 		return s.listener.SendStreamServerEvent(sessionID, event)
 	}
 	return s.listener.SendEvent(sessionID, delivery, event, WrapServerEvent(event))

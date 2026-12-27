@@ -84,14 +84,11 @@ type Worker struct {
 	tickSlabTick     uint64
 	seenAuthVer      uint64
 	authChangeBuf    []int64
-	localGen         map[int64]uint64
-	peerOut          [][]pendingPeerUpdate
-	tickWakes        golemnet.StreamWakes
-	eventWakesMu     sync.Mutex
-	eventWakes       []*Session
-	eventWakesActive bool
-	inStep           bool
-	transfers        chan *handoff
+	localGen       map[int64]uint64
+	peerOut        [][]pendingPeerUpdate
+	tickWakes      golemnet.StreamWakes
+	inStep         bool
+	transfers      chan *handoff
 	pending        map[*handoff]bool
 	outgoing       map[int64]*handoff
 	paths          map[int64]*NavAgent
@@ -382,26 +379,6 @@ func (w *Worker) releaseTickSlab() {
 	}
 }
 
-func (w *Worker) flushStepWakes() {
-	w.eventWakesMu.Lock()
-	w.eventWakesActive = false
-	pending := w.eventWakes
-	w.eventWakes = nil
-	w.eventWakesMu.Unlock()
-	for _, sess := range pending {
-		w.tickWakes.Add(sess)
-	}
-	if len(pending) > 0 {
-		clear(pending)
-		w.eventWakesMu.Lock()
-		if w.eventWakes == nil && cap(pending) <= 512 {
-			w.eventWakes = pending[:0]
-		}
-		w.eventWakesMu.Unlock()
-	}
-	w.tickWakes.Flush()
-}
-
 func (w *Worker) step(dt float64, interval time.Duration) error {
 	s := w.Server
 	start := time.Now()
@@ -410,13 +387,10 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	}
 	if w.partition != nil {
 		w.inStep = true
-		w.eventWakesMu.Lock()
-		w.eventWakesActive = true
-		w.eventWakesMu.Unlock()
 		defer func() {
 			w.inStep = false
 			w.releaseTickSlab()
-			w.flushStepWakes()
+			w.tickWakes.Flush()
 		}()
 	}
 	s.tick++
@@ -469,7 +443,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		if err != nil {
 			return err
 		}
-		w.flushStepWakes()
+		w.tickWakes.Flush()
 	}
 	s.drainSnapshotRequests()
 
