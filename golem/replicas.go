@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
@@ -46,6 +47,7 @@ type sample struct {
 // The backend's predicted pose never overwrites the accepted network sample.
 type replica struct {
 	sample             *sample
+	revoked            *atomic.Bool
 	dirty, incremental bool
 	local              localBody
 }
@@ -262,7 +264,9 @@ func (w *Worker) publish() error {
 }
 
 func (w *Worker) forget(id int64) {
-	w.gateway.owners.Delete(id)
+	if a, ok := w.gateway.owners.LoadAndDelete(id); ok {
+		a.(authority).revoked.Store(true)
+	}
 	delete(w.published, id)
 	delete(w.paths, id)
 	if h := w.outgoing[id]; h != nil {
@@ -271,25 +275,31 @@ func (w *Worker) forget(id int64) {
 	}
 }
 
-// Check the authority directory even on idle ticks. Deletion never relies
-// on space in the coalescing update queue.
+// Check revocations even on idle ticks. Deletion never relies on space in
+// the coalescing update queue. Only a new generation needs a directory read.
 func (w *Worker) receiveReplicas() error {
 	batch := w.inbox.drain()
 	defer w.inbox.recycle(batch)
 	for id, u := range batch {
-		a := w.gateway.authority(id)
-		if a.worker == nil || a.worker == w || a.generation != u.generation {
-			continue
-		}
 		r := w.replicas[id]
-		if r != nil && r.sample.Generation == u.generation && r.sample.Sequence >= u.seq {
-			continue
+		var revoked *atomic.Bool
+		if r != nil && r.sample.Generation == u.generation {
+			revoked = r.revoked
+			if r.sample.Sequence >= u.seq || revoked.Load() {
+				continue
+			}
+		} else {
+			a := w.gateway.authority(id)
+			if a.worker == nil || a.worker == w || a.generation != u.generation {
+				continue
+			}
+			revoked = a.revoked
 		}
 		if u.value == nil {
 			if err := w.dropReplica(id, true); err != nil {
 				return err
 			}
-		} else if err := w.acceptSample(u.value); err != nil {
+		} else if err := w.acceptSample(u.value, revoked); err != nil {
 			return err
 		}
 	}
@@ -299,6 +309,9 @@ func (w *Worker) receiveReplicas() error {
 		}
 	}
 	for id, r := range w.replicas {
+		if !r.revoked.Load() {
+			continue
+		}
 		a := w.gateway.authority(id)
 		// A transfer can overtake a pending exit from the previous authority.
 		if a.worker == nil || a.lifetime > r.sample.Generation ||
@@ -311,9 +324,10 @@ func (w *Worker) receiveReplicas() error {
 	return nil
 }
 
-func (w *Worker) acceptSample(s *sample) error {
+func (w *Worker) acceptSample(s *sample, revoked *atomic.Bool) error {
 	id := s.ID
 	r := w.replicas[id]
+	metadataChanged := r == nil || r.sample.owner != s.owner || r.sample.group != s.group
 	if r == nil {
 		r = &replica{sample: s}
 		if err := w.reg.AddWithoutSpawn(r); err != nil {
@@ -329,10 +343,13 @@ func (w *Worker) acceptSample(s *sample) error {
 		r.dirty = r.dirty || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
 		r.sample = s
 	}
-	w.interestMu.Lock()
-	w.reg.SetOwner(id, s.owner)
-	w.visibility.SetEntityGroup(id, s.group)
-	w.interestMu.Unlock()
+	r.revoked = revoked
+	if metadataChanged {
+		w.interestMu.Lock()
+		w.reg.SetOwner(id, s.owner)
+		w.visibility.SetEntityGroup(id, s.group)
+		w.interestMu.Unlock()
+	}
 	return w.correctBody(r)
 }
 

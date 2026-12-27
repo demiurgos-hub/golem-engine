@@ -218,6 +218,40 @@ func TestPartitionBoundedQueues(t *testing.T) {
 	}
 }
 
+func TestPartitionReplicaRevocationAndReuse(t *testing.T) {
+	workers := testWorkers(t)
+	a, b := workers[0], workers[1]
+	const id = 16
+	e := person(id, -55)
+	if err := a.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	driveWorker(t, a)
+	driveWorker(t, b)
+	before := b.replicas[id]
+	old := before.sample
+	e.SetPosition(-54, 0)
+	driveWorker(t, a) // a stale update is in flight at deletion
+	a.DeleteEntity(id)
+	if !before.revoked.Load() {
+		t.Fatal("deletion did not invalidate replicas")
+	}
+	driveWorker(t, b)
+	if _, ok := b.Replica(id); ok {
+		t.Fatal("received a stale update for a deleted actor")
+	}
+	if err := a.CreateEntity(person(id, -58)); err != nil {
+		t.Fatal(err)
+	}
+	driveWorker(t, a)
+	driveWorker(t, b)
+	b.inbox.offer(update{id: id, generation: old.Generation, seq: old.Sequence + 1000, value: old})
+	driveWorker(t, b)
+	if r, ok := b.Replica(id); !ok || r.Position.X != -58 || r.Generation <= old.Generation {
+		t.Fatal("late packet replaced a new lifetime")
+	}
+}
+
 func TestPartitionInteriorPublication(t *testing.T) {
 	workers := testWorkers(t)
 	a, b := workers[0], workers[1]

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
@@ -301,6 +302,8 @@ func (w *Worker) adopt(h *handoff) error {
 	a.worker = w
 	a.landing = q
 	a.generation = w.gateway.version.Add(1)
+	a.revoked.Store(true)
+	a.revoked = new(atomic.Bool)
 	w.gateway.owners.Store(id, a)
 	pub := src.published[id]
 	delete(src.published, id)
@@ -315,7 +318,7 @@ func (w *Worker) adopt(h *handoff) error {
 	if e.IsGlobal() || w.partition.sees(src.id, q) {
 		snap, err := w.capture(e, a.generation, nil)
 		if err == nil {
-			err = src.acceptSample(snap)
+			err = src.acceptSample(snap, a.revoked)
 		}
 		if err != nil {
 			w.fault = err
