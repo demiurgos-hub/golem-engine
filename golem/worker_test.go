@@ -218,6 +218,29 @@ func TestPartitionBoundedQueues(t *testing.T) {
 	}
 }
 
+func TestReplicaDirectViews(t *testing.T) {
+	r := &replica{dirty: true, sample: &sample{
+		ReplicaView: ReplicaView{State: []byte("public")},
+		full:        []byte("private"), delta: []byte("owner update"), publicDelta: []byte("visible update"),
+	}}
+	for _, v := range []struct {
+		incremental   bool
+		owner, public string
+	}{
+		{false, "private", "public"}, {true, "owner update", "visible update"},
+	} {
+		r.dirty, r.incremental = true, v.incremental
+		raw, mask, err := r.Golem_AppendFlushUpdate(nil, nil)
+		if err != nil || string(raw) != v.owner || r.PublicReplicationMask(mask) == mask {
+			t.Fatal("missing separate views")
+		}
+		out, err := r.Golem_AppendDeltaMask(nil, r.PublicReplicationMask(mask))
+		if err != nil || string(out) != v.public {
+			t.Fatal("public encoding", string(out), err)
+		}
+	}
+}
+
 func TestReplicaPageOwnership(t *testing.T) {
 	var w Worker
 	// Simulate retained updates across page boundaries and a large message.

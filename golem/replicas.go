@@ -48,6 +48,7 @@ type sample struct {
 type replica struct {
 	sample             *sample
 	revoked            *atomic.Bool
+	handle             *registry.DirtyHandle
 	dirty, incremental bool
 	local              localBody
 }
@@ -57,11 +58,49 @@ func (r *replica) TypeName() string { return r.sample.Type }
 func (r *replica) Position() (float32, float32) {
 	return float32(r.sample.Position.X), float32(r.sample.Position.Y)
 }
-func (r *replica) IsGlobal() bool                        { return r.sample.global }
-func (r *replica) StateRevision() uint64                 { return r.sample.Revision }
-func (r *replica) FullUpdate() ([]byte, error)           { return r.sample.full, nil }
-func (r *replica) PublicFullUpdate() ([]byte, error)     { return r.sample.State, nil }
-func (r *replica) PublicReplicationMask(m uint64) uint64 { return m }
+func (r *replica) IsGlobal() bool                    { return r.sample.global }
+func (r *replica) StateRevision() uint64             { return r.sample.Revision }
+func (r *replica) FullUpdate() ([]byte, error)       { return r.sample.full, nil }
+func (r *replica) PublicFullUpdate() ([]byte, error) { return r.sample.State, nil }
+
+// Replicas have two immutable encodings. The local mask selects a view,
+// never a set of fields in a game's schema.
+const replicaPublic uint64 = 1
+const replicaPrivate uint64 = 2
+
+func (r *replica) PublicReplicationMask(m uint64) uint64 { return m & replicaPublic }
+func (r *replica) BindDirtyHandle(h *registry.DirtyHandle) bool {
+	r.handle = h
+	return true
+}
+func (r *replica) Golem_DirectFlushSelf() any { return r }
+func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHandle) ([]byte, uint64, error) {
+	if !r.dirty {
+		queued.ClearQueued()
+		return dst, 0, nil
+	}
+	r.dirty = false
+	full, public := r.sample.full, r.sample.State
+	if r.incremental {
+		full, public = r.sample.delta, r.sample.publicDelta
+	}
+	mask := replicaPublic
+	if !slices.Equal(full, public) {
+		mask |= replicaPrivate
+	}
+	return append(dst, full...), mask, nil
+}
+
+func (r *replica) Golem_AppendDeltaMask(dst []byte, mask uint64) ([]byte, error) {
+	if mask&replicaPublic == 0 {
+		return dst, nil
+	}
+	if r.incremental && len(r.sample.publicDelta) > 0 {
+		return append(dst, r.sample.publicDelta...), nil
+	}
+	return append(dst, r.sample.State...), nil
+}
+
 func (r *replica) FlushUpdate() ([]byte, error) {
 	if !r.dirty {
 		return nil, nil
@@ -362,6 +401,18 @@ func (w *Worker) receiveReplicas() error {
 func (w *Worker) acceptSample(s *sample, revoked *atomic.Bool) error {
 	id := s.ID
 	r := w.replicas[id]
+	if r != nil {
+		if r.sample.Generation > s.Generation || r.sample.Generation == s.Generation && r.sample.Sequence >= s.Sequence {
+			return nil
+		}
+		// Direct reporters have a stable global/spatial classification.
+		if r.sample.global != s.global {
+			if err := w.dropReplica(id, false); err != nil {
+				return err
+			}
+			r = nil
+		}
+	}
 	metadataChanged := r == nil || r.sample.owner != s.owner || r.sample.group != s.group
 	if r == nil {
 		r = &replica{sample: s}
@@ -371,12 +422,12 @@ func (w *Worker) acceptSample(s *sample, revoked *atomic.Bool) error {
 		w.replicas[id] = r
 	} else {
 		prev := r.sample
-		if prev.Generation > s.Generation || prev.Generation == s.Generation && prev.Sequence >= s.Sequence {
-			return nil
-		}
 		r.incremental = prev.Generation == s.Generation && prev.Revision == s.base && s.delta != nil && !r.dirty
 		r.dirty = r.dirty || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
 		r.sample = s
+		if r.dirty {
+			r.handle.Mark()
+		}
 	}
 	r.revoked = revoked
 	if metadataChanged {
