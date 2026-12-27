@@ -22,6 +22,8 @@ Grid slots track cell membership with swap removal. Same-cell moves update only 
 
 `ComputeDiffsInto` fills a reusable `DiffArena` in ascending session ID order. Keep that order for `AppendSessionExited` to use binary search. `StayedDirect` borrows the stayed prefix of the session’s known slots, excluding new entries. Consume it before changing membership or computing the next diff. When nil, use the span in `StayedSlots`. Set `NeedStayedIDs` when the consumer also needs IDs. Reset the arena after delivery to drop borrowed references. With a single space, no globals and no policy filter, a session can reuse membership if the motion bound, arrival history and explicit boundary checks all hold. Deletions and teleports invalidate affected sessions. Keep the brute-force differential test and mixed-policy coverage.
 
+A partitioned Worker calls `RefreshAudiences` under the interest lock before updating the grid. Track changes to all inverse memberships, including removals and handoffs. During the pass, answer concurrent queries from the previous complete audience. Outside the pass use the live list. Never return storage owned by the Manager or the snapshot.
+
 `AppendWithinReach` provides a conservative list for Worker publication from the last grid update. Use the complete registry after callbacks, custom reporters or structural changes. Always revisit prior publications to send exits.
 
 Depends on **`golem/registry`** for the `Entity` interface, `SpaceID`, `Registry.All()`, `SpacesInUse()` and `AppendSpaced()`. Does **not** import `golem`, `golem/net`, `golem/visibility`, or `golem/world`.

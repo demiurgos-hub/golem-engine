@@ -5,6 +5,7 @@ globs:
   - golem/worker*.go
   - golem/gateway.go
   - golem/replicas.go
+  - golem/replica_queue.go
   - golem/handoff.go
   - examples/partition/**/*
 alwaysApply: false
@@ -21,5 +22,9 @@ Use `Worker.Replicas` to enumerate current detached public views on the tick. Ke
 Handoffs are direct, including teleports to non-neighbours without a replica. Reserve control queue capacity, claim the two simulation slots only between frames, and never wait for a busy peer. Prepare destination placement before withdrawal. Move the original Go entity once with no ordinary lifecycle hooks. Do not leave live entity references in the old registry's pending events. Move route ownership, known IDs, group membership and eventual feedback tracking with an avatar. The Gateway keeps the connection and per-session queues. Preserve transfer ordering and client revision floors.
 
 For stable direct reporters, use the interest grid to identify possible border entities. Publish globals and revisit previous subscriptions for exits even when objects leave the overlap. Invalidate previous replica generations on deletion and adoption. Keep publication state only for current or pending peer subscriptions. Replace the cached generation on adoption. Reconcile migrated stream sessions in the diff arena after restoring prior membership. Refresh the incoming session's visible entities and preserve exit revision floors, including IDs unknown at the destination. Ordinary orphans and datagram trackers retain the general path.
+
+Stage up to 64 updates per peer. Keep publication records on the sending Worker and pass only immutable messages across the queue. The bounded receiver coalesces by ID, generation and sequence. A rejected exit must retain the subscription for retry. Keep the overflow path for Worker IDs above 63.
+
+Workers offset their initial ticks to spread network traffic. A large steady stream pass can submit validated batches concurrently with neighbour publication. Join it, finish the per-session accounting and flush writer wakes before recording wall time. Keep callbacks, ownership changes and mutable entity access on the Worker.
 
 Run the partition tests with the race detector. Exercise the generated examples in their nested module using local source for the root and backends. Measure timing separately from race tests and unrelated workloads. Record workload, cadence, queue pressure and missing measurements.
