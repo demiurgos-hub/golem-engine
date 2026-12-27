@@ -8,6 +8,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- On Linux, set `ServerConfig.DedicatedWorkerCores` to give each simulation Worker a separate physical core within the game process. Use `WorkerCPUs` for explicit placement or `GOLEM_WORKER_CPUS` with `ServerConfigFromEnv`. Unsupported layouts log a warning and use normal scheduling.
+
 - Use `golem.NewPartitionedServer` to divide one continuous map between independently ticking Workers in one process. A shared Gateway keeps players connected across region changes and direct teleports. Set fixed Voronoi sites and a Worker visibility margin in Go. Cross-border physics is approximate. Multi-Worker snapshots, Inspector and transfers between Spaces are unavailable.
 - Iterate over a Worker's remote entities with `for view := range w.Replicas()` during the tick. Each view contains an owned copy of public state.
 - Bind generated Go command, event and removal helpers to a Worker with `NewWorkerRuntime`. Existing single-Worker games keep their current bindings and wire format.

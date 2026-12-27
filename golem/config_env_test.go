@@ -11,7 +11,7 @@ import (
 
 var allConfigEnvNames = []string{
 	EnvAddr, EnvTLSCertFile, EnvTLSKeyFile, EnvTLSReloadInterval,
-	EnvWebTransportAllowedOrigins, EnvWebTransportSocketCount, EnvTickRate,
+	EnvWebTransportAllowedOrigins, EnvWebTransportSocketCount, EnvTickRate, EnvWorkerCPUs,
 	EnvPublicURL, EnvWebSocketFallbackURL, EnvTLSPinned,
 }
 
@@ -21,6 +21,26 @@ func clearConfigEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range allConfigEnvNames {
 		t.Setenv(name, "")
+	}
+}
+
+func TestWorkerCPUsFromEnv(t *testing.T) {
+	clearConfigEnv(t)
+	base := ServerConfig{WorkerCPUs: []int{9}}
+	for _, tc := range []struct {
+		value string
+		want  ServerConfig
+	}{
+		{"", base},
+		{"auto", ServerConfig{DedicatedWorkerCores: true}},
+		{"off", ServerConfig{}},
+		{"0, 7", ServerConfig{DedicatedWorkerCores: true, WorkerCPUs: []int{0, 7}}},
+		{"3,", base}, {"-1", base}, {"3,abc", base},
+	} {
+		t.Setenv(EnvWorkerCPUs, tc.value)
+		if got := ServerConfigFromEnv(base); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%q: enabled=%v CPUs=%v", tc.value, got.DedicatedWorkerCores, got.WorkerCPUs)
+		}
 	}
 }
 

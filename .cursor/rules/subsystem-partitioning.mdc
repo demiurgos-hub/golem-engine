@@ -1,5 +1,5 @@
 ---
-description: Single-process partitioning with independent Worker ticks, authority and avatar session handoff, direct teleportation and physical replicas.
+description: Single-process partitioning with independent Worker ticks, optional CPU affinity, authority and avatar session handoff, direct teleportation and physical replicas.
 globs:
   - golem/partition*.go
   - golem/worker*.go
@@ -12,6 +12,8 @@ alwaysApply: false
 ---
 
 # Single-process partitioning
+
+Linux Worker placement is opt-in and process-wide. The single and partitioned loops share the same setup. Respect the inherited CPU mask and SMT siblings. Set up every locked thread before starting any tick, keep background work off the reserved cores, and restore affinity on fallback and shutdown. Test changes with the isolated affinity subprocess and the race detector.
 
 Keep one Server lifecycle, Gateway, immutable Voronoi Partitioner and one independent tick per Worker. Use XY or XZ and break distance ties by site index. A Worker's field of interest includes every region within the configured distance, even at a corner. A game's terrain extent is independent of that margin.
 

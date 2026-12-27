@@ -87,6 +87,15 @@ const (
 
 // ServerConfig holds configuration for the game server.
 type ServerConfig struct {
+	// DedicatedWorkerCores asks Linux to reserve one physical core per tick
+	// loop within this process. Use one Server per process. Other threads
+	// share the remaining cores. If placement is unavailable Run logs why
+	// and continues with ordinary scheduling. Off by default.
+	DedicatedWorkerCores bool
+	// WorkerCPUs enables dedicated cores with explicit logical CPU IDs in
+	// Worker order. Each must belong to a different allowed physical core.
+	// Leave empty for automatic selection with DedicatedWorkerCores.
+	WorkerCPUs        []int
 	TickRate          int                // ticks per second (default: 20)
 	Addr              string             // listen address (e.g. ":8080" or ":4433"); enables integrated networking when set
 	Path              string             // transport endpoint path (default: "/ws" or "/wt")
@@ -456,6 +465,7 @@ type ReplicationStats struct {
 // Session lifecycle hooks (OnConnect, OnMessage, OnDisconnect) are queued
 // from connection goroutines and dispatched on the tick goroutine.
 func newRuntime(cfg ServerConfig) *Server {
+	cfg.WorkerCPUs = slices.Clone(cfg.WorkerCPUs)
 	if cfg.TickRate <= 0 {
 		cfg.TickRate = 20
 	}

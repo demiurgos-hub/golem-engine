@@ -8,6 +8,8 @@ alwaysApply: false
 
 # `golem` (runtime)
 
+`ServerConfigFromEnv` reads `GOLEM_WORKER_CPUS` (auto, off or a CPU ID per Worker). `DedicatedWorkerCores` or an explicit `WorkerCPUs` list opts into process-wide placement during simulation. Keep the default path free of affinity work. See the partitioning rule for thread lifetime.
+
 **Partitioning:** See `subsystem-partitioning.mdc`. `Server` owns lifecycle. Each Worker has a scoped Server view for compatibility with existing game code. The partitioned parent runs independent Worker loops with one shared listener and monotonic wire clock. The tick order below applies inside each Worker. Accept inbound replica state before simulation and publish border changes after replication. Partitioned games require interest management and space zero.
 
 `ServerConfig.WebTransportSocketCount` passes the requested count to the integrated WebTransport listener. `ServerConfigFromEnv` accepts non-negative `GOLEM_WT_SOCKET_COUNT` values. Zero selects the listener default of four sockets capped at GOMAXPROCS on Linux and one elsewhere. `Server.WebTransportSocketStats` forwards per-socket counters. The QUIC fork owns binding and routing, with Linux-only sharding and single-socket fallback.

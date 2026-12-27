@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"slices"
 	"sync"
@@ -240,8 +241,30 @@ func (g *Gateway) validateWorkers() error {
 	return nil
 }
 
+// Each slot accepts one entire tick loop. A failed setup must release all
+// threads before falling back, so loops never start with partial placement.
+type workerThreads struct {
+	slots   []chan func()
+	release func()
+}
+
 func (s *Server) runSimulations(ctx context.Context) error {
+	var threads *workerThreads
+	if s.config.DedicatedWorkerCores || len(s.config.WorkerCPUs) != 0 {
+		var err error
+		threads, err = dedicateWorkerCores(len(s.gateway.workers), s.config.WorkerCPUs)
+		if err != nil {
+			log.Printf("golem: dedicated Worker cores unavailable, using normal scheduling: %v", err)
+		} else {
+			defer threads.release()
+		}
+	}
 	if !s.Partitioned() {
+		if threads != nil {
+			result := make(chan error, 1)
+			threads.slots[0] <- func() { result <- s.runLoop(ctx) }
+			return <-result
+		}
 		return s.runLoop(ctx)
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -260,8 +283,13 @@ func (s *Server) runSimulations(ctx context.Context) error {
 	}
 	defer g.shutdown()
 	results := make(chan error, len(g.workers))
-	for _, w := range g.workers {
-		go func() { results <- w.run(ctx) }()
+	for i, w := range g.workers {
+		run := func() { results <- w.run(ctx) }
+		if threads != nil {
+			threads.slots[i] <- run
+		} else {
+			go run()
+		}
 	}
 	interval := time.Second / time.Duration(s.config.TickRate)
 	start := time.Now()
