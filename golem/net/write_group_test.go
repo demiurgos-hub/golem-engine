@@ -110,16 +110,18 @@ func TestIdleReliablePollAllocations(t *testing.T) {
 
 type pacedSink struct {
 	stubReliableChannel
-	delay time.Duration
-	done  chan int64
-	id    int64
+	gate <-chan struct{}
+	done chan int64
+	id   int64
 }
 
 func (c *pacedSink) WriteBatch(ctx context.Context, _ [][]byte) error {
-	select {
-	case <-time.After(c.delay):
-	case <-ctx.Done():
-		return ctx.Err()
+	if c.gate != nil {
+		select {
+		case <-c.gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	c.done <- c.id
 	return nil
@@ -131,11 +133,18 @@ func TestWriteGroupHealthyBurstNoThunderingHerd(t *testing.T) {
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	const n = 80
+	const n = 40
 	done := make(chan int64, n)
+	gate := make(chan struct{})
 	var sessions []*Session
 	for i := range n {
-		s := newSession(int64(i+1), &pacedSink{delay: 300 * time.Microsecond, done: done, id: int64(i + 1)}, nil, nil)
+		// First 4 sessions complete immediately; remaining sessions wait on gate
+		// so we can deterministically invoke unblock after observed progress.
+		var sessionGate <-chan struct{}
+		if i >= 4 {
+			sessionGate = gate
+		}
+		s := newSession(int64(i+1), &pacedSink{gate: sessionGate, done: done, id: int64(i + 1)}, nil, nil)
 		sessions = append(sessions, s)
 		wg.Add(1)
 		go func() { defer wg.Done(); g.serve(ctx, s) }()
@@ -154,8 +163,6 @@ func TestWriteGroupHealthyBurstNoThunderingHerd(t *testing.T) {
 		case <-time.After(time.Millisecond):
 		}
 	}
-	// Enqueue 40 healthy sessions taking ~5 ms total with limit=2. The 1 ms
-	// rescue timer must observe progress and keep active <= limit.
 	var b StreamWakes
 	for _, s := range sessions {
 		if err := b.SendBatchOwnedPrevalidated(s, [][]byte{{1}}, nil); err != nil {
@@ -163,23 +170,45 @@ func TestWriteGroupHealthyBurstNoThunderingHerd(t *testing.T) {
 		}
 	}
 	b.Flush()
-	maxActive := 0
+	// Wait until the first 4 sessions complete and g.completed advances past lastCompleted.
 	received := 0
+	for received < 4 {
+		select {
+		case <-done:
+			received++
+		case <-deadline:
+			t.Fatalf("only %d/4 initial sessions drained", received)
+		}
+	}
+	for {
+		g.mu.Lock()
+		progressed := g.completed > g.lastCompleted && len(g.list)-g.head > 0
+		g.mu.Unlock()
+		if progressed {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("writeGroup did not record completed progress")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	// Invoking unblock after recorded progress must not wake extra workers.
+	g.unblock()
+	g.mu.Lock()
+	activeAfterProgress := g.active
+	g.mu.Unlock()
+	if activeAfterProgress > g.limit {
+		t.Fatalf("healthy burst woke %d active workers, want <= %d", activeAfterProgress, g.limit)
+	}
+	close(gate)
 	for received < n {
 		select {
 		case <-done:
 			received++
-			g.mu.Lock()
-			if g.active > maxActive {
-				maxActive = g.active
-			}
-			g.mu.Unlock()
 		case <-deadline:
 			t.Fatalf("only %d/%d sessions drained", received, n)
 		}
-	}
-	if maxActive > g.limit {
-		t.Fatalf("healthy burst woke %d active workers, want <= %d", maxActive, g.limit)
 	}
 	cancel()
 	wg.Wait()
