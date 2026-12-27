@@ -269,6 +269,50 @@ func TestReplicaPageOwnership(t *testing.T) {
 	}
 }
 
+func TestPartitionReplicaIteration(t *testing.T) {
+	workers := testWorkers(t)
+	a, b := workers[0], workers[1]
+	for id := int64(1); id <= 3; id++ {
+		if err := a.CreateEntity(person(id, -55)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	driveWorker(t, a)
+	driveWorker(t, b)
+	if views := slices.Collect(a.Replicas()); len(views) != 0 {
+		t.Fatal("returned local authorities")
+	}
+	calls := 0
+	for range b.Replicas() {
+		calls++
+		break
+	}
+	if calls != 1 {
+		t.Fatalf("early exit visited %d replicas", calls)
+	}
+	found := make(map[int64]bool)
+	for view := range b.Replicas() {
+		want, ok := b.Replica(view.ID)
+		if !ok || found[view.ID] || len(view.State) == 0 || !slices.Equal(view.State, want.State) {
+			t.Fatal("invalid snapshot", view)
+		}
+		found[view.ID] = true
+		view.State[0] ^= 0xff
+		again, _ := b.Replica(view.ID)
+		if !slices.Equal(again.State, want.State) {
+			t.Fatal("view aliases live state")
+		}
+	}
+	if len(found) != 3 {
+		t.Fatal("missing remote entities")
+	}
+	a.DeleteEntity(2)
+	driveWorker(t, b)
+	if views := slices.Collect(b.Replicas()); len(views) != 2 || views[0].ID == 2 || views[1].ID == 2 {
+		t.Fatal("retained a withdrawn entity")
+	}
+}
+
 func TestPartitionReplicaRevocationAndReuse(t *testing.T) {
 	workers := testWorkers(t)
 	a, b := workers[0], workers[1]

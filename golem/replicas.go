@@ -2,6 +2,7 @@ package golem
 
 import (
 	"fmt"
+	"iter"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -27,9 +28,26 @@ func (w *Worker) Replica(id int64) (ReplicaView, bool) {
 	if r == nil {
 		return ReplicaView{}, false
 	}
+	return r.view(), true
+}
+
+// Replicas iterates over the Worker's remote entities in unspecified order.
+// Iterate on the Worker tick. Each public snapshot may be retained by the
+// caller, just like the result of Replica.
+func (w *Worker) Replicas() iter.Seq[ReplicaView] {
+	return func(yield func(ReplicaView) bool) {
+		for _, r := range w.replicas {
+			if !yield(r.view()) {
+				return
+			}
+		}
+	}
+}
+
+func (r *replica) view() ReplicaView {
 	v := r.sample.ReplicaView
 	v.State = slices.Clone(v.State)
-	return v, true
+	return v
 }
 
 type sample struct {
