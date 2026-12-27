@@ -306,6 +306,7 @@ func (w *Worker) adopt(h *handoff) error {
 	a.landing = q
 	a.generation = w.gateway.version.Add(1)
 	cell.Store(&a)
+	src.departures.Add(1) // After the store. See receiveReplicas.
 	pub := src.published[id]
 	delete(src.published, id)
 	if pub == nil {

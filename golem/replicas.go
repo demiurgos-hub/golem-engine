@@ -42,6 +42,7 @@ type sample struct {
 	physical                 *physicalCopy
 	cell                     *authorityCell
 	authority                *authority // cell's value for Generation
+	departures               uint64     // the publisher's count at capture
 }
 
 // A replica is a read-only registry projection, with no simulation interfaces.
@@ -147,57 +148,90 @@ type update struct {
 	value           *sample // nil ends a subscription
 }
 
+// A peer takes the updates of one publish pass at a time. Later updates replace
+// earlier ones for the same entity while the peer falls behind.
 type replicaTransport interface {
-	offer(update) (bool, bool)
+	offer(update) (accepted, merged bool)
 	// offerAll reports each update's outcome as offer would.
-	offerAll(updates []update, report func(i int, accepted, merged bool))
-	drain() map[int64]update
-	recycle(map[int64]update)
-}
-type replicaQueue struct {
-	mu           sync.Mutex
-	items, spare map[int64]update
+	offerAll(from WorkerID, updates []update, report func(i int, accepted, merged bool))
+	drain() []update
+	recycle([]update)
 }
 
-func newReplicaQueue() *replicaQueue { return &replicaQueue{items: make(map[int64]update)} }
+const replicaQueueLimit = 4096
+
+type replicaQueue struct {
+	mu           sync.Mutex
+	items, spare []update
+	sources      workerSet     // Workers with a pass in items
+	index        map[int64]int // position by entity, once an ID could repeat
+}
+
+func newReplicaQueue() *replicaQueue { return &replicaQueue{} }
 func (q *replicaQueue) offer(u update) (bool, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.offerLocked(u)
 }
-func (q *replicaQueue) offerAll(updates []update, report func(int, bool, bool)) {
+
+// One pass has no repeated IDs. Two Workers can both send an entity around its
+// handoff, which the receiver resolves by authority.
+func (q *replicaQueue) offerAll(from WorkerID, updates []update, report func(int, bool, bool)) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.index == nil && !q.sources.has(from) && len(q.items)+len(updates) <= replicaQueueLimit {
+		q.sources.set(from, true)
+		q.items = append(q.items, updates...)
+		for i := range updates {
+			report(i, true, false)
+		}
+		return
+	}
 	for i, u := range updates {
 		accepted, merged := q.offerLocked(u)
 		report(i, accepted, merged)
 	}
 }
 func (q *replicaQueue) offerLocked(u update) (bool, bool) {
-	old, found := q.items[u.id]
-	if found && (old.generation > u.generation || old.generation == u.generation && old.seq > u.seq) {
+	if q.index == nil {
+		q.index = make(map[int64]int, len(q.items)+1)
+		for i := range q.items {
+			if k, ok := q.index[q.items[i].id]; !ok || !q.items[k].supersedes(q.items[i]) {
+				q.index[q.items[i].id] = i
+			}
+		}
+	}
+	k, found := q.index[u.id]
+	if found && q.items[k].supersedes(u) {
 		return true, true
 	}
-	if !found && len(q.items) >= 4096 {
+	if found {
+		q.items[k] = u
+		return true, true
+	}
+	if len(q.items) >= replicaQueueLimit {
 		return false, false
 	}
-	q.items[u.id] = u
-	return true, found
+	q.index[u.id] = len(q.items)
+	q.items = append(q.items, u)
+	return true, false
 }
-func (q *replicaQueue) drain() map[int64]update {
+func (u update) supersedes(next update) bool {
+	return u.generation > next.generation || u.generation == next.generation && u.seq > next.seq
+}
+func (q *replicaQueue) drain() []update {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	items := q.items
 	q.items, q.spare = q.spare, nil
-	if q.items == nil {
-		q.items = make(map[int64]update)
-	}
+	q.sources = workerSet{}
+	q.index = nil
 	return items
 }
-func (q *replicaQueue) recycle(m map[int64]update) {
-	clear(m)
+func (q *replicaQueue) recycle(items []update) {
+	clear(items)
 	q.mu.Lock()
-	q.spare = m
+	q.spare = items[:0]
 	q.mu.Unlock()
 }
 
@@ -212,19 +246,24 @@ func (pub *publication) ownerOf(reg *registry.Registry, id int64, prev *sample) 
 	return owner
 }
 
-// sampleChunk bounds how much one long-lived sample can keep alive.
-const sampleChunk = 4096
+// Samples and their encodings are carved from chunks. Publisher and receivers
+// then walk consecutive memory. The sizes bound how much one long-lived sample
+// can keep alive.
+const (
+	sampleChunk = 4096
+	sampleBlock = 16
+)
 
 // retain appends one immutable encoding to storage shared by this Worker's
 // samples. A full chunk is abandoned to the samples that still refer to it.
 func (w *Worker) retain(encode func([]byte) []byte) []byte {
-	if cap(w.samples)-len(w.samples) < 256 {
-		w.samples = make([]byte, 0, sampleChunk)
+	if cap(w.encodings)-len(w.encodings) < 256 {
+		w.encodings = make([]byte, 0, sampleChunk)
 	}
-	start := len(w.samples)
-	b := encode(w.samples)
-	if cap(b) == cap(w.samples) {
-		w.samples = b
+	start := len(w.encodings)
+	b := encode(w.encodings)
+	if cap(b) == cap(w.encodings) {
+		w.encodings = b
 	}
 	return b[start:len(b):len(b)]
 }
@@ -245,7 +284,12 @@ func (w *Worker) encodeDelta(e Entity, d registry.ReplicationDeltaEntity, mask u
 func (w *Worker) capture(e Entity, pub *publication, prev *sample) (*sample, error) {
 	id := e.EntityID()
 	gen := pub.generation
-	s := &sample{cell: pub.cell, authority: pub.owned, ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
+	if len(w.samples) == 0 {
+		w.samples = make([]sample, sampleBlock)
+	}
+	s := &w.samples[0]
+	w.samples = w.samples[1:]
+	*s = sample{cell: pub.cell, authority: pub.owned, departures: w.departures.Load(), ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
 	if spatial, ok := e.(registry.Spatial3DEntity); ok {
 		_, y, _ := spatial.Position3D()
 		s.Elevation = float64(y)
@@ -355,7 +399,7 @@ func (w *Worker) sendUpdates() {
 			continue
 		}
 		var coalesced, retries uint64
-		w.gateway.workers[i].inbox.offerAll(out.updates, func(k int, accepted, merged bool) {
+		w.gateway.workers[i].inbox.offerAll(w.id, out.updates, func(k int, accepted, merged bool) {
 			pub := out.publications[k]
 			if !accepted {
 				pub.retry = true
@@ -449,7 +493,10 @@ func (w *Worker) publishEntity(e Entity) error {
 
 func (w *Worker) forget(id int64) {
 	w.gateway.release(id)
-	delete(w.published, id)
+	if w.published[id] != nil {
+		w.departures.Add(1)
+		delete(w.published, id)
+	}
 	delete(w.paths, id)
 	if h := w.outgoing[id]; h != nil {
 		h.complete(ErrAuthority)
@@ -457,25 +504,39 @@ func (w *Worker) forget(id int64) {
 	}
 }
 
-// Check the authority directory even on idle ticks. Deletion never relies
-// on space in the coalescing update queue.
+// receiveReplicas checks authority even on idle ticks. Deletion never relies on
+// space in the coalescing update queue.
+//
+// A Worker counts its departures after changing the directory. While a peer's
+// count stands still, everything it published is still its own, and no copy
+// needs another look. Read the counts before the queue and the directory, so a
+// change that races with this pass is found by the next one.
 func (w *Worker) receiveReplicas() error {
+	changed := false
+	for i, peer := range w.gateway.workers {
+		n := peer.departures.Load()
+		changed = changed || n != w.departed[i]
+		w.departed[i] = n
+	}
 	batch := w.inbox.drain()
 	defer w.inbox.recycle(batch)
-	for id, u := range batch {
-		r := w.replicas[id]
-		if u.value != nil {
-			// The publisher's authority is still the current one. Any transfer,
-			// deletion or reuse of the ID stores or leaves another value.
-			if u.value.cell.Load() != u.value.authority {
+	for i := range batch {
+		u := &batch[i]
+		r := w.replicas[u.id]
+		if s := u.value; s != nil {
+			// Any transfer, deletion or reuse of the ID stores or leaves another
+			// value than the publisher's.
+			if s.departures != w.departed[s.Authority] && s.cell.Load() != s.authority {
 				continue
 			}
 		} else {
 			if r == nil {
 				continue
 			}
+			// The publisher may have dropped the publication with this message,
+			// so a later deletion is not counted.
 			a := r.cell.Load()
-			if a.worker == nil || a.worker == w || a.generation != u.generation {
+			if a.worker != nil && (a.worker == w || a.generation != u.generation) {
 				continue
 			}
 		}
@@ -483,7 +544,7 @@ func (w *Worker) receiveReplicas() error {
 			continue
 		}
 		if u.value == nil {
-			if err := w.dropReplica(id, true); err != nil {
+			if err := w.dropReplica(u.id, true); err != nil {
 				return err
 			}
 		} else if err := w.acceptSample(u.value); err != nil {
@@ -494,6 +555,9 @@ func (w *Worker) receiveReplicas() error {
 		if err := w.physics.world.Synchronize(); err != nil {
 			return err
 		}
+	}
+	if !changed {
+		return nil
 	}
 	for id, r := range w.replicas {
 		a := r.cell.Load()

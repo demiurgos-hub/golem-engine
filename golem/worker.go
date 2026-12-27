@@ -70,7 +70,9 @@ type Worker struct {
 	inbox          replicaTransport
 	replicas       map[int64]*replica
 	published      map[int64]*publication
-	samples        []byte // tail of the current chunk of published encodings
+	samples        []sample // unused rest of the current block
+	encodings      []byte   // tail of the current chunk of published encodings
+	departed       []uint64 // each Worker's departures at the last receive pass
 	out            []outbox
 	stateWakes     net.StreamWakes
 	eventWakes     net.TickWakes
@@ -92,6 +94,8 @@ type Worker struct {
 	_              [64]byte
 	readyMu        sync.Mutex
 	ready, drained []*sessionRoute // routes with undelivered ingress
+	_              [64]byte
+	departures     atomic.Uint64 // published entities transferred away or deleted
 	_              [64]byte
 }
 
@@ -189,6 +193,7 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 	g.attach(c.Connect)
 	for _, w := range g.workers {
 		w.out = make([]outbox, len(g.workers))
+		w.departed = make([]uint64, len(g.workers))
 		w.listener = g.listener
 	}
 	return s, nil
