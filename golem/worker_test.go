@@ -573,9 +573,52 @@ func TestPartitionConcurrentDiffAndStreamSubmission(t *testing.T) {
 		}
 		w.streamWakes.Flush()
 		for _, route := range w.ordered {
-			if depth := route.session.OutboundSnapshot(time.Now()).StreamBatchesQueued; depth != i+1 {
-				t.Fatalf("session %d: %d batches after pass %d", route.session.ID, depth, i+1)
+			if depth := route.Session.OutboundSnapshot(time.Now()).StreamBatchesQueued; depth != i+1 {
+				t.Fatalf("session %d: %d batches after pass %d", route.ID, depth, i+1)
 			}
 		}
+	}
+}
+
+func TestPartitionRoutedInputSurvivesReversal(t *testing.T) {
+	workers := testWorkers(t)
+	a, b := workers[0], workers[1]
+	var got []byte
+	for _, w := range workers[:2] {
+		w.OnMessage(func(_ *Session, data []byte) { got = append(got, byte('A'+w.id), data[0]) })
+		w.OnDisconnect(func(*Session) { got = append(got, byte('A'+w.id), '!') })
+	}
+	s := &Session{ID: 8}
+	r := &sessionRoute{session: s}
+	a.gateway.routes.Store(s.ID, r)
+	send := func(v byte) {
+		r.mu.Lock()
+		r.queued = append(r.queued, pendingMsg{kind: msgMessage, sess: s, data: []byte{v}})
+		r.notifyLocked()
+		r.mu.Unlock()
+	}
+	send('x') // before the connect event
+	a.routeSession(r)
+	a.drainRoutes()
+	send('y')
+	a.unroute(s.ID)
+	b.routeSession(r)
+	b.unroute(s.ID)
+	a.routeSession(r)
+	send('z')
+	b.drainRoutes()
+	a.drainRoutes()
+	send('w')
+	r.mu.Lock()
+	r.closed = true
+	r.notifyLocked()
+	r.mu.Unlock()
+	a.unroute(s.ID)
+	b.routeSession(r)
+	a.drainRoutes()
+	b.drainRoutes()
+	b.drainRoutes()
+	if string(got) != "AxAyAzBwB!" || b.gateway.route(s.ID) != nil || len(b.ordered) != 0 || len(a.ordered) != 0 {
+		t.Fatalf("routed events %q", got)
 	}
 }

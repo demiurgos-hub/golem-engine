@@ -70,7 +70,7 @@ type Worker struct {
 	audiences      map[int64][]int64
 	updatingGrid   bool
 	localSessions  map[int64]*sessionRoute
-	ordered        []*sessionRoute
+	ordered        []golemnet.SessionEntry
 	inbox          replicaTransport
 	outboxes       []replicaOutbox
 	replicas       map[int64]*replica
@@ -91,6 +91,10 @@ type Worker struct {
 	diffPass       workerDiffPass
 	eventWakes     golemnet.StreamWakes // sessionMu
 	collectEvents  bool
+
+	readyMu sync.Mutex
+	notices []routeNotice // readyMu, producers and the tick exchange batches
+	drained []routeNotice // spare storage owned by the tick
 }
 
 // WorkerStats reports cumulative inter-Worker traffic and authority changes.
