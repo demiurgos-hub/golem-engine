@@ -3708,6 +3708,9 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			}
 		}
 	}
+	// Mark retained slots requiring a full refresh. Other recipients
+	// can still use the single-chunk path.
+	const refreshedSlot = registry.SlotDeltaLenMask + 1
 	hasStayedSpawns := false
 	if hasSpawns {
 		spawnGen := s.spawnGen
@@ -3715,6 +3718,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			if slot, ok := s.interest.LookupSlot(id); ok {
 				if !s.interest.IsFreshThisTick(slot) {
 					spawnGen[slot] = tickGen
+					slotHot[slot].AuthLenFlags |= refreshedSlot
 					hasStayedSpawns = true
 				}
 			}
@@ -3791,7 +3795,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			// A conservative size bound proves the entire batch fits one write.
 			// The top bits redirect owner-only or mixed deltas to the general
 			// recipient-aware path, as do spawns and larger batches.
-			if maxSize := golemnet.SingleChunkFrameBudget(len(stayedSlots)); !hasStayedSpawns && maxSize > 0 {
+			if maxSize := golemnet.SingleChunkFrameBudget(len(stayedSlots)); maxSize > 0 {
 				if cap(slabFrames)-fStart < len(stayedSlots) {
 					slabFrames = slices.Grow(slabFrames, len(stayedSlots))
 				}
@@ -3850,8 +3854,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		if len(stayedSlots) > 0 {
 			for _, slot := range stayedSlots {
 				sh := &slotHot[slot]
-				if sh.AuthLenFlags != 0 {
-					flags := sh.AuthLenFlags
+				if flags := sh.AuthLenFlags &^ refreshedSlot; flags != 0 {
 					if defaultWrap {
 						if flags&registry.SlotDeltaHasOwnerDiff == 0 {
 							fLen := flags & registry.SlotDeltaLenMask
