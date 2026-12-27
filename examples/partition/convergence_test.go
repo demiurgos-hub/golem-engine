@@ -107,13 +107,18 @@ func TestClientsConvergeAfterCrossings(t *testing.T) {
 					}
 				case roll < 100:
 					walker.SetSecret(walker.Secret() + 1)
-				case roll < 800:
+				default:
 					// A steady heading that turns now and then crosses borders often.
-					angle := float64(id) + float64(walker.Steps()/64)
+					angle := float64(id) + float64(w.Tick()/64)
 					x, y := e.Position()
 					x, y = x+float32(math.Cos(angle)*.4), y+float32(math.Sin(angle)*.4)
-					walker.SetPosition(max(-extent, min(extent, x)), max(-extent, min(extent, y)))
-					walker.SetSteps(walker.Steps() + 1)
+					x, y = max(-extent, min(extent, x)), max(-extent, min(extent, y))
+					walker.SetPosition(x, y)
+					// Steps change with the delta that the handoff overtakes. Losing
+					// it stays visible until the next crossing.
+					if id, _ := w.Partitioner().Locate(golem.Point{X: float64(x), Y: float64(y)}); id != w.ID() {
+						walker.SetSteps(walker.Steps() + 1)
+					}
 				}
 			}
 		})
