@@ -66,9 +66,7 @@ type Worker struct {
 	sessionMu      sync.RWMutex // writers run in the Worker's execution slot
 	localSessions  map[int64]*sessionRoute
 	ordered        []net.SessionEntry // localSessions by ascending session ID
-	readyMu        sync.Mutex
-	ready, drained []*sessionRoute // routes with undelivered ingress
-	reach          interest.Reach  // positions that concern this Worker alone
+	reach          interest.Reach     // tells which positions concern peers
 	inbox          replicaTransport
 	replicas       map[int64]*replica
 	published      map[int64]*publication
@@ -88,6 +86,13 @@ type Worker struct {
 	retryRequests  []*request
 	arrive, depart func(Entity, WorkerID)
 	counters       workerCounters
+
+	// Network goroutines write these on every input. Keep them off the cache
+	// lines that the tick reads.
+	_              [64]byte
+	readyMu        sync.Mutex
+	ready, drained []*sessionRoute // routes with undelivered ingress
+	_              [64]byte
 }
 
 // WorkerStats reports cumulative inter-Worker traffic and authority changes.
