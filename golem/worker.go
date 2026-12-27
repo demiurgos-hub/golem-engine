@@ -57,9 +57,10 @@ type workerSimulation struct {
 // this Worker. Use the parent Server for Run, endpoint and lifecycle operations.
 type Worker struct {
 	*Server
-	scratch   []Entity
-	id        WorkerID
-	partition *Partitioner
+	scratch    []Entity
+	replicaBuf []byte
+	id         WorkerID
+	partition  *Partitioner
 	// Transfers claim both execution slots between frames. Never wait on a peer.
 	gate           sync.Mutex
 	sessionMu      sync.RWMutex // writers run in the Worker's execution slot

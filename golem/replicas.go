@@ -126,6 +126,34 @@ func (q *replicaQueue) recycle(m map[int64]update) {
 	q.mu.Unlock()
 }
 
+// Generated encoders append to unused tails. Once published, those bytes
+// must stay immutable even if a neighbour falls behind for many ticks.
+func (w *Worker) replicaBuffer() []byte {
+	if cap(w.replicaBuf) < 256 {
+		w.replicaBuf = make([]byte, 0, 4096)
+	}
+	return w.replicaBuf
+}
+
+func (w *Worker) sealReplica(data []byte) []byte {
+	if cap(data) <= 4096 {
+		w.replicaBuf = data[len(data):]
+	}
+	return data[:len(data):len(data)]
+}
+
+func (w *Worker) replicaDelta(d registry.ReplicationDeltaEntity, mask uint64) ([]byte, error) {
+	if a, ok := d.(registry.DirectFlushEntity); ok && a.Golem_DirectFlushSelf() == any(d) {
+		b, err := a.Golem_AppendDeltaMask(w.replicaBuffer(), mask)
+		if err != nil {
+			return nil, err
+		}
+		return w.sealReplica(b), nil
+	}
+	b, err := d.MarshalDeltaMask(mask)
+	return slices.Clone(b), err
+}
+
 func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 	id := e.EntityID()
 	s := &sample{ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
@@ -140,37 +168,44 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 	s.group = w.visibility.EntityGroup(id)
 	s.owner, _ = w.reg.Owner(id)
 	w.interestMu.Unlock()
-	data, err := e.FullUpdate()
-	if err != nil {
-		return nil, err
-	}
-	s.full = slices.Clone(data)
-	s.State = s.full
+	var err error
 	scoped, private := e.(registry.OwnerScopedEntity)
-	if private {
-		data, err = scoped.PublicFullUpdate()
+	if a, ok := e.(fullAppender); ok && a.Golem_DirectFlushSelf() == any(e) {
+		s.full = w.sealReplica(a.Golem_AppendFullUpdate(w.replicaBuffer(), false))
+		s.State = s.full
+		if private {
+			s.State = w.sealReplica(a.Golem_AppendFullUpdate(w.replicaBuffer(), true))
+		}
+	} else {
+		data, err := e.FullUpdate()
 		if err != nil {
 			return nil, err
 		}
-		s.State = slices.Clone(data)
+		s.full = slices.Clone(data)
+		s.State = s.full
+		if private {
+			data, err = scoped.PublicFullUpdate()
+			if err != nil {
+				return nil, err
+			}
+			s.State = slices.Clone(data)
+		}
 	}
 	// Each message includes a shared immutable recovery baseline. A slow peer
 	// that missed any intermediate mask can immediately resume from it.
 	if d, ok := e.(registry.ReplicationDeltaEntity); ok && prev != nil && prev.owner == s.owner && prev.Generation == gen && prev.Sequence+1 == s.Sequence {
 		if mask := d.LastFlushMask(); mask != 0 {
 			s.base = prev.Revision
-			data, err = d.MarshalDeltaMask(mask)
-			if err != nil {
+			if s.delta, err = w.replicaDelta(d, mask); err != nil {
 				return nil, err
 			}
-			s.delta = slices.Clone(data)
 			s.publicDelta = s.delta
 			if private {
-				data, err = d.MarshalDeltaMask(scoped.PublicReplicationMask(mask))
-				if err != nil {
-					return nil, err
+				if public := scoped.PublicReplicationMask(mask); public != mask {
+					if s.publicDelta, err = w.replicaDelta(d, public); err != nil {
+						return nil, err
+					}
 				}
-				s.publicDelta = slices.Clone(data)
 			}
 		}
 	}

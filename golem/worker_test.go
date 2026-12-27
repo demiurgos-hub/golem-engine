@@ -218,6 +218,33 @@ func TestPartitionBoundedQueues(t *testing.T) {
 	}
 }
 
+func TestReplicaPageOwnership(t *testing.T) {
+	var w Worker
+	// Simulate retained updates across page boundaries and a large message.
+	var saved [][]byte
+	for i := 1; i < 180; i++ {
+		n := 31 + i
+		if i == 25 {
+			n = 10000
+		}
+		buf := w.replicaBuffer()
+		for range n {
+			buf = append(buf, byte(i))
+		}
+		saved = append(saved, w.sealReplica(buf))
+	}
+	for i, data := range saved {
+		if len(data) != cap(data) {
+			t.Fatal("byte slice exposes unpublished tail")
+		}
+		for _, v := range data {
+			if int(v) != i+1 {
+				t.Fatal("earlier message overwritten")
+			}
+		}
+	}
+}
+
 func TestPartitionReplicaRevocationAndReuse(t *testing.T) {
 	workers := testWorkers(t)
 	a, b := workers[0], workers[1]
