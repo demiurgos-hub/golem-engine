@@ -64,7 +64,7 @@ type Worker struct {
 	gate           sync.Mutex
 	sessionMu      sync.RWMutex // writers run in the Worker's execution slot
 	localSessions  map[int64]*sessionRoute
-	ordered        []int64
+	ordered        []*sessionRoute
 	inbox          replicaTransport
 	replicas       map[int64]*replica
 	published      map[int64]*publication
