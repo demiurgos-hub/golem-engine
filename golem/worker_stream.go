@@ -76,3 +76,21 @@ func (w *Worker) publishWithStreams() (err error) {
 	}()
 	return w.publish()
 }
+
+// After UpdateGrid the interest pass uses cached positions and membership.
+// The tick goroutine can encode the same frame's dirty fields concurrently.
+// This helper takes over the interest lock and releases it after the diff.
+// The join must precede all reads of the spans, even on a failed flush.
+type workerDiffPass struct {
+	ready    sync.WaitGroup
+	arrivals map[int64]map[int64]uint64
+}
+
+func (w *Worker) computeStreamDiff(hasArrivals bool) {
+	defer w.diffPass.ready.Done()
+	defer w.endInterestPass()
+	w.interest.ComputeDiffsInto(&w.diffArena, nil)
+	if hasArrivals {
+		w.diffPass.arrivals = w.reconcileArrivalsLocked()
+	}
+}

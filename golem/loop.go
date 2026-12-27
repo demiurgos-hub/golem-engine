@@ -2855,13 +2855,22 @@ func (s *Server) runInterestTick() error {
 			needStayedIDs = true
 		}
 		s.diffArena.NeedStayedIDs = needStayedIDs
-		s.interest.ComputeDiffsInto(&s.diffArena, allow)
-		var arrivals map[int64]map[int64]uint64
-		if hasOrphans {
-			arrivals = s.reconcileArrivalsLocked()
+		var pass *workerDiffPass
+		if w := s.worker; w != nil && w.partition != nil && allow == nil &&
+			!s.usesDatagramStateUpdates() && s.onUpdates == nil && !s.hasReplicationObservers() &&
+			len(w.ordered) >= 256 && s.reg.AllDirectReporters() {
+			pass = &w.diffPass
+			pass.ready.Add(1)
+			go w.computeStreamDiff(hasOrphans)
+		} else {
+			s.interest.ComputeDiffsInto(&s.diffArena, allow)
+			if hasOrphans {
+				pass = &s.worker.diffPass
+				pass.arrivals = s.reconcileArrivalsLocked()
+			}
+			s.endInterestPass()
 		}
-		s.endInterestPass()
-		return s.deliverInterestArenaTick(ownershipPending, resyncs, arrivals)
+		return s.deliverInterestArenaTick(ownershipPending, resyncs, pass)
 	}
 
 	computed := s.interest.ComputeDiffsFiltered(allow)
@@ -3562,8 +3571,11 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 // deliverInterestArenaTick flushes dirty entities into a refcounted contiguous
 // slab and delivers single-space diffs from s.diffArena with zero steady-state
 // heap allocations on both reliable stream and eventual datagram lanes.
-func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}, arrivals map[int64]map[int64]uint64) error {
+func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}, diff *workerDiffPass) error {
 	defer s.diffArena.Reset()
+	if diff != nil {
+		defer diff.ready.Wait() // also protect the arena if a custom encoder panics
+	}
 	useDatagrams := s.usesDatagramStateUpdates()
 	// A WebSocket can join after the diff. If it contains only slots, stay
 	// on the compact path, which also handles late stream recipients. The
@@ -3606,6 +3618,11 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		&s.flushResult, slab.buf, wrapField, populateDeltas,
 		slotHot, slotOwner, s.flushedMeta[:0],
 	)
+	var arrivals map[int64]map[int64]uint64
+	if diff != nil {
+		diff.ready.Wait()
+		arrivals, diff.arrivals = diff.arrivals, nil
+	}
 	if err != nil {
 		s.flushResult.Reset()
 		s.flushedMeta = s.flushedMeta[:0]

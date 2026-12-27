@@ -88,6 +88,7 @@ type Worker struct {
 	counters       workerCounters
 	streamWakes    golemnet.StreamWakes
 	streamPass     workerStreamPass
+	diffPass       workerDiffPass
 	eventWakes     golemnet.StreamWakes // sessionMu
 	collectEvents  bool
 }

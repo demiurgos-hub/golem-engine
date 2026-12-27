@@ -534,3 +534,48 @@ func TestReplicaPeerSetOverflow(t *testing.T) {
 		t.Fatal("retained old peers")
 	}
 }
+
+func TestPartitionConcurrentDiffAndStreamSubmission(t *testing.T) {
+	w := testWorkers(t)[0]
+	w.config.StateUpdateLane = StateUpdateLaneStream
+	r := &replica{sample: &sample{
+		ReplicaView: ReplicaView{ID: 1, Position: Point{X: -54}, State: []byte{8, 1}},
+		full:        []byte{8, 1},
+	}}
+	if err := w.reg.AddWithoutSpawn(r); err != nil {
+		t.Fatal(err)
+	}
+	const n = 300
+	for i := range n {
+		sid := int64(i + 10)
+		w.routeSession(&sessionRoute{session: &Session{ID: sid, Transport: golemnet.TransportWebSocket}})
+		if err := w.AssignFOI(sid, 1, 10, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 3 {
+		w.tick++
+		if i != 0 {
+			r.dirty = true
+			r.handle.Mark()
+		}
+		if err := w.runInterestTick(); err != nil {
+			t.Fatal(err)
+		}
+		if w.updatingGrid || len(w.diffArena.Sessions) != 0 {
+			t.Fatal("delivery did not finish the interest pass")
+		}
+		if i != 0 && len(w.streamPass.jobs) != n {
+			t.Fatalf("queued %d of %d steady submissions", len(w.streamPass.jobs), n)
+		}
+		if err := w.publishWithStreams(); err != nil {
+			t.Fatal(err)
+		}
+		w.streamWakes.Flush()
+		for _, route := range w.ordered {
+			if depth := route.session.OutboundSnapshot(time.Now()).StreamBatchesQueued; depth != i+1 {
+				t.Fatalf("session %d: %d batches after pass %d", route.session.ID, depth, i+1)
+			}
+		}
+	}
+}
