@@ -52,6 +52,7 @@ type replica struct {
 	local              localBody
 	cell               *authorityCell // sample.cell
 	seen               *authority     // last directory value that kept this copy
+	handle             *registry.DirtyHandle
 }
 
 func (r *replica) EntityID() int64  { return r.sample.ID }
@@ -59,8 +60,12 @@ func (r *replica) TypeName() string { return r.sample.Type }
 func (r *replica) Position() (float32, float32) {
 	return float32(r.sample.Position.X), float32(r.sample.Position.Y)
 }
-func (r *replica) IsGlobal() bool                        { return r.sample.global }
-func (r *replica) FixedGlobal()                          {}
+func (r *replica) IsGlobal() bool { return r.sample.global }
+func (r *replica) FixedGlobal()   {}
+func (r *replica) BindDirtyHandle(h *registry.DirtyHandle) bool {
+	r.handle = h
+	return h != nil
+}
 func (r *replica) StateRevision() uint64                 { return r.sample.Revision }
 func (r *replica) FullUpdate() ([]byte, error)           { return r.sample.full, nil }
 func (r *replica) PublicFullUpdate() ([]byte, error)     { return r.sample.State, nil }
@@ -85,14 +90,57 @@ func (r *replica) PublicFlushUpdate() []byte {
 // A publication exists while an entity is within reach of another Worker, or
 // until every former subscriber was told that it left.
 type publication struct {
-	last  *sample
-	cell  *authorityCell
-	owned *authority // cell's value while this Worker owns the entity
-	peers map[WorkerID]bool
-	tick  uint64 // last publish pass that found the entity within reach
-	owner uint64 // registry.OwnerVersion that last.owner was read at
-	retry bool
+	last       *sample
+	cell       *authorityCell
+	owned      *authority // cell's value while this Worker owns the entity
+	generation uint64     // owned.generation
+	peers      workerSet  // accepted subscriptions
+	tick       uint64     // last publish pass that found the entity within reach
+	owner      uint64     // registry.OwnerVersion that last.owner was read at
+	retry      bool
 }
+
+func newPublication(cell *authorityCell, owned *authority) *publication {
+	return &publication{cell: cell, owned: owned, generation: owned.generation}
+}
+
+// workerSet holds the first 64 Workers without a map.
+type workerSet struct {
+	low  uint64
+	high map[WorkerID]struct{}
+}
+
+func (s *workerSet) empty() bool { return s.low == 0 && len(s.high) == 0 }
+func (s *workerSet) has(id WorkerID) bool {
+	if id < 64 {
+		return s.low&(1<<id) != 0
+	}
+	_, ok := s.high[id]
+	return ok
+}
+func (s *workerSet) set(id WorkerID, member bool) {
+	switch {
+	case id < 64 && member:
+		s.low |= 1 << id
+	case id < 64:
+		s.low &^= 1 << id
+	case !member:
+		delete(s.high, id)
+	default:
+		if s.high == nil {
+			s.high = make(map[WorkerID]struct{})
+		}
+		s.high[id] = struct{}{}
+	}
+}
+
+// outbox collects one pass's updates for a peer, which takes them under a
+// single lock.
+type outbox struct {
+	updates      []update
+	publications []*publication
+}
+
 type update struct {
 	id              int64
 	generation, seq uint64
@@ -101,6 +149,8 @@ type update struct {
 
 type replicaTransport interface {
 	offer(update) (bool, bool)
+	// offerAll reports each update's outcome as offer would.
+	offerAll(updates []update, report func(i int, accepted, merged bool))
 	drain() map[int64]update
 	recycle(map[int64]update)
 }
@@ -113,6 +163,17 @@ func newReplicaQueue() *replicaQueue { return &replicaQueue{items: make(map[int6
 func (q *replicaQueue) offer(u update) (bool, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.offerLocked(u)
+}
+func (q *replicaQueue) offerAll(updates []update, report func(int, bool, bool)) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, u := range updates {
+		accepted, merged := q.offerLocked(u)
+		report(i, accepted, merged)
+	}
+}
+func (q *replicaQueue) offerLocked(u update) (bool, bool) {
 	old, found := q.items[u.id]
 	if found && (old.generation > u.generation || old.generation == u.generation && old.seq > u.seq) {
 		return true, true
@@ -183,7 +244,7 @@ func (w *Worker) encodeDelta(e Entity, d registry.ReplicationDeltaEntity, mask u
 
 func (w *Worker) capture(e Entity, pub *publication, prev *sample) (*sample, error) {
 	id := e.EntityID()
-	gen := pub.owned.generation
+	gen := pub.generation
 	s := &sample{cell: pub.cell, authority: pub.owned, ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
 	if spatial, ok := e.(registry.Spatial3DEntity); ok {
 		_, y, _ := spatial.Position3D()
@@ -283,7 +344,36 @@ func (w *Worker) publish() error {
 			return err
 		}
 	}
+	w.sendUpdates()
 	return nil
+}
+
+func (w *Worker) sendUpdates() {
+	for i := range w.out {
+		out := &w.out[i]
+		if len(out.updates) == 0 {
+			continue
+		}
+		var coalesced, retries uint64
+		w.gateway.workers[i].inbox.offerAll(out.updates, func(k int, accepted, merged bool) {
+			pub := out.publications[k]
+			if !accepted {
+				pub.retry = true
+				retries++
+				return
+			}
+			if merged {
+				coalesced++
+			}
+			pub.peers.set(WorkerID(i), out.updates[k].value != nil)
+		})
+		w.counters.retries.Add(retries)
+		w.counters.coalesced.Add(coalesced)
+		w.counters.updates.Add(uint64(len(out.updates)) - retries)
+		clear(out.updates)
+		clear(out.publications)
+		out.updates, out.publications = out.updates[:0], out.publications[:0]
+	}
 }
 
 func (w *Worker) publishEntity(e Entity) error {
@@ -295,7 +385,7 @@ func (w *Worker) publishEntity(e Entity) error {
 		if pub == nil {
 			return nil
 		}
-		if len(pub.peers) == 0 {
+		if pub.peers.empty() {
 			delete(w.published, id)
 			return nil
 		}
@@ -309,7 +399,7 @@ func (w *Worker) publishEntity(e Entity) error {
 		if cell == nil {
 			return nil // Deleted within this pass. Its cell told the peers.
 		}
-		pub = &publication{cell: cell, owned: cell.Load(), peers: make(map[WorkerID]bool, 1)}
+		pub = newPublication(cell, cell.Load())
 		w.published[id] = pub
 	}
 	pub.tick = w.tick
@@ -330,16 +420,15 @@ func (w *Worker) publishEntity(e Entity) error {
 	// The value cannot change here. A handoff builds a new publication and a
 	// deletion drops this one.
 	var snapshot *sample
-	gen := pub.owned.generation
 	for _, peer := range w.gateway.workers {
 		if peer == w {
 			continue
 		}
 		visible := global || w.partition.sees(peer.id, q)
-		if !visible && !pub.peers[peer.id] {
+		if !visible && !pub.peers.has(peer.id) {
 			continue
 		}
-		u := update{id: id, generation: gen, seq: w.tick}
+		u := update{id: id, generation: pub.generation, seq: w.tick}
 		if visible {
 			if snapshot == nil {
 				var err error
@@ -350,21 +439,9 @@ func (w *Worker) publishEntity(e Entity) error {
 			}
 			u.value = snapshot
 		}
-		ok, merged := peer.inbox.offer(u)
-		if !ok {
-			pub.retry = true
-			w.counters.retries.Add(1)
-			continue
-		}
-		if merged {
-			w.counters.coalesced.Add(1)
-		}
-		w.counters.updates.Add(1)
-		if visible {
-			pub.peers[peer.id] = true
-		} else {
-			delete(pub.peers, peer.id)
-		}
+		out := &w.out[peer.id]
+		out.updates = append(out.updates, u)
+		out.publications = append(out.publications, pub)
 	}
 	pub.last = snapshot
 	return nil
@@ -467,6 +544,9 @@ func (w *Worker) acceptSample(s *sample) error {
 		r.dirty = r.dirty || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
 		r.sample, r.cell = s, s.cell
 		owner = prev.owner
+		if r.dirty && r.handle != nil {
+			r.handle.Mark()
+		}
 	}
 	w.interestMu.Lock()
 	if fresh || owner != s.owner {

@@ -398,6 +398,17 @@ type SessionEntry struct {
 	Transport Transport
 }
 
+// TouchSessions reads the queue state of the next sessions of a send loop. A
+// writer on another CPU changed those lines since the last tick. Reading a
+// group back to back overlaps the transfers. Keep the result alive.
+func TouchSessions(entries []SessionEntry) (sum int32) {
+	for i := range entries {
+		s := entries[i].Session
+		sum += int32(s.writerState.Load()) + s.streamQ.countAtomic.Load()
+	}
+	return sum
+}
+
 // SessionIDs returns a snapshot of all currently connected session IDs in
 // ascending order.
 func (l *Listener) SessionIDs() []int64 {

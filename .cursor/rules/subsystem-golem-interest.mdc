@@ -20,6 +20,8 @@ Each space has its own grid and global set. Space 0 uses dense live slots with a
 
 Grid slots track cell membership with swap removal. Same-cell moves update only coordinates. Dense cells have a sparse overflow path. Manager keeps the known sets and their reverse index synchronized on every enter, exit, reset and FOI removal. Only recycle a dead slot after all previous knowers are gone.
 
+`MayKnow` is the only method that is safe to call concurrently, after `TrackPresence`. Count an ID for as long as it holds a live or retired slot. `AppendWithinReach` refuses when the registry changed since `UpdateGrid`. `EnterStayed` turns one session's kept entities into entries after a handoff.
+
 `ComputeDiffsInto` fills a reusable `DiffArena` in ascending session ID order. Keep that order for `AppendSessionExited` to use binary search. `StayedDirect` borrows the stayed prefix of the session’s known slots, excluding new entries. Consume it before changing membership or computing the next diff. When nil, use the span in `StayedSlots`. Set `NeedStayedIDs` when the consumer also needs IDs. Reset the arena after delivery to drop borrowed references. With a single space, no globals and no policy filter, a session can reuse membership if the motion bound, arrival history and explicit boundary checks all hold. Deletions and teleports invalidate affected sessions. Keep the brute-force differential test and mixed-policy coverage.
 
 Depends on **`golem/registry`** for the `Entity` interface, `SpaceID`, `Registry.All()`, `SpacesInUse()` and `AppendSpaced()`. Does **not** import `golem`, `golem/net`, `golem/visibility`, or `golem/world`.

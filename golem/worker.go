@@ -73,6 +73,7 @@ type Worker struct {
 	replicas       map[int64]*replica
 	published      map[int64]*publication
 	samples        []byte // tail of the current chunk of published encodings
+	out            []outbox
 	stateWakes     net.StreamWakes
 	eventWakes     net.TickWakes
 	transfers      chan *handoff
@@ -182,6 +183,7 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 	}
 	g.attach(c.Connect)
 	for _, w := range g.workers {
+		w.out = make([]outbox, len(g.workers))
 		w.listener = g.listener
 	}
 	return s, nil

@@ -243,6 +243,7 @@ type Server struct {
 	spaceTransitionSeq   map[int64]uint64             // last space transition counter per session (interestMu)
 	spaceAckPending      map[int64]uint64             // latest transition awaiting SpaceAck per session (interestMu)
 	spaceAnnouncing      map[int64]SpaceID            // old announced space of planned, unsent transitions (interestMu)
+	touched              int32                        // keeps TouchSessions' reads alive
 	foiOrphanKnown       map[int64]map[int64]uint64   // RemoveFOI known sets: entity ID → revision (interestMu)
 	closedSessions       map[int64]struct{}           // sessions cleaned up on disconnect that the listener may still list (interestMu)
 	workerSimulation
@@ -3774,6 +3775,9 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	}
 
 	for i := range entries {
+		if i%8 == 0 {
+			s.touched += golemnet.TouchSessions(entries[i:min(i+8, len(entries))])
+		}
 		entry := &entries[i]
 		sid := entry.ID
 		for si < len(sessions) && sessions[si].SessionID < sid {

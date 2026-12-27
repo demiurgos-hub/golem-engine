@@ -16,6 +16,10 @@ Keep one Server lifecycle, Gateway, immutable Voronoi Partitioner and one indepe
 
 A Worker owns its scoped Server, entity instances, physics and navigation services, session membership and interest slots. A remote replica is an immutable network projection with a separate local prediction body. Do not expose it through Get, All or OwnedEntity, execute its gameplay callbacks or publish its predicted pose. Coalesced deltas need a full baseline. Check lifetime, authority generation and sequence before applying updates.
 
+Publish only entities within `Partitioner.reach`, taken from the interest grid when it still matches the registry. Reach must stay conservative against `Locate` and `sees`. Follow an entity's authority through its `authorityCell`. A deletion leaves a value without a Worker in the cell, and a reused ID gets another cell. Drain only routes listed in `Worker.ready`. A route that moves is listed again with its new owner. Sessions arriving on the stream lane are reconciled inside the arena pass. Do not send the other sessions through the full path, which also drops their interest certificates.
+
+A Worker holds its network writers until its last tick phase and releases them inside the measured tick, on errors too.
+
 Handoffs are direct, including teleports to non-neighbours without a replica. Reserve control queue capacity, claim the two simulation slots only between frames, and never wait for a busy peer. Prepare destination placement before withdrawal. Move the original Go entity once with no ordinary lifecycle hooks. Do not leave live entity references in the old registry's pending events. Move route ownership, known IDs, group membership and eventual feedback tracking with an avatar. The Gateway keeps the connection and per-session queues. Preserve transfer ordering and client revision floors.
 
 Run the partition tests with the race detector. Exercise the generated examples in their nested module using local source for the root and backends. Measure timing separately from race tests and unrelated workloads. Record workload, cadence, queue pressure and missing measurements.

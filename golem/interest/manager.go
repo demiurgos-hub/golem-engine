@@ -255,6 +255,7 @@ type Manager struct {
 	eventSeq        uint64
 	fullInvalidSeq  uint64
 	presence        *presence
+	touched         uint64 // keeps touchSessions' reads alive
 }
 
 // NewManager creates a Manager backed by spatial hash grids with the given cell size.
@@ -1315,6 +1316,18 @@ func (m *Manager) ComputeDiffsInto(arena *DiffArena, allow func(sessionID, entit
 	}
 }
 
+// Each session's state is a separate allocation that usually left the cache
+// since the last tick. Reading a group's lines back to back lets the CPU wait
+// for them together instead of once per session.
+const touchAhead = 8
+
+func touchSessions(group []*sessionState) (sum uint64) {
+	for _, ss := range group {
+		sum += ss.anchorEpoch + uint64(len(ss.knownSlots)) + ss.certEventSeq + uint64(ss.certWatch[0].gSlot)
+	}
+	return sum
+}
+
 // computeDiffsIntoFastSingleSpace is the inlined zero-closure, zero-map fast
 // path for single-space servers with no visibility groups and no global entities.
 // It uses exact kinetic bounding certificates with a bounded boundary watch
@@ -1341,7 +1354,10 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 	structEpoch := m.structEpoch
 	enteredBuf := m.enteredSlotsBuf[:0]
 
-	for _, ss := range m.sessionList {
+	for i, ss := range m.sessionList {
+		if i%touchAhead == 0 {
+			m.touched += touchSessions(m.sessionList[i:min(i+touchAhead, len(m.sessionList))])
+		}
 		enterStart := int32(len(arena.Entered))
 		stayStart := int32(len(arena.StayedSlots))
 		exitStart := int32(len(arena.Exited))

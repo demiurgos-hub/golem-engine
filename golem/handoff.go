@@ -309,10 +309,10 @@ func (w *Worker) adopt(h *handoff) error {
 	pub := src.published[id]
 	delete(src.published, id)
 	if pub == nil {
-		pub = &publication{cell: cell, peers: make(map[WorkerID]bool)}
+		pub = newPublication(cell, &a)
 	}
-	pub.owned = &a
-	delete(pub.peers, w.id)
+	pub.owned, pub.generation = &a, a.generation
+	pub.peers.set(w.id, false)
 	pub.last = nil
 	pub.retry = true
 	w.published[id] = pub
@@ -324,7 +324,7 @@ func (w *Worker) adopt(h *handoff) error {
 		if err != nil {
 			w.fault = err
 		}
-		pub.peers[src.id] = true
+		pub.peers.set(src.id, true)
 	}
 	w.moveSession(src, id)
 	if w.arrive != nil {

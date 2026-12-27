@@ -6,6 +6,11 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ## [Unreleased]
 
+### Changed
+
+- Partitioned servers spend less time per Worker tick. Only entities near a border are published to other Workers, a player crossing a border no longer slows replication for everyone on the destination Worker, and stream events sent during a Worker tick leave together with its state when the tick ends. Ordinary servers keep sending events immediately.
+- Busy WebSocket servers use fewer writer goroutines during large bursts. Clients that stop reading still cannot delay others.
+
 ### Added
 
 - Use `golem.NewPartitionedServer` to divide one continuous map between independently ticking Workers in one process. A shared Gateway keeps players connected across region changes and direct teleports. Set fixed Voronoi sites and a Worker visibility margin in Go. Cross-border physics is approximate. Multi-Worker snapshots, Inspector and transfers between Spaces are unavailable.

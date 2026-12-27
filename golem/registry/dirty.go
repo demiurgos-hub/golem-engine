@@ -199,6 +199,7 @@ type dirtyQueue struct {
 	pending []*DirtyHandle
 	spare   []*DirtyHandle // the previous batch's storage, reused
 	requeue []*DirtyHandle // handles to re-enqueue at the end of a flush
+	touched int64          // keeps touchEntities' reads alive
 }
 
 // take returns the pending handles. The caller returns the batch with release.
@@ -286,7 +287,7 @@ func (r *Registry) trackPublishedLocked(id int64, e Entity) {
 			h.isOwnerScoped = true
 		}
 		if reporter.BindDirtyHandle(h) {
-			if !h.isDirect {
+			if _, fixed := e.(FixedGlobalEntity); !h.isDirect && !fixed {
 				r.nonDirectCount.Add(1)
 			}
 			if r.polled == nil {
@@ -341,7 +342,7 @@ func (r *Registry) untrackPublishedLocked(id int64) {
 	delete(r.polled, id)
 	_, fixed := removed.(FixedGlobalEntity)
 	if h := r.reporters[id]; h != nil {
-		if !h.isDirect {
+		if !h.isDirect && !fixed {
 			r.nonDirectCount.Add(-1)
 		}
 		r.dirty.retire(h)
@@ -412,6 +413,21 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 	return nil
 }
 
+const touchAhead = 8
+
+// touchEntities reads the next generated entities and the handles after them,
+// so their cache misses overlap instead of adding up under each entity's lock.
+func touchEntities(batch []*DirtyHandle) (sum int64) {
+	for i, h := range batch[:min(2*touchAhead, len(batch))] {
+		if i >= touchAhead {
+			sum += h.id
+		} else if h.isDirect {
+			sum += h.entity.EntityID()
+		}
+	}
+	return sum
+}
+
 // flushReportersWrappedLocked is flushReportersLocked encoding deltas directly
 // into slab with an optional protobuf ServerMessage wrapper (wrapField > 0).
 // When slotHot != nil and an entity's interestSlot is in bounds, its delta
@@ -439,6 +455,9 @@ func (r *Registry) flushReportersWrappedLocked(
 	flushedCount := 0
 	slotLen := len(slotHot)
 	for i, h := range batch {
+		if i%touchAhead == 0 {
+			r.dirty.touched += touchEntities(batch[i:])
+		}
 		if h.retired.Load() {
 			continue
 		}
