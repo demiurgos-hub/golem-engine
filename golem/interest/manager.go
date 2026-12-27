@@ -3,6 +3,7 @@ package interest
 import (
 	"math"
 	"sort"
+	"sync/atomic"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
@@ -187,8 +188,9 @@ func (ss *sessionState) clearBit(slot uint32) {
 // continue to follow the visibility filter. Local filtering resumes when
 // the anchor returns to the grid.
 //
-// Not thread-safe; all methods must be called from the game tick goroutine.
+// Only MayHaveSlot supports concurrent reads. Call other methods from the game tick.
 type Manager struct {
+	slotCounts     *[1 << 14]atomic.Uint32
 	grid           *Grid                                 // space 0 grid
 	grids          map[registry.SpaceID]*Grid            // grids of spaces other than 0, created on demand
 	sessions       map[int64]*sessionState               // sessionID -> state
@@ -231,6 +233,27 @@ type Manager struct {
 	eventRing       [interestEventRingSize]interestEvent
 	eventSeq        uint64
 	fullInvalidSeq  uint64
+}
+
+// EnableSlotFilter enables concurrent negative lookups for event audiences.
+// Call before sharing the manager with other goroutines.
+func (m *Manager) EnableSlotFilter() {
+	if m.slotCounts != nil {
+		return
+	}
+	m.slotCounts = new([1 << 14]atomic.Uint32)
+	for id := range m.slotByID {
+		m.slotCounts[uint64(id)%uint64(len(m.slotCounts))].Add(1)
+	}
+	for id := range m.retiredSlotByID {
+		m.slotCounts[uint64(id)%uint64(len(m.slotCounts))].Add(1)
+	}
+}
+
+// MayHaveSlot reports whether a live or retained slot could exist for id.
+// It is safe during updates. A positive result requires a locked lookup.
+func (m *Manager) MayHaveSlot(id int64) bool {
+	return m.slotCounts == nil || m.slotCounts[uint64(id)%uint64(len(m.slotCounts))].Load() != 0
 }
 
 // NewManager creates a Manager backed by spatial hash grids with the given cell size.
@@ -294,6 +317,10 @@ func (m *Manager) allocSlot(id int64) uint32 {
 			return slot
 		}
 	}
+	// Reclaiming a retired ID above preserves its original count.
+	if m.slotCounts != nil {
+		m.slotCounts[uint64(id)%uint64(len(m.slotCounts))].Add(1)
+	}
 	if n := len(m.freeSlots); n > 0 {
 		slot := m.freeSlots[n-1]
 		m.freeSlots = m.freeSlots[:n-1]
@@ -313,6 +340,9 @@ func (m *Manager) maybeFreeDeadSlot(slot uint32) {
 	}
 	if m.retiredSlotByID != nil {
 		delete(m.retiredSlotByID, es.id)
+	}
+	if m.slotCounts != nil {
+		m.slotCounts[uint64(es.id)%uint64(len(m.slotCounts))].Add(^uint32(0))
 	}
 	es.entity = nil
 	es.id = 0
@@ -666,8 +696,7 @@ func (m *Manager) deleteEntitySlot(slot uint32) {
 	es.freshAtUpdate = 0
 	es.entity = nil
 	if len(es.knowers) == 0 {
-		es.id = 0
-		m.freeSlots = append(m.freeSlots, slot)
+		m.maybeFreeDeadSlot(slot)
 	} else {
 		if m.retiredSlotByID == nil {
 			m.retiredSlotByID = make(map[int64]uint32)

@@ -43,6 +43,42 @@ func sortedIDs(ids []int64) []int64 {
 	return out
 }
 
+func TestSlotFilterIncludesRetiredIDsUntilLastExit(t *testing.T) {
+	m := NewManager(4)
+	r := registry.NewRegistry()
+	add := func(id int64) {
+		t.Helper()
+		if err := r.Add(&testEntity{id: id}); err != nil {
+			t.Fatal(err)
+		}
+		m.UpdateGrid(r)
+	}
+	add(1)
+	add(2)
+	m.AssignFOI(10, 1, 5, 0)
+	m.ComputeDiffs()
+	r.DeleteEntity(2)
+	m.UpdateGrid(r)
+	m.EnableSlotFilter()
+	if !m.MayHaveSlot(1) || !m.MayHaveSlot(2) || m.MayHaveSlot(3) {
+		t.Fatal("filter must include a removed actor until its exit is processed")
+	}
+	add(2)
+	const collision = 2 + 1<<14
+	add(collision)
+	r.DeleteEntity(collision)
+	m.UpdateGrid(r)
+	if !m.MayHaveSlot(2) {
+		t.Fatal("colliding ID cleared a live slot")
+	}
+	r.DeleteEntity(2)
+	m.UpdateGrid(r)
+	m.ComputeDiffs()
+	if m.MayHaveSlot(2) {
+		t.Fatal("retained slot after last exit")
+	}
+}
+
 func TestComputeDiffsReusesScratchWithoutLeakingState(t *testing.T) {
 	reg := registry.NewRegistry()
 	anchor := &testEntity{id: 1, x: 0, y: 0}

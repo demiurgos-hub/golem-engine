@@ -16,7 +16,7 @@ During a Worker handoff export known IDs with RemoveFOI, then RestoreKnown only 
 
 Each space has its own grid and global set. Space 0 uses dense live slots with a bounded registry change log. A gap in that log, a new registry or a space change requires reconciliation with the published registry. Read positions independently of replication flushes. In 3D, project X and Z. The spaced path uses AppendSpaced. Resolve the session space from the anchor when present and otherwise keep the last space. Keep TestUpdateGridSpacedTracksRandomChanges passing.
 
-**Not thread-safe.** All methods are called exclusively from the game tick goroutine (single-writer), under Server `interestMu`. The parent **`golem`** package creates and drives the Manager inside `runLoop`; consumers interact via `Server.AssignFOI` / `Server.RemoveFOI`.
+The Manager has a single simulation writer under Server `interestMu`. Partitioned Workers enable an atomic negative filter before sharing it. Only `MayHaveSlot` allows concurrent queries. Include retired slots until the last knower leaves. Positive hits can include collisions and still need the exact locked lookup. Consumers interact via `Server.AssignFOI` / `Server.RemoveFOI`.
 
 Grid slots track cell membership with swap removal. Same-cell moves update only coordinates. Dense cells have a sparse overflow path. Manager keeps the known sets and their reverse index synchronized on every enter, exit, reset and FOI removal. Only recycle a dead slot after all previous knowers are gone.
 

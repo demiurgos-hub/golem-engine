@@ -156,6 +156,7 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 	s.gateway = g
 	for id := range p.regions {
 		local := newRuntime(s.config)
+		local.interest.EnableSlotFilter()
 		local.gateway = g
 		local.World = s.World
 		w := &Worker{Server: local, id: WorkerID(id), partition: p,

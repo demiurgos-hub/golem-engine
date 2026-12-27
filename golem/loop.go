@@ -1398,6 +1398,11 @@ func (s *Server) WaitReady(ctx context.Context) error {
 // SpawnAvatar; guarded by interestMu.
 func (s *Server) SessionsKnowing(entityID int64) []int64 {
 	if s.interest != nil {
+		// Avoid waiting on a different Worker's grid update for an entity
+		// that has never been near its region or has already left.
+		if !s.interest.MayHaveSlot(entityID) {
+			return nil
+		}
 		s.interestMu.Lock()
 		result := s.interest.AppendSessionsKnowing(nil, entityID)
 		s.interestMu.Unlock()
