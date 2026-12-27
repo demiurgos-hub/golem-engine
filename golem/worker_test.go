@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/demiurgos-hub/golem-engine/golem/nav/surface"
+	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
@@ -372,6 +373,41 @@ func TestPartitionRefreshOnlyIncomingSession(t *testing.T) {
 		!slices.Equal(a.Exited[arrived.ExitStart:arrived.ExitEnd], []int64{3, 99}) ||
 		len(arrived.StayedDirect) != 0 || arrived.StayStart != arrived.StayEnd || revs[12][99] != 8 {
 		t.Fatal("bad arrival refresh", a, revs)
+	}
+}
+
+func TestPartitionStreamPassJoined(t *testing.T) {
+	w := testWorkers(t)[0]
+	p := &w.streamPass
+	for _, cancel := range []bool{true, false} {
+		slab := w.acquireTickSlab()
+		slab.buf = append(slab.buf, 42)
+		const n = 301
+		sessions := make([]Session, n)
+		slab.RetainN(n)
+		for i := range sessions {
+			slab.frames = append(slab.frames, golemnet.SlabFrame{Len: 1})
+			p.add(slab, &sessions[i], i, i+1)
+		}
+		slab.Release()
+		if cancel {
+			p.cancel()
+			if refs := slab.refs.Load(); refs != 0 {
+				t.Fatalf("aborted delivery kept %d references", refs)
+			}
+			continue
+		}
+		if err := w.publishWithStreams(); err != nil {
+			t.Fatal(err)
+		}
+		if len(p.jobs) != 0 || p.slab != nil || slab.refs.Load() != n || p.stats.streamBatchedFrames != n || p.stats.streamWireMsgs != n {
+			t.Fatal("incomplete stream pass")
+		}
+		for i := range sessions {
+			if sessions[i].OutboundSnapshot(time.Now()).StreamBatchesQueued != 1 {
+				t.Fatalf("session %d was not queued before tick end", i)
+			}
+		}
 	}
 }
 

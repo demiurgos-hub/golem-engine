@@ -3742,6 +3742,11 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	} else {
 		defer localWakes.Flush()
 	}
+	var pass *workerStreamPass
+	if s.Partitioned() && canPoolSlab && defaultWrap && !populateDeltas && !s.config.SendServerTicks &&
+		len(entries) >= 256 && s.reg.AllDirectReporters() {
+		pass = &s.worker.streamPass
+	}
 	checkStamp := s.config.SendServerTicks
 	spawnGen := s.spawnGen
 	var total eventualStateSendStats
@@ -3821,6 +3826,10 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 					if canPoolSlab {
 						retainedUsed++
 						owner = slab
+					}
+					if pass != nil {
+						pass.add(slab, entry.Session, fStart, len(slabFrames))
+						continue
 					}
 					batch := slabFrames[fStart:len(slabFrames)]
 					if err := wakes.SendSlabBatchPrevalidated(entry.Session, slabBuf, batch, owner, checkStamp); err != nil {
@@ -3933,7 +3942,13 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		}
 	}
 
-	s.finishInterestPass(&result, total, deltasFlushed)
+	if pass != nil && len(pass.jobs) != 0 {
+		s.recordOrphanRemovals(&result)
+		s.cleanupVisibilityForRemovals(result.Removals)
+		pass.stats, pass.flushed = total, deltasFlushed
+	} else {
+		s.finishInterestPass(&result, total, deltasFlushed)
+	}
 	return nil
 }
 

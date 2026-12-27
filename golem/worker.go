@@ -83,6 +83,7 @@ type Worker struct {
 	arrive, depart func(Entity, WorkerID)
 	counters       workerCounters
 	streamWakes    golemnet.StreamWakes
+	streamPass     workerStreamPass
 }
 
 // WorkerStats reports cumulative inter-Worker traffic and authority changes.
@@ -325,6 +326,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		s.beginServerTick()
 	} else {
 		defer w.streamWakes.Flush() // error and panic paths
+		defer w.streamPass.cancel()
 		if err := w.receiveReplicas(); err != nil {
 			return err
 		}
@@ -370,7 +372,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	} else {
 		// Commit queue entries synchronously, but let publication finish
 		// before waking network writers to compete with other simulations.
-		err := w.publish()
+		err := w.publishWithStreams()
 		w.streamWakes.Flush()
 		if err != nil {
 			return err
