@@ -71,8 +71,8 @@ func testWriteGroup(t *testing.T, deferred bool) {
 				t.Fatal(err)
 			}
 		}
-		if j == 0 && deferred && len(b.pending) != n {
-			t.Fatalf("queued %d writers before Flush, want %d", len(b.pending), n)
+		if j == 0 && deferred && len(b.groups[0].pending) != n {
+			t.Fatalf("queued %d writers before Flush, want %d", len(b.groups[0].pending), n)
 		}
 		b.Flush()
 	}
@@ -174,6 +174,34 @@ func TestWriterNotificationsDuringContention(t *testing.T) {
 	for i, w := range g.list {
 		if w != want[i] {
 			t.Fatalf("writer %d missing or reordered", i)
+		}
+	}
+}
+
+func TestStreamWakesRoutesEachGroup(t *testing.T) {
+	for _, deferred := range []bool{false, true} {
+		groups := newWriteGroups()
+		b := StreamWakes{UntilFlush: deferred}
+		const n = 257
+		for i := range n {
+			for j := range groups {
+				s := &Session{ID: int64(i)}
+				s.writer.Store(&sessionWriter{group: &groups[j], session: s})
+				b.add(s)
+			}
+		}
+		b.Flush()
+		b.Flush()
+		for j := range groups {
+			g := &groups[j]
+			if len(g.list) != n || g.limit < 1 {
+				t.Fatalf("group %d has %d jobs, limit %d", j, len(g.list), g.limit)
+			}
+			for i, w := range g.list {
+				if w.group != g || w.session.ID != int64(i) {
+					t.Fatalf("group %d, index %d: misrouted writer", j, i)
+				}
+			}
 		}
 	}
 }

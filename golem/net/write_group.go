@@ -25,6 +25,23 @@ type writeGroup struct {
 	epoch                  uint64
 	busy, fresh            int // in I/O, and those that started since the last check
 	incoming               atomic.Pointer[writerBatch]
+	index                  int
+	_                      [64]byte // avoid sharing a cache line with the next group
+}
+
+const maxWriterGroups = 8
+
+// Each group drains a disjoint set of sessions. Leave scheduling headroom
+// for the simulation and read pumps, and distribute the remaining budget.
+func newWriteGroups() []writeGroup {
+	procs := runtime.GOMAXPROCS(0)
+	budget := max(2, procs-procs/4)
+	groups := make([]writeGroup, min(maxWriterGroups, budget))
+	for i := range groups {
+		groups[i].index = i
+		groups[i].limit = (budget + len(groups) - 1 - i) / len(groups)
+	}
+	return groups
 }
 
 const (
@@ -51,7 +68,9 @@ func (g *writeGroup) serve(ctx context.Context, s *Session) {
 	g.mu.Lock()
 	if g.ready.L == nil {
 		g.ready.L = g
-		g.limit = max(2, runtime.GOMAXPROCS(0))
+		if g.limit == 0 {
+			g.limit = max(2, runtime.GOMAXPROCS(0))
+		}
 	}
 	g.workers++
 	g.active++
@@ -269,15 +288,20 @@ func (w *sessionWriter) drain() bool {
 	return true
 }
 
+type groupedWakes struct {
+	group   *writeGroup
+	jobs    [64]*sessionWriter
+	n       int
+	pending []*sessionWriter
+}
+
 // StreamWakes collects ready writers during one synchronous send loop.
 // Its zero value is usable. Call Flush on all return paths.
 type StreamWakes struct {
-	jobs [64]*sessionWriter
-	n    int
 	// UntilFlush collects one simulation pass in reusable storage. Enable
 	// only with a bounded number of recipients, before the first send.
 	UntilFlush bool
-	pending    []*sessionWriter
+	groups     [maxWriterGroups]groupedWakes
 }
 
 func (b *StreamWakes) add(s *Session) {
@@ -289,34 +313,39 @@ func (b *StreamWakes) add(s *Session) {
 	if !s.claimWriter() {
 		return
 	}
+	sh := &b.groups[w.group.index]
+	if sh.group != w.group {
+		sh.flush()
+		sh.group = w.group
+	}
 	if b.UntilFlush {
-		if len(b.pending) != 0 && b.pending[0].group != w.group {
-			b.Flush()
-		}
-		b.pending = append(b.pending, w)
+		sh.pending = append(sh.pending, w)
 		return
 	}
-	if b.n > 0 && b.jobs[0].group != w.group {
-		b.Flush()
+	sh.jobs[sh.n] = w
+	sh.n++
+	if sh.n == len(sh.jobs) {
+		sh.flush()
 	}
-	b.jobs[b.n] = w
-	b.n++
-	if b.n == len(b.jobs) {
-		b.Flush()
+}
+
+func (sh *groupedWakes) flush() {
+	if len(sh.pending) != 0 {
+		sh.group.enqueue(sh.pending)
+		clear(sh.pending)
+		sh.pending = sh.pending[:0]
 	}
+	if sh.n > 0 {
+		sh.group.enqueue(sh.jobs[:sh.n])
+		clear(sh.jobs[:sh.n])
+		sh.n = 0
+	}
+	sh.group = nil
 }
 
 // Flush makes every collected session runnable and resets the batch.
 func (b *StreamWakes) Flush() {
-	if len(b.pending) != 0 {
-		b.pending[0].group.enqueue(b.pending)
-		clear(b.pending)
-		b.pending = b.pending[:0]
+	for i := range b.groups {
+		b.groups[i].flush()
 	}
-	if b.n == 0 {
-		return
-	}
-	b.jobs[0].group.enqueue(b.jobs[:b.n])
-	clear(b.jobs[:b.n])
-	b.n = 0
 }

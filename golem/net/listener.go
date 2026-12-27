@@ -25,7 +25,7 @@ import (
 // Listener manages client sessions and bridges the game-loop deltas to the
 // configured primary transport plus any explicitly mounted fallback handler.
 type Listener struct {
-	writers  writeGroup
+	writers  []writeGroup
 	registry *registry.Registry
 	config   Config
 
@@ -99,6 +99,7 @@ func NewListener(reg *registry.Registry, cfg Config) *Listener {
 		}
 	}
 	return &Listener{
+		writers:         newWriteGroups(),
 		registry:        reg,
 		config:          cfg,
 		sessions:        make(map[int64]*Session),
@@ -1367,7 +1368,8 @@ func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *h
 	if l.onConnect != nil {
 		l.onConnect(sess)
 	}
-	go l.writers.serve(ctx, sess)
+	group := &l.writers[uint64(sess.ID)%uint64(len(l.writers))]
+	go group.serve(ctx, sess)
 	sess.readPump(ctx, l.onMessage, l.onDatagram, l.onReliableUnordered, l.onReliableOrdered, l.onEventualStateFeedback, l.onSpaceAck, l.onEntityResync)
 	log.Printf("golem/net: session %d disconnected remote=%q transport=%q", sess.ID, sess.RemoteAddr, sess.TransportKind())
 	if l.onDisconnect != nil {
