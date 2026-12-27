@@ -121,7 +121,11 @@ func (s *Server) sessionOwnsEntity(sessionID, entityID int64) bool {
 }
 
 // entityIsOwnerScoped reports whether e implements OwnerScopedEntity.
+// Replicas mirror the remote authoritative entity's owner-scoping.
 func entityIsOwnerScoped(e Entity) bool {
+	if r, ok := e.(*replica); ok {
+		return r.sample.private
+	}
 	_, ok := e.(registry.OwnerScopedEntity)
 	return ok
 }
@@ -235,8 +239,16 @@ func (s *Server) streamDeltaForSession(sessionID, entityID int64, authDelta []by
 		}
 		return wrapped, true, nil
 	}
-	if r, ok := e.(*replica); ok && r.incremental && r.sample.publicDelta != nil {
-		return s.listener.Wrap(r.sample.publicDelta), true, nil
+	if r, ok := e.(*replica); ok && r.incremental {
+		if r.sample.deltaHasOwnerDiff && len(r.sample.publicDelta) == 0 {
+			publicCache[entityID] = nil
+			return nil, false, nil
+		}
+		if r.sample.publicDelta != nil {
+			wrapped := s.listener.Wrap(r.sample.publicDelta)
+			publicCache[entityID] = wrapped
+			return wrapped, true, nil
+		}
 	}
 	scoped := e.(registry.OwnerScopedEntity)
 	deltaEnt, ok := e.(registry.ReplicationDeltaEntity)

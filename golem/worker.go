@@ -67,6 +67,8 @@ type Worker struct {
 	inbox          replicaTransport
 	replicas       map[int64]*replica
 	published      map[int64]*publication
+	localGen       map[int64]uint64
+	peerOut        [][]pendingPeerUpdate
 	transfers      chan *handoff
 	pending        map[*handoff]bool
 	outgoing       map[int64]*handoff
@@ -159,6 +161,8 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 		w := &Worker{Server: local, id: WorkerID(id), partition: p,
 			localSessions: make(map[int64]*sessionRoute), inbox: newReplicaQueue(),
 			replicas: make(map[int64]*replica), published: make(map[int64]*publication),
+			localGen:     make(map[int64]uint64),
+			peerOut:      make([][]pendingPeerUpdate, len(p.regions)),
 			transfers:    make(chan *handoff, 1024),
 			pending:      make(map[*handoff]bool),
 			outgoing:     make(map[int64]*handoff),
@@ -384,6 +388,10 @@ type authority struct {
 	landing              Point
 }
 
+type authoritySlot struct {
+	state atomic.Pointer[authority]
+}
+
 // AuthorityGeneration captures a fence for asynchronous work on an entity.
 // A zero generation means this Worker has no current authority.
 func (w *Worker) AuthorityGeneration(id int64) uint64 {
@@ -397,12 +405,24 @@ func (w *Worker) AuthorityGeneration(id int64) uint64 {
 	return 0
 }
 
-func (g *Gateway) authority(id int64) authority {
+func (g *Gateway) authoritySlot(id int64) *authoritySlot {
 	a, _ := g.owners.Load(id)
+	if a == nil {
+		return nil
+	}
+	return a.(*authoritySlot)
+}
+
+func (g *Gateway) authority(id int64) authority {
+	slot := g.authoritySlot(id)
+	if slot == nil {
+		return authority{}
+	}
+	a := slot.state.Load()
 	if a == nil {
 		return authority{}
 	}
-	return a.(authority)
+	return *a
 }
 
 func (w *Worker) claim(id int64) error {
@@ -414,10 +434,21 @@ func (w *Worker) claim(id int64) error {
 		return fmt.Errorf("golem: entity ID %d is already present", id)
 	}
 	v := g.version.Add(1)
-	if _, exists := g.owners.LoadOrStore(id, authority{worker: w, generation: v, lifetime: v}); exists {
+	slot := &authoritySlot{}
+	slot.state.Store(&authority{worker: w, generation: v, lifetime: v})
+	if _, exists := g.owners.LoadOrStore(id, slot); exists {
 		return fmt.Errorf("golem: duplicate entity ID %d", id)
 	}
+	w.localGen[id] = v
 	for n := atomic.LoadInt64(&g.root.idCounter); id > n && !atomic.CompareAndSwapInt64(&g.root.idCounter, n, id); n = atomic.LoadInt64(&g.root.idCounter) {
 	}
 	return nil
+}
+
+func (w *Worker) unclaim(id int64) {
+	if slot := w.gateway.authoritySlot(id); slot != nil {
+		slot.state.Store(nil)
+	}
+	w.gateway.owners.Delete(id)
+	delete(w.localGen, id)
 }

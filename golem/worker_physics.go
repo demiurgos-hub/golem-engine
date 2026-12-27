@@ -45,6 +45,10 @@ type localBody struct {
 }
 
 func (w *Worker) capturePhysical(e Entity) (*physicalCopy, error) {
+	if w.physics == nil && w.space0.collision == nil && w.space0.collision3D == nil &&
+		w.space0.layers == nil && w.space0.layers3D == nil {
+		return nil, nil
+	}
 	id := e.EntityID()
 	legacy, err := w.planColliderAdd(&w.space0, e)
 	if err != nil {

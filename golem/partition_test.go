@@ -325,3 +325,83 @@ func TestPartitionRealClients(t *testing.T) {
 		})
 	}
 }
+
+func TestPartitionSafeInteriorAndReplicaDirectFlush(t *testing.T) {
+	// Verify safeInterior never disagrees with Locate or sees on asymmetric,
+	// 2-Worker, and 4-Worker layouts.
+	layouts := []PartitionConfig{
+		threeRegions(),
+		{Bounds: Bounds{Point{0, 0}, Point{1024, 1024}}, Sites: []Point{{256, 512}, {768, 512}}, WorkerFOI: 32},
+		{Bounds: Bounds{Point{0, 0}, Point{1024, 1024}}, Sites: []Point{{256, 256}, {768, 256}, {256, 768}, {768, 768}}, WorkerFOI: 32},
+		{Bounds: Bounds{Point{-100, -100}, Point{100, 100}}, Sites: []Point{{-60, -40}, {50, -30}, {10, 60}}, WorkerFOI: 12},
+	}
+	for li, cfg := range layouts {
+		p, err := newPartitioner(cfg)
+		if err != nil {
+			t.Fatalf("layout %d: %v", li, err)
+		}
+		for wid := WorkerID(0); int(wid) < len(cfg.Sites); wid++ {
+			if !p.hasSafe[wid] {
+				continue
+			}
+			b := p.safeInterior[wid]
+			for ix := 0; ix <= 10; ix++ {
+				for iy := 0; iy <= 10; iy++ {
+					q := Point{
+						X: b.Min.X + (b.Max.X-b.Min.X)*float64(ix)/10,
+						Y: b.Min.Y + (b.Max.Y-b.Min.Y)*float64(iy)/10,
+					}
+					if !p.isSafeInterior(wid, q) {
+						t.Fatalf("layout %d worker %d: point %v expected safe", li, wid, q)
+					}
+					got, ok := p.Locate(q)
+					if !ok || got != wid {
+						t.Fatalf("layout %d worker %d: Locate(%v) = (%d, %v)", li, wid, q, got, ok)
+					}
+					for peer := WorkerID(0); int(peer) < len(cfg.Sites); peer++ {
+						if peer != wid && p.sees(peer, q) {
+							t.Fatalf("layout %d worker %d: peer %d unexpectedly sees safe point %v", li, wid, peer, q)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Verify replica implements DirtyReporter + DirectFlushEntity and keeps
+	// AllDirectReporters true, and that border exit removes w.published entry.
+	srv, err := NewPartitionedServer(ServerConfig{CellSize: 8}, threeRegions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workers := srv.Workers()
+	a, b := workers[0], workers[1]
+	for _, w := range workers {
+		w.SetRemovalSerializer(func(id int64, rev uint64) ([]byte, error) { return []byte("gone"), nil })
+	}
+	// Put an entity near the border, replicate to b, then move deep into a's safeInterior.
+	e := person(10, -52)
+	if err := a.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	driveWorker(t, a)
+	driveWorker(t, b)
+	if _, ok := b.Replica(10); !ok {
+		t.Fatal("expected replica on b")
+	}
+	if !b.reg.AllDirectReporters() {
+		t.Fatal("replica broke AllDirectReporters fast path")
+	}
+	if a.published[10] == nil {
+		t.Fatal("expected border publication entry")
+	}
+	e.SetPosition(-140, 0)
+	driveWorker(t, a)
+	driveWorker(t, b)
+	if _, ok := b.Replica(10); ok {
+		t.Fatal("replica did not exit after moving to safe interior")
+	}
+	if a.published[10] != nil {
+		t.Fatal("safe interior entity retained stale publication entry")
+	}
+}

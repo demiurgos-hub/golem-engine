@@ -234,6 +234,7 @@ type Server struct {
 	listener             *golemnet.Listener
 	interest             *interest.Manager
 	visibility           *visibility.Manager
+	hasGroupedEntities   atomic.Bool                  // lock-free mirror of visibility.HasGroupedEntities()
 	retiredGroups        map[int64]struct{}           // group assignments awaiting deletion cleanup (interestMu)
 	broadcastKnown       map[int64]map[int64]struct{} // sessionID → known entity IDs (broadcast mode)
 	ownershipRefresh     map[int64]ownershipRefresh   // entityID → coalesced ownership confidentiality transition
@@ -1464,6 +1465,7 @@ func (s *Server) SetEntityVisibilityGroup(entityID int64, group string) {
 	defer s.interestMu.Unlock()
 	delete(s.retiredGroups, entityID)
 	s.visibility.SetEntityGroup(entityID, group)
+	s.hasGroupedEntities.Store(s.visibility.HasGroupedEntities())
 }
 
 // AssignFOI associates a session with a circular field of interest centred
@@ -2655,6 +2657,7 @@ func (s *Server) cleanupVisibilityForRemovals(removalIDs []int64) {
 		delete(s.retiredGroups, id)
 		s.visibility.RemoveEntity(id)
 	}
+	s.hasGroupedEntities.Store(s.visibility.HasGroupedEntities())
 }
 
 // cleanupVisibilityOnDisconnect clears session group membership, broadcast

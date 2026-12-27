@@ -187,7 +187,11 @@ func setTarget(e Entity, t TeleportTarget) {
 }
 
 func (w *Worker) offerMove(id int64, to WorkerID, t *TeleportTarget, result chan error) {
-	h := &handoff{id: id, source: w, gen: w.AuthorityGeneration(id), target: t, result: result, start: time.Now()}
+	gen := w.localGen[id]
+	if gen == 0 {
+		gen = w.AuthorityGeneration(id)
+	}
+	h := &handoff{id: id, source: w, gen: gen, target: t, result: result, start: time.Now()}
 	// The source is still running. No live pointer is read through the offer.
 	select {
 	case w.gateway.workers[to].transfers <- h:
@@ -241,10 +245,15 @@ func (w *Worker) acceptPending() {
 
 func (w *Worker) adopt(h *handoff) error {
 	src, id := h.source, h.id
-	a := w.gateway.authority(id)
-	if a.worker != src || a.generation != h.gen {
+	slot := w.gateway.authoritySlot(id)
+	if slot == nil {
 		return ErrAuthority
 	}
+	ap := slot.state.Load()
+	if ap == nil || ap.worker != src || ap.generation != h.gen {
+		return ErrAuthority
+	}
+	a := *ap
 	e, ok := src.Get(id)
 	if !ok {
 		return ErrAuthority
@@ -280,6 +289,7 @@ func (w *Worker) adopt(h *handoff) error {
 	src.interestMu.Lock()
 	group := src.visibility.EntityGroup(id)
 	src.visibility.RemoveEntity(id)
+	src.hasGroupedEntities.Store(src.visibility.HasGroupedEntities())
 	src.interestMu.Unlock()
 	src.reg.Withdraw(id, !e.IsGlobal() && !w.partition.sees(src.id, q))
 	if b, ok := e.(ServerBinder); ok {
@@ -297,29 +307,33 @@ func (w *Worker) adopt(h *handoff) error {
 		}
 	}
 	w.finishServices(e)
-	w.SetEntityVisibilityGroup(id, group)
+	if group != "" || w.hasGroupedEntities.Load() {
+		w.SetEntityVisibilityGroup(id, group)
+	}
 	a.worker = w
 	a.landing = q
 	a.generation = w.gateway.version.Add(1)
-	w.gateway.owners.Store(id, a)
+	slot.state.Store(&a)
+	delete(src.localGen, id)
+	w.localGen[id] = a.generation
 	pub := src.published[id]
 	delete(src.published, id)
 	if pub == nil {
-		pub = &publication{peers: make(map[WorkerID]bool)}
+		pub = &publication{}
 	}
-	delete(pub.peers, w.id)
+	pub.removePeer(w.id)
 	pub.last = nil
 	pub.retry = true
 	w.published[id] = pub
 	if e.IsGlobal() || w.partition.sees(src.id, q) {
 		snap, err := w.capture(e, a.generation, nil)
 		if err == nil {
-			err = src.acceptSample(snap)
+			err = src.acceptSample(snap, slot)
 		}
 		if err != nil {
 			w.fault = err
 		}
-		pub.peers[src.id] = true
+		pub.addPeer(src.id)
 	}
 	w.moveSession(src, id)
 	if w.arrive != nil {
