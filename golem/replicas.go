@@ -566,7 +566,7 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 		// Several private-only publications may have collapsed to one full
 		// owner refresh. A skipped public change still needs public recovery.
 		r.suppressPublic = prev.Generation == s.Generation && prev.owner == s.owner &&
-			s.mask != 0 && s.publicMask == 0 && prev.publicRevision == s.publicRevision &&
+			s.publicRevision < s.Revision && prev.publicRevision == s.publicRevision &&
 			(!r.dirty || r.suppressPublic)
 		r.dirty = r.dirty || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
 		r.sample = s

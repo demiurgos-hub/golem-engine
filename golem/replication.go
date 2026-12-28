@@ -290,6 +290,9 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 		}
 		if len(spawnData) > 0 {
 			if _, ok := spawnData[id]; ok {
+				if sessionDatagrams && s.Partitioned() {
+					s.clearEventualEntity(sessionID, id)
+				}
 				data, ok, err := s.wrappedFullForSession(sessionID, id, spawnData, wrappedFull, wrappedPublicFull)
 				if err != nil {
 					return stats, false, err

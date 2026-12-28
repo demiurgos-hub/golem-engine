@@ -3118,6 +3118,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		}
 	}
 
+	s.prepareReplicaCompacts(slab, tickGen)
 	hasSpawns := len(result.SpawnIDs) > 0
 	hasStayedSpawns := false
 	if hasSpawns {
@@ -3307,6 +3308,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				if spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
 						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
+							if isWT && s.Partitioned() {
+								tracker.clearEntity(id)
+							}
 							data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 							if err != nil {
 								return err
@@ -3494,6 +3498,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 			if !frame.fitsDatagram {
+				if frame.replica != 0 {
+					tracker.clearEntity(ch.id)
+				}
 				fallbackStreamFrames = append(fallbackStreamFrames, frame.stream)
 				continue
 			}
@@ -3559,6 +3566,13 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 	e, ok := s.reg.Get(entityID)
 	if !ok {
 		return nil, false, nil
+	}
+	if r, ok := e.(*replica); ok {
+		data := r.sample.full
+		if r.incremental {
+			data = r.sample.delta
+		}
+		return s.streamDeltaForSession(sid, entityID, data, authCache, publicCache)
 	}
 	view := s.viewForSession(sid, e)
 	if view == authoritativeView {

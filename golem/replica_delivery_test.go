@@ -1,0 +1,199 @@
+package golem
+
+import (
+	"bytes"
+	"fmt"
+	"testing"
+	"time"
+
+	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
+	"github.com/demiurgos-hub/golem-engine/internal/netwire"
+)
+
+func TestReplicaDatagramDelivery(t *testing.T) {
+	for _, callback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("callback=%t", callback), func(t *testing.T) {
+			srv, err := NewPartitionedServer(ServerConfig{Addr: freeUDPAddr(t), DevSelfSignedCert: true, CellSize: 8}, threeRegions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			startReplicationListener(t, srv)
+			dst, src := srv.Workers()[0], srv.Workers()[1]
+			if callback {
+				dst.OnUpdates(func([][]byte) {})
+			}
+			peer, stream, sid := partitionPeer(t, dst)
+			e := sampledActor()
+			e.x = -49
+			if err := src.CreateEntity(e); err != nil {
+				t.Fatal(err)
+			}
+			if err := dst.AssignFOI(sid, e.id, 10, 0); err != nil {
+				t.Fatal(err)
+			}
+			full := func(want []byte) {
+				t.Helper()
+				if stats := dst.ReplicationStats(); stats.StreamBatchedFrames != 1 || stats.DatagramBatchedFrames != 0 {
+					t.Fatalf("expected full state, got %+v", stats)
+				}
+				if got := mustReadReliableFrame(t, stream); !bytes.Equal(got, WrapEntityUpdate(want)) {
+					t.Fatalf("full %q, want %q", got, want)
+				}
+			}
+			quiet := func() {
+				t.Helper()
+				if stats := dst.ReplicationStats(); stats.StreamBatchedFrames+stats.DatagramBatchedFrames != 0 {
+					t.Fatalf("unexpected delivery %+v", stats)
+				}
+			}
+			publish := func(mask uint64) {
+				e.flushMask = mask
+				e.revision++
+				driveWorker(t, src)
+			}
+			step := func(mask uint64) {
+				t.Helper()
+				publish(mask)
+				driveWorker(t, dst)
+			}
+			driveWorker(t, src)
+			driveWorker(t, dst)
+			full(e.publicFull)
+			tracker := dst.eventualTrackers[sid]
+			record := func(mask uint64) netwire.Packet {
+				t.Helper()
+				if stats := dst.ReplicationStats(); stats.StreamBatchedFrames != 0 || stats.DatagramBatchedFrames != 1 {
+					t.Fatalf("expected one datagram record, got %+v", stats)
+				}
+				packet, err := netwire.DecodePacket(receiveReplicationDatagram(t, peer))
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, _ := e.MarshalCompactDeltaMask(mask)
+				if packet.Lane != netwire.LaneEventualState || !bytes.Equal(packet.Payload, golemnet.AppendCompactStateDatagramFrame(nil, want)) {
+					t.Fatalf("wrong record %q, want %q", packet.Payload, want)
+				}
+				changes, ok := tracker.inFlightChangesForToken(packet.StateToken)
+				if !ok || len(changes) != 1 || changes[0].id != e.id || changes[0].mask != mask || changes[0].full {
+					t.Fatalf("wrong ACK metadata: %+v", changes)
+				}
+				return packet
+			}
+			feedback := func(p netwire.Packet, delivered bool) {
+				dst.enqueueEventualStateFeedback(srv.gateway.route(sid).session, []golemnet.EventualStateDelivery{{Token: p.StateToken, Delivered: delivered}})
+			}
+			step(visibleField)
+			first := record(visibleField)
+			ackAllPackets(t, peer, first.Sequence)
+			for deadline := time.Now().Add(3 * time.Second); tracker.inFlightCount() != 0; {
+				dst.drainMessages()
+				if time.Now().After(deadline) {
+					t.Fatal("wire ACK was not consumed")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if callback == (dst.compactTickGen != 0) {
+				t.Fatal("wrong delivery path")
+			}
+
+			step(hiddenField)
+			quiet()
+			step(visibleField | hiddenField)
+			lost := record(visibleField)
+			feedback(lost, false)
+			driveWorker(t, dst)
+			retry := record(visibleField)
+			if retry.StateToken <= lost.StateToken {
+				t.Fatal("reused token")
+			}
+			feedback(lost, true)
+			feedback(lost, false)
+			driveWorker(t, dst)
+			quiet()
+			if tracker.inFlightCount() != 1 {
+				t.Fatal("stale feedback retired a retry")
+			}
+			// Nothing public changed in the latest sample. Its compact bytes
+			// cannot reconstruct the previously lost public field.
+			feedback(retry, false)
+			step(hiddenField)
+			full(e.publicFull)
+			if tracker.inFlightCount() != 0 || tracker.hasDirty() {
+				t.Fatal("full recovery did not retire the loss")
+			}
+			step(hiddenField)
+			quiet()
+
+			// A coalesced public change must survive a later private-only sample.
+			publish(visibleField)
+			step(hiddenField)
+			full(e.publicFull)
+			publish(hiddenField)
+			step(hiddenField)
+			quiet()
+
+			if !src.SetOwner(e.id, sid) {
+				t.Fatal("grant")
+			}
+			step(hiddenField)
+			full(e.full)
+			step(hiddenField)
+			private := record(hiddenField)
+			if !src.SetOwner(e.id, 0) {
+				t.Fatal("clear")
+			}
+			feedback(private, false)
+			step(visibleField | hiddenField)
+			full(e.publicFull)
+			feedback(private, false)
+			step(hiddenField)
+			quiet()
+
+			// Public and owner records have independent budgets, including
+			// the length prefix. The public record fits exactly.
+			budget := golemnet.EventualStateDatagramPayloadBudget()
+			e.compact = bytes.Repeat([]byte("X"), budget+1)
+			e.publicCompact = []byte{}
+			header, _ := e.MarshalCompactDeltaMask(visibleField)
+			e.publicCompact = bytes.Repeat([]byte("P"), budget-golemnet.CompactStateDatagramFramePayloadLen(header))
+			step(visibleField | hiddenField)
+			edge := record(visibleField)
+			if len(edge.Payload) != budget {
+				t.Fatalf("budget %d, got %d", budget, len(edge.Payload))
+			}
+			e.publicCompact = append(e.publicCompact, 'P')
+			step(visibleField | hiddenField)
+			full(e.publicFull)
+			feedback(edge, false)
+			driveWorker(t, dst)
+			quiet()
+			if tracker.inFlightCount() != 0 {
+				t.Fatal("oversized full state left stale feedback")
+			}
+
+			// A loss for one field and a new, unrelated public field require
+			// both values. Replaying only the latest record would lose one.
+			e.publicCompact = []byte("public")
+			step(visibleField)
+			old := record(visibleField)
+			feedback(old, false)
+			step(visibleField << 1)
+			full(e.publicFull)
+			if tracker.hasDirty() || tracker.inFlightCount() != 0 {
+				t.Fatal("unrepresentable loss left pending state")
+			}
+
+			// A same-mask update in flight already covers an older loss.
+			step(visibleField)
+			old = record(visibleField)
+			step(visibleField)
+			newer := record(visibleField)
+			feedback(old, false)
+			driveWorker(t, dst)
+			quiet()
+			feedback(newer, false)
+			driveWorker(t, dst)
+			record(visibleField)
+		})
+	}
+}

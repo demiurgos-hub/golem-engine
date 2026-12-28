@@ -54,6 +54,7 @@ type eventualStateFrame struct {
 	// ownerScoped marks frames of OwnerScopedEntity entities, whose private
 	// bytes are re-checked against the recipient's ownership before sending.
 	ownerScoped bool
+	replica     replicaReason
 }
 
 type eventualPreparedFrame struct {
@@ -566,7 +567,11 @@ func (t *eventualStateTracker) requeueLostChanges(lostToken uint64, lost []event
 			}
 		}
 		if reg != nil {
-			if _, ok := reg.Get(ch.id); !ok {
+			e, ok := reg.Get(ch.id)
+			if !ok {
+				continue
+			}
+			if r, remote := e.(*replica); remote && r.revoked.Load() {
 				continue
 			}
 		} else if isLive != nil && !isLive(ch.id) {
@@ -646,6 +651,9 @@ func (s *Server) eventualChangeForDelta(id int64) eventualStateChange {
 	e, ok := s.reg.Get(id)
 	if !ok {
 		return eventualStateChange{id: id, full: true}
+	}
+	if r, ok := e.(*replica); ok && r.incremental {
+		return eventualStateChange{id: id, mask: r.sample.mask}
 	}
 	if d, ok := e.(registry.ReplicationDeltaEntity); ok {
 		if mask := d.LastFlushMask(); mask != 0 {
@@ -767,6 +775,9 @@ func (s *Server) eventualFrameForEntity(e Entity, ch eventualStateChange) (event
 }
 
 func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, cache *eventualStateTickCache) (eventualStateFrame, bool, error) {
+	if r, ok := e.(*replica); ok {
+		return r.eventualFrame(s, ch), true, nil
+	}
 	if ch.full {
 		if ch.public && !entityIsOwnerScoped(e) {
 			return eventualStateFrame{}, true, fmt.Errorf("public full for eventual entity %d: missing OwnerScopedEntity", ch.id)
@@ -995,7 +1006,11 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		}
 		stats.add(sent)
 		for _, ch := range streamChanges {
-			t.clearDirty(ch.id)
+			if s.worker != nil && s.worker.replicas[ch.id] != nil {
+				t.clearEntity(ch.id)
+			} else {
+				t.clearDirty(ch.id)
+			}
 		}
 	}
 	return stats, nil
@@ -1015,7 +1030,12 @@ func (s *Server) publicEventualFrame(ch eventualStateChange, cache *eventualStat
 		if !ok {
 			return pub, eventualStateFrame{}, false, nil
 		}
-		pub.mask = e.(registry.OwnerScopedEntity).PublicReplicationMask(ch.mask)
+		if r, remote := e.(*replica); remote {
+			// A loss can outlive the sample whose mask it carried.
+			pub.mask = ch.mask & r.sample.publicFields
+		} else {
+			pub.mask = e.(registry.OwnerScopedEntity).PublicReplicationMask(ch.mask)
+		}
 		if pub.mask == 0 {
 			// Nothing public changed: the caller drops the change.
 			return pub, eventualStateFrame{}, true, nil
