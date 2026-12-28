@@ -61,7 +61,7 @@ func (s *Server) prepareReplicaCompacts(slab *tickSlab, gen uint32) {
 		off := len(slab.buf)
 		slab.buf = golemnet.AppendCompactStateDatagramFrame(slab.buf, v.compact)
 		sh.AuthOff = uint32(off)
-		sh.AuthLenFlags = registry.PackSlotCompactFlags(uint32(len(slab.buf)-off), false, different, separate)
+		sh.AuthLenFlags = replicaSlot | registry.PackSlotCompactFlags(uint32(len(slab.buf)-off), false, different, separate)
 		if separate {
 			off = len(slab.buf)
 			slab.buf = golemnet.AppendCompactStateDatagramFrame(slab.buf, v.publicCompact)

@@ -3242,6 +3242,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			nFrames := 0
 			pendingBytes := 0
 			needGeneral := false
+			var compactReplicas replicaVolume
 			for _, slot := range stayedSlots {
 				sh := &slotHot[slot]
 				if sh.Gen != tickGen {
@@ -3261,6 +3262,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				nFrames++
 				pendingChanges = append(pendingChanges, eventualStateChange{id: sh.ID, mask: sh.Mask})
 				pendingBytes += fLen
+				if flags&replicaSlot != 0 {
+					compactReplicas.add(fLen)
+				}
 			}
 			if !needGeneral {
 				if nFrames == 0 {
@@ -3276,6 +3280,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 					return err
 				}
 				tracker.markSent(token, pendingChanges)
+				s.commitCompact(compactReplicas, 0)
 				total.datagramBatchedFrames += nFrames
 				total.datagramWirePayloads++
 				continue
@@ -3287,6 +3292,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		// packet-loss retries, oversized/custom fallbacks, and racing WS clients.
 		clear(streamFrames)
 		streamFrames = streamFrames[:0]
+		var streamReplicas replicaStreamBatch
 
 		if span.EnterStart < span.EnterEnd {
 			for _, id := range arena.Entered[span.EnterStart:span.EnterEnd] {
@@ -3299,6 +3305,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 				if ok {
 					streamFrames = append(streamFrames, data)
+					streamReplicas.record(s, id, replicaInitial, len(data))
 				}
 			}
 		}
@@ -3317,6 +3324,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 							}
 							if ok {
 								streamFrames = append(streamFrames, data)
+								streamReplicas.record(s, id, replicaAuthority, len(data))
 							}
 							break
 						}
@@ -3338,6 +3346,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 				if ok {
 					streamFrames = append(streamFrames, data)
+					streamReplicas.record(s, sh.ID, 0, len(data))
 				}
 			}
 		}
@@ -3364,7 +3373,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		}
 		if hasResyncs && isWT {
 			var err error
-			streamFrames, err = s.appendEntityResyncFrames(sid, resyncs[sid], arena.Stayed[span.StayStart:span.StayEnd], tick, streamFrames)
+			streamFrames, err = s.appendEntityResyncFrames(sid, resyncs[sid], arena.Stayed[span.StayStart:span.StayEnd], tick, streamFrames, &streamReplicas)
 			if err != nil {
 				return err
 			}
@@ -3382,6 +3391,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 				return err
 			}
+			streamReplicas.commit(s)
 			total.streamBatchedFrames += len(streamFrames)
 			total.streamWireMsgs += chunks
 		}
@@ -3419,6 +3429,8 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		fStart := len(slabFrames)
 		pendingBytes := 0
 		disconnected := false
+		var compactReplicas replicaVolume
+		streamReplicas = replicaStreamBatch{}
 
 		flushDatagram := func() error {
 			if len(pendingChanges) == 0 {
@@ -3434,6 +3446,8 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				return err
 			}
 			tracker.markSent(token, pendingChanges)
+			s.commitCompact(compactReplicas, 0)
+			compactReplicas = replicaVolume{}
 			total.datagramBatchedFrames += len(pendingChanges)
 			total.datagramWirePayloads++
 			pendingChanges = pendingChanges[:0]
@@ -3475,6 +3489,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				slabFrames = append(slabFrames, sf)
 				pendingChanges = append(pendingChanges, ch)
 				pendingBytes += int(sf.Len)
+				if flags&replicaSlot != 0 {
+					compactReplicas.add(int(sf.Len))
+				}
 				continue
 			}
 
@@ -3500,6 +3517,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			if !frame.fitsDatagram {
 				if frame.replica != 0 {
 					tracker.clearEntity(ch.id)
+					streamReplicas.add(frame.replica, len(frame.stream))
 				}
 				fallbackStreamFrames = append(fallbackStreamFrames, frame.stream)
 				continue
@@ -3517,6 +3535,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			slabFrames = append(slabFrames, golemnet.SlabFrame{Off: uint32(start), Len: uint32(len(slab.buf) - start)})
 			pendingChanges = append(pendingChanges, ch)
 			pendingBytes += frame.payloadLen
+			if frame.replica != 0 {
+				compactReplicas.add(frame.payloadLen)
+			}
 		}
 		if disconnected {
 			continue
@@ -3538,6 +3559,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 				return err
 			}
+			streamReplicas.commit(s)
 			total.streamBatchedFrames += len(fallbackStreamFrames)
 			total.streamWireMsgs += chunks
 		}
@@ -3835,7 +3857,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	}
 	// Mark retained slots requiring a full refresh. Other recipients
 	// can still use the single-chunk path.
-	const refreshedSlot = registry.SlotDeltaLenMask + 1
+	s.markReplicaStreamSlots()
 	hasStayedSpawns := false
 	if hasSpawns {
 		spawnGen := s.spawnGen
@@ -3931,14 +3953,19 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				}
 				dst := slabFrames[fStart : fStart+len(stayedSlots)]
 				nFrames := 0
+				var replicas replicaVolume
 				for _, slot := range stayedSlots {
 					sh := slotHot[slot]
-					if sh.AuthLenFlags > maxSize {
+					size := sh.AuthLenFlags &^ replicaSlot
+					if size > maxSize {
 						nFrames = -1
 						break
 					}
-					if sh.AuthLenFlags != 0 {
-						dst[nFrames] = golemnet.SlabFrame{Off: sh.AuthOff, Len: sh.AuthLenFlags}
+					if size != 0 {
+						if sh.AuthLenFlags&replicaSlot != 0 {
+							replicas.add(int(size))
+						}
+						dst[nFrames] = golemnet.SlabFrame{Off: sh.AuthOff, Len: size}
 						nFrames++
 					}
 				}
@@ -3953,7 +3980,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 						owner = slab
 					}
 					if pass != nil {
-						pass.add(slab, entry.Session, fStart, len(slabFrames))
+						pass.add(slab, entry.Session, fStart, len(slabFrames)).replicas = replicas
 						continue
 					}
 					batch := slabFrames[fStart:len(slabFrames)]
@@ -3963,6 +3990,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 						}
 						return err
 					}
+					s.commitStreamDeltas(replicas)
 					total.streamBatchedFrames += nFrames
 					total.streamWireMsgs++
 					continue
@@ -3972,6 +4000,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 
 		clear(streamFrames)
 		streamFrames = streamFrames[:0]
+		var streamReplicas replicaStreamBatch
 
 		if span.EnterStart < span.EnterEnd {
 			for _, id := range arena.Entered[span.EnterStart:span.EnterEnd] {
@@ -3981,6 +4010,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				}
 				if ok {
 					streamFrames = append(streamFrames, data)
+					streamReplicas.record(s, id, replicaInitial, len(data))
 				}
 			}
 		}
@@ -3988,7 +4018,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		if len(stayedSlots) > 0 {
 			for _, slot := range stayedSlots {
 				sh := &slotHot[slot]
-				if flags := sh.AuthLenFlags &^ refreshedSlot; flags != 0 {
+				if flags := sh.AuthLenFlags &^ (refreshedSlot | replicaSlot); flags != 0 {
+					before := len(streamFrames)
 					if defaultWrap {
 						if flags&registry.SlotDeltaHasOwnerDiff == 0 {
 							fLen := flags & registry.SlotDeltaLenMask
@@ -4010,6 +4041,14 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 							streamFrames = append(streamFrames, scratch.wrappedPublicDelta[so.ID])
 						}
 					}
+					if sh.AuthLenFlags&replicaSlot != 0 && len(streamFrames) > before {
+						size := len(streamFrames[before])
+						if sh.AuthLenFlags&refreshedSlot != 0 {
+							streamReplicas.record(s, slotOwner[slot].ID, 0, size)
+						} else {
+							streamReplicas.deltas.add(size)
+						}
+					}
 				}
 				if hasStayedSpawns && spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
@@ -4020,6 +4059,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 							}
 							if ok {
 								streamFrames = append(streamFrames, data)
+								streamReplicas.record(s, id, replicaAuthority, len(data))
 							}
 							break
 						}
@@ -4062,6 +4102,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				}
 				return err
 			}
+			streamReplicas.commit(s)
 			total.streamBatchedFrames += len(streamFrames)
 			total.streamWireMsgs += chunks
 		}

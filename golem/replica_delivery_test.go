@@ -31,6 +31,7 @@ func TestReplicaDatagramDelivery(t *testing.T) {
 			if err := dst.AssignFOI(sid, e.id, 10, 0); err != nil {
 				t.Fatal(err)
 			}
+			var fullBytes, compactBytes uint64
 			full := func(want []byte) {
 				t.Helper()
 				if stats := dst.ReplicationStats(); stats.StreamBatchedFrames != 1 || stats.DatagramBatchedFrames != 0 {
@@ -39,6 +40,7 @@ func TestReplicaDatagramDelivery(t *testing.T) {
 				if got := mustReadReliableFrame(t, stream); !bytes.Equal(got, WrapEntityUpdate(want)) {
 					t.Fatalf("full %q, want %q", got, want)
 				}
+				fullBytes += uint64(len(WrapEntityUpdate(want)))
 			}
 			quiet := func() {
 				t.Helper()
@@ -73,6 +75,7 @@ func TestReplicaDatagramDelivery(t *testing.T) {
 				if packet.Lane != netwire.LaneEventualState || !bytes.Equal(packet.Payload, golemnet.AppendCompactStateDatagramFrame(nil, want)) {
 					t.Fatalf("wrong record %q, want %q", packet.Payload, want)
 				}
+				compactBytes += uint64(len(packet.Payload))
 				changes, ok := tracker.inFlightChangesForToken(packet.StateToken)
 				if !ok || len(changes) != 1 || changes[0].id != e.id || changes[0].mask != mask || changes[0].full {
 					t.Fatalf("wrong ACK metadata: %+v", changes)
@@ -194,6 +197,26 @@ func TestReplicaDatagramDelivery(t *testing.T) {
 			feedback(newer, false)
 			driveWorker(t, dst)
 			record(visibleField)
+
+			dst.storeEntityResync(sid, e.id)
+			driveWorker(t, dst)
+			full(e.publicFull)
+			want := ReplicaStats{
+				CompactRecords: 9, CompactBytes: compactBytes, FullRecords: 8, FullBytes: fullBytes,
+				Initial: 1, Ownership: 2, Coalesced: 1, Oversized: 1, Recovery: 2, Resync: 1,
+				LostRecords: 5, RetriedRecords: 2,
+			}
+			if got := dst.TakeReplicaStats(); got != want {
+				t.Fatalf("delivery counters = %+v, want %+v", got, want)
+			}
+			if got := dst.TakeReplicaStats(); got != (ReplicaStats{}) {
+				t.Fatalf("interval not reset: %+v", got)
+			}
+			before := src.Stats()
+			got := src.TakeReplicaStats()
+			if got.Merged != 2 || got.Samples != before.Updates || src.Stats() != before || got.CompactRecords+got.FullRecords != 0 {
+				t.Fatalf("queue counters %+v, cumulative %+v", got, before)
+			}
 		})
 	}
 }

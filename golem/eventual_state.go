@@ -13,6 +13,7 @@ type eventualStateChange struct {
 	mask   uint64
 	full   bool
 	public bool // true = serialize public/redacted payload for non-owners
+	retry  bool // contains fields requeued after a lost replica record
 }
 
 type eventualInFlightEntry struct {
@@ -199,6 +200,7 @@ func (t *eventualStateTracker) markDirtyFull(id int64) {
 func mergeEventualChange(existing, incoming eventualStateChange) eventualStateChange {
 	// Public is sticky until a full ownership refresh explicitly clears the tracker.
 	existing.public = existing.public || incoming.public
+	existing.retry = existing.retry || incoming.retry
 	if existing.full || incoming.full {
 		existing.full = true
 		existing.mask = 0
@@ -571,8 +573,14 @@ func (t *eventualStateTracker) requeueLostChanges(lostToken uint64, lost []event
 			if !ok {
 				continue
 			}
-			if r, remote := e.(*replica); remote && r.revoked.Load() {
-				continue
+			if r, remote := e.(*replica); remote {
+				if r.revoked.Load() {
+					continue
+				}
+				if t.srv != nil {
+					t.srv.worker.replicaStats.LostRecords++
+				}
+				ch.retry = true
 			}
 		} else if isLive != nil && !isLive(ch.id) {
 			continue
@@ -619,7 +627,8 @@ func (t *eventualStateTracker) subtractNewerInFlight(lostToken uint64, ch eventu
 			return eventualStateChange{}
 		}
 	}
-	return eventualStateChange{id: ch.id, mask: mask, public: ch.public}
+	ch.mask = mask
+	return ch
 }
 
 func (s *Server) eventualTracker(sessionID int64) *eventualStateTracker {
@@ -901,13 +910,16 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 	}
 
 	var (
-		scratch        = &s.eventualScratch
-		streamFrames   = scratch.streamFrames[:0]
-		streamChanges  = scratch.streamChanges[:0]
-		pendingChanges = scratch.pendingChanges[:0]
-		payloadBuf     *eventualPayloadBuf
-		pendingBytes   int
-		stats          eventualStateSendStats
+		scratch         = &s.eventualScratch
+		streamFrames    = scratch.streamFrames[:0]
+		streamChanges   = scratch.streamChanges[:0]
+		pendingChanges  = scratch.pendingChanges[:0]
+		payloadBuf      *eventualPayloadBuf
+		compactReplicas replicaVolume
+		retries         uint64
+		streamReplicas  replicaStreamBatch
+		pendingBytes    int
+		stats           eventualStateSendStats
 	)
 	defer func() {
 		clear(streamFrames)
@@ -934,6 +946,8 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 			return false, err
 		}
 		t.markSent(token, pendingChanges)
+		s.commitCompact(compactReplicas, retries)
+		compactReplicas, retries = replicaVolume{}, 0
 		stats.datagramBatchedFrames += len(pendingChanges)
 		stats.datagramWirePayloads++
 		pendingChanges = pendingChanges[:0]
@@ -971,6 +985,9 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 			continue
 		}
 		if !frame.fitsDatagram {
+			if frame.replica != 0 {
+				streamReplicas.add(frame.replica, len(frame.stream))
+			}
 			streamFrames = append(streamFrames, frame.stream)
 			streamChanges = append(streamChanges, ch)
 			continue
@@ -985,6 +1002,12 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 			payloadBuf = acquireEventualPayloadBuf()
 		}
 		pendingChanges = append(pendingChanges, ch)
+		if frame.replica != 0 {
+			compactReplicas.add(frame.payloadLen)
+			if ch.retry {
+				retries++
+			}
+		}
 		payloadBuf.buf = golemnet.AppendCompactStateDatagramFrame(payloadBuf.buf, frame.datagram)
 		pendingBytes += frame.payloadLen
 	}
@@ -1005,6 +1028,7 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 			return stats, err
 		}
 		stats.add(sent)
+		streamReplicas.commit(s)
 		for _, ch := range streamChanges {
 			if s.worker != nil && s.worker.replicas[ch.id] != nil {
 				t.clearEntity(ch.id)
@@ -1024,7 +1048,7 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 // what markSent records, so a retry after datagram loss stays public. cache may
 // be nil (prepared frames).
 func (s *Server) publicEventualFrame(ch eventualStateChange, cache *eventualStateTickCache) (eventualStateChange, eventualStateFrame, bool, error) {
-	pub := eventualStateChange{id: ch.id, full: ch.full, public: true}
+	pub := eventualStateChange{id: ch.id, full: ch.full, public: true, retry: ch.retry}
 	if !ch.full {
 		e, ok := s.reg.Get(ch.id)
 		if !ok {

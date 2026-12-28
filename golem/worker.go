@@ -90,6 +90,7 @@ type Worker struct {
 	arrive, depart func(Entity, WorkerID)
 	counters       workerCounters
 	handoffStats   HandoffStats // protected by gate, sampled on the tick
+	replicaStats   ReplicaStats
 	streamWakes    golemnet.StreamWakes
 	streamPass     workerStreamPass
 	diffPass       workerDiffPass

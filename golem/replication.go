@@ -230,6 +230,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 	ownerScopedDeltas := tick.ownerScopedDeltas
 	datagramCapable := s.usesDatagramStateUpdates() && transport == golemnet.TransportWebTransport
 	sessionDatagrams := datagramCapable && !plan.gated
+	var streamReplicas replicaStreamBatch
 	var (
 		streamFrames         = scratch.streamFrames[:0]
 		eventualDirty        = scratch.eventualDirty[:0]
@@ -255,6 +256,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 			continue
 		}
 		streamFrames = append(streamFrames, data)
+		streamReplicas.record(s, id, replicaInitial, len(data))
 	}
 
 	for _, id := range diff.Stayed {
@@ -278,6 +280,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 				}
 				if send {
 					streamFrames = append(streamFrames, data)
+					streamReplicas.record(s, id, 0, len(data))
 					if datagramCapable {
 						if ch, ok := eventualChanges[id]; ok {
 							if sch, ok := s.eventualChangeForSession(sessionID, ch); ok {
@@ -299,6 +302,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 				}
 				if ok {
 					streamFrames = append(streamFrames, data)
+					streamReplicas.record(s, id, replicaAuthority, len(data))
 				}
 			}
 		}
@@ -320,7 +324,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 		return stats, false, err
 	}
 	if datagramCapable {
-		streamFrames, err = s.appendEntityResyncFrames(sessionID, tick.entityResyncs[sessionID], diff.Stayed, tick, streamFrames)
+		streamFrames, err = s.appendEntityResyncFrames(sessionID, tick.entityResyncs[sessionID], diff.Stayed, tick, streamFrames, &streamReplicas)
 		if err != nil {
 			return stats, false, err
 		}
@@ -335,6 +339,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 			return stats, false, err
 		}
 		stats.add(sent)
+		streamReplicas.commit(s)
 	}
 	if sessionDatagrams {
 		sent, err := s.sendSessionEventualState(sessionID, eventualDirty, eventualDirectFrames, tick.eventualCache)

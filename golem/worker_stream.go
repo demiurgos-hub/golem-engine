@@ -13,6 +13,7 @@ import (
 type streamJob struct {
 	session  *Session
 	from, to int
+	replicas replicaVolume
 }
 
 type workerStreamPass struct {
@@ -26,14 +27,16 @@ type workerStreamPass struct {
 }
 
 type submissionLane struct {
-	frames int
-	writes int
-	err    error
+	frames   int
+	writes   int
+	err      error
+	replicas replicaVolume
 }
 
-func (p *workerStreamPass) add(slab *tickSlab, s *Session, from, to int) {
+func (p *workerStreamPass) add(slab *tickSlab, s *Session, from, to int) *streamJob {
 	p.slab = slab
-	p.jobs = append(p.jobs, streamJob{s, from, to})
+	p.jobs = append(p.jobs, streamJob{session: s, from: from, to: to})
+	return &p.jobs[len(p.jobs)-1]
 }
 
 // cancel returns references not handed to sessions on a failed pass.
@@ -68,6 +71,8 @@ func (p *workerStreamPass) submit(lane *submissionLane, wakes *golemnet.StreamWa
 		}
 		result.frames += len(batch)
 		result.writes++
+		result.replicas.records += job.replicas.records
+		result.replicas.bytes += job.replicas.bytes
 	}
 	*lane = result
 }
@@ -97,6 +102,7 @@ func (w *Worker) publishWithStreams() (err error) {
 		}
 		for i := range lanes {
 			lane := &p.lanes[i]
+			w.commitStreamDeltas(lane.replicas)
 			p.stats.streamBatchedFrames += lane.frames
 			p.stats.streamWireMsgs += lane.writes
 			if lane.err != nil {

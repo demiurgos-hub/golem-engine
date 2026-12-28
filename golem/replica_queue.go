@@ -123,6 +123,9 @@ func (w *Worker) flushReplicas(peer *Worker, box *replicaOutbox) {
 			continue
 		}
 		p.peers.set(peer.id, u.value != nil)
+		if u.value != nil {
+			w.replicaStats.Samples++
+		}
 		if u.value == nil && p.pending == 0 && !p.retry && p.peers.empty() {
 			delete(w.published, u.id)
 		}
@@ -130,9 +133,11 @@ func (w *Worker) flushReplicas(peer *Worker, box *replicaOutbox) {
 	failed := bits.OnesCount64(rejected)
 	w.counters.updates.Add(uint64(len(box.messages) - failed))
 	if failed != 0 {
+		w.replicaStats.Refused += uint64(failed)
 		w.counters.retries.Add(uint64(failed))
 	}
 	if merged != 0 {
+		w.replicaStats.Merged += uint64(bits.OnesCount64(merged))
 		w.counters.coalesced.Add(uint64(bits.OnesCount64(merged)))
 	}
 	clear(box.messages)
