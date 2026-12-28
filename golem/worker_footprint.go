@@ -3,6 +3,7 @@ package golem
 import (
 	"maps"
 	"math"
+	"sync"
 	"sync/atomic"
 
 	"github.com/demiurgos-hub/golem-engine/golem/interest"
@@ -19,10 +20,20 @@ type workerFootprint struct {
 
 type footprintState struct {
 	published   atomic.Pointer[workerFootprint]
+	publishing  atomic.Uint64
+	inherited   sync.Map // inheritedSubscription -> struct{}, coalesced until next publication
 	pending     map[int64]Point
 	peers       []*workerFootprint
 	staticRects int
 	changed     bool
+}
+
+func (f *workerFootprint) contains(id int64) bool {
+	if f == nil {
+		return false
+	}
+	_, ok := f.centers[id]
+	return ok
 }
 
 func (f *footprintState) include(id int64, q Point) {

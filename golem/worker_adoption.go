@@ -34,6 +34,10 @@ func (dst *Worker) adopt(h *handoff) (err error) {
 	if err != nil {
 		return err
 	}
+	seeds, err := tx.captureSurroundings()
+	if err != nil {
+		return err
+	}
 	// Capture intent before backend preparation. On commit, install it after
 	// any body detachments, which may themselves retire the old navigation.
 	navigation, err := prepareTransferNavigation(tx)
@@ -121,6 +125,9 @@ func (dst *Worker) adopt(h *handoff) (err error) {
 	if src != dst {
 		tx.moveEntities()
 		tx.publishReplicas()
+		if err := tx.installSurroundings(seeds); err != nil {
+			dst.fault = err
+		}
 		h.release()
 	} else {
 		tx.applyPoses()

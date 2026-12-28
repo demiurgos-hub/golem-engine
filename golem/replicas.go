@@ -68,6 +68,7 @@ type sample struct {
 type replica struct {
 	sample             *sample
 	revoked            *authorityFence
+	ignoreExitsThrough uint64
 	handle             *registry.DirtyHandle
 	dirty, incremental bool
 	suppressPublic     bool
@@ -362,6 +363,8 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 
 func (w *Worker) publish() error {
 	defer w.flushOutboxes()
+	w.footprint.publishing.Store(w.tick)
+	w.inheritSubscriptions()
 	w.refreshFootprints()
 	// Only bare direct reporters have stable positions after the grid pass.
 	// Callbacks and structural changes require a fresh registry snapshot.
@@ -405,7 +408,7 @@ func (w *Worker) publishEntity(e Entity) error {
 		if w.outgoing[id] == nil {
 			w.offerCrossing(id, dst)
 		}
-		if h := w.outgoing[id]; h == nil || h.component.grouped() {
+		if h := w.outgoing[id]; h == nil || h.component.grouped() || w.footprint.published.Load().contains(id) {
 			w.footprint.include(id, q)
 		}
 	}
@@ -497,7 +500,7 @@ func (w *Worker) receiveReplicas() error {
 		if r != nil && r.sample.Generation == u.generation {
 			revoked = r.revoked
 			source = r.sample.Authority
-			if r.sample.Sequence >= u.seq || revoked.Load() {
+			if r.sample.Sequence >= u.seq || revoked.Load() || u.value == nil && u.seq <= r.ignoreExitsThrough {
 				continue
 			}
 		} else {
@@ -585,6 +588,9 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 		r.sample = s
 		if r.dirty {
 			r.handle.Mark()
+		}
+		if r.reason == replicaAuthority {
+			r.ignoreExitsThrough = 0
 		}
 		if r.reason == replicaAuthority || r.reason == replicaOwnership {
 			w.clearEventualEntities([]int64{id})

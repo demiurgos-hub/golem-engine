@@ -117,6 +117,92 @@ func TestAuthorityGroupFootprint(t *testing.T) {
 	}
 }
 
+func TestAuthorityGroupPassengerCoverage(t *testing.T) {
+	root := audienceServer(t, StateUpdateLaneDatagram)
+	src, dst, peer := root.Workers()[0], root.Workers()[1], root.Workers()[2]
+	_, _, sid := partitionPeer(t, src)
+	lead, passenger := person(1, -52), person(2, -53)
+	if err := src.CreateEntity(lead); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.SpawnAvatar(root.gateway.route(sid).session, passenger, AvatarOptions{FOIRadius: 14, FOIMargin: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.CreateEntity(person(3, -66)); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.CreateEntity(person(4, 88)); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.CreateEntity(person(5, 96)); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.SetAuthorityGroup(1, 2, 4); err != nil {
+		t.Fatal(err)
+	}
+	driveWorker(t, src)
+	driveWorker(t, peer)
+	driveWorker(t, dst)
+	driveWorker(t, src)
+	requireAudience(t, root, 3, sid)
+	if _, ok := src.Replica(5); !ok {
+		t.Fatal("outlying member has no surroundings on the source")
+	}
+	lead.SetPosition(-49, 0)
+	passenger.SetPosition(-52, 0)
+	driveWorker(t, src)
+	acceptGroup(t, dst)
+	// No other Worker has advanced since the group moved.
+	driveWorker(t, dst)
+	requireAudience(t, root, 3, sid)
+	if _, ok := dst.Replica(5); !ok {
+		t.Fatal("destination lost a third Worker's replica")
+	}
+	// The publisher must issue an exit even when it never observed the
+	// temporary footprint on its new peer.
+	dst.DeleteEntity(4)
+	driveWorker(t, peer)
+	driveWorker(t, dst)
+	if _, ok := dst.Replica(5); ok {
+		t.Fatal("borrowed replica outlived its subscription")
+	}
+	passenger.SetPosition(-48, 0)
+	driveWorker(t, dst)
+	driveWorker(t, src)
+	driveWorker(t, dst)
+	requireAudience(t, root, 3)
+	if _, ok := dst.Replica(3); ok {
+		t.Fatal("source did not end the inherited subscription")
+	}
+}
+
+func TestRejectedAvatarKeepsCoverage(t *testing.T) {
+	ws := testWorkers(t)
+	src, dst := ws[0], ws[1]
+	avatar := person(1, -60)
+	if err := src.SpawnAvatar(&Session{ID: 91}, avatar, AvatarOptions{FOIRadius: 10, FOIMargin: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.CreateEntity(person(2, 2)); err != nil {
+		t.Fatal(err)
+	}
+	dst.AdmitTransfer(func(int64, Point) error { return p.ErrBusy })
+	avatar.SetPosition(0, 0)
+	for range 4 {
+		driveWorker(t, src)
+		driveWorker(t, dst)
+	}
+	if _, ok := src.interest.Known(91)[2]; !ok || src.Stats().Rejected == 0 {
+		t.Fatal("avatar lost visibility after rejected crossing")
+	}
+	dst.AdmitTransfer(nil)
+	driveWorker(t, src)
+	driveWorker(t, dst)
+	if src.footprint.published.Load() != nil || dst.AuthorityGeneration(1) == 0 {
+		t.Fatal("successful retry did not retire temporary coverage")
+	}
+}
+
 func TestAuthorityGroupFootprintIndex(t *testing.T) {
 	w := testWorkers(t)[0]
 	rng := rand.New(rand.NewSource(42))

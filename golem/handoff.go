@@ -218,6 +218,14 @@ func (w *Worker) acceptPending() {
 			h.release()
 			if err != nil {
 				h.reject(w.id, err)
+				// A rejected ordinary crossing can leave even a lone avatar
+				// beyond its region for many retries.
+				if h.target == nil && !h.component.grouped() {
+					if e, ok := src.Get(h.id); ok {
+						src.footprint.include(h.id, entityPoint(e))
+						src.publishFootprint()
+					}
+				}
 			} else {
 				w.takeMovedMessages(src)
 				src.counters.transfers.Add(1)

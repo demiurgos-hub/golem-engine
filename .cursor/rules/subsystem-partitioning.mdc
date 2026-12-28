@@ -28,6 +28,8 @@ Reject explicit links that introduce conflicting leads. A later joint between ex
 
 An outlying member extends its Worker's coverage by the Worker FOI around its own position. Use one immutable snapshot for conservative reach and exact publication. Reconsider unchanged entities when a peer's footprint changes. Each avatar still uses its own position and visibility policy.
 
+Carry immutable surroundings outside the target border at group handoff before the first destination simulation. Tell the original publisher about each inherited subscription so an immediate reversal cannot strand a replica. Ignore exits from publications predating that footprint. A rejected single avatar also needs extended coverage until it can return or complete the transfer.
+
 Worker broadcasts use the local session list. Parent broadcasts are global. SessionsKnowing on either scope reads the shared lifetime-aware index. Move each avatar's original known IDs and exit revision floors until a destination commits a visibility diff, including consecutive transfers before a tick. Withdrawal never retires an audience.
 
 Internal messages drain after session input and before navigation. Keep inboxes lazy, bounded and ordered by target lifetime. A transfer takes the queued prefix with takeMovedMessages after authority publication under both gates, before the next drain. Keep the original reservation until consumption. Handler selection belongs to the destination and gameplay callbacks run outside inbox locks. Ordinary servers use Worker zero and registry incarnations.
