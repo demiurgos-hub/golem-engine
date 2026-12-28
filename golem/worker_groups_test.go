@@ -31,6 +31,43 @@ func groupPeople(t *testing.T, w *Worker, ids ...int64) {
 	}
 }
 
+func TestAuthorityGroupDeleteDuringHandoff(t *testing.T) {
+	for _, phase := range []string{"departure", "arrival"} {
+		t.Run(phase, func(t *testing.T) {
+			ws := testWorkers(t)
+			src, dst := ws[0], ws[1]
+			groupPeople(t, src, 1, 2)
+			if err := src.SetAuthorityGroup(1, 2); err != nil {
+				t.Fatal(err)
+			}
+			passenger, _ := src.Get(2)
+			src.OnDeparture(func(e Entity, _ WorkerID) {
+				if phase == "departure" && e.EntityID() == 1 {
+					src.DeleteEntity(2)
+				}
+			})
+			var arrivals []int64
+			dst.OnArrival(func(e Entity, _ WorkerID) {
+				arrivals = append(arrivals, e.EntityID())
+				if phase == "arrival" && e.EntityID() == 1 {
+					dst.DeleteEntity(2)
+					dst.DeleteEntity(2)
+				}
+				if got, ok := dst.Get(2); !ok || got != passenger || dst.AuthorityGeneration(2) == 0 {
+					t.Fatal("arrival observed a partially deleted group")
+				}
+			})
+			moveMessageEntity(t, src, dst, 1, 0)
+			if !slices.Equal(arrivals, []int64{1, 2}) || passenger.(*walkingEntity).removed != 1 {
+				t.Fatalf("arrivals %v, removals %d", arrivals, passenger.(*walkingEntity).removed)
+			}
+			if _, ok := dst.Get(2); ok || dst.AuthorityGeneration(2) != 0 || dst.AuthorityGeneration(1) == 0 {
+				t.Fatal("deferred deletion did not retire only the passenger")
+			}
+		})
+	}
+}
+
 func TestAuthorityGroupAssociations(t *testing.T) {
 	for _, w := range []*Worker{NewServer(ServerConfig{}).Worker(), testWorkers(t)[0]} {
 		groupPeople(t, w, 1, 2, 3, 4)

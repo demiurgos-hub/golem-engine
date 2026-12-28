@@ -91,9 +91,13 @@ func (dst *Worker) adopt(h *handoff) (err error) {
 			return err
 		}
 	}
-	if src != dst && src.depart != nil {
-		for _, m := range tx.members {
-			src.depart(m.entity, dst.id)
+	if src != dst {
+		src.notifying, dst.notifying = tx, tx
+		defer tx.finishNotifications()
+		if src.depart != nil {
+			for _, m := range tx.members {
+				src.depart(m.entity, dst.id)
+			}
 		}
 	}
 
@@ -138,6 +142,19 @@ func (dst *Worker) adopt(h *handoff) (err error) {
 		}
 	}
 	return nil
+}
+
+// A departure can hand game data to a later arrival. Keep the entire
+// group live through remap, navigation and arrival callbacks. Other
+// operations on the newly installed entities remain available.
+func (tx *workerTransfer) finishNotifications() {
+	tx.src.notifying, tx.dst.notifying = nil, nil
+	for _, d := range tx.deletions {
+		// OnRemove can replace an ID before a second deletion is drained.
+		if a := tx.dst.gateway.authority(d.id); a.worker == tx.dst && a.lifetime == d.lifetime {
+			tx.dst.DeleteEntity(d.id)
+		}
+	}
 }
 
 func (h *handoff) validate(dst *Worker) error {

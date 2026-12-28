@@ -5,6 +5,36 @@ import (
 	"testing"
 )
 
+type replacingActor struct {
+	*walkingEntity
+	spawn func()
+}
+
+func (e *replacingActor) OnSpawn() { e.spawn() }
+
+func TestSpawnCleanupKeepsReplacementAuthority(t *testing.T) {
+	ws := testWorkers(t)
+	a, b := ws[0], ws[2]
+	replacement := person(9, 100)
+	e := &replacingActor{walkingEntity: person(9, -100)}
+	e.spawn = func() {
+		a.DeleteEntity(9)
+		if err := b.CreateEntity(replacement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := b.Get(9); !ok || got != replacement || b.AuthorityGeneration(9) == 0 {
+		t.Fatal("cleanup removed the replacement's authority")
+	}
+	b.DeleteEntity(9)
+	if replacement.removed != 1 {
+		t.Fatal("replacement could not be deleted")
+	}
+}
+
 func TestPartitionAuthorityBatchPublication(t *testing.T) {
 	workers := testWorkers(t)
 	a, b := workers[0], workers[1]

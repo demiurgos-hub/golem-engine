@@ -660,11 +660,19 @@ func (s *Server) CreateEntityIn(space SpaceID, e Entity, owner ...int64) error {
 // callbacks of the entity's space deletion is deferred to the next tick's input
 // boundary. Inside SpaceTransfer.RebuildPhysics, which must not call Server
 // APIs, deletion is deferred until MoveToSpace has finished (on the same tick),
-// so the transfer stays atomic.
+// so the transfer stays atomic. During Worker handoff notifications a member
+// is removed on the destination after all arrival hooks have finished.
 func (s *Server) DeleteEntity(id int64) {
 	s.requireLocal()
-	if s.Partitioned() && s.gateway.authority(id).worker != s.worker {
-		return
+	if s.Partitioned() {
+		a := s.gateway.authority(id)
+		if a.worker != s.worker {
+			return
+		}
+		if tx := s.worker.notifying; tx != nil && tx.exclude[id] {
+			tx.deletions = append(tx.deletions, memberIdentity{id: id, lifetime: a.lifetime})
+			return
+		}
 	}
 	if s.transferring {
 		s.transferDeletes = append(s.transferDeletes, id)

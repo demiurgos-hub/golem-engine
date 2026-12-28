@@ -56,14 +56,18 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 		}
 		setter.SetEntityID(s.nextID())
 	}
+	var claim authority
+	committed := false
 	if s.Partitioned() {
 		id := e.EntityID()
 		if err = s.worker.claim(id); err != nil {
 			return err
 		}
+		claim = s.gateway.authority(id)
 		defer func() {
-			if _, ok := s.reg.PublishedSpace(id); !ok {
-				s.gateway.owners.Delete(id)
+			// A rollback or spawn callback can release and reuse the ID.
+			if !committed {
+				s.gateway.owners.CompareAndDelete(id, claim)
 			}
 		}()
 	}
@@ -74,7 +78,6 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 		return err
 	}
 	id := e.EntityID()
-	committed := false
 	var rollback func() error
 	defer func() {
 		if !committed {
@@ -96,12 +99,11 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 	}
 	committed = true
 	if s.Partitioned() {
-		a := s.gateway.authority(id)
 		s.interestMu.Lock()
 		ownerID, _ := s.reg.Owner(id)
-		a.control.set(ownerID)
+		claim.control.set(ownerID)
 		s.interestMu.Unlock()
-		s.gateway.audiences.publish(id, a.lifetime)
+		s.gateway.audiences.publish(id, claim.lifetime)
 	}
 	registry.NotifySpawn(e)
 	return nil

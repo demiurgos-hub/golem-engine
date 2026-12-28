@@ -33,6 +33,7 @@ type workerTransfer struct {
 	src, dst  *Worker
 	lead      int64
 	members   []transferMember
+	deletions []memberIdentity
 	exclude   map[int64]bool
 	teleport  bool
 	placement PhysicsPlacementPolicy

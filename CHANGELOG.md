@@ -43,6 +43,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Deleting a group member during a handoff now leaves it available through the last arrival callback. The destination then removes it. Reusing an ID during `OnSpawn` no longer loses the replacement's authority.
+
 - WebTransport clients receive compact datagram updates for entities on other Workers when the baseline and visibility match. Missing baselines and unrecoverable losses still use reliable state.
 - Partitioned servers now honor `LogReplicationStats` and `GOLEM_LOG_REPLICATION_STATS`. The parent Server and admin endpoint report combined replication counts and the lowest completed Worker tick.
 - Linux dedicated-core placement falls back to ordinary scheduling when the proposed CPU mask could reduce Go's parallelism. The warning explains how to configure a compatible limit.

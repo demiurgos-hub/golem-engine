@@ -22,6 +22,8 @@ The session route owns player command sequencing. Preserve the route across avat
 
 Resolve each authority group from explicit links and connected physical components. Use the explicit lead or the lowest stable attached entity ID. Reserve all member lifetimes with one offer. Stage services and validate every landing before departure. Commit with only the two execution slots held. Publish all new authorities with one shared commit bit and give each new generation its own revocation fence. Finish each session handoff before arrival hooks. Never expose a partially migrated group.
 
+Hold member deletions through departure, handle remapping, navigation notifications and the last arrival. Apply them on the destination for the original lifetime only. Failed setup may remove only the claim it created. OnSpawn can delete and release an ID for immediate reuse elsewhere.
+
 An outlying member extends its Worker's coverage by the Worker FOI around its own position. Use one immutable snapshot for conservative reach and exact publication. Reconsider unchanged entities when a peer's footprint changes. Each avatar still uses its own position and visibility policy.
 
 Worker broadcasts use the local session list. Parent broadcasts are global. SessionsKnowing on either scope reads the shared lifetime-aware index. Move each avatar's original known IDs and exit revision floors until a destination commits a visibility diff, including consecutive transfers before a tick. Withdrawal never retires an audience.
