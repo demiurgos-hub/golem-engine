@@ -65,6 +65,17 @@ type workerReplies struct {
 	local, spare []*workerReply // tick responsibility follows source authority
 }
 
+func (m *workerMessaging) replyQueue() *workerReplies {
+	if q := m.replies.Load(); q != nil {
+		return q
+	}
+	q := new(workerReplies)
+	if m.replies.CompareAndSwap(nil, q) {
+		return q
+	}
+	return m.replies.Load()
+}
+
 func requestWorkerCommand[R any](ctx context.Context, from *Worker, sourceID *int64, target WorkerCommandTarget, command any, done func(*Worker, Entity, R, error)) error {
 	if from == nil || from.Server == nil || from.worker != from {
 		return ErrWorkerUnavailable
@@ -86,7 +97,7 @@ func requestWorkerCommand[R any](ctx context.Context, from *Worker, sourceID *in
 	}
 
 	m := from.messaging()
-	q := &m.replies
+	q := m.replyQueue()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if from.gateway.root.messagesStopped.Load() || from.messagesStopped.Load() {
@@ -152,7 +163,7 @@ func (r *workerReply) waiting(now time.Time) bool {
 }
 
 func (id workerReplyID) active() bool {
-	q := &id.origin.messaging().replies
+	q := id.origin.messaging().replies.Load()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	r := q.pending[id.seq]
@@ -160,9 +171,12 @@ func (id workerReplyID) active() bool {
 }
 
 func (id workerReplyID) complete(result any, err error) {
-	q := &id.origin.messaging().replies
+	q := id.origin.messaging().replies.Load()
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if id.origin.gateway.root.messagesStopped.Load() {
+		return // Finalization cancels requests still in flight at shutdown.
+	}
 	now := time.Now()
 	if r := q.pending[id.seq]; r != nil && r.waiting(now) {
 		r.ctx, r.result, r.err, r.completed = nil, result, err, now
@@ -173,14 +187,9 @@ func (id workerReplyID) complete(result any, err error) {
 // polling responsibility even for requests still waiting on another Worker.
 // Like command prefixes these retain their original reservation.
 func (w *Worker) takeMovedReplies(in *workerReplies) {
+	// Even a currently empty queue can have its first admission underway.
+	// The lock pairs with the sender's authority check before publication.
 	in.mu.Lock()
-	defer in.mu.Unlock()
-	if len(in.local) == 0 {
-		return
-	}
-	out := &w.messaging().replies
-	out.mu.Lock()
-	defer out.mu.Unlock()
 	keep := in.local[:0]
 	var moved []*workerReply
 	for _, r := range in.local {
@@ -196,9 +205,13 @@ func (w *Worker) takeMovedReplies(in *workerReplies) {
 	clear(in.local[len(keep):])
 	in.local = keep
 	in.poll.Store(len(keep) > 0)
+	in.mu.Unlock()
 	if len(moved) != 0 {
+		out := w.messaging().replyQueue()
+		out.mu.Lock()
 		out.local = append(moved, out.local...)
 		out.poll.Store(true)
+		out.mu.Unlock()
 	}
 }
 
@@ -239,7 +252,7 @@ func (w *Worker) deliverReply(r *workerReply, now time.Time) bool {
 		}
 	}
 	m := r.id.origin.messaging()
-	q := &m.replies
+	q := m.replies.Load()
 	q.mu.Lock()
 	if r.source.lifetime != 0 && entity == nil {
 		r.ctx, r.result, r.err = nil, nil, ErrWorkerSourceStale
@@ -261,7 +274,10 @@ func (w *Worker) deliverReply(r *workerReply, now time.Time) bool {
 }
 
 func (m *workerMessaging) discardReplies() {
-	q := &m.replies
+	q := m.replies.Load()
+	if q == nil {
+		return
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, r := range q.pending {

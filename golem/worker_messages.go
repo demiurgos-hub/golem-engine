@@ -83,7 +83,7 @@ type workerMessage struct {
 
 type workerMessaging struct {
 	stats    workerMessageStats
-	replies  workerReplies
+	replies  atomic.Pointer[workerReplies]
 	handlers sync.Map // concrete Go payload type -> *workerCommandHandler
 	reserved atomic.Int64
 	ready    atomic.Bool
@@ -212,7 +212,9 @@ func (w *Worker) takeMovedMessages(src *Worker) {
 	if in == nil || src == w {
 		return
 	}
-	w.takeMovedReplies(&in.replies)
+	if q := in.replies.Load(); q != nil {
+		w.takeMovedReplies(q)
+	}
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	if in.count == 0 {
@@ -286,8 +288,8 @@ func (w *Worker) drainRequests() {
 	if m.ready.Load() {
 		w.dispatchRequests(m)
 	}
-	if m.replies.poll.Load() {
-		w.drainReplies(&m.replies)
+	if q := m.replies.Load(); q != nil && q.poll.Load() {
+		w.drainReplies(q)
 	}
 }
 

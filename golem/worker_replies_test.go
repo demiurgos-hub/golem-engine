@@ -11,6 +11,18 @@ import (
 
 type tradeReply struct{ Quantity int }
 
+func TestWorkerRepliesLazy(t *testing.T) {
+	w := NewServer(ServerConfig{}).Worker()
+	RegisterWorkerCommand(w, func(WorkerID, testWorkerCommand) (any, error) { return tradeReply{42}, nil })
+	if err := SendWorkerCommand(w, WorkerTarget(0), testWorkerCommand{}); err != nil {
+		t.Fatal(err)
+	}
+	driveWorker(t, w)
+	if w.messaging().replies.Load() != nil || w.WorkerMessagingStats().Executed != 1 {
+		t.Fatal("one-way command allocated reply tracking")
+	}
+}
+
 func TestWorkerRepliesOrdinary(t *testing.T) {
 	w := NewServer(ServerConfig{}).Worker()
 	source := person(1, 0)
@@ -118,7 +130,7 @@ func TestWorkerRepliesAdmission(t *testing.T) {
 	}
 	driveWorker(t, b)
 	driveWorker(t, a)
-	if got := a.WorkerMessagingStats(); got != (WorkerMessagingStats{Rejected: uint64(len(tests) + 1)}) || len(a.messaging().replies.pending) != 0 {
+	if got := a.WorkerMessagingStats(); got != (WorkerMessagingStats{Rejected: uint64(len(tests) + 1)}) || len(a.messaging().replies.Load().pending) != 0 {
 		t.Fatal("leaked rejected requests", got)
 	}
 }
@@ -368,13 +380,40 @@ func TestWorkerRepliesShutdown(t *testing.T) {
 		}
 		for _, w := range workers {
 			m := w.messaging()
-			q := &m.replies
-			if q.pending != nil || q.local != nil || q.spare != nil || q.poll.Load() || m.reserved.Load() != 0 {
+			q := m.replies.Load()
+			if m.reserved.Load() != 0 || q != nil && (q.pending != nil || q.local != nil || q.spare != nil || q.poll.Load()) {
 				t.Fatal("retained reply state", w.id)
 			}
 		}
 		if got := s.WorkerMessagingStats(); got.PendingReplies != 0 || got.Cancellations != 1 || got.Expired != 1 {
 			t.Fatal(got)
+		}
+	}
+}
+
+func TestWorkerRepliesShutdownInHandler(t *testing.T) {
+	for _, s := range []*Server{NewServer(ServerConfig{}), testWorkers(t)[0].gateway.root} {
+		workers := s.Workers()
+		w, dst := workers[0], workers[len(workers)-1]
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		RegisterWorkerCommand(dst, func(WorkerID, testWorkerCommand) (any, error) {
+			cancel()
+			<-s.runCtx.Done() // Shutdown starts before the handler returns.
+			return tradeReply{42}, nil
+		})
+		if err := RequestWorkerCommand(t.Context(), w, WorkerTarget(dst.id), testWorkerCommand{}, func(tradeReply, error) {
+			t.Error("callback after shutdown")
+		}); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		err := s.Run(ctx)
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if got := s.WorkerMessagingStats(); got.PendingReplies != 0 || got.Cancellations != 1 || got.Executed != 1 {
+			t.Fatal("late result won after shutdown", got)
 		}
 	}
 }
