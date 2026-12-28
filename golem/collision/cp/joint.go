@@ -39,8 +39,11 @@ const (
 // Limits are distances for Slide, angles for RotaryLimit. Rest is a length
 // or angle for the two springs. Motor Rate is in radians per second.
 // Set OverrideLimits to specify all three solver limits, including zero.
+// GameplayPivot makes ReadBack and WorkerPose report the stationary end of
+// a world pivot (for example a door hinge) instead of the body position.
 type JointDesc struct {
 	Kind                             JointKind
+	GameplayPivot                    bool
 	AnchorA, AnchorB                 cp.Vector
 	GrooveA, GrooveB                 cp.Vector
 	Distance, Min, Max               float64
@@ -151,10 +154,23 @@ func (d JointDesc) build(a, b *cp.Body) *cp.Constraint {
 
 // AddJoint creates a managed constraint against two local bodies, including
 // helpers or Space().StaticBody. At least one endpoint must be dynamic.
+// A dynamic body can have at most one GameplayPivot, attached to a static body.
 func (b *CpBackend) AddJoint(a, z *cp.Body, d JointDesc) (JointID, error) {
 	if spaceLocked(b.space) || a == nil || z == nil || a == z || !b.space.ContainsBody(a) || !b.space.ContainsBody(z) ||
 		a.GetType() != cp.BODY_DYNAMIC && z.GetType() != cp.BODY_DYNAMIC || !d.valid() {
 		return 0, errors.New("collisioncp: invalid joint, endpoints or locked space")
+	}
+	if d.GameplayPivot {
+		if d.Kind != Pivot || a.GetType() != cp.BODY_STATIC && z.GetType() != cp.BODY_STATIC {
+			return 0, errors.New("collisioncp: GameplayPivot requires a pivot to a static body")
+		}
+		body := a
+		if a.GetType() == cp.BODY_STATIC {
+			body = z
+		}
+		if b.gameplayPivot(body) != nil {
+			return 0, errors.New("collisioncp: body already has a gameplay pivot")
+		}
 	}
 	c := d.build(a, z)
 	if d.Kind == Pin {

@@ -8,32 +8,44 @@ import (
 	cp "github.com/jakecoffman/cp/v2"
 )
 
-func gameplayAnchor(body *cp.Body) cp.Vector {
-	p := body.Position()
-	// The static end is stationary even when the solver has pivot error.
+func (b *CpBackend) gameplayPivot(body *cp.Body) *cp.PivotJoint {
+	if b.degree[body] == 0 {
+		return nil
+	}
+	var pivot *cp.PivotJoint
 	body.EachConstraint(func(c *cp.Constraint) {
-		if pivot, ok := c.Class.(*cp.PivotJoint); ok && pivot != nil {
-			if c.A().GetType() == cp.BODY_STATIC {
-				p = c.A().LocalToWorld(pivot.AnchorA)
-			} else if c.B().GetType() == cp.BODY_STATIC {
-				p = c.B().LocalToWorld(pivot.AnchorB)
-			}
+		if j := b.byConstraint[c]; j != nil && j.desc.GameplayPivot {
+			pivot, _ = c.Class.(*cp.PivotJoint)
 		}
 	})
-	return p
+	return pivot
 }
 
-// WorkerPose reports the physical pose with a stationary gameplay anchor
-// for direct world pivots. Deferred circles retain entity-driven poses.
+func (b *CpBackend) gameplayAnchor(body *cp.Body) cp.Vector {
+	// The static end is stationary even when the solver has pivot error.
+	if pivot := b.gameplayPivot(body); pivot != nil {
+		if pivot.A().GetType() == cp.BODY_STATIC {
+			return pivot.A().LocalToWorld(pivot.AnchorA)
+		}
+		if pivot.B().GetType() == cp.BODY_STATIC {
+			return pivot.B().LocalToWorld(pivot.AnchorB)
+		}
+	}
+	return body.Position()
+}
+
+// WorkerPose reports a dynamic body's position (or opted-in GameplayPivot)
+// and angle. Kinematic poses, including deferred circles, are game-driven.
 func (b *CpBackend) WorkerPose(id int64) (collision.Vec2, float64, bool, error) {
-	body := b.entries[id].body
-	if body == nil {
+	e := b.entries[id]
+	if !e.dynamic {
 		return collision.Vec2{}, 0, false, nil
 	}
+	body := e.body
 	if !b.space.ContainsBody(body) {
 		return collision.Vec2{}, 0, false, errors.New("collisioncp: stale registered body")
 	}
-	p := gameplayAnchor(body)
+	p := b.gameplayAnchor(body)
 	if !finite(p.X, p.Y, body.Angle()) {
 		return collision.Vec2{}, 0, false, errors.New("collisioncp: invalid body pose")
 	}

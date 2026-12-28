@@ -73,7 +73,7 @@ func TestComponentFixedPivotAndHelpers(t *testing.T) {
 	mustJoint(t, b, h, z, JointDesc{Kind: Motor})
 	mustJoint(t, b, a, z, JointDesc{Kind: Slide, Max: 3})
 	pivot := cp.Vector{X: 1, Y: 1}
-	id := mustJoint(t, b, b.Space().StaticBody, a, JointDesc{Kind: Pivot, AnchorA: pivot, AnchorB: cp.Vector{Y: 1}})
+	id := mustJoint(t, b, b.Space().StaticBody, a, JointDesc{Kind: Pivot, GameplayPivot: true, AnchorA: pivot, AnchorB: cp.Vector{Y: 1}})
 	b.AddDynamic(3, collision.Circle{R: .3}, 1, 1, false, 2, 3, 10, 0)
 	mustJoint(t, b, b.Body(3), b.Space().StaticBody, JointDesc{Kind: Pivot, AnchorB: cp.Vector{X: 10}})
 	a.SetAngle(math.Pi / 2)
@@ -125,5 +125,78 @@ func TestNonportableJoints(t *testing.T) {
 		if _, err := b.AddJoint(a, z, d); err == nil {
 			t.Fatal(d)
 		}
+	}
+}
+
+func TestPivotReadbackDefaultsToBody(t *testing.T) {
+	for _, mode := range []string{"friction", "pendulum", "managed"} {
+		t.Run(mode, func(t *testing.T) {
+			b := New()
+			b.AddDynamic(1, collision.Circle{R: .25}, 1, 1, false, 1, 1, 5, 10)
+			body, ground := b.Body(1), b.Space().StaticBody
+			pivot := cp.Vector{Y: 10}
+			b.Space().SetGravity(cp.Vector{Y: -10})
+			switch mode {
+			case "friction":
+				f := b.Space().AddConstraint(cp.NewPivotJoint2(ground, body, cp.Vector{}, cp.Vector{}))
+				f.SetMaxBias(0)
+				f.SetMaxForce(1)
+				body.SetVelocity(10, 0)
+			case "pendulum":
+				b.Space().AddConstraint(cp.NewPivotJoint(ground, body, pivot))
+			case "managed":
+				mustJoint(t, b, ground, body, JointDesc{Kind: Pivot, AnchorA: pivot, AnchorB: cp.Vector{X: -5}})
+				if c, err := b.WorkerComponent(1); err != nil || !c.Anchored {
+					t.Fatal("ordinary pivot lost fixed authority", c, err)
+				}
+			}
+			for range 10 {
+				b.Step(.05)
+			}
+			var read cp.Vector
+			b.ReadBack(func(_ int64, x, y float64) { read = cp.Vector{X: x, Y: y} })
+			p, _, ok, err := b.WorkerPose(1)
+			if err != nil || !ok || read != body.Position() || cp.Vector(p) != read {
+				t.Fatal("expected body position", body.Position(), read, p, err)
+			}
+			if _, err := b.PrepareTransfer(New(), moveIDs(1)); err == nil {
+				t.Fatal("migrated fixed assembly")
+			}
+		})
+	}
+}
+
+func TestGameplayPivotSelection(t *testing.T) {
+	b := New()
+	a, z := jointFixture(t, b)
+	ground := b.Space().StaticBody
+	d := JointDesc{Kind: Pivot, GameplayPivot: true, AnchorB: cp.Vector{Y: 3}}
+	if _, err := b.AddJoint(a, z, d); err == nil {
+		t.Fatal("accepted mobile gameplay pivot")
+	}
+	if _, err := b.AddJoint(a, ground, JointDesc{Kind: Motor, GameplayPivot: true}); err == nil {
+		t.Fatal("accepted motor as gameplay pivot")
+	}
+	id := mustJoint(t, b, a, ground, d)
+	if _, err := b.AddJoint(ground, a, d); err == nil {
+		t.Fatal("accepted conflicting gameplay pivot")
+	}
+	if p, _, _, _ := b.WorkerPose(1); cp.Vector(p) != d.AnchorB {
+		t.Fatal("wrong endpoint", p)
+	}
+	b.RemoveJoint(id)
+	if p, _, _, _ := b.WorkerPose(1); cp.Vector(p) != a.Position() {
+		t.Fatal("detached hinge still owns position", p)
+	}
+}
+
+func TestKinematicPoseRemainsGameDriven(t *testing.T) {
+	b := New()
+	b.Add(1, collision.Circle{R: .25}, 1, 1, false)
+	for range 2 {
+		if _, _, found, err := b.WorkerPose(1); found || err != nil {
+			t.Fatal("backend took over kinematic orientation", found, err)
+		}
+		b.Step(.05)
 	}
 }

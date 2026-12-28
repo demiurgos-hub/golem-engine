@@ -386,7 +386,7 @@ func (b *CpBackend) Step(dt float64) []collision.Contact {
 }
 
 // ReadBack calls fn for each registered entity with its current body position.
-// A direct static pivot reports its stationary world anchor. For kinematic
+// Only an explicit GameplayPivot reports its stationary world anchor. For kinematic
 // bodies this otherwise mirrors what was last set by Update. For dynamic
 // bodies the position reflects cp's post-step integration and collision
 // resolution, which is how physics-corrected positions are written back to
@@ -407,7 +407,7 @@ func (b *CpBackend) ReadBack(fn func(entityID int64, x, y float64)) {
 		if !ok {
 			return
 		}
-		p := gameplayAnchor(body)
+		p := b.gameplayAnchor(body)
 		fn(id, p.X, p.Y)
 	})
 }
