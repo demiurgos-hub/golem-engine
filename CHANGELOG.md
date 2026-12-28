@@ -8,6 +8,9 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Keep vehicles, occupants and other related entities together with `Worker.SetAuthorityGroup`. Query the lead with `AuthorityGroup` and remove explicit links with `RemoveAuthorityGroup`. The lead controls region changes. Teleporting it moves the entire group and rejects the move if any member cannot land.
+- Box3D can capture and import complete jointed assemblies, including helper bodies and shared collider shapes. A hinge anchored to static geometry keeps its gameplay pivot fixed when the body anchor is at the hinge.
+
 - Use `golem.SendRequest(srv.Worker(), ...)` on an ordinary server. Requests run on the owning tick, follow handoffs in order and expire if the entity is deleted. `WorkerMessagingStats()` reports delivery and queue activity.
 
 - Call `Worker.TakeHandoffStats()` on the tick to measure transfer latency, incoming batch processing and execution-slot waits over each reporting interval. The main tick timer still excludes handoff processing and slot waits.

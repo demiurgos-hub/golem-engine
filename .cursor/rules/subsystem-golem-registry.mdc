@@ -1,5 +1,5 @@
 ---
-description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and direct replication encoding and hook-free Worker withdrawal.
+description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and direct replication encoding and hook-free Worker withdrawal with structural history retirement.
 globs:
   - golem/registry/**/*.go
   - golem/handoff.go
@@ -8,6 +8,8 @@ alwaysApply: false
 ---
 
 # `golem/registry`
+
+Worker withdrawal retires all pending spawn references for the entity and structural history through its last addition. Lagging readers reconcile from live state. Never leave a mutable migrated instance reachable from a previous Worker's incremental grid updates.
 
 Use Withdraw for an authority departure or replica expiry. Retire ticker, structural and dirty indexes without OnRemove. When exit is required preserve the last accepted revision for future re-entry. Replicas have no gameplay hooks. Ordinary deletion keeps its next-revision tombstone.
 

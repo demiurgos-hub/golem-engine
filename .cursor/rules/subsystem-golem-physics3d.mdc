@@ -1,5 +1,5 @@
 ---
-description: physics3d — independent float32 contracts, native Box3D stepping and targeted CCD, retained controller/support trajectories, staged frame safety, per-space root worlds and attached-body space transfer, recovery/debug captures, Unity dynamics comparisons and actual-server qualification and per-Worker body capture and correction.
+description: physics3d — independent float32 contracts, native Box3D stepping and targeted CCD, retained controller/support trajectories, staged frame safety, per-space root worlds and attached-body space transfer, recovery/debug captures, Unity dynamics comparisons and actual-server qualification and per-Worker body capture, indexed joint assemblies and correction.
 globs:
   - golem/physics3d/**/*
   - golem/physics*.go
@@ -13,6 +13,8 @@ alwaysApply: false
 ---
 
 # Physics 3D
+
+AssemblyWorld uses transfer-local indices for bodies, shared shapes, colliders and joint endpoints. Follow joint adjacency through helpers and stop at static geometry. Preserve a static hinge pivot when the gameplay anchor matches the hinge frame. Replica projections omit constraints. Import bodies and colliders before joints and restore activation last. On failure roll back only the staged import. Keep unrelated handles and application-owned shapes alive.
 
 Box3D CaptureBody, ImportBody and CorrectBody apply to synchronized unjointed bodies between frames. Capture portable body state and pair colliders and shapes by index. Imported shapes belong to that body. A replica's local physical outcome never writes the entity projection. Landing validation must exclude the prior replica, reject obstruction and preserve the original on rejection.
 

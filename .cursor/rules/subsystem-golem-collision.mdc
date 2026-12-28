@@ -1,5 +1,5 @@
 ---
-description: collision and collision3d — typed backends, shared named-layer policy, and backend-local spatial traversal, deferred kinematic circles and Worker-local body migration.
+description: collision and collision3d — typed backends, shared named-layer policy, and backend-local spatial traversal, deferred kinematic circles and Worker assembly transfers and replica projection.
 globs:
   - golem/collision/**/*
   - golem/collision3d/**/*
@@ -8,6 +8,8 @@ alwaysApply: false
 ---
 
 # Collision
+
+Partitioned transfer uses the optional collision.WorkerBackend extension. Keep portable pose, topology, placement, immutable replica projections and staged migration separate from the ordinary Backend interface. Project only the authoritative pose of anchored fixtures. A transfer stages the complete component and excludes its own destination copies during placement.
 
 Worker transfers copy shape, filter and motion into the receiving backend. Use CaptureBody for Chipmunk, ShapeFor for detection backends, and LandingTest for final placement. Serialize Chipmunk body creation around the library's global ID counter. Keep simulation and queries independent.
 
