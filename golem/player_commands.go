@@ -65,13 +65,27 @@ type playerInput struct {
 	value any
 }
 
-// Only the session's current tick touches this queue. One outstanding ordered
-// execution fences all following ordered inputs, including session commands.
-// Unordered inputs bypass it but also have to finish before OnDisconnect.
+// Only the session's current tick touches this queue. Pipeline a run of
+// remote orders, then fence local execution on the whole run. Unordered
+// inputs bypass the fence but also have to finish before OnDisconnect.
 type playerSequence struct {
 	pending  []playerInput
 	inFlight int
-	waiting  bool
+	ordered  int
+	sent     uint64
+	last     workerMessageKey
+}
+
+func (q *playerSequence) blocked(w *Worker, cmd playerInput, a authority) bool {
+	if q.ordered == 0 {
+		return false
+	}
+	if a.worker == nil || a.worker == w {
+		return true
+	}
+	// Consecutive orders for one lifetime share its inbox FIFO. Other
+	// targets on the same Worker can join the run, even across lanes.
+	return cmd.key != q.last && w.messageAuthority(q.last.id).worker != a.worker
 }
 
 type playerFailure struct {
@@ -81,13 +95,18 @@ type playerFailure struct {
 
 type playerCompletions struct {
 	count    int
-	ordered  bool
+	ordered  int
 	failures []playerFailure
 }
 
-type playerCompletion struct {
+type playerTurn struct {
 	route *sessionRoute
-	lane  PlayerCommandLane
+	seq   uint64 // zero for unordered inputs
+}
+
+type playerCompletion struct {
+	playerTurn
+	lane PlayerCommandLane
 }
 
 func (c playerCompletion) active() bool { return true }
@@ -96,14 +115,59 @@ func (c playerCompletion) complete(_ any, err error) {
 	r := c.route
 	r.mu.Lock()
 	r.finished.count++
-	if c.lane != PlayerCommandUnordered {
-		r.finished.ordered = true
+	if c.seq != 0 {
+		r.finished.ordered++
+		r.doneSeq.Store(c.seq)
 	}
 	if err != nil && !errors.Is(err, ErrAuthority) {
 		r.finished.failures = append(r.finished.failures, playerFailure{c.lane, err})
 	}
 	r.notifyLocked()
 	r.mu.Unlock()
+}
+
+// The inbox groups by entity lifetime, so A1 B2 A3 can arrive as A1 A3 B2.
+// Build the executable prefixes in one pass over the bounded snapshot. If a
+// handoff split a run, leave the suffix in the inbox with its reservations
+// until the other tick has completed its part. No gameplay runs under mu.
+func (m *workerMessaging) sequencePlayers() {
+	var next map[*sessionRoute]uint64
+	var early map[playerTurn]*workerMessage
+	ready := m.batch[:0]
+	for _, msg := range m.batch {
+		c, ok := msg.completion.(playerCompletion)
+		if !ok || c.seq == 0 {
+			ready = append(ready, msg)
+			continue
+		}
+		want := next[c.route]
+		if want == 0 {
+			want = c.route.doneSeq.Load() + 1
+		}
+		if c.seq != want {
+			if early == nil {
+				early = make(map[playerTurn]*workerMessage)
+			}
+			early[c.playerTurn] = msg
+			continue
+		}
+		turn := c.playerTurn
+		for msg != nil {
+			ready = append(ready, msg)
+			turn.seq++
+			msg = early[turn]
+			delete(early, turn)
+		}
+		if next == nil {
+			next = make(map[*sessionRoute]uint64)
+		}
+		next[c.route] = turn.seq
+	}
+	for _, msg := range early {
+		m.appendLocked(msg)
+	}
+	clear(m.batch[len(ready):])
+	m.batch = ready
 }
 
 // RoutePlayerCommand admits one freshly decoded command from the session's
@@ -135,7 +199,7 @@ func (s *Server) RoutePlayerCommand(senderID, entityID int64, command any, lane 
 		cmd.key = workerMessageKey{entityID, a.lifetime}
 	}
 	q := &r.commands
-	if lane != PlayerCommandUnordered && (q.waiting || len(q.pending) != 0) {
+	if lane != PlayerCommandUnordered && (len(q.pending) != 0 || q.blocked(w, cmd, a)) {
 		if q.inFlight+len(q.pending) >= playerCommandCapacity {
 			return fmt.Errorf("%w: player command backlog for session %d", ErrWorkerBusy, senderID)
 		}
@@ -159,9 +223,13 @@ func (w *Worker) startPlayerCommand(r *sessionRoute, cmd playerInput, a authorit
 	if q.inFlight+len(q.pending) >= playerCommandCapacity {
 		return fmt.Errorf("%w: player command backlog for session %d", ErrWorkerBusy, r.session.ID)
 	}
+	completion := playerCompletion{playerTurn: playerTurn{route: r}, lane: cmd.lane}
+	if cmd.lane != PlayerCommandUnordered {
+		completion.seq = q.sent + 1
+	}
 	err := w.queueEntityMessage(cmd.key.id, cmd.key.lifetime, func(dst *Worker, _ Entity) (any, error) {
 		return nil, cmd.execute(dst, dst.messageAuthority(cmd.key.id))
-	}, playerCompletion{r, cmd.lane})
+	}, completion)
 	if err != nil {
 		if errors.Is(err, ErrAuthority) {
 			return nil
@@ -169,8 +237,10 @@ func (w *Worker) startPlayerCommand(r *sessionRoute, cmd playerInput, a authorit
 		return fmt.Errorf("golem: routing player command for entity %d: %w", cmd.key.id, err)
 	}
 	q.inFlight++
-	if cmd.lane != PlayerCommandUnordered {
-		q.waiting = true
+	if completion.seq != 0 {
+		q.ordered++
+		q.sent = completion.seq
+		q.last = cmd.key
 	}
 	return nil
 }
@@ -204,20 +274,21 @@ func (w *Worker) reportPlayerError(sess *Session, lane PlayerCommandLane, err er
 func (w *Worker) resumePlayerCommands(r *sessionRoute, finished playerCompletions) {
 	q := &r.commands
 	q.inFlight -= finished.count
-	if finished.ordered {
-		q.waiting = false
-	}
+	q.ordered -= finished.ordered
 	for _, failure := range finished.failures {
 		w.reportPlayerError(r.session, failure.lane, failure.err)
 	}
-	for !q.waiting && len(q.pending) != 0 {
+	for len(q.pending) != 0 {
 		cmd := q.pending[0]
-		q.pending[0] = playerInput{}
-		q.pending = q.pending[1:]
 		var a authority
 		if cmd.grant != nil {
 			a = w.messageAuthority(cmd.key.id)
 		}
+		if q.blocked(w, cmd, a) {
+			break
+		}
+		q.pending[0] = playerInput{}
+		q.pending = q.pending[1:]
 		if err := w.startPlayerCommand(r, cmd, a); err != nil {
 			w.reportPlayerError(r.session, cmd.lane, err)
 		}

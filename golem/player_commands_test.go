@@ -16,6 +16,103 @@ func playerCommandSession(t *testing.T, w *Worker, id int64) *sessionRoute {
 	return r
 }
 
+func TestPlayerCommandsPipelineRemoteOrders(t *testing.T) {
+	for _, targets := range [][]int64{{2, 2}, {2, 3, 2, 3}} {
+		t.Run(fmt.Sprint(targets), func(t *testing.T) {
+			ws := testWorkers(t)
+			a, c := ws[0], ws[2]
+			r := playerCommandSession(t, a, 17)
+			for i, w := range []*Worker{a, c, c} {
+				if err := w.CreateEntity(person(int64(i+1), float64(w.id-1)*100), 17); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var sent, executed int
+			for _, w := range ws {
+				w.SetPlayerCommandRouter(func(_ int64, _ Entity, v any) error {
+					if v != executed {
+						t.Fatalf("got input %v, want %d", v, executed)
+					}
+					executed++
+					return nil
+				}, func(_ *Session, _ PlayerCommandLane, err error) { t.Fatal(err) })
+			}
+			send := func(id int64) {
+				t.Helper()
+				if err := a.RoutePlayerCommand(17, id, sent, PlayerCommandLane(sent%2)); err != nil {
+					t.Fatal(err)
+				}
+				sent++
+			}
+			for range 300 {
+				for _, id := range targets {
+					send(id)
+				}
+				send(1)
+				c.drainRequests()
+				if executed != sent-1 {
+					t.Fatalf("remote run delivered %d of %d inputs before local move", executed, sent-1)
+				}
+				a.drainRoutes()
+				if executed != sent || r.commands.inFlight != 0 {
+					t.Fatalf("backlog after one round trip: executed %d of %d", executed, sent)
+				}
+			}
+		})
+	}
+}
+
+func TestPlayerCommandsPipelineSplitByHandoff(t *testing.T) {
+	ws := testWorkers(t)
+	a, b, c := ws[0], ws[1], ws[2]
+	r := playerCommandSession(t, a, 17)
+	for id := int64(1); id <= 2; id++ {
+		if err := c.CreateEntity(person(id, 100), 17); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []int
+	for _, w := range ws {
+		w.SetPlayerCommandRouter(func(_ int64, _ Entity, v any) error {
+			got = append(got, v.(int))
+			return nil
+		}, func(_ *Session, _ PlayerCommandLane, err error) { t.Fatal(err) })
+	}
+	a.OnDisconnect(func(*Session) { got = append(got, 6) })
+	for i, id := range []int64{1, 2, 1, 2, 0} {
+		if err := a.RoutePlayerCommand(17, id, i+1, PlayerCommandLane(i%2)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	moveMessageEntity(t, c, b, 2, 0)
+	if err := a.RoutePlayerCommand(17, 2, 0, PlayerCommandUnordered); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.closed = true
+	r.notifyLocked()
+	r.mu.Unlock()
+	// B has orders 2 and 4, and must still deliver unordered input.
+	b.drainRequests()
+	a.drainRoutes()
+	if !slices.Equal(got, []int{0}) || c.TakeCommandQueueStats().Reserved != 4 {
+		t.Fatal("lost order or reservation", got)
+	}
+	for i, w := range []*Worker{c, b, c} {
+		w.drainRequests()
+		a.drainRoutes()
+		if !slices.Equal(got, []int{0, 1, 2, 3}[:i+2]) {
+			t.Fatal("released a later input early", got)
+		}
+	}
+	moveMessageEntity(t, b, c, 2, 100)
+	c.drainRequests()
+	a.drainRoutes()
+	if !slices.Equal(got, []int{0, 1, 2, 3, 4, 5, 6}) || a.gateway.route(17) != nil || c.TakeCommandQueueStats().Reserved != 0 {
+		t.Fatal("incomplete disconnect", got)
+	}
+}
+
 func TestPlayerCommandsAcrossGroupTransfers(t *testing.T) {
 	ws := testWorkers(t)
 	a, b, c := ws[0], ws[1], ws[2]
@@ -137,7 +234,7 @@ func TestPlayerCommandsRejectStaleGrantsAndLifetimes(t *testing.T) {
 			send(17, 3, "not yet owned")
 			send(17, 2, "behind remote")
 			send(17, 0, "tail")
-			if len(r.commands.pending) != 2 || a.WorkerMessagingStats().Accepted != 1 {
+			if len(r.commands.pending) != 1 || a.WorkerMessagingStats().Accepted != 2 {
 				t.Fatal("admitted unauthorized command")
 			}
 			c.SetOwner(3, 17)

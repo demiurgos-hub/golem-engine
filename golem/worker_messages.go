@@ -213,22 +213,26 @@ func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) erro
 		}
 		m.reserved.Add(1)
 		msg.reservation = m
-		if m.pending == nil {
-			m.pending = make(map[workerMessageKey][]*workerMessage)
-		}
-		if _, ok := m.pending[msg.key]; !ok {
-			m.order = append(m.order, msg.key)
-		}
-		m.pending[msg.key] = append(m.pending[msg.key], msg)
-		m.count++
-		m.peak = max(m.peak, m.count)
+		m.appendLocked(msg)
 		sender.stats.accepted.Add(1)
-		m.ready.Store(true)
 		m.mu.Unlock()
 		return nil
 	}
 	// Do not spin indefinitely if authority keeps changing during admission.
 	return w.rejectMessage(ErrWorkerBusy)
+}
+
+func (m *workerMessaging) appendLocked(msg *workerMessage) {
+	if m.pending == nil {
+		m.pending = make(map[workerMessageKey][]*workerMessage)
+	}
+	if _, ok := m.pending[msg.key]; !ok {
+		m.order = append(m.order, msg.key)
+	}
+	m.pending[msg.key] = append(m.pending[msg.key], msg)
+	m.count++
+	m.peak = max(m.peak, m.count)
+	m.ready.Store(true)
 }
 
 // Both simulation gates are held. No other operation takes two inbox locks.
@@ -299,6 +303,10 @@ func (m *workerMessaging) take() {
 		if take < len(q) {
 			clear(q[:take])
 			m.pending[key] = q[take:]
+			// A transferred backlog can span drains. Let other keys,
+			// including predecessors of waiting player orders, make progress.
+			m.order = append(m.order, key)
+			consumed++
 			break
 		}
 		delete(m.pending, key)
@@ -306,6 +314,7 @@ func (m *workerMessaging) take() {
 	}
 	m.order = m.order[:copy(m.order, m.order[consumed:])]
 	m.count -= len(m.batch)
+	m.sequencePlayers()
 	m.ready.Store(m.count > 0)
 }
 

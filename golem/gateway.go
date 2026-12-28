@@ -36,6 +36,7 @@ type sessionRoute struct {
 	closed   bool
 	commands playerSequence    // owned by the session's Worker
 	finished playerCompletions // protected by mu, posted by destination Workers
+	doneSeq  atomic.Uint64     // last completed remote order, including expired inputs
 }
 
 // Only one notification is outstanding per session assignment. Check the
