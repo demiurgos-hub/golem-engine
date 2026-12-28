@@ -67,7 +67,8 @@ type Worker struct {
 	footprint  footprintState
 	// Transfers claim both execution slots between frames. Never wait on a peer.
 	gate           sync.Mutex
-	sessionMu      sync.RWMutex // writers run in the Worker's execution slot
+	sessionMu      sync.RWMutex // admission and tick-owned session membership
+	admitting      map[int64]struct{}
 	audience       *audiencePass
 	localSessions  map[int64]*sessionRoute
 	ordered        []golemnet.SessionEntry

@@ -125,8 +125,17 @@ func (g *Gateway) install(choose func(*Session) WorkerID) {
 			s.RequestCloseWithReason("invalid initial Worker")
 			return
 		}
+		// The listener has already delivered the world snapshot. Include
+		// this assignment in subsequent pushes even before the next drain.
+		w := g.workers[id]
+		w.sessionMu.Lock()
+		if w.admitting == nil {
+			w.admitting = make(map[int64]struct{})
+		}
+		w.admitting[s.ID] = struct{}{}
+		w.sessionMu.Unlock()
 		g.routes.Store(s.ID, &sessionRoute{session: s})
-		g.workers[id].enqueueConnect(s)
+		w.enqueueConnect(s)
 	})
 	add := func(kind msgKind) func(*Session, []byte) {
 		return func(s *Session, b []byte) {
@@ -201,6 +210,9 @@ func (g *Gateway) close() {
 		w.upgradeHooked = g.root.upgradeHooked
 		w.onUpgradeAbandoned = g.root.onUpgradeAbandoned
 		w.finishSessionEvents()
+		w.sessionMu.Lock()
+		w.admitting = nil
+		w.sessionMu.Unlock()
 		for _, r := range w.localSessions {
 			r.commands = playerSequence{}
 			r.finished = playerCompletions{}
@@ -267,6 +279,7 @@ func (w *Worker) routeSession(r *sessionRoute) {
 	w.sessionMu.Lock()
 	defer w.sessionMu.Unlock()
 	id := r.session.ID
+	delete(w.admitting, id)
 	i, found := slices.BinarySearchFunc(w.ordered, id, compareRoute)
 	entry := net.SessionEntry{ID: id, Session: r.session, Transport: r.session.TransportKind()}
 	if !found {
@@ -302,11 +315,24 @@ func (s *Server) sessionIDs() []int64 {
 	if !s.Partitioned() || s.worker == nil {
 		return s.listener.SessionIDs()
 	}
-	s.worker.sessionMu.RLock()
-	defer s.worker.sessionMu.RUnlock()
-	ids := make([]int64, len(s.worker.ordered))
-	for i, r := range s.worker.ordered {
+	return s.worker.assignedSessionIDs(false)
+}
+
+// World updates also cover sessions between the snapshot and OnConnect.
+// Take both sets under the same lock as routeSession to avoid gaps or repeats.
+func (w *Worker) assignedSessionIDs(includeAdmissions bool) []int64 {
+	w.sessionMu.RLock()
+	defer w.sessionMu.RUnlock()
+	var pending map[int64]struct{}
+	if includeAdmissions {
+		pending = w.admitting
+	}
+	ids := make([]int64, len(w.ordered), len(w.ordered)+len(pending))
+	for i, r := range w.ordered {
 		ids[i] = r.ID
+	}
+	for id := range pending {
+		ids = append(ids, id)
 	}
 	return ids
 }

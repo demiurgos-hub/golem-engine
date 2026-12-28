@@ -1722,7 +1722,8 @@ func (s *Server) hasFOI(sessionID int64) bool {
 // Reliable frames are capped at 256 KiB; oversized embedded maps should
 // use map_url instead of tile_data.
 //
-// On a Worker only that Worker's sessions receive the push.
+// On a Worker only that Worker's sessions receive the push, including
+// assigned sessions awaiting the Worker's OnConnect callback.
 // Sessions whose announced space defines name in its own store
 // (Space(id).World()) keep that space's value and are skipped; use
 // Space(id).PushWorldData for them. Recipient selection and the enqueue are
@@ -1748,7 +1749,7 @@ func (s *Server) PushWorldData(name string) error {
 		return s.listener.SendRawTo(recipients, frame)
 	}
 	if s.Partitioned() && s.worker != nil {
-		return s.listener.SendRawTo(s.sessionIDs(), frame)
+		return s.listener.SendRawTo(s.worker.assignedSessionIDs(true), frame)
 	}
 	return s.listener.BroadcastRaw(frame)
 }

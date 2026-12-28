@@ -22,6 +22,67 @@ func partitionPeer(t *testing.T, w *Worker) (*webtransport.Session, io.Reader, i
 	return peer, stream, id
 }
 
+func TestPartitionWorldPushDuringAdmission(t *testing.T) {
+	regions := threeRegions()
+	regions.Sites = regions.Sites[:2]
+	root, err := NewPartitionedServer(ServerConfig{Addr: freeUDPAddr(t), DevSelfSignedCert: true, CellSize: 8}, regions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startReplicationListener(t, root)
+	a, b := root.Workers()[0], root.Workers()[1]
+	root.World.Set(&sessionWorldData{name: "map", payload: []byte("old")})
+	_, live, _ := partitionPeer(t, a)
+	_, remote, _ := partitionPeer(t, b)
+	// Consume the connect notices without routing the next two sessions.
+	_, pending, sid := dialReplicationPeer(t, a.Server)
+	_, other, _ := dialReplicationPeer(t, b.Server)
+
+	root.World.Set(&sessionWorldData{name: "map", payload: []byte("new")})
+	if err := a.PushWorldData("map"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.BroadcastServerEvent(EventStream, []byte("routed")); err != nil {
+		t.Fatal(err)
+	}
+	space := a.Space(0)
+	space.World().Set(&sessionWorldData{name: "map", payload: []byte("override")})
+	if err := a.PushWorldData("map"); err != nil { // masked by the override
+		t.Fatal(err)
+	}
+	if err := space.PushWorldData("map"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Racing the assignment change must still deliver exactly once.
+	space.World().Set(&sessionWorldData{name: "map", payload: []byte("racing")})
+	sent := make(chan error, 1)
+	go func() { sent <- space.PushWorldData("map") }()
+	a.routeSession(root.gateway.route(sid))
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+	space.World().Set(&sessionWorldData{name: "map", payload: []byte("final")})
+	if err := space.PushWorldData("map"); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.BroadcastServerEvent(EventStream, []byte("end")); err != nil {
+		t.Fatal(err)
+	}
+	check := func(stream io.Reader, want ...string) {
+		t.Helper()
+		for _, token := range want {
+			if got := decodeServerTokens(t, mustReadReliableFrame(t, stream)); !slices.Equal(got, []string{token}) {
+				t.Fatalf("got %q, want %s", got, token)
+			}
+		}
+	}
+	check(live, "world:old", "world:new", "event:routed", "world:override", "world:racing", "world:final", "event:end")
+	check(pending, "world:old", "world:new", "world:override", "world:racing", "world:final", "event:end")
+	check(remote, "world:old", "event:end")
+	check(other, "world:old", "event:end")
+}
+
 func TestPartitionBroadcastScope(t *testing.T) {
 	cfg := ServerConfig{Addr: freeUDPAddr(t), DevSelfSignedCert: true, CellSize: 8}
 	regions := threeRegions()
