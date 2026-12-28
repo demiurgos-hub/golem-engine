@@ -410,6 +410,7 @@ type Server struct {
 	// call Post) and before starting the listener and tick loop.
 	preRunCaptureMu sync.RWMutex
 	life            lifecycleState
+	messagesStopped atomic.Bool // root lifeMu publishes stopping to independent Worker inboxes
 	postQueue       chan func(*Server)
 	completionQueue chan taskCompletion
 	// snapshotRequests holds SaveSnapshotOnTick requests accepted while
@@ -2229,6 +2230,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// context.AfterFunc schedules asynchronously when ctx is already cancelled.
 	if err := ctx.Err(); err != nil {
 		s.life = lifecycleStopping
+		s.messagesStopped.Store(true)
 		s.lifeMu.Unlock()
 		defer s.finalizeLifecycle()
 		return err

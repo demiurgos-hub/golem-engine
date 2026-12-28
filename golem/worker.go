@@ -82,8 +82,7 @@ type Worker struct {
 	restoreKnown   map[int64]map[int64]struct{}
 	admission      func(int64, Point) error
 	fault          error
-	requests       chan *request
-	retryRequests  []*request
+	messages       atomic.Pointer[workerMessaging]
 	arrive, depart func(Entity, WorkerID)
 	counters       workerCounters
 	handoffStats   HandoffStats // protected by gate, sampled on the tick
@@ -185,7 +184,6 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 			outgoing:     make(map[int64]*handoff),
 			paths:        make(map[int64]*NavAgent),
 			restoreKnown: make(map[int64]map[int64]struct{}),
-			requests:     make(chan *request, 4096),
 		}
 		w.reach = p.reach(w.id)
 		local.worker = w
@@ -406,9 +404,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 
 	s.drainAsyncCallbacks()
 	s.drainMessages()
-	if w.partition != nil {
-		w.drainRequests()
-	}
+	w.drainRequests()
 	s.prepareNavigation()
 
 	s.reg.TickAll(dt)

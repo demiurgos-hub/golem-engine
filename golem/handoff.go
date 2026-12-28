@@ -19,55 +19,6 @@ var ErrAuthority = errors.New("golem: entity is no longer authoritative here")
 // ErrWorkerBusy reports bounded queue exhaustion or an outstanding handoff.
 var ErrWorkerBusy = errors.New("golem: Worker busy")
 
-type request struct {
-	id       int64
-	lifetime uint64
-	apply    func(*Worker, Entity)
-}
-
-// SendRequest queues immutable game data for the target's authoritative tick.
-// The handler must validate gameplay rules and must not capture mutable source
-// state. Delivery follows the entity across transfers and expires on deletion.
-func SendRequest[T any](from *Worker, id int64, value T, handle func(*Worker, Entity, T)) error {
-	if from.partition == nil || handle == nil {
-		return ErrPartitioned
-	}
-	a := from.gateway.authority(id)
-	if a.worker == nil {
-		return ErrAuthority
-	}
-	r := &request{id: id, lifetime: a.lifetime, apply: func(w *Worker, e Entity) { handle(w, e, value) }}
-	select {
-	case a.worker.requests <- r:
-		return nil
-	default:
-		return ErrWorkerBusy
-	}
-}
-
-func (w *Worker) drainRequests() {
-	pending := w.retryRequests
-	w.retryRequests = nil
-	for n := min(len(w.requests), cap(w.requests)-len(pending)); n > 0; n-- {
-		pending = append(pending, <-w.requests)
-	}
-	for _, r := range pending {
-		a := w.gateway.authority(r.id)
-		if a.worker == nil || a.lifetime != r.lifetime {
-			continue
-		}
-		if a.worker != w {
-			select {
-			case a.worker.requests <- r:
-			default:
-				w.retryRequests = append(w.retryRequests, r)
-			}
-		} else if e, ok := w.Get(r.id); ok {
-			r.apply(w, e)
-		}
-	}
-}
-
 // TeleportTarget uses XY for 2D and XYZ for 3D. A zero rotation preserves
 // the current anchor rotation. Placement defaults to zero penetration.
 type TeleportTarget struct {
@@ -236,6 +187,7 @@ func (w *Worker) acceptPending() {
 			if err != nil {
 				src.counters.rejected.Add(1)
 			} else {
+				w.takeMovedMessages(src)
 				src.counters.transfers.Add(1)
 				elapsed := int64(time.Since(h.start))
 				src.handoffStats.Completed++

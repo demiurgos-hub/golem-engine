@@ -419,6 +419,7 @@ func (s *Server) markLifecycleStopping() {
 	s.lifeMu.Lock()
 	if s.life == lifecycleRunning {
 		s.life = lifecycleStopping
+		s.messagesStopped.Store(true)
 	}
 	s.lifeMu.Unlock()
 }
@@ -428,6 +429,7 @@ func (s *Server) markLifecycleStopping() {
 // and panic paths via defer.
 func (s *Server) finalizeLifecycle() {
 	s.markLifecycleStopping()
+	s.discardWorkerMessages()
 	if s.runCancel != nil {
 		s.runCancel()
 	}
