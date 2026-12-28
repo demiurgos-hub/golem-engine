@@ -106,10 +106,37 @@ func (c *eventualStateTickCache) reset() {
 
 type eventualStateSendScratch struct {
 	retiredReplicas []int64
+	outstanding     map[int64]uint64
 	dirtyChanges    []eventualStateChange
 	pendingChanges  []eventualStateChange
 	streamChanges   []eventualStateChange
 	streamFrames    [][]byte
+}
+
+// ACKs describe receipt, not the order in which the client applied revisions.
+// If two packets arrive in reverse order, both may be acknowledged even
+// though the earlier one was discarded. Include its fields in the newer
+// record. Build this index only when transmissions overlap, reusing one
+// scratch map across sessions and leaving the ordinary FIFO ACK path alone.
+func (s *Server) outstandingMasks(t *eventualStateTracker) map[int64]uint64 {
+	if t.inFlightCount() == 0 {
+		return nil
+	}
+	masks := s.eventualScratch.outstanding
+	if masks == nil {
+		masks = make(map[int64]uint64)
+		s.eventualScratch.outstanding = masks
+	} else {
+		clear(masks)
+	}
+	for _, entry := range t.inFlight[t.inFlightHead:] {
+		for _, ch := range t.inFlightBuf[entry.start : entry.start+entry.count] {
+			if len(s.eventualRemoved) == 0 || entry.token > s.eventualRemoved[ch.id] {
+				masks[ch.id] |= ch.mask
+			}
+		}
+	}
+	return masks
 }
 
 // Handoffs and the inbox can both replace projections before the next
@@ -976,6 +1003,7 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		return false, nil
 	}
 
+	outstanding := s.outstandingMasks(t)
 	for i := 0; i < count; i++ {
 		var ch eventualStateChange
 		var frame eventualStateFrame
@@ -985,8 +1013,12 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		} else {
 			ch = changes[i]
 		}
+		original := ch.mask
+		if !ch.full {
+			ch.mask |= outstanding[ch.id]
+		}
 		ch.stream = t.needsStream(ch.id, ch.mask)
-		if prepared != nil && !ch.stream {
+		if prepared != nil && !ch.stream && original == ch.mask {
 			frame, live = prepared[i].frame, prepared[i].live
 		} else {
 			if cache == nil {
@@ -1030,6 +1062,10 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		if payloadBuf == nil {
 			payloadBuf = acquireEventualPayloadBuf()
 		}
+		// Redundant fields belong to their original token. Charging them to
+		// every later packet would keep a one-off field alive indefinitely
+		// when the RTT exceeds the tick interval.
+		ch.mask &= original
 		pendingChanges = append(pendingChanges, ch)
 		if frame.replica != 0 {
 			compactReplicas.add(frame.payloadLen)

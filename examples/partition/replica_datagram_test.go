@@ -70,9 +70,24 @@ func connectWalkerChannel(t *testing.T, ctx context.Context, opts c.ConnectOptio
 // protocol and generated manager running independently.
 type delayedWalkerStream struct {
 	c.ReliableMessageChannel
-	ctx  context.Context
-	hold chan chan struct{}
-	held chan struct{}
+	ctx      context.Context
+	hold     chan chan struct{}
+	held     chan struct{}
+	reorder  atomic.Bool
+	deferred chan func()
+}
+
+// OnEventualStateMessage can retain one record for out-of-order dispatch
+// while the transport acknowledges both packets in its normal receive window.
+func (d *delayedWalkerStream) OnEventualStateMessage(apply func([]byte)) {
+	d.ReliableMessageChannel.OnEventualStateMessage(func(batch []byte) {
+		if d.reorder.Swap(false) {
+			owned := append([]byte(nil), batch...)
+			d.deferred <- func() { apply(owned) }
+			return
+		}
+		apply(batch)
+	})
 }
 
 func (d *delayedWalkerStream) OnMessage(apply func([]byte)) {
@@ -168,8 +183,9 @@ func TestWalkerDelayedRefresh(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("first flush did not complete")
 			}
-			d := &delayedWalkerStream{ctx: ctx, hold: make(chan chan struct{}, 1), held: make(chan struct{}, 1)}
-			v, conn := connectWalkerChannel(t, ctx, c.ConnectOptions{Transport: c.TransportWebTransport, URL: "https://" + addr + "/wt", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, func(ctx context.Context, opts c.ConnectOptions) (c.ReliableMessageChannel, error) {
+			d := &delayedWalkerStream{ctx: ctx, hold: make(chan chan struct{}, 1), held: make(chan struct{}, 1), deferred: make(chan func(), 1)}
+			opts := c.ConnectOptions{Transport: c.TransportWebTransport, URL: "https://" + addr + "/wt", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, EventualAckIntervalMs: 1000}
+			v, conn := connectWalkerChannel(t, ctx, opts, func(ctx context.Context, opts c.ConnectOptions) (c.ReliableMessageChannel, error) {
 				ch, err := c.DialChannel(ctx, opts)
 				d.ReliableMessageChannel = ch
 				return d, err
@@ -252,6 +268,71 @@ func TestWalkerDelayedRefresh(t *testing.T) {
 			}
 			if _, ok := conn.ServerTick(); !ok || moves.Load() != 0 || conn.Space() != 0 {
 				t.Fatal("receipt disturbed the wire clock or changed the visible space")
+			}
+			// A later position must include the unacknowledged steps, or
+			// recover with a full refresh if the replica has only position.
+			d.reorder.Store(true)
+			post(func() { actor.SetSteps(100) })
+			var deliverOlder func()
+			select {
+			case deliverOlder = <-d.deferred:
+			case <-ctx.Done():
+				t.Fatal("missing compact to reorder")
+			}
+			post(func() { actor.SetPosition(-2, 0) })
+			newer := next()
+			deliverOlder()
+			if newer.id != 1 || newer.steps != 100 || newer.secret != 0 {
+				t.Fatalf("newer position superseded missing steps: %+v", newer)
+			}
+			post(func() { probe.SetSteps(101) })
+			if got := next(); got.id != 2 || got.steps != 101 {
+				t.Fatalf("older compact regressed the generated manager: %+v", got)
+			}
+			if src == dst {
+				return
+			}
+
+			// Pause the receiver while the source publishes a public change
+			// followed by a private-only change. The coalesced full must keep
+			// the former and redact the latter even under continued movement.
+			wait := func(ch <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-ch:
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for coalesced replica")
+				}
+			}
+			paused, resume, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			d.hold <- release
+			if err := dst.Post(func(*golem.Server) {
+				close(paused)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			wait(paused)
+			// Post runs at most once per drain for each of these callbacks.
+			for _, change := range []func(){func() { actor.SetSteps(102) }, func() { actor.SetSecret(123) }, func() {}} {
+				ran := make(chan struct{})
+				post(func() { change(); close(ran) })
+				wait(ran)
+			}
+			close(resume)
+			wait(d.held)
+			post(func() { actor.SetPosition(-3, 0); probe.SetSteps(103) })
+			if got := next(); got.id != 2 || got.mask != 4 || got.steps != 103 {
+				t.Fatalf("compact overtook coalesced refresh: %+v", got)
+			}
+			close(release)
+			for range 2 {
+				if got := next(); got.id != 1 || got.steps != 102 || got.secret != 0 {
+					t.Fatalf("incorrect coalesced view: %+v", got)
+				}
 			}
 		})
 	}

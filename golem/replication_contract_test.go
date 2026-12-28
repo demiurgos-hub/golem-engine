@@ -1475,6 +1475,7 @@ func TestDatagramArenaFastPathOwnerMultiAndLossRequeue(t *testing.T) {
 	// 3. Multi-datagram split: two compact frames each > half the budget -> 2 datagrams.
 	half := golemnet.EventualStateDatagramPayloadBudget()/2 + 32
 	ownerEnt.pubCompact = bytes.Repeat([]byte("A"), half)
+	ownerEnt.authCompact = ownerEnt.pubCompact // pkt2's private bit is still outstanding
 	otherEnt.pubCompact = bytes.Repeat([]byte("B"), half)
 	ownerEnt.revision = 4
 	ownerEnt.dirtyMask = 0b001
@@ -1510,8 +1511,13 @@ func TestDatagramArenaFastPathOwnerMultiAndLossRequeue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// ownerEnt had lost 0b101 (subtracting 0b001 sent in newer token -> 0b100) merged with 0b010 -> 0b110!
-	if !bytes.Contains(pktRetry.Payload, []byte{1, 5, 0b110}) || !bytes.Contains(pktRetry.Payload, []byte("MERGED-RETRY")) {
+	// Loss contributes 0b100 (0b101 less the newer 0b001) plus this tick's
+	// 0b010. On the wire we must also cover that unacknowledged 0b001.
+	changes, ok := s.eventualTrackers[sid].inFlightChangesForToken(pktRetry.StateToken)
+	if !ok || !slices.ContainsFunc(changes, func(ch eventualStateChange) bool { return ch.id == 1 && ch.mask == 0b110 }) {
+		t.Fatalf("wrong retry masks: %+v", changes)
+	}
+	if !bytes.Contains(pktRetry.Payload, []byte{1, 5, 0b111}) || !bytes.Contains(pktRetry.Payload, []byte("MERGED-RETRY")) {
 		t.Fatalf("merged retry payload = %x (%q)", pktRetry.Payload, pktRetry.Payload)
 	}
 	assertInterestScratchCleared(t, s)

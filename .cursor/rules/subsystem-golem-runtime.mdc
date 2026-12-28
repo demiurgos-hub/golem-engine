@@ -10,6 +10,8 @@ alwaysApply: false
 
 **WebTransport refreshes:** `eventual_refresh.go` holds updates for an already-known entity on the reliable stream after a refresh. Send one ordered receipt marker at a time per session, repeating the current space and transition in a single frame. Acknowledge only the batch preceding that marker. Resume compact delivery when it covers all affected fields streamed since the marker. Real space transitions supersede refreshes. Preserve ordinary client callbacks and datagram event epochs.
 
+When datagrams overlap, include the unacknowledged fields of the current lifetime and projection in each newer record. Preserve only the original mask on its tracking token. Both the shared slab path and the general encoder must fall back to an authorized refresh if the available replica cannot cover that union.
+
 Use the local Tick for simulation and the listener's atomic WireTick for replicated deadlines across Workers. One Server logger samples the combined ReplicationStats and shared backlog once per interval. Aggregate the latest complete counts from each Worker and the minimum completed tick without synchronizing simulation. Join the logger during shutdown.
 
 `ServerConfigFromEnv` reads `GOLEM_WORKER_CPUS` (auto, off or a CPU ID per Worker). `DedicatedWorkerCores` or an explicit `WorkerCPUs` list opts into process-wide placement during simulation. Keep the default path free of affinity work. See the partitioning rule for thread lifetime.

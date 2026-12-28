@@ -3264,6 +3264,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 
 		isWT := entry.Transport == golemnet.TransportWebTransport
 		var tracker *eventualStateTracker
+		var outstanding map[int64]uint64
 		if isWT {
 			tracker = s.eventualTracker(sid)
 		}
@@ -3275,6 +3276,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			if len(stayedSlots) == 0 {
 				continue
 			}
+			outstanding = s.outstandingMasks(tracker)
 			fStart := len(slabFrames)
 			if cap(slabFrames)-fStart < len(stayedSlots) {
 				slabFrames = slices.Grow(slabFrames, len(stayedSlots))
@@ -3291,7 +3293,8 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 					continue
 				}
 				flags := sh.AuthLenFlags
-				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 || tracker.needsStream(sh.ID, sh.Mask) {
+				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 ||
+					outstanding[sh.ID]&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) {
 					needGeneral = true
 					break
 				}
@@ -3475,6 +3478,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 
 		// Pack stayed compact datagrams (including multi-datagram, owner-diff,
 		// and fallback frames) directly into slabFrames.
+		if outstanding == nil && len(stayedSlots) != 0 {
+			outstanding = s.outstandingMasks(tracker)
+		}
 		clear(fallbackStreamFrames)
 		fallbackStreamFrames = fallbackStreamFrames[:0]
 		pendingChanges = pendingChanges[:0]
@@ -3514,7 +3520,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 			flags := sh.AuthLenFlags
-			if flags&registry.SlotCompactFallback == 0 && !tracker.needsStream(sh.ID, sh.Mask) {
+			if flags&registry.SlotCompactFallback == 0 && outstanding[sh.ID]&^sh.Mask == 0 && !tracker.needsStream(sh.ID, sh.Mask) {
 				var sf golemnet.SlabFrame
 				var ch eventualStateChange
 				if flags&registry.SlotCompactHasOwnerDiff == 0 {
@@ -3547,10 +3553,14 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 
-			// Non-direct, oversized or waiting behind a stream refresh.
+			// Non-direct, oversized or liable to overtake an earlier change.
 			ch, send := s.compactSlotChangeForSession(sid, sh, &slotOwner[slot])
 			if !send {
 				continue
+			}
+			original := ch.mask
+			if !ch.full {
+				ch.mask |= outstanding[ch.id]
 			}
 			ch.stream = tracker.needsStream(ch.id, ch.mask)
 			frame, live, err := s.eventualCache.frame(s, ch)
@@ -3585,6 +3595,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			start := len(slab.buf)
 			slab.buf = golemnet.AppendCompactStateDatagramFrame(slab.buf, frame.datagram)
 			slabFrames = append(slabFrames, golemnet.SlabFrame{Off: uint32(start), Len: uint32(len(slab.buf) - start)})
+			ch.mask &= original // Repeated fields are still tracked by their original token.
 			pendingChanges = append(pendingChanges, ch)
 			pendingBytes += frame.payloadLen
 			if frame.replica != 0 {

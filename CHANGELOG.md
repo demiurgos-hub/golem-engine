@@ -46,6 +46,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 ### Fixed
 
 - WebTransport clients no longer miss a reliable ownership or recovery update when a newer datagram arrives first. The server keeps updates for the affected entities on the stream until the client acknowledges the refresh.
+- WebTransport updates now repeat outstanding fields when newer packets could overtake them. Slow connections can use more bandwidth for retries and ordered refreshes. Existing clients acknowledge each refresh batch automatically.
 
 - Cross-Worker events can reach existing viewers during `OnRemove`. A new viewer becomes eligible after the spawn batch enters its reliable queue. Worker world-data pushes now include assigned connections awaiting `OnConnect`.
 
