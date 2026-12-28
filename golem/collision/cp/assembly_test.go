@@ -350,6 +350,25 @@ func TestTransferScopesCollisionHandlers(t *testing.T) {
 	}
 }
 
+func TestCaptureBodyChecksCollisionHandlers(t *testing.T) {
+	src, dst := New(), New()
+	jointFixture(t, src)
+	src.space.NewCollisionHandler(77, 78).UserData = src
+	install, ok := src.CaptureBody(1)
+	if !ok {
+		t.Fatal("unrelated handler blocked capture")
+	}
+	dst.space.NewCollisionHandler(0, 1).UserData = dst
+	install(dst)
+	if dst.Body(1) != nil {
+		t.Fatal("installed into incompatible space")
+	}
+	src.space.NewWildcardCollisionHandler(0).UserData = src
+	if _, ok := src.CaptureBody(1); ok {
+		t.Fatal("captured nonportable body")
+	}
+}
+
 func TestTransferRejectsWildcardSeparation(t *testing.T) {
 	for _, onProxy := range []bool{false, true} {
 		src, dst := New(), New()

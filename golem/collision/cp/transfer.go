@@ -9,7 +9,8 @@ import (
 // bodies require ProjectBody for replicas and PrepareTransfer for migration.
 func (b *CpBackend) CaptureBody(id int64) (func(collision.Backend), bool) {
 	im, err := b.captureAssembly([]collision.TransferMember{{ID: id}})
-	if err != nil || len(im.bodies) != 1 || len(im.joints) != 0 || transferReady(b.space) != nil {
+	if err != nil || len(im.bodies) != 1 || len(im.joints) != 0 || transferReady(b.space) != nil ||
+		checkTransferHandlers(b.space, nil, map[*cp.Body]bool{im.handles[0]: true}) != nil {
 		return nil, false
 	}
 	body := im.bodies[0]
@@ -21,9 +22,12 @@ func (b *CpBackend) CaptureBody(id int64) (func(collision.Backend), bool) {
 		if component, err := d.WorkerComponent(id); err != nil || component.Jointed || component.Anchored {
 			return
 		}
+		next := body.stage()
+		if checkTransferHandlers(d.space, []stagedBody{next}, map[*cp.Body]bool{d.entries[id].body: true}) != nil {
+			return
+		}
 		d.Remove(id)
 		d.materializeSpace()
-		next := body.stage()
 		d.installBody(next, false)
 		restoreSleep(d.space, []stagedBody{next})
 	}, true
