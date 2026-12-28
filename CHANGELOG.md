@@ -38,6 +38,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- A moving trailer across a Worker boundary no longer resends unchanged border entities to existing viewers. Full replica updates with a shared view can use concurrent WebSocket submission.
+
 - Network writers drain separate session queues. During a Worker tick, local stream events can share a writer wake with that tick’s state updates. Event ordering is unchanged.
 - Partitioned servers skip publication work for entities outside peer visibility and batch stream writer wakeups until the Worker finishes replication. When a player changes Workers, both stream and datagram replication refresh only that player's view.
 
