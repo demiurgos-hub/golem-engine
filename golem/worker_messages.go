@@ -91,7 +91,33 @@ type workerMessaging struct {
 	pending  map[workerMessageKey][]*workerMessage
 	order    []workerMessageKey
 	count    int
+	peak     int              // interval maximum, under mu
+	full     uint64           // admissions refused for capacity during the interval
 	batch    []*workerMessage // tick-owned
+}
+
+// CommandQueueStats measures the internal command inbox of one Worker.
+// Pending excludes the batch already draining. It can exceed Capacity after
+// a handoff, since moved commands keep their reservations on the prior Worker.
+// Reserved counts outstanding slots charged here, wherever the commands run.
+type CommandQueueStats struct {
+	Capacity, Pending, PeakPending, Reserved int
+	RejectedFull                             uint64
+}
+
+// TakeCommandQueueStats samples the inbox, then starts a new interval at the
+// current depth. Use a single sampler per Worker. It is safe during dispatch
+// and does not reset cumulative WorkerMessagingStats or allocate an inbox.
+func (w *Worker) TakeCommandQueueStats() CommandQueueStats {
+	stats := CommandQueueStats{Capacity: workerMessageCapacity}
+	if m := w.messages.Load(); m != nil {
+		m.mu.Lock()
+		stats.Pending, stats.PeakPending = m.count, m.peak
+		stats.Reserved, stats.RejectedFull = int(m.reserved.Load()), m.full
+		m.peak, m.full = m.count, 0
+		m.mu.Unlock()
+	}
+	return stats
 }
 
 func (w *Worker) messaging() *workerMessaging {
@@ -181,6 +207,7 @@ func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) erro
 			return w.rejectMessage(err)
 		}
 		if m.count >= workerMessageCapacity || m.reserved.Load() >= workerMessageCapacity {
+			m.full++
 			m.mu.Unlock()
 			return w.rejectMessage(ErrWorkerBusy)
 		}
@@ -194,6 +221,7 @@ func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) erro
 		}
 		m.pending[msg.key] = append(m.pending[msg.key], msg)
 		m.count++
+		m.peak = max(m.peak, m.count)
 		sender.stats.accepted.Add(1)
 		m.ready.Store(true)
 		m.mu.Unlock()
@@ -248,6 +276,7 @@ func (w *Worker) takeMovedMessages(src *Worker) {
 		in.stats.forwarded.Add(uint64(len(older)))
 	}
 	in.order = keep
+	out.peak = max(out.peak, out.count)
 	in.ready.Store(in.count > 0)
 	out.ready.Store(out.count > 0)
 }

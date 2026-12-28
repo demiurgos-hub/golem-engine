@@ -134,6 +134,9 @@ func TestWorkerMessagesFIFOAcrossHandoffs(t *testing.T) {
 func TestWorkerMessagesSaturatedHandoff(t *testing.T) {
 	workers := testWorkers(t)
 	a, b, c := workers[0], workers[1], workers[2]
+	if stats := a.TakeCommandQueueStats(); stats != (CommandQueueStats{Capacity: workerMessageCapacity}) || a.messages.Load() != nil {
+		t.Fatal("sampling initialized an unused inbox", stats)
+	}
 	var received [3]int
 	add := func(w *Worker, id int64) {
 		if err := SendRequest(w, id, id, func(dst *Worker, e Entity, id int64) {
@@ -159,7 +162,13 @@ func TestWorkerMessagesSaturatedHandoff(t *testing.T) {
 	if err := SendRequest(b, 1, 1, func(*Worker, Entity, int) {}); !errors.Is(err, ErrWorkerBusy) {
 		t.Fatal("full destination", err)
 	}
+	if stats := a.TakeCommandQueueStats(); stats.Pending != 0 || stats.PeakPending != stats.Capacity || stats.Reserved != stats.Capacity {
+		t.Fatal("lost original admission pressure", stats)
+	}
 	driveWorker(t, c)
+	if stats := c.TakeCommandQueueStats(); stats.Pending != stats.Capacity || stats.PeakPending != 2*stats.Capacity || stats.RejectedFull != 1 {
+		t.Fatal("lost transferred peak", stats)
+	}
 	if received[1]+received[2] != workerMessageCapacity {
 		t.Fatal("unbounded drain", received)
 	}
@@ -169,6 +178,12 @@ func TestWorkerMessagesSaturatedHandoff(t *testing.T) {
 	}
 	if a.messaging().reserved.Load() != 0 || c.messaging().reserved.Load() != 0 {
 		t.Fatal("leaked reservations")
+	}
+	if stats := c.TakeCommandQueueStats(); stats.Pending != 0 || stats.PeakPending != stats.Capacity || stats.RejectedFull != 0 {
+		t.Fatal("new interval did not start at previous depth", stats)
+	}
+	if stats := c.TakeCommandQueueStats(); stats.PeakPending != 0 || b.WorkerMessagingStats().Rejected != 1 {
+		t.Fatal("reset affected cumulative totals or retained an old peak", stats)
 	}
 }
 

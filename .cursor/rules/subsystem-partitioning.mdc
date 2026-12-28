@@ -25,6 +25,8 @@ Reserve reply capacity on the originating Worker before exposing a command. Poll
 
 Measure contended execution-slot waits and incoming handoff processing outside the main tick timer. TakeHandoffStats drains one tick-owned interval. Count latency at the source on successful completion, including queueing and retries. Preserve cumulative Worker.Stats when draining an interval.
 
+TakeCommandQueueStats measures inbox pressure under the existing inbox lock. Include transferred prefixes in the destination peak, keep reservations at their original Worker, and begin the next interval at the current depth. Sampling an idle Worker must preserve lazy allocation.
+
 Validate installed adapters before simulation, including backends reached through layer helpers. Physics setup returns errors directly. Collision setters have no error return, so Run reports invalid startup configuration and a late incompatible installation panics before replacing the running backend. Do not require backends in empty regions or apply transfer requirements to ordinary games.
 
 Linux Worker placement is opt-in and process-wide. The single and partitioned loops share the same setup. Respect the inherited CPU mask and SMT siblings. Set up every locked thread before starting any tick, keep background work off the reserved cores, and restore affinity on fallback and shutdown. Test changes with the isolated affinity subprocess and the race detector.
