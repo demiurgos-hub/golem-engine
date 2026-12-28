@@ -10,6 +10,9 @@ import (
 
 var _ collision.WorkerBackend = (*ResolvBackend)(nil)
 
+// NewTransferSource returns a private shape set for staging new schema colliders.
+func (*ResolvBackend) NewTransferSource() collision.WorkerBackend { return New() }
+
 // WorkerComponent returns no constraints for detection-only shapes.
 func (*ResolvBackend) WorkerComponent(int64) (collision.Component, error) {
 	return collision.Component{}, nil
@@ -103,7 +106,7 @@ func (b *ResolvBackend) PrepareTransfer(dst collision.Backend, move collision.Tr
 	if len(changes) == 0 {
 		return stage, nil
 	}
-	tolerance := move.MaxPenetration
+	tolerance, teleport, sameEntity := move.MaxPenetration, move.Teleport, move.SameEntity
 	stage.Validate = func() error {
 		for _, c := range changes {
 			e := c.next
@@ -114,7 +117,20 @@ func (b *ResolvBackend) PrepareTransfer(dst collision.Backend, move collision.Tr
 				return fmt.Errorf("resolv: occupied destination ID %d", e.id)
 			}
 			pos := e.shape.Position()
-			if !e.trigger && !d.canPlace(e.origShape, e.layer, e.mask, pos.X, pos.Y, tolerance, exclude) {
+			existing := func(other entry, depth float64) bool {
+				if teleport {
+					return false
+				}
+				old, ok := b.entries[other.id]
+				if !ok || old.trigger || old.origShape != other.origShape || old.mask&c.old.layer == 0 || c.old.mask&old.layer == 0 ||
+					sameEntity != nil && !sameEntity(other.id) {
+					return false
+				}
+				p := old.shape.Position()
+				prior := penetration(c.old.origShape, old.origShape, math.Abs(c.origin.X-p.X), math.Abs(c.origin.Y-p.Y))
+				return depth <= prior
+			}
+			if !e.trigger && !d.canPlace(e.origShape, e.layer, e.mask, pos.X, pos.Y, tolerance, exclude, existing) {
 				return fmt.Errorf("resolv: obstructed 2D landing for entity %d", e.id)
 			}
 		}
@@ -132,14 +148,14 @@ func (b *ResolvBackend) PrepareTransfer(dst collision.Backend, move collision.Tr
 	return stage, nil
 }
 
-func (b *ResolvBackend) canPlace(shape collision.Shape, layer, mask uint32, x, y, tolerance float64, exclude map[int64]bool) bool {
+func (b *ResolvBackend) canPlace(shape collision.Shape, layer, mask uint32, x, y, tolerance float64, exclude map[int64]bool, existing func(entry, float64) bool) bool {
 	for id, v := range b.entries {
 		if exclude[id] || v.trigger || v.mask&layer == 0 || mask&v.layer == 0 {
 			continue
 		}
 		p := v.shape.Position()
 		depth := penetration(shape, v.origShape, math.Abs(x-p.X), math.Abs(y-p.Y))
-		if math.IsNaN(depth) || depth > tolerance {
+		if math.IsNaN(depth) || depth > tolerance && (existing == nil || !existing(v, depth)) {
 			return false
 		}
 	}

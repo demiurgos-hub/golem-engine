@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"math"
 	"reflect"
 	"slices"
 
@@ -13,6 +12,9 @@ import (
 )
 
 var _ collision.WorkerBackend = (*CpBackend)(nil)
+
+// NewTransferSource returns a private space for staging new schema colliders.
+func (*CpBackend) NewTransferSource() collision.WorkerBackend { return New() }
 
 // HandleRemap maps retired native handles to replacements, including helpers.
 // Keys are for identity comparisons only. Values belong to the receiving tick.
@@ -186,6 +188,10 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 		remap.Joints[im.constraints[i]] = c
 	}
 	tolerance := move.MaxPenetration
+	var prior *priorPlacement
+	if !move.Teleport && b != d {
+		prior = &priorPlacement{b, im.bodies, move.SameEntity}
+	}
 	retiring := make(map[*cp.Body]bool, len(im.handles))
 	for _, body := range im.handles {
 		if body != nil {
@@ -216,7 +222,7 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 		if err := checkTransferHandlers(d.space, next, exclude); err != nil {
 			return err
 		}
-		return d.validatePlacement(next, exclude, members, tolerance)
+		return d.validatePlacement(next, exclude, members, tolerance, prior)
 	}
 	if err := validate(); err != nil {
 		return stage, err
@@ -261,32 +267,25 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 	return stage, nil
 }
 
-func (b *CpBackend) validatePlacement(next []stagedBody, exclude map[*cp.Body]bool, members map[int64]collision.TransferMember, tolerance float64) error {
+func (b *CpBackend) validatePlacement(next []stagedBody, exclude map[*cp.Body]bool, members map[int64]collision.TransferMember, tolerance float64, prior *priorPlacement) error {
 	// Keep query-only circle scenes deferred on rejection. Materialized
 	// spaces use the native broad phase, including unregistered terrain.
 	if b.circles.disabled {
 		b.flushDirty()
 	}
-	for _, item := range next {
-		for _, probe := range item.shapes {
+	for i, item := range next {
+		for k, probe := range item.shapes {
 			if probe.Sensor() {
 				continue
 			}
 			blocked := false
 			check := func(other *cp.Shape, points *cp.ContactPointSet) {
-				if other.Sensor() || exclude[other.Body()] {
+				if blocked || other.Sensor() || exclude[other.Body()] {
 					return
 				}
-				for i := 0; i < points.Count; i++ {
-					distance := points.Points[i].Distance
-					// cp v2.4.0 flips the normal but not the input points
-					// used for distance when it swaps collision arguments.
-					if probe.Order() > other.Order() {
-						distance = -distance
-					}
-					if math.IsNaN(distance) || -distance > tolerance {
-						blocked = true
-					}
+				depth := penetration(probe, other, points)
+				if !finite(depth) || depth > tolerance && (prior == nil || !prior.permits(b, i, k, probe, other, depth)) {
+					blocked = true
 				}
 			}
 			if b.circles.disabled {

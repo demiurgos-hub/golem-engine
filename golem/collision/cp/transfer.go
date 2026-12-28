@@ -61,7 +61,7 @@ func (b *CpBackend) LandingTest(id int64) func(collision.Backend, float64, float
 		probe := r
 		probe.position = cp.Vector{X: x, Y: y}
 		exclude := map[*cp.Body]bool{d.entries[id].body: true}
-		return d.validatePlacement([]stagedBody{probe.stage()}, exclude, map[int64]collision.TransferMember{id: {ID: id}}, tolerance) == nil
+		return d.validatePlacement([]stagedBody{probe.stage()}, exclude, map[int64]collision.TransferMember{id: {ID: id}}, tolerance, nil) == nil
 	}
 }
 

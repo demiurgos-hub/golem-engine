@@ -96,6 +96,46 @@ func TestTransferCoincidentAndFiltered(t *testing.T) {
 	}
 }
 
+func TestCrossingRetainsOnlyExistingOverlaps(t *testing.T) {
+	src, dst := New(), New()
+	shape := collision.Circle{R: .5}
+	src.Add(1, shape, 1, 2, false)
+	dst.Add(2, shape, 2, 1, false)
+	dst.Update(2, .75, 0)
+	move := collision.Transfer{Members: []collision.TransferMember{{ID: 1}}}
+	reject := func() {
+		t.Helper()
+		if _, err := src.PrepareTransfer(dst, move); err == nil {
+			t.Fatal("allowed obstructed landing")
+		}
+	}
+	reject()
+	src.Add(2, shape, 2, 1, true)
+	src.Update(2, .75, 0)
+	reject()
+	src.Set(2, shape, 2, 0, false)
+	reject()
+	src.Set(2, shape, 2, 1, false)
+	move.SameEntity = func(int64) bool { return false }
+	reject()
+	move.SameEntity = nil
+	stage, err := src.PrepareTransfer(dst, move)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst.Update(2, .5, 0)
+	if stage.Validate() == nil {
+		t.Fatal("missed deeper penetration")
+	}
+	dst.Update(2, .75, 0)
+	move.Teleport = true
+	reject()
+	move.MaxPenetration = .25
+	if _, err := src.PrepareTransfer(dst, move); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProjectionCannotReplaceLocalShape(t *testing.T) {
 	a, b := New(), New()
 	a.Add(1, collision.Circle{R: 1}, 1, 1, false)

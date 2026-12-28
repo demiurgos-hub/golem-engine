@@ -80,7 +80,7 @@ func (b *ResolvBackend) LandingTest(id int64) func(collision.Backend, float64, f
 		if !ok {
 			return false
 		}
-		return d.canPlace(shape, layer, mask, x, y, tolerance, map[int64]bool{id: true})
+		return d.canPlace(shape, layer, mask, x, y, tolerance, map[int64]bool{id: true}, nil)
 	}
 }
 
