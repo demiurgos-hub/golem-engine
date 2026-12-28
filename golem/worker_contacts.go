@@ -79,11 +79,18 @@ func init() {
 
 func stageContactTransfer(tx *workerTransfer) (transferStage, error) {
 	src, dst := tx.src, tx.dst
-	if src == dst || len(src.triggerPairs)+len(src.solidPairs) == 0 {
+	planar := src != dst && len(src.triggerPairs)+len(src.solidPairs) > 0
+	physical := src.physics != nil && src.physics.contactHistory != nil
+	if !planar && !physical {
 		return transferStage{}, nil
 	}
 	return transferStage{commit: func() {
-		tx.moveContactPairs()
+		if planar {
+			tx.moveContactPairs()
+		}
+		if physical {
+			tx.movePhysicsContacts()
+		}
 	}}, nil
 }
 

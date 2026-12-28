@@ -108,6 +108,7 @@ type physicsService struct {
 	restoring            bool
 	fault                error
 	onContact            PhysicsContactFunc
+	contactHistory       *physicsContactHistory
 	observe              func(PhysicsFrameMetrics)
 	geometry             map[string]*content.Instance
 	geometryIdentities   map[string]PhysicsGeometryIdentity
@@ -484,6 +485,10 @@ func (ps *physicsService) validatePlacement(body p.BodyHandle, pose p.Pose, poli
 
 // OnPhysicsContact registers space 0's accepted-frame and terminal shutdown
 // callback. Call at startup. Shutdown callbacks cannot queue further commands.
+// On partitioned servers, register on each Worker. An overlap continued by
+// a replacement body reports Stay with the new collider handles. An unmatched
+// handoff reports a zero-force Exit with the last observed (retired) pair.
+// A pair is delivered once per Worker even when both owners are local.
 func (s *Server) OnPhysicsContact(fn PhysicsContactFunc) error {
 	return s.space0.physics.setContactCallback(fn)
 }
@@ -493,6 +498,11 @@ func (ps *physicsService) setContactCallback(fn PhysicsContactFunc) error {
 		return err
 	}
 	ps.onContact = fn
+	if fn == nil {
+		ps.contactHistory = nil
+	} else if ps.server.Partitioned() && ps.contactHistory == nil {
+		ps.contactHistory = newPhysicsContactHistory()
+	}
 	return nil
 }
 
@@ -850,11 +860,7 @@ func (ps *physicsService) step(dt float64) (stepErr error) {
 	if f != nil {
 		n.commitResults(f, accepted)
 	}
-	if ps.onContact != nil && len(result.Events) > 0 {
-		if events := ps.contacts(result.Events); len(events) > 0 {
-			ps.onContact(events)
-		}
-	}
+	ps.dispatchPhysicsContacts(result.Events, result.ID, result.Revision)
 	return nil
 }
 
@@ -892,18 +898,19 @@ func (ps *physicsService) stop() {
 	ps.trajectories = nil
 	ps.geometry, ps.geometryIdentities, ps.geometryPending = nil, nil, nil
 	if world, ok := ps.world.(p.ShutdownWorld); ok {
+		var revision uint64
+		if ps.contactHistory != nil && len(ps.contactHistory.pending) > 0 {
+			revision = ps.world.Metrics().Revision
+		}
 		events, err := world.CloseWithEvents()
 		if err != nil {
 			ps.fault = err
 		}
-		if ps.onContact != nil && len(events) != 0 {
-			if visible := ps.contacts(events); len(visible) > 0 {
-				ps.onContact(visible)
-			}
-		}
+		ps.dispatchPhysicsContacts(events, ps.server.tick, revision)
 	} else if err := ps.world.Close(); err != nil {
 		ps.fault = err
 	}
+	ps.contactHistory = nil
 }
 
 func validPhysicsState(state p.BodyState) bool {

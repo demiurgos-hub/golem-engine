@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"reflect"
-	"slices"
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"github.com/demiurgos-hub/golem-engine/golem/nav/surface"
@@ -307,14 +306,4 @@ func (w *Worker) replicaPair(a, b int64) bool {
 		return false
 	}
 	return w.AuthorityGeneration(a) == 0 && w.AuthorityGeneration(b) == 0
-}
-
-func (ps *physicsService) contacts(events []p.ContactEvent) []p.ContactEvent {
-	out := slices.Clone(events)
-	if ps.server != nil && ps.server.Partitioned() {
-		out = slices.DeleteFunc(out, func(e p.ContactEvent) bool {
-			return ps.server.worker.replicaPair(e.OwnerA, e.OwnerB)
-		})
-	}
-	return out
 }
