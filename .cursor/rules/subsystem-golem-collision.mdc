@@ -4,6 +4,7 @@ globs:
   - golem/collision/**/*
   - golem/collision3d/**/*
   - golem/worker_physics.go
+  - golem/worker_collision*.go
   - golem/worker_transfer_2d*.go
   - golem/worker_contacts*.go
   - golem/collision_events.go
@@ -11,6 +12,8 @@ alwaysApply: false
 ---
 
 # Collision
+
+SimpleBackend.CanTransfer may preserve an existing overlap with the same solid on an ordinary Worker crossing. Reject new obstructions. Explicit teleports still use CanPlace and their requested penetration tolerance. Validate 3D schema colliders against the destination's bound layers even when the source has no detector.
 
 RemoveProjection must check that the registration is still a replica. A direct registration can replace a remote copy before a failed correction or exit. Cleanup must leave the local replacement intact.
 

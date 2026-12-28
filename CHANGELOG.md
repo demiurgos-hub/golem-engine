@@ -43,6 +43,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- The 3D overlap detector preserves existing contacts during ordinary crossings and installs schema colliders when an entity first enters a region with a configured detector. New obstructions still block transfers.
+
 - Passengers crossing with a group keep their view of nearby entities through the first destination tick. A rejected crossing keeps the avatar's field of interest active beyond its Worker's border.
 
 - Consecutive player commands to a remote Worker can now execute in order in the same tick. A queued boarding command can grant control before a local driving command runs. Remote player traffic leaves a quarter of the inbox reserved for server commands.

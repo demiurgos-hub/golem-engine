@@ -48,22 +48,37 @@ func (b *SimpleBackend) LandingTest(id int64) func(Backend, Vec3, float64) bool 
 		if !ok {
 			return false
 		}
-		return d.canPlace(e, pos, tolerance, nil)
+		return d.canPlace(e, pos, tolerance, nil, nil)
 	}
 }
 
 // CanPlace checks a proposed solid registration against external geometry,
 // excluding the moving group's members and their local prediction copies.
 func (b *SimpleBackend) CanPlace(shape Shape, layer, mask uint32, pos Vec3, tolerance float64, exclude map[int64]bool) bool {
-	return b.canPlace(entry{shape: shape, layer: layer, mask: mask}, pos, tolerance, exclude)
+	return b.canPlace(entry{shape: shape, layer: layer, mask: mask}, pos, tolerance, exclude, nil)
 }
 
-func (b *SimpleBackend) canPlace(e entry, pos Vec3, tolerance float64, exclude map[int64]bool) bool {
+// CanTransfer allows an ordinary crossing to retain an existing solid overlap
+// with the same participant. New overlaps still block placement.
+func (b *SimpleBackend) CanTransfer(src *SimpleBackend, id int64, shape Shape, layer, mask uint32, pos Vec3, exclude map[int64]bool) bool {
+	return b.canPlace(entry{id: id, shape: shape, layer: layer, mask: mask}, pos, 0, exclude, src)
+}
+
+func (b *SimpleBackend) canPlace(e entry, pos Vec3, tolerance float64, exclude map[int64]bool, src *SimpleBackend) bool {
 	for other, v := range b.entries {
 		if (exclude == nil && other == e.id) || exclude[other] || v.trigger || v.mask&e.layer == 0 || e.mask&v.layer == 0 {
 			continue
 		}
 		if _, depth, hit := overlap(e.shape, pos, v.shape, v.pos); hit && depth > tolerance {
+			if src != nil {
+				moving, registered := src.entries[e.id]
+				prev, found := src.entries[other]
+				if registered && found && !prev.trigger && !moving.trigger && prev.mask&moving.layer != 0 && moving.mask&prev.layer != 0 {
+					if _, _, touching := overlap(moving.shape, pos, prev.shape, prev.pos); touching {
+						continue
+					}
+				}
+			}
 			return false
 		}
 	}
