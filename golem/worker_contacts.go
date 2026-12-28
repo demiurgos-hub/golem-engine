@@ -73,10 +73,6 @@ func (s *Server) contactEndpoints(key contactPair) (Entity, Entity, contactSides
 	return a, b, left | right
 }
 
-func init() {
-	prepareContactTransfer = stageContactTransfer
-}
-
 func stageContactTransfer(tx *workerTransfer) (transferStage, error) {
 	src, dst := tx.src, tx.dst
 	planar := src != dst && len(src.triggerPairs)+len(src.solidPairs) > 0

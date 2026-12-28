@@ -9,10 +9,6 @@ import (
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
-func init() {
-	transfer2D = transferAdapter{component: component2D, pose: pose2D, prepare: prepareTransfer2D}
-}
-
 func (w *Worker) backend2D() collision.Backend {
 	if b := w.space0.collision; b != nil {
 		return b

@@ -4,6 +4,9 @@ globs:
   - golem/collision/**/*
   - golem/collision3d/**/*
   - golem/worker_physics.go
+  - golem/worker_transfer_2d*.go
+  - golem/worker_contacts*.go
+  - golem/collision_events.go
 alwaysApply: false
 ---
 

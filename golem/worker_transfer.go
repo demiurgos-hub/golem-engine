@@ -6,10 +6,12 @@ import (
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
-// Runtime adapters are installed during package initialization. The backend
-// owns its portable records and local body, shape and joint identities.
-var transfer2D, transfer3D transferAdapter
-var prepareContactTransfer func(*workerTransfer) (transferStage, error)
+// The backend owns portable records and local body, shape and joint identities.
+var (
+	transfer2D             = transferAdapter{component: component2D, pose: pose2D, prepare: prepareTransfer2D}
+	transfer3D             = transferAdapter{component: physicsComponent, pose: physicsTransferPose, prepare: preparePhysicsAssembly}
+	prepareContactTransfer = stageContactTransfer
+)
 
 type transferAdapter struct {
 	// Return only attached entities. Traversal includes helper bodies, but

@@ -9,10 +9,6 @@ import (
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
-func init() {
-	transfer3D = transferAdapter{component: physicsComponent, pose: physicsTransferPose, prepare: preparePhysicsAssembly}
-}
-
 // PhysicsTransferReceiver optionally receives replacement handles on each
 // participating entity after the entire group is published, before OnArrival.
 // This includes local Worker teleports that rebuild the assembly. Update local

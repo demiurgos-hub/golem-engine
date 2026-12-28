@@ -10,11 +10,14 @@ globs:
   - examples/physics-stress/**/*
   - qualification/**/*
   - golem/worker_physics.go
-  - golem/nav_agent.go
+  - golem/nav_agent*.go
+  - golem/worker_adoption.go
 alwaysApply: false
 ---
 
 # Navigation
+
+Track active NavAgent paths lazily on ordinary servers and on partitioned Workers. Only a successful teleport cancels a registered path. Preserve the original path on rejection and release its index entry on reset, completion or deletion.
 
 When a Worker changes, transfer the destination and request a new route locally. Bind 2D NavAgent paths to the current scoped Server. Invalidate previous routes on teleports. Never migrate a view, path query or backend handle.
 

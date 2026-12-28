@@ -8,11 +8,14 @@ globs:
   - qualification/physics_soak.py
   - qualification/*Physics*
   - examples/physics-stress/**/*
-  - golem/worker_physics.go
+  - golem/worker_physics*.go
+  - golem/worker_contacts*.go
 alwaysApply: false
 ---
 
 # Physics 3D
+
+OnPhysicsContact delivers accepted pair transitions on each participating Worker. Preserve authoritative contact history by lifetime and collider slot. Reconcile rebuilt pairs at the first accepted frame, including an empty frame. Use WorkerContactCollider and WorkerContactAtStart on Box3D to distinguish child colliders and genuine swept re-entry after a clear landing. Keep terminal exits separate from solver forces. Never dispatch replica-only contacts. Unowned geometry uses world-local identity.
 
 Worker transfers retire destroyed body, joint, collider and private shape handles. Commands enqueued before retirement may ignore a stale-handle result only when every underlying error names a retired handle. MoveToSpace keeps its existing body-only rule. Notify PhysicsTransferReceiver after group publication and before arrival callbacks. Preserve the existing handle for an ungrouped ordinary-server teleport, including adapters without AssemblyWorld.
 

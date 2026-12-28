@@ -25,10 +25,6 @@ func (w *Worker) transferPose(e Entity) (p.Pose, error) {
 			}
 		}
 	}
-	if ps := w.physics; ps != nil && ps.agents[id] != nil {
-		state, err := w.PhysicsBody(id)
-		return state.Anchor, err
-	}
 	pose := p.Identity()
 	if v, ok := e.(AuthorityRotation); ok {
 		pose.Rotation = v.AuthorityRotation()

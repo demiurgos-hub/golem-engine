@@ -40,6 +40,9 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Continuing 2D overlaps and 3D physics contacts retain their history when authority changes. Enable contact callbacks on each participating Worker. A remote 2D partner exposes only public state. A game still decides which authoritative entity applies an effect.
+- A successful `Worker.Teleport` cancels a registered `NavAgent` path on ordinary servers. A rejected teleport keeps the original path.
+
 - Players can command owned entities on other Workers, including units outside the player's field of interest. Regenerate the partitioned game's Go server bindings and register handlers on every Worker. Existing clients and ordinary single-Worker bindings remain compatible. Ordered commands wait for prior remote execution, which can add tick latency.
 
 - Chipmunk and Resolv keep a replacement local shape when an older remote copy leaves view or fails a correction.
