@@ -682,11 +682,10 @@ func (s *Server) stepCollision2D(dt float64) {
 	if s.Partitioned() {
 		merged = slices.DeleteFunc(merged, func(c collision.Contact) bool { return s.worker.replicaPair(c.A, c.B) })
 	}
-	if s.onContact != nil && len(merged) > 0 {
-		s.onContact(merged)
-	}
 	if s.contactEventsEnabled {
 		s.dispatchContactEvents(merged)
+	} else if s.onContact != nil && len(merged) > 0 {
+		s.onContact(merged)
 	}
 }
 

@@ -52,7 +52,10 @@ type CollisionExit interface {
 // EnableContactEvents activates per-entity collision event dispatch for this server.
 // When enabled, the tick loop tracks which entity pairs are overlapping each tick and
 // calls OnTriggerEnter/Stay/Exit and OnCollisionEnter/Stay/Exit on entities that implement
-// those interfaces. This requires a collision backend (SetCollisionBackend) to have any
+// those interfaces. Only authoritative entities receive callbacks. A remote
+// partner is a detached public projection, or nil if no longer visible. The
+// receiver's history follows its lifetime across Worker handoffs. Enable
+// events on every participating Worker. This requires a 2D backend to have any
 // effect — without a backend, no contacts are produced and no events fire.
 // Safe to call after Run has started; the tracking maps begin empty, so all
 // currently-overlapping pairs fire as Enter on the next tick. Handlers run in
@@ -60,8 +63,11 @@ type CollisionExit interface {
 // physics3d.ErrBusy; a portal trigger moves its entity with Server.Post.
 func (s *Server) EnableContactEvents() {
 	s.contactEventsEnabled = true
-	s.triggerPairs = make(map[[2]int64]struct{})
-	s.solidPairs = make(map[[2]int64]struct{})
+	s.triggerPairs = make(contactPairs)
+	s.solidPairs = make(contactPairs)
+	if s.worker != nil {
+		s.worker.contactIndex = nil
+	}
 }
 
 // contactKey returns a canonical pair key with the smaller ID first so that
@@ -73,23 +79,16 @@ func contactKey(a, b int64) [2]int64 {
 	return [2]int64{b, a}
 }
 
-// entityOrNil returns e when ok is true, otherwise a nil Entity interface value.
-func entityOrNil(e Entity, ok bool) Entity {
-	if ok {
-		return e
-	}
-	return nil
-}
-
-// dispatchContactEvents computes Enter/Stay/Exit transitions from the current
-// contact list and fires per-entity callbacks on entities that implement the
-// relevant interfaces. Must be called every tick (even when contacts is empty)
-// so that Exit events fire when all overlaps end.
+// Capture the lifetimes before the raw callback or any transition callback
+// can delete and recreate one of the endpoints under the same numeric ID.
 func (s *Server) dispatchContactEvents(contacts []collision.Contact) {
-	currentTrigger := make(map[[2]int64]collision.Contact, len(contacts))
-	currentSolid := make(map[[2]int64]collision.Contact, len(contacts))
+	currentTrigger := make(map[contactPair]collision.Contact)
+	currentSolid := make(map[contactPair]collision.Contact)
 	for _, c := range contacts {
-		key := contactKey(c.A, c.B)
+		key, valid := s.contactPair(c.A, c.B)
+		if !valid {
+			continue
+		}
 		if c.Depth == 0 {
 			currentTrigger[key] = c
 		} else {
@@ -97,9 +96,15 @@ func (s *Server) dispatchContactEvents(contacts []collision.Contact) {
 		}
 	}
 
+	if s.onContact != nil && len(contacts) > 0 {
+		s.onContact(contacts)
+	}
 	nextTrigger := s.dispatchPairTransitions(currentTrigger, &s.triggerPairs, emitTriggerContact)
 	nextSolid := s.dispatchPairTransitions(currentSolid, &s.solidPairs, emitSolidContact)
 	s.triggerPairs, s.solidPairs = nextTrigger, nextSolid
+	if s.worker != nil {
+		s.worker.contactIndex = nil
+	}
 }
 
 type contactPhase uint8
@@ -110,40 +115,46 @@ const (
 	contactExit
 )
 
-// dispatchPairTransitions resolves both endpoints before invoking either callback.
-// Canonical keys identify pairs; the stored contact keeps its original A/B normal.
 // Read tracking through its field because callbacks can reset EnableContactEvents.
-func (s *Server) dispatchPairTransitions(current map[[2]int64]collision.Contact, previous *map[[2]int64]struct{}, emit func(contactPhase, collision.Contact, Entity, Entity)) map[[2]int64]struct{} {
+func (s *Server) dispatchPairTransitions(current map[contactPair]collision.Contact, previous *contactPairs, emit func(contactPhase, collision.Contact, Entity, Entity)) contactPairs {
+	next := make(contactPairs, len(current))
 	for key, c := range current {
-		phase := contactEnter
-		if _, known := (*previous)[key]; known {
-			phase = contactStay
+		// Resolve both endpoints before either callback. Preserve the last
+		// backend contact's order and the direction of its normal.
+		a, b, local := s.contactEndpoints(key)
+		if local == 0 {
+			continue
 		}
-		a, okA := s.reg.Get(c.A)
-		b, okB := s.reg.Get(c.B)
-		emit(phase, c, entityOrNil(a, okA), entityOrNil(b, okB))
+		next[key] = local
+		known := (*previous)[key]
+		if c.A == key[1].id {
+			a, b = b, a
+			local, known = local.reverse(), known.reverse()
+		}
+		if local&contactA != 0 {
+			emit(known.phase(contactA), c, a, b)
+		}
+		if local&contactB != 0 {
+			c.Normal = collision.Vec2{X: -c.Normal.X, Y: -c.Normal.Y}
+			emit(known.phase(contactB), c, b, a)
+		}
 	}
-	for key := range *previous {
+	for key, known := range *previous {
 		if _, active := current[key]; active {
 			continue
 		}
-		a, okA := s.reg.Get(key[0])
-		b, okB := s.reg.Get(key[1])
-		emit(contactExit, collision.Contact{A: key[0], B: key[1]}, entityOrNil(a, okA), entityOrNil(b, okB))
-	}
-	next := make(map[[2]int64]struct{}, len(current))
-	for key := range current {
-		next[key] = struct{}{}
+		a, b, local := s.contactEndpoints(key)
+		if known&local&contactA != 0 {
+			emit(contactExit, collision.Contact{}, a, b)
+		}
+		if known&local&contactB != 0 {
+			emit(contactExit, collision.Contact{}, b, a)
+		}
 	}
 	return next
 }
 
-func emitTriggerContact(phase contactPhase, _ collision.Contact, a, b Entity) {
-	emitTriggerEndpoint(phase, a, b)
-	emitTriggerEndpoint(phase, b, a)
-}
-
-func emitTriggerEndpoint(phase contactPhase, receiver, other Entity) {
+func emitTriggerContact(phase contactPhase, _ collision.Contact, receiver, other Entity) {
 	switch phase {
 	case contactEnter:
 		if h, ok := receiver.(TriggerEnter); ok {
@@ -160,20 +171,15 @@ func emitTriggerEndpoint(phase contactPhase, receiver, other Entity) {
 	}
 }
 
-func emitSolidContact(phase contactPhase, c collision.Contact, a, b Entity) {
-	emitSolidEndpoint(phase, a, b, c.Normal, c.Depth)
-	emitSolidEndpoint(phase, b, a, collision.Vec2{X: -c.Normal.X, Y: -c.Normal.Y}, c.Depth)
-}
-
-func emitSolidEndpoint(phase contactPhase, receiver, other Entity, normal CollisionVec2, depth float64) {
+func emitSolidContact(phase contactPhase, c collision.Contact, receiver, other Entity) {
 	switch phase {
 	case contactEnter:
 		if h, ok := receiver.(CollisionEnter); ok {
-			h.OnCollisionEnter(other, normal, depth)
+			h.OnCollisionEnter(other, c.Normal, c.Depth)
 		}
 	case contactStay:
 		if h, ok := receiver.(CollisionStay); ok {
-			h.OnCollisionStay(other, normal, depth)
+			h.OnCollisionStay(other, c.Normal, c.Depth)
 		}
 	case contactExit:
 		if h, ok := receiver.(CollisionExit); ok {

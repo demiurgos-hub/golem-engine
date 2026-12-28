@@ -33,8 +33,8 @@ type workerSimulation struct {
 	navigation           *navigationService        // alias of space0.navigation
 	physics              *physicsService           // alias of space0.physics
 	contactEventsEnabled bool
-	triggerPairs         map[[2]int64]struct{}
-	solidPairs           map[[2]int64]struct{}
+	triggerPairs         contactPairs
+	solidPairs           contactPairs
 	tick                 uint64
 	tickStats            tickStatsRecorder // off-thread TickStats record (written by the tick goroutine)
 	onTickStart          []func(tick uint64)
@@ -81,6 +81,7 @@ type Worker struct {
 	outgoing       map[int64]*handoff
 	groups         map[int64]*authorityGroup
 	paths          map[int64]*NavAgent
+	contactIndex   map[contactIdentity][]contactPair
 	restoreKnown   map[int64]map[int64]struct{}
 	admission      func(int64, Point) error
 	fault          error
