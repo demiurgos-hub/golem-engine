@@ -130,11 +130,12 @@ func (b *CpBackend) WorkerComponent(id int64) (collision.Component, error) {
 	}
 	out.Jointed, out.Anchored = len(g.joints) > 0, g.anchored
 	for _, v := range g.bodies {
-		if v.UserData == nil {
+		id, registered := b.owners[v]
+		if !registered && v.UserData == nil {
 			continue
 		}
 		key, ok := v.UserData.(int64)
-		if !ok || b.entries[key].body != v {
+		if !registered || !ok || key != id || b.entries[key].body != v {
 			return collision.Component{}, errors.New("collisioncp: unrecognized assembly body identity")
 		}
 		out.IDs = append(out.IDs, key)

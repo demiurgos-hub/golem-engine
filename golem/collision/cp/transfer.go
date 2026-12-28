@@ -5,103 +5,64 @@ import (
 	cp "github.com/jakecoffman/cp/v2"
 )
 
-type bodyImage struct {
-	Shape                                   collision.Shape
-	Layer, Mask                             uint32
-	Trigger, Dynamic                        bool
-	Mass, Moment, X, Y, VX, VY, Angle, Spin float64
-}
-
-// CaptureBody returns an immutable installer for a Chipmunk body. The caller
-// must use it with a matching backend between simulation steps.
+// CaptureBody is the legacy single-body installer. Jointed or nonportable
+// bodies require ProjectBody for replicas and PrepareTransfer for migration.
 func (b *CpBackend) CaptureBody(id int64) (func(collision.Backend), bool) {
-	e, ok := b.entries[id]
-	if !ok {
+	im, err := b.captureAssembly([]collision.TransferMember{{ID: id}})
+	if err != nil || len(im.bodies) != 1 || len(im.joints) != 0 || transferReady(b.space) != nil {
 		return nil, false
 	}
-	if e.circle != nil {
-		b.materializeSpace()
-		e = b.entries[id]
-	}
-	body := e.body
-	x, v := body.Position(), body.Velocity()
-	im := bodyImage{Shape: e.geometry, Layer: uint32(e.shape.Filter.Categories), Mask: uint32(e.shape.Filter.Mask), Trigger: e.trigger, Dynamic: e.dynamic, Mass: body.Mass(), Moment: body.Moment(), X: x.X, Y: x.Y, VX: v.X, VY: v.Y, Angle: body.Angle(), Spin: body.AngularVelocity()}
-	return func(dest collision.Backend) { dest.(*CpBackend).restoreBody(id, im) }, true
+	body := im.bodies[0]
+	return func(dst collision.Backend) {
+		d, ok := dst.(*CpBackend)
+		if !ok || d == nil || transferReady(d.space) != nil {
+			return
+		}
+		if component, err := d.WorkerComponent(id); err != nil || component.Jointed || component.Anchored {
+			return
+		}
+		d.Remove(id)
+		d.materializeSpace()
+		next := body.stage()
+		d.installBody(next, false)
+		restoreSleep(d.space, []stagedBody{next})
+	}, true
 }
 
-func (b *CpBackend) restoreBody(id int64, s bodyImage) {
-	e, ok := b.entries[id]
-	if !ok || e.circle != nil || e.dynamic != s.Dynamic || e.geometry != s.Shape || e.trigger != s.Trigger || uint32(e.shape.Filter.Categories) != s.Layer || uint32(e.shape.Filter.Mask) != s.Mask {
-		if ok {
-			b.Remove(id)
-		}
-		if s.Dynamic {
-			b.AddDynamic(id, s.Shape, s.Layer, s.Mask, s.Trigger, s.Mass, s.Moment, s.X, s.Y)
-		} else {
-			b.Add(id, s.Shape, s.Layer, s.Mask, s.Trigger)
-			b.materializeSpace()
-		}
-		e = b.entries[id]
-	}
-	if e.body == nil {
-		return
-	}
-	e.body.SetPosition(cp.Vector{X: s.X, Y: s.Y})
-	e.body.SetVelocityVector(cp.Vector{X: s.VX, Y: s.VY})
-	e.body.SetAngle(s.Angle)
-	e.body.SetAngularVelocity(s.Spin)
-	b.markDirty(e.shape)
-}
-
-// LandingTest captures a detached shape for testing a teleport against a
-// destination space. No live body or backend crosses the boundary.
+// LandingTest captures an independent physical volume for a single-body
+// placement check. Group operations must use PrepareTransfer.
 func (b *CpBackend) LandingTest(id int64) func(collision.Backend, float64, float64, float64) bool {
-	b.materializeSpace()
-	e, found := b.entries[id]
-	if !found || e.trigger {
+	e, ok := b.entries[id]
+	if !ok {
 		return nil
 	}
-	angle, shape, filter := e.body.Angle(), e.geometry, e.shape.Filter
-	return func(dest collision.Backend, x, y, tolerance float64) bool {
-		d, ok := dest.(*CpBackend)
-		if !ok {
+	var r bodyRecord
+	if e.circle != nil {
+		r = deferredRecord(id, e)
+	} else {
+		var err error
+		r, _, err = b.record(e.body, true)
+		if err != nil {
+			return func(collision.Backend, float64, float64, float64) bool { return false }
+		}
+	}
+	if len(r.shapes) == 1 && r.shapes[0].sensor {
+		return nil
+	}
+	return func(dst collision.Backend, x, y, tolerance float64) bool {
+		d, ok := dst.(*CpBackend)
+		if !ok || d == nil || !finite(x, y, tolerance) || tolerance < 0 || transferReady(d.space) != nil {
 			return false
 		}
-		d.flushDirty()
-		body := construct(cp.NewKinematicBody)
-		body.SetPosition(cp.Vector{X: x, Y: y})
-		body.SetAngle(angle)
-		var probe *cp.Shape
-		switch v := shape.(type) {
-		case collision.Circle:
-			probe = cp.NewCircle(body, v.R, cp.Vector{})
-		case collision.AABB:
-			probe = cp.NewBox(body, v.W, v.H, 0)
-		default:
-			return false
-		}
-		probe.SetFilter(filter)
-		clear := true
-		d.space.ShapeQuery(probe, func(other *cp.Shape, points *cp.ContactPointSet) {
-			if other.Sensor() || other == d.entries[id].shape {
-				return
-			}
-			for i := 0; i < points.Count; i++ {
-				if -points.Points[i].Distance > tolerance {
-					clear = false
-				}
-			}
-		})
-		return clear
+		probe := r
+		probe.position = cp.Vector{X: x, Y: y}
+		exclude := map[*cp.Body]bool{d.entries[id].body: true}
+		return d.validatePlacement([]stagedBody{probe.stage()}, exclude, map[int64]collision.TransferMember{id: {ID: id}}, tolerance) == nil
 	}
 }
 
-// TeleportBody moves either body kind without resetting its velocity.
+// TeleportBody moves an independent body without resetting its velocity.
+// Rejected moves do nothing. Use TryTeleportBody to inspect the error.
 func (b *CpBackend) TeleportBody(id int64, x, y float64) {
-	if e, ok := b.entries[id]; ok && e.dynamic {
-		e.body.SetPosition(cp.Vector{X: x, Y: y})
-		b.markDirty(e.shape)
-		return
-	}
-	b.Update(id, x, y)
+	_ = b.TryTeleportBody(id, x, y)
 }

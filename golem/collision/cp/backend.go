@@ -19,6 +19,7 @@ type bodyEntry struct {
 	shape    *cp.Shape
 	trigger  bool
 	dynamic  bool
+	proxy    *bodyRecord
 }
 
 // CpBackend implements collision.Backend using jakecoffman/cp (Chipmunk2D port).
@@ -32,12 +33,15 @@ type bodyEntry struct {
 // SetVelocity and Space are additional methods available on the concrete
 // *CpBackend type only; they are not part of collision.Backend.
 type CpBackend struct {
-	circles      circleGrid
-	space        *cp.Space
-	entries      map[int64]bodyEntry
-	joints       map[JointID]*managedJoint
-	byConstraint map[*cp.Constraint]*managedJoint
-	degree       map[*cp.Body]int
+	circles       circleGrid
+	space         *cp.Space
+	entries       map[int64]bodyEntry
+	owners        map[*cp.Body]int64
+	joints        map[JointID]*managedJoint
+	byConstraint  map[*cp.Constraint]*managedJoint
+	degree        map[*cp.Body]int
+	onTransfer    func(HandleRemap)
+	guardTeleport func(int64) bool
 	// dirty holds shapes whose body moved (Update) or that were just
 	// registered since the space last indexed them. Chipmunk reindexes shapes
 	// only in Space.Step, so the BBQuery-based queries flush these first to
@@ -62,6 +66,7 @@ func New() *CpBackend {
 	return &CpBackend{
 		space:   space,
 		entries: make(map[int64]bodyEntry),
+		owners:  make(map[*cp.Body]int64),
 		dirty:   make(map[*cp.Shape]struct{}),
 	}
 }
@@ -149,6 +154,7 @@ func (b *CpBackend) registerBody(entityID int64, body *cp.Body, shape collision.
 	b.space.AddShape(cpShape)
 
 	b.entries[entityID] = bodyEntry{geometry: shape, body: body, shape: cpShape, trigger: trigger, dynamic: dynamic}
+	b.owners[body] = entityID
 	b.markDirty(cpShape)
 }
 
@@ -211,6 +217,7 @@ func (b *CpBackend) Remove(entityID int64) {
 }
 
 func (b *CpBackend) removeBody(body *cp.Body) {
+	delete(b.owners, body)
 	var shapes []*cp.Shape
 	body.EachShape(func(s *cp.Shape) { shapes = append(shapes, s) })
 	for _, s := range shapes {
@@ -325,7 +332,7 @@ func (b *CpBackend) Step(dt float64) []collision.Contact {
 		// It does NOT exclude kinematic-kinematic pairs, unlike EachArbiter.
 		b.space.ShapeQuery(aEntry.shape, func(found *cp.Shape, points *cp.ContactPointSet) {
 			bID, ok := found.Body().UserData.(int64)
-			if !ok {
+			if !ok || bID == aID {
 				return
 			}
 
@@ -348,8 +355,7 @@ func (b *CpBackend) Step(dt float64) []collision.Contact {
 			// direction for A (away from B).
 			n := collision.Vec2{X: -points.Normal.X, Y: -points.Normal.Y}
 
-			bEntry := b.entries[bID]
-			if aEntry.trigger || bEntry.trigger {
+			if aEntry.shape.Sensor() || found.Sensor() {
 				// Trigger overlap: signal detection without push-out.
 				contacts = append(contacts, collision.Contact{
 					A: aID, B: bID, Normal: n, Depth: 0,
