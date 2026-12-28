@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"reflect"
 	"slices"
 
@@ -39,8 +40,9 @@ type physicalCopy struct {
 	body                         *bodyImage
 }
 type localBody struct {
-	handle p.BodyHandle
-	source *physicalCopy
+	handle           p.BodyHandle
+	source           *physicalCopy
+	projectionFailed bool
 }
 
 func (w *Worker) capturePhysical(e Entity) (*physicalCopy, error) {
@@ -67,18 +69,22 @@ func (w *Worker) capturePhysical(e Entity) (*physicalCopy, error) {
 		}
 	}
 	if ps := w.physics; ps != nil && ps.agents[id] != nil {
-		tw, ok := ps.world.(transferWorld)
+		tw, ok := ps.world.(p.AssemblyWorld)
 		if !ok {
 			return nil, fmt.Errorf("%w: physics backend cannot transfer bodies", p.ErrUnsupported)
 		}
 		if err := ps.world.Synchronize(); err != nil {
 			return nil, err
 		}
-		im, colliders, shapes, err := tw.CaptureBody(ps.agents[id].body)
+		im, colliders, shapes, err := tw.CaptureReplica(ps.agents[id].body)
 		if err != nil {
-			return nil, err
+			if !optionalProjectionError(ps, err) {
+				return nil, err
+			}
+			log.Printf("golem: Worker %d cannot project physics for entity %d: %v", w.id, id, err)
+		} else {
+			c.body = &bodyImage{im, colliders, shapes}
 		}
-		c.body = &bodyImage{im, colliders, shapes}
 	}
 	if c.planar == nil && c.body == nil && c.shape == nil && c.shape3D == nil && !legacy.add2D && !legacy.add3D {
 		return nil, nil
@@ -91,10 +97,15 @@ func (w *Worker) checkBody(c *physicalCopy) error {
 		return nil
 	}
 	if c.body != nil {
-		if ready, _, _ := w.PhysicsReady(); !ready {
+		if w.physics == nil {
+			return p.ErrUnsupported
+		}
+		if ready, _, err := w.PhysicsReady(); err != nil {
+			return fmt.Errorf("%w: %v", p.ErrFaulted, err)
+		} else if !ready {
 			return p.ErrBusy
 		}
-		if _, ok := w.physics.world.(transferWorld); !ok {
+		if _, ok := w.physics.world.(p.AssemblyWorld); !ok {
 			return p.ErrUnsupported
 		}
 	}
@@ -147,6 +158,7 @@ func (w *Worker) removeCopy(id int64, r *replica) error {
 		if err := w.physics.world.DestroyBody(r.local.handle, p.Teleported); err != nil {
 			return err
 		}
+		r.local.handle = p.BodyHandle{}
 		return w.physics.world.Synchronize()
 	}
 	return nil
@@ -173,7 +185,23 @@ func sameCopyShape(a, b *physicalCopy) bool {
 		return true
 	}
 	da, db := a.body.Body.Description, b.body.Body.Description
-	return da.Mode == db.Mode && da.Controller.Enabled == db.Controller.Enabled && reflect.DeepEqual(a.body.Colliders, b.body.Colliders) && reflect.DeepEqual(a.body.Shapes, b.body.Shapes)
+	da.Pose, da.LinearVelocity, da.AngularVelocity = db.Pose, db.LinearVelocity, db.AngularVelocity
+	da.Enabled, da.Awake, da.Controller.Velocity = db.Enabled, db.Awake, db.Controller.Velocity
+	return da == db && reflect.DeepEqual(a.body.Colliders, b.body.Colliders) && reflect.DeepEqual(a.body.Shapes, b.body.Shapes)
+}
+
+func optionalProjectionError(ps *physicsService, err error) bool {
+	return (errors.Is(err, p.ErrUnsupported) || errors.Is(err, p.ErrInvalid)) &&
+		!errors.Is(err, p.ErrFaulted) && !errors.Is(err, p.ErrStale) &&
+		(ps == nil || ps.fault == nil && ps.world.Metrics().Fault == nil)
+}
+
+func (w *Worker) omitProjection(r *replica, err error) error {
+	if !r.local.projectionFailed {
+		log.Printf("golem: Worker %d omitting physical replica of entity %d from Worker %d: %v", w.id, r.EntityID(), r.sample.Authority, err)
+		r.local.projectionFailed = true
+	}
+	return w.removeCopy(r.EntityID(), r)
 }
 
 func (w *Worker) correctBody(r *replica) error {
@@ -183,6 +211,12 @@ func (w *Worker) correctBody(r *replica) error {
 		return w.removeCopy(id, r)
 	}
 	if err := w.checkBody(c); err != nil {
+		if c.body != nil {
+			if !errors.Is(err, p.ErrBusy) && !optionalProjectionError(w.physics, err) {
+				return err
+			}
+			return w.omitProjection(r, err)
+		}
 		// A destination can stream geometry in after the view arrives.
 		// Never publish speculative physics or kill other Workers for a missing backend.
 		return w.removeCopy(id, r)
@@ -206,7 +240,7 @@ func (w *Worker) correctBody(r *replica) error {
 		w.space0.collision3D.Update(id, r.sample.Position.X, r.sample.Elevation, r.sample.Position.Y)
 	}
 	if c.body != nil {
-		tw := w.physics.world.(transferWorld)
+		tw := w.physics.world.(p.AssemblyWorld)
 		var err error
 		if old == nil {
 			r.local.handle, err = tw.ImportBody(c.body.Body, c.body.Colliders, c.body.Shapes)
@@ -214,10 +248,21 @@ func (w *Worker) correctBody(r *replica) error {
 			err = tw.CorrectBody(r.local.handle, c.body.Body)
 		}
 		if err != nil {
-			return err
+			if !optionalProjectionError(w.physics, err) {
+				return err
+			}
+			if old == nil {
+				// Import rolled back its own body. Remove any legacy shapes
+				// installed for this sample without destroying a zero handle.
+				partial := *c
+				partial.body = nil
+				r.local.source = &partial
+			}
+			return w.omitProjection(r, err)
 		}
 	}
 	r.local.source = c
+	r.local.projectionFailed = false
 	return nil
 }
 

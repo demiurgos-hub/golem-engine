@@ -36,8 +36,11 @@ func (w *Worker) validateBackend(backend any) error {
 			return missing("3D shape capture and placement checks (ShapeFor and LandingTest)")
 		}
 	case p.World:
-		if _, ok := backend.(transferWorld); !ok {
-			return missing("3D body transfer (CaptureBody, ImportBody and CorrectBody)")
+		if _, ok := backend.(p.PlacementValidator); !ok {
+			return missing("3D placement checks (ValidatePlacement)")
+		}
+		if _, ok := backend.(p.AssemblyWorld); !ok {
+			return missing("physics3d.AssemblyWorld (JointComponent, CaptureReplica, ImportBody, CorrectBody, CaptureAssembly, ImportAssembly and ValidateAssemblyPlacement)")
 		}
 	}
 	return nil

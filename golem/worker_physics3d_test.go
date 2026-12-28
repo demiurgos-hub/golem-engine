@@ -1,0 +1,229 @@
+package golem
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
+)
+
+// Keep the root module independent of Box3D's newer Go toolchain. This
+// adapter makes failures at individual Worker transaction boundaries explicit.
+type workerAssemblyWorld struct {
+	*physicsTestWorld
+	next            uint32
+	landing         func(p.BodyHandle, float32, []p.BodyHandle) bool
+	projectionError error
+}
+
+func (w *workerAssemblyWorld) ValidatePlacement(h p.BodyHandle, pose p.Pose, tolerance float32) (bool, error) {
+	return w.physicsTestWorld.ValidatePlacement(h, pose, tolerance)
+}
+
+func (w *workerAssemblyWorld) ValidateAssemblyPlacement(h p.BodyHandle, _ p.Pose, tolerance float32, exclude []p.BodyHandle) (bool, error) {
+	return w.landing == nil || w.landing(h, tolerance, exclude), nil
+}
+
+func (w *workerAssemblyWorld) JointComponent(p.BodyHandle) ([]p.BodyHandle, bool, error) {
+	return nil, false, nil
+}
+
+func (w *workerAssemblyWorld) CaptureReplica(h p.BodyHandle) (p.CheckpointBody, []p.CheckpointCollider, []p.ShapeDesc, error) {
+	if w.projectionError != nil {
+		return p.CheckpointBody{}, nil, nil, w.projectionError
+	}
+	state, err := w.Body(h)
+	d := p.DefaultBody(state.Mode)
+	d.Pose, d.Owner = state.Pose, state.Owner
+	return p.CheckpointBody{Description: d}, nil, nil, err
+}
+
+func (w *workerAssemblyWorld) CaptureAssembly(roots []p.BodyHandle) (p.Assembly, p.AssemblyHandles, error) {
+	var image p.Assembly
+	for _, h := range roots {
+		body, _, _, err := w.CaptureReplica(h)
+		if err != nil {
+			return p.Assembly{}, p.AssemblyHandles{}, err
+		}
+		image.Bodies = append(image.Bodies, body)
+	}
+	return image, p.AssemblyHandles{Bodies: slices.Clone(roots)}, nil
+}
+
+func (w *workerAssemblyWorld) ImportAssembly(image p.Assembly) (p.AssemblyHandles, error) {
+	var out p.AssemblyHandles
+	for _, b := range image.Bodies {
+		w.next++
+		h := p.BodyHandle{World: 2, Index: w.next, Generation: 1}
+		d := b.Description
+		w.bodies[h] = p.BodyState{Handle: h, Owner: d.Owner, Mode: d.Mode, Pose: d.Pose, Anchor: d.Pose.Compose(d.Anchor), Enabled: d.Enabled, Awake: d.Awake}
+		out.Bodies = append(out.Bodies, h)
+	}
+	return out, nil
+}
+
+func (w *workerAssemblyWorld) ImportBody(body p.CheckpointBody, _ []p.CheckpointCollider, _ []p.ShapeDesc) (p.BodyHandle, error) {
+	if w.projectionError != nil {
+		return p.BodyHandle{}, w.projectionError
+	}
+	handles, err := w.ImportAssembly(p.Assembly{Bodies: []p.CheckpointBody{body}})
+	return handles.Bodies[0], err
+}
+
+func (w *workerAssemblyWorld) CorrectBody(h p.BodyHandle, body p.CheckpointBody) error {
+	if w.projectionError != nil {
+		return w.projectionError
+	}
+	return w.SetPose(h, body.Description.Pose)
+}
+
+func workerAssemblyFixture(t *testing.T) (*workerTransfer, *workerAssemblyWorld, *workerAssemblyWorld) {
+	t.Helper()
+	workers := testWorkers(t)
+	makeWorld := func(worker *Worker) *workerAssemblyWorld {
+		w := &workerAssemblyWorld{physicsTestWorld: &physicsTestWorld{bodies: make(map[p.BodyHandle]p.BodyState)}}
+		if err := worker.SetPhysicsWorld(w); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	tx := &workerTransfer{src: workers[0], dst: workers[1], lead: 1, transform: p.Identity(), exclude: map[int64]bool{1: true, 2: true}}
+	src, dst := makeWorld(tx.src), makeWorld(tx.dst)
+	for id := int64(1); id <= 2; id++ {
+		e := &navigationTestEntity{id: id}
+		e.SetPosition3D(-60+float32(id), 0, 0)
+		if err := tx.src.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		physicsTestAttach(t, tx.src.Server, src.physicsTestWorld, id, p.ScriptedAction, PhysicsAttachmentConfig{Placement: PhysicsPlacementPolicy{MaxPenetration: float32(id)}})
+		pose, ok, err := transfer3D.pose(tx.src, id)
+		if !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		tx.members = append(tx.members, transferMember{id: id, entity: e, from: pose, to: pose})
+	}
+	return tx, src, dst
+}
+
+func TestWorkerPhysicsAssemblyAdmissionAndRollback(t *testing.T) {
+	tx, src, dst := workerAssemblyFixture(t)
+	proxy := p.BodyHandle{World: 2, Index: 42, Generation: 1}
+	tx.dst.replicas[1] = &replica{local: localBody{handle: proxy, source: &physicalCopy{body: &bodyImage{}}}}
+	dst.bodies[proxy] = p.BodyState{Handle: proxy}
+	calls := 0
+	dst.landing = func(h p.BodyHandle, tolerance float32, exclude []p.BodyHandle) bool {
+		calls++
+		if len(exclude) != 3 || !slices.Contains(exclude, h) || !slices.Contains(exclude, proxy) || tolerance != float32(calls) {
+			t.Fatal(h, tolerance, exclude)
+		}
+		return calls == 1
+	}
+	if _, err := transfer3D.prepare(tx); err == nil || calls != 2 {
+		t.Fatal("expected second landing to reject", err)
+	}
+	unchanged := func() {
+		t.Helper()
+		if len(src.destroyed) != 0 || len(dst.bodies) != 1 || dst.bodies[proxy].Handle != proxy || len(tx.src.physics.agents) != 2 || len(tx.dst.physics.agents) != 0 {
+			t.Fatal("partial transfer", src.destroyed, dst.bodies)
+		}
+	}
+	unchanged()
+	dst.landing = nil
+	stage, err := transfer3D.prepare(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.src.physics.pendingDeletes = map[int64]uint64{2: 1}
+	if err = stage.validate(); !errors.Is(err, p.ErrBusy) {
+		t.Fatal(err)
+	}
+	if err = stage.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	unchanged()
+	tx.src.physics.pendingDeletes = nil
+	tx.dst = tx.src.gateway.workers[2]
+	if _, err = transfer3D.prepare(tx); !errors.Is(err, p.ErrUnsupported) {
+		t.Fatal("missing destination physics accepted", err)
+	}
+}
+
+func TestWorkerPhysicsAssemblyTimedIntent(t *testing.T) {
+	tx, src, dst := workerAssemblyFixture(t)
+	goal := tx.members[0].from
+	goal.Position.X += 3
+	old, err := tx.src.StartPhysicsTrajectory(1, PhysicsTrajectory{
+		Segments: []PhysicsTrajectorySegment{{Target: goal, Duration: 1}}, Min: p.Vec3{X: -100}, Max: p.Vec3{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := tx.src.physics.trajectories[1]
+	prior.state.Elapsed = .25
+	stage, err := transfer3D.prepare(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = stage.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if tx.dst.physics.trajectories[1] != nil || len(src.destroyed) != 0 {
+		t.Fatal("staging published motion")
+	}
+	stage.commit()
+	stage.after()
+	next := tx.dst.physics.trajectories[1]
+	if len(dst.bodies) != 2 || len(src.bodies) != 0 || tx.src.physics.trajectories[1] != nil ||
+		!next.active() || next.state.Elapsed != .25 || next.state.Token.Body == old.Body ||
+		!errors.Is(tx.dst.CancelPhysicsTrajectory(old), p.ErrStale) {
+		t.Fatal("did not preserve trajectory with a fresh token", next)
+	}
+	prior.request.Segments[0].Duration = 10
+	if next.request.Segments[0].Duration != 1 {
+		t.Fatal("trajectory aliases source")
+	}
+}
+
+func TestWorkerPhysicsProjectionErrors(t *testing.T) {
+	tx, src, dst := workerAssemblyFixture(t)
+	e := tx.members[0].entity
+	src.projectionError = p.ErrUnsupported
+	if sample, err := tx.src.capture(e, 1, nil); err != nil || sample.physical != nil {
+		t.Fatal(sample, err)
+	}
+	src.projectionError = p.ErrFaulted
+	if _, err := tx.src.capture(e, 1, nil); !errors.Is(err, p.ErrFaulted) {
+		t.Fatal("world fault hidden", err)
+	}
+	src.projectionError = nil
+	sample, err := tx.src.capture(e, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &replica{sample: sample}
+	dst.projectionError = p.ErrUnsupported
+	if err := tx.dst.correctBody(r); err != nil || r.local.source != nil || !r.local.projectionFailed {
+		t.Fatal(r.local, err)
+	}
+	dst.projectionError = nil
+	if err := tx.dst.correctBody(r); err != nil || r.local.source == nil || r.local.projectionFailed {
+		t.Fatal(r.local, err)
+	}
+	dst.projectionError = p.ErrInvalid
+	if err := tx.dst.correctBody(r); err != nil || r.local.source != nil || len(dst.bodies) != 0 {
+		t.Fatal(r.local, err)
+	}
+	dst.projectionError = p.ErrFaulted
+	if err := tx.dst.correctBody(r); !errors.Is(err, p.ErrFaulted) {
+		t.Fatal(err)
+	}
+	legacy := &physicsTestWorld{}
+	if err := NewServer(ServerConfig{}).SetPhysicsWorld(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.src.validateBackend(legacy); !errors.Is(err, p.ErrUnsupported) || !strings.Contains(err.Error(), "AssemblyWorld") || !strings.Contains(err.Error(), "Worker 0") {
+		t.Fatal(err)
+	}
+}
