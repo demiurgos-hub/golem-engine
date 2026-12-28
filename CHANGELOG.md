@@ -9,6 +9,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 ### Added
 
 - Define internal Worker commands in `schemas/worker_commands/` or set `worker_command_schema` in `golem.yaml`. Regenerate the Go server bindings to use `rt.WorkerCommands` for entity or Worker destinations. Client bindings and wire fingerprints stay unchanged.
+- Add `reply` to a Worker command to request a typed result asynchronously. Use the generated `Request…From` method to follow a source entity across transfers. Requests default to a five-second timeout when the context has no deadline.
 
 - Implement `PhysicsTransferReceiver.OnPhysicsTransfer` to rebind Box3D body, collider, joint and shape handles after a Worker transfer. Partitioned physics worlds must implement `physics3d.AssemblyWorld`. Ordinary games can still teleport a standalone body in place.
 

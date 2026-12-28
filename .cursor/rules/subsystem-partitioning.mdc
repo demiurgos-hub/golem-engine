@@ -21,6 +21,8 @@ Worker broadcasts use the local session list. Parent broadcasts are global. Sess
 
 Internal messages drain after session input and before navigation. Keep inboxes lazy, bounded and ordered by target lifetime. A transfer takes the queued prefix with takeMovedMessages after authority publication under both gates, before the next drain. Keep the original reservation until consumption. Handler selection belongs to the destination and gameplay callbacks run outside inbox locks. Ordinary servers use Worker zero and registry incarnations.
 
+Reserve reply capacity on the originating Worker before exposing a command. Poll cancellation and deadlines on ticks. Move callback responsibility with the source lifetime even when a group member moves before completion. A stale source returns to the sender with ErrWorkerSourceStale and a nil entity. Shutdown releases reservations without running gameplay callbacks. Test real generated callers as well as runtime scheduling.
+
 Measure contended execution-slot waits and incoming handoff processing outside the main tick timer. TakeHandoffStats drains one tick-owned interval. Count latency at the source on successful completion, including queueing and retries. Preserve cumulative Worker.Stats when draining an interval.
 
 Validate installed adapters before simulation, including backends reached through layer helpers. Physics setup returns errors directly. Collision setters have no error return, so Run reports invalid startup configuration and a late incompatible installation panics before replacing the running backend. Do not require backends in empty regions or apply transfer requirements to ordinary games.
