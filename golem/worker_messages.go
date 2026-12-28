@@ -2,6 +2,7 @@ package golem
 
 import (
 	"errors"
+	"log"
 	"sync"
 	"sync/atomic"
 )
@@ -74,12 +75,15 @@ type workerMessageKey struct {
 type workerMessage struct {
 	key         workerMessageKey
 	reservation *workerMessaging
+	from        WorkerID
+	command     any
 	apply       func(*Worker, Entity) (any, error)
 	completion  workerMessageCompletion
 }
 
 type workerMessaging struct {
 	stats    workerMessageStats
+	handlers sync.Map // concrete Go payload type -> *workerCommandHandler
 	reserved atomic.Int64
 	ready    atomic.Bool
 	mu       sync.Mutex
@@ -158,6 +162,10 @@ func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) erro
 			dst = a.worker
 		}
 		m := dst.messaging()
+		var err error
+		if msg.command != nil {
+			_, err = dst.commandHandler(msg, nil)
+		}
 		m.mu.Lock()
 		if a.revoked != nil && a.revoked.Load() && w.gateway.authority(msg.key.id).generation != a.generation {
 			m.mu.Unlock()
@@ -166,6 +174,10 @@ func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) erro
 		if w.gateway.root.messagesStopped.Load() || dst.messagesStopped.Load() {
 			m.mu.Unlock()
 			return w.rejectMessage(ErrServerNotRunning)
+		}
+		if err != nil {
+			m.mu.Unlock()
+			return w.rejectMessage(err)
 		}
 		if m.count >= workerMessageCapacity || m.reserved.Load() >= workerMessageCapacity {
 			m.mu.Unlock()
@@ -276,10 +288,6 @@ func (w *Worker) drainRequests() {
 	}()
 	for _, msg := range m.batch {
 		msg.reservation.reserved.Add(-1)
-		if msg.completion != nil && !msg.completion.active() {
-			m.stats.expired.Add(1)
-			continue
-		}
 		var entity Entity
 		var err error
 		if key := msg.key; key.lifetime != 0 {
@@ -291,12 +299,27 @@ func (w *Worker) drainRequests() {
 				err = ErrAuthority
 			}
 		}
+		var handler *workerCommandHandler
+		if err == nil && msg.command != nil {
+			handler, err = w.commandHandler(msg, entity)
+		}
+		if msg.completion != nil && !msg.completion.active() {
+			m.stats.expired.Add(1)
+			continue
+		}
 		var result any
 		if err == nil {
 			m.stats.executed.Add(1)
-			result, err = msg.apply(w, entity)
+			if handler != nil {
+				result, err = handler.call(msg.from, entity, msg.command)
+			} else {
+				result, err = msg.apply(w, entity)
+			}
 		} else {
 			m.stats.expired.Add(1)
+			if msg.completion == nil && err != ErrAuthority {
+				log.Printf("golem: Worker %d cannot deliver %T from %d: %v", w.id, msg.command, msg.from, err)
+			}
 		}
 		if msg.completion != nil {
 			msg.completion.complete(result, err)
