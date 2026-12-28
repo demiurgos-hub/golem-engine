@@ -37,6 +37,8 @@ type sessionRoute struct {
 	commands playerSequence    // owned by the session's Worker
 	finished playerCompletions // protected by mu, posted by destination Workers
 	doneSeq  atomic.Uint64     // last completed remote order, including expired inputs
+
+	refreshAck bool // protected by mu, an ordered stream receipt awaiting the tick
 }
 
 // Only one notification is outstanding per session assignment. Check the
@@ -187,8 +189,16 @@ func (g *Gateway) install(choose func(*Session) WorkerID) {
 			r.mu.Unlock()
 		}
 	})
-	// Partitioned games have no space transitions.
-	l.OnSpaceAck(func(*Session, uint64) {})
+	// Partitioned Workers stay in space zero. A same-space receipt follows
+	// the route and its tracker across any number of handoffs.
+	l.OnSpaceAck(func(s *Session, transition uint64) {
+		if r := g.route(s.ID); r != nil && transition == 0 {
+			r.mu.Lock()
+			r.refreshAck = true
+			r.notifyLocked()
+			r.mu.Unlock()
+		}
+	})
 	l.OnUpgradeAbandoned(g.workers[0].enqueueUpgradeAbandoned)
 }
 
@@ -239,6 +249,8 @@ func (w *Worker) drainRoutes() {
 		}
 		id := r.session.ID
 		batch, feedback, resync, closed := r.queued, r.feedback, r.resync, r.closed
+		refreshAck := r.refreshAck
+		r.refreshAck = false
 		finished := r.finished
 		r.finished = playerCompletions{}
 		r.queued = r.spare
@@ -265,6 +277,11 @@ func (w *Worker) drainRoutes() {
 			continue
 		}
 		w.enqueueEventualStateFeedback(r.session, feedback)
+		if refreshAck {
+			if t := w.eventualTrackers[id]; t != nil {
+				t.acknowledgeRefresh(0)
+			}
+		}
 		for eid := range resync {
 			w.storeEntityResync(id, eid)
 		}
@@ -291,7 +308,7 @@ func (w *Worker) routeSession(r *sessionRoute) {
 	r.mu.Lock()
 	r.owner, r.listed = w, false
 	r.epoch++
-	if len(r.queued) != 0 || len(r.feedback) != 0 || len(r.resync) != 0 || r.closed || r.finished.count != 0 {
+	if len(r.queued) != 0 || len(r.feedback) != 0 || len(r.resync) != 0 || r.refreshAck || r.closed || r.finished.count != 0 {
 		r.notifyLocked()
 	}
 	r.mu.Unlock()

@@ -97,6 +97,7 @@ func (s *Server) appendEntityResyncFrames(
 			return streamFrames, fmt.Errorf("entity resync full update for entity %d: %w", id, err)
 		}
 		if ok {
+			s.eventualTracker(sessionID).refreshEntity(id)
 			streamFrames = append(streamFrames, frame)
 			replicas.record(s, id, replicaResync, len(frame))
 		}

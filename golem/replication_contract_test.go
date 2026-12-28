@@ -1138,6 +1138,7 @@ func TestEntityResyncAnsweredByReplicationPass(t *testing.T) {
 			if got := decodeServerTokens(t, mustReadReliableFrame(t, stream)); !slices.Equal(got, []string{"crate-public"}) {
 				t.Fatalf("resync frame = %q", got)
 			}
+			acknowledgeRefreshMarker(t, s, sid, stream)
 			if got := entityResyncInbox(s, sid); len(got) != 0 {
 				t.Fatalf("requests left after the pass = %v", got)
 			}
@@ -1147,6 +1148,7 @@ func TestEntityResyncAnsweredByReplicationPass(t *testing.T) {
 			if got := append(decodeServerTokens(t, mustReadReliableFrame(t, stream)), decodeServerTokens(t, mustReadReliableFrame(t, stream))...); !slices.Equal(got, []string{"avatar-full", "crate-public"}) {
 				t.Fatalf("resync frames = %q", got)
 			}
+			acknowledgeRefreshMarker(t, s, sid, stream)
 			// The view follows the current owner (the grant comes first).
 			if !s.SetOwner(crate.id, sid) {
 				t.Fatal("SetOwner")
@@ -1155,11 +1157,13 @@ func TestEntityResyncAnsweredByReplicationPass(t *testing.T) {
 			if got := decodeServerTokens(t, mustReadReliableFrame(t, stream)); !slices.Equal(got, []string{"crate-full"}) {
 				t.Fatalf("ownership grant = %q", got)
 			}
+			acknowledgeRefreshMarker(t, s, sid, stream)
 			sendEntityResyncs(t, s, stream, sid, 2)
 			tick()
 			if got := decodeServerTokens(t, mustReadReliableFrame(t, stream)); !slices.Equal(got, []string{"crate-full"}) {
 				t.Fatalf("owner resync frame = %q", got)
 			}
+			acknowledgeRefreshMarker(t, s, sid, stream)
 			tick()
 			expectStreamMarker(t, s, stream, sid)
 		})
@@ -1213,6 +1217,7 @@ func TestEntityResyncBurstBeyondHeldRecordCap(t *testing.T) {
 	if got := readAll(n); !slices.Equal(got, want) {
 		t.Fatalf("resync answered %d frames, want %d", len(got), n)
 	}
+	acknowledgeRefreshMarker(t, s, sid, stream)
 	if err := s.runBroadcastTick(); err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,6 +42,11 @@ func (v *walkerView) ApplyCompactUpdate(record []byte) {
 }
 
 func connectWalkerView(t *testing.T, ctx context.Context, opts c.ConnectOptions) *walkerView {
+	v, _ := connectWalkerChannel(t, ctx, opts, nil)
+	return v
+}
+
+func connectWalkerChannel(t *testing.T, ctx context.Context, opts c.ConnectOptions, factory c.ChannelFactory) (*walkerView, *c.GameClient) {
 	t.Helper()
 	v := &walkerView{EntityManager: client.NewEntityManager(), deliveries: make(chan walkerDelivery, 1024)}
 	capture := func(e client.SyncedEntity) {
@@ -49,7 +55,7 @@ func connectWalkerView(t *testing.T, ctx context.Context, opts c.ConnectOptions)
 	}
 	v.OnSpawn(capture)
 	v.OnUpdate(capture)
-	conn := c.NewGameClient(c.GameClientOptions{EntityManager: v, DecodeEntity: func(b []byte) (any, error) {
+	conn := c.NewGameClient(c.GameClientOptions{CreateChannel: factory, EntityManager: v, DecodeEntity: func(b []byte) (any, error) {
 		msg := new(client.EntityUpdate)
 		return msg, msg.Unmarshal(b)
 	}})
@@ -57,7 +63,198 @@ func connectWalkerView(t *testing.T, ctx context.Context, opts c.ConnectOptions)
 		t.Fatal(err)
 	}
 	t.Cleanup(conn.Disconnect)
-	return v
+	return v, conn
+}
+
+// Hold the ordered reader before dispatch, leaving the real datagram reader,
+// protocol and generated manager running independently.
+type delayedWalkerStream struct {
+	c.ReliableMessageChannel
+	ctx  context.Context
+	hold chan chan struct{}
+	held chan struct{}
+}
+
+func (d *delayedWalkerStream) OnMessage(apply func([]byte)) {
+	d.ReliableMessageChannel.OnMessage(func(frame []byte) {
+		r := pb.NewReader(frame)
+		field, _ := r.Tag()
+		if field == 1 {
+			select {
+			case release := <-d.hold:
+				d.held <- struct{}{}
+				select {
+				case <-release:
+				case <-d.ctx.Done():
+					return
+				}
+			default:
+			}
+		}
+		apply(frame)
+	})
+}
+
+func TestWalkerDelayedRefresh(t *testing.T) {
+	for _, mode := range []string{"ordinary", "broadcast", "partitioned", "callback"} {
+		t.Run(mode, func(t *testing.T) {
+			pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := pc.LocalAddr().String()
+			pc.Close()
+			cfg := golem.ServerConfig{Addr: addr, DevSelfSignedCert: true, CellSize: 4, TickRate: 60, SendServerTicks: true}
+			var root, src, dst *golem.Server
+			if mode == "ordinary" || mode == "broadcast" {
+				if mode == "broadcast" {
+					cfg.CellSize = 0
+				}
+				root = golem.NewServer(cfg)
+				game.NewRuntime(root)
+				src, dst = root, root
+			} else {
+				root, err = golem.NewPartitionedServer(cfg, golem.PartitionConfig{
+					Bounds: golem.Bounds{Min: golem.Point{X: -20, Y: -20}, Max: golem.Point{X: 20, Y: 20}},
+					Sites:  []golem.Point{{X: -10}, {X: 10}}, WorkerFOI: 8,
+					Connect: func(*golem.Session) golem.WorkerID { return 1 },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, w := range root.Workers() {
+					game.NewWorkerRuntime(w)
+				}
+				src, dst = root.Workers()[0].Server, root.Workers()[1].Server
+				if mode == "callback" {
+					dst.OnUpdates(func([][]byte) {})
+				}
+			}
+			actor := game.NewSyncedWalker(-1, 0, 0, 42, 1)
+			probe := game.NewSyncedWalker(-1, 0, 0, 99, 2)
+			for _, e := range []*game.SyncedWalker{actor, probe} {
+				if err := src.CreateEntity(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			connected := make(chan int64, 1)
+			dst.OnConnect(func(s *golem.Session) {
+				if cfg.CellSize > 0 {
+					dst.AssignFOI(s.ID, 1, 6, 0)
+				}
+				connected <- s.ID
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			// A broadcast snapshot must follow the first spawn flush.
+			flushed := make(chan struct{})
+			src.OnTickEnd(func(tick uint64, _ time.Duration) {
+				if tick == 1 {
+					close(flushed)
+				}
+			})
+			done := make(chan error, 1)
+			go func() { done <- root.Run(ctx) }()
+			t.Cleanup(func() {
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Error(err)
+				}
+			})
+			if err := root.WaitReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-flushed:
+			case <-ctx.Done():
+				t.Fatal("first flush did not complete")
+			}
+			d := &delayedWalkerStream{ctx: ctx, hold: make(chan chan struct{}, 1), held: make(chan struct{}, 1)}
+			v, conn := connectWalkerChannel(t, ctx, c.ConnectOptions{Transport: c.TransportWebTransport, URL: "https://" + addr + "/wt", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, func(ctx context.Context, opts c.ConnectOptions) (c.ReliableMessageChannel, error) {
+				ch, err := c.DialChannel(ctx, opts)
+				d.ReliableMessageChannel = ch
+				return d, err
+			})
+			var moves atomic.Int32
+			conn.OnSpaceChanged(func(c.SpaceID, c.SpaceID) { moves.Add(1) })
+			var viewer int64
+			select {
+			case viewer = <-connected:
+			case <-ctx.Done():
+				t.Fatal("no session")
+			}
+			next := func() walkerDelivery {
+				t.Helper()
+				select {
+				case got := <-v.deliveries:
+					return got
+				case <-ctx.Done():
+					t.Fatal("no walker update")
+				}
+				return walkerDelivery{}
+			}
+			for range 2 {
+				if got := next(); got.secret != 0 || got.mask != 0 {
+					t.Fatal("bad spawn", got)
+				}
+			}
+			post := func(fn func()) {
+				t.Helper()
+				if err := src.Post(func(*golem.Server) { fn() }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, owner := range []int64{viewer, 0} {
+				release := make(chan struct{})
+				d.hold <- release
+				post(func() {
+					if !src.SetOwner(1, owner) {
+						t.Error("ownership change failed")
+					}
+				})
+				select {
+				case <-d.held:
+				case <-ctx.Done():
+					t.Fatal("refresh did not reach the reliable reader")
+				}
+				n := uint32(i + 1)
+				post(func() {
+					actor.SetSteps(n)
+					if owner == 0 {
+						actor.SetSecret(73)
+					}
+					probe.SetSteps(n)
+				})
+				if got := next(); got.id != 2 || got.mask != 4 || got.steps != n || got.secret != 0 {
+					t.Fatalf("while the refresh was blocked, got %+v instead of just the unrelated compact", got)
+				}
+				close(release)
+				wantSecret := uint32(0)
+				if owner != 0 {
+					wantSecret = 42
+				}
+				for _, steps := range []uint32{n - 1, n} {
+					if got := next(); got.id != 1 || got.steps != steps || got.secret != wantSecret {
+						t.Fatalf("after delayed ownership refresh got %+v, want steps=%d secret=%d", got, steps, wantSecret)
+					}
+				}
+			}
+			// Allow a change submitted before the second receipt to arrive
+			// reliably, but require compact delivery to resume.
+			for n := uint32(3); ; n++ {
+				post(func() { actor.SetSteps(n) })
+				got := next()
+				if got.id != 1 || got.secret != 0 || got.steps != n || n > 30 {
+					t.Fatalf("compact recovery failed: %+v", got)
+				}
+				if got.mask == 4 {
+					break
+				}
+			}
+			if _, ok := conn.ServerTick(); !ok || moves.Load() != 0 || conn.Space() != 0 {
+				t.Fatal("receipt disturbed the wire clock or changed the visible space")
+			}
+		})
+	}
 }
 
 // TestGeneratedWalkerReplicaDatagrams checks masks, redaction and revisions

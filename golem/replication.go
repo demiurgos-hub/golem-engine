@@ -230,6 +230,10 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 	ownerScopedDeltas := tick.ownerScopedDeltas
 	datagramCapable := s.usesDatagramStateUpdates() && transport == golemnet.TransportWebTransport
 	sessionDatagrams := datagramCapable && !plan.gated
+	var tracker *eventualStateTracker
+	if datagramCapable {
+		tracker = s.eventualTracker(sessionID)
+	}
 	var streamReplicas replicaStreamBatch
 	var (
 		streamFrames         = scratch.streamFrames[:0]
@@ -246,7 +250,11 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 
 	for _, id := range diff.Entered {
 		if datagramCapable {
-			s.clearEventualEntity(sessionID, id)
+			if _, retained := plan.orphanRevisions[id]; retained {
+				tracker.refreshEntity(id)
+			} else {
+				tracker.clearEntity(id)
+			}
 		}
 		data, ok, err := s.wrappedFullForSession(sessionID, id, spawnData, wrappedFull, wrappedPublicFull)
 		if err != nil {
@@ -293,8 +301,8 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 		}
 		if len(spawnData) > 0 {
 			if _, ok := spawnData[id]; ok {
-				if sessionDatagrams && s.Partitioned() {
-					s.clearEventualEntity(sessionID, id)
+				if datagramCapable {
+					tracker.refreshEntity(id)
 				}
 				data, ok, err := s.wrappedFullForSession(sessionID, id, spawnData, wrappedFull, wrappedPublicFull)
 				if err != nil {
@@ -346,6 +354,9 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 	}
 	if sessionDatagrams {
 		sent, err := s.sendSessionEventualState(sessionID, eventualDirty, eventualDirectFrames, tick.eventualCache)
+		if err == nil {
+			err = tracker.sendRefreshMarker(&sent)
+		}
 		if err != nil {
 			// Broadcast historically absorbs disconnected eventual sends; interest
 			// propagates errors that survive the eventual sender's own handling.

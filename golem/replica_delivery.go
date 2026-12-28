@@ -22,6 +22,12 @@ func (r *replica) eventualFrame(s *Server, ch eventualStateChange) eventualState
 		switch {
 		case !r.incremental || ch.mask != mask:
 			reason = replicaRecovery
+		case ch.stream:
+			delta := v.delta
+			if ch.public {
+				delta = v.publicDelta
+			}
+			return eventualStateFrame{stream: s.listener.Wrap(delta), replica: replicaDelta}
 		case len(record) == 0:
 			reason = replicaUnsupported
 		case !replicaRecordFits(record):

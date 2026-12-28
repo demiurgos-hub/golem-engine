@@ -3,6 +3,7 @@ package golem
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"testing"
 	"time"
 
@@ -11,6 +12,29 @@ import (
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
+
+func acknowledgeRefreshMarker(t *testing.T, s *Server, sid int64, stream io.Reader) {
+	t.Helper()
+	got := mustReadReliableFrame(t, stream)
+	if !bytes.Equal(got, []byte{0x22, 0, 0x2a, 0}) {
+		t.Fatalf("expected same-space receipt marker, got %x", got)
+	}
+	sendRefreshAck(t, s, sid, stream)
+}
+
+func sendRefreshAck(t *testing.T, s *Server, sid int64, stream io.Reader) {
+	t.Helper()
+	if _, err := stream.(io.Writer).Write(netwire.AppendFrame(nil, golemnet.ClientSpaceAckControlFrame(0))); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(3 * time.Second); s.eventualTrackers[sid].receiptPending; {
+		s.drainMessages()
+		if time.Now().After(deadline) {
+			t.Fatal("refresh acknowledgement did not arrive")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
 
 func TestReplicaFeedbackRetiredInBatch(t *testing.T) {
 	workers := testWorkers(t)
@@ -73,11 +97,18 @@ func TestReplicaDatagramDelivery(t *testing.T) {
 			var fullBytes, compactBytes uint64
 			full := func(want []byte) {
 				t.Helper()
-				if stats := dst.ReplicationStats(); stats.StreamBatchedFrames != 1 || stats.DatagramBatchedFrames != 0 {
+				frames := 1
+				if fullBytes != 0 {
+					frames++ // One control frame per refresh batch, none for initial visibility.
+				}
+				if stats := dst.ReplicationStats(); stats.StreamBatchedFrames != frames || stats.DatagramBatchedFrames != 0 {
 					t.Fatalf("expected full state, got %+v", stats)
 				}
 				if got := mustReadReliableFrame(t, stream); !bytes.Equal(got, WrapEntityUpdate(want)) {
 					t.Fatalf("full %q, want %q", got, want)
+				}
+				if frames == 2 {
+					acknowledgeRefreshMarker(t, dst.Server, sid, stream)
 				}
 				fullBytes += uint64(len(WrapEntityUpdate(want)))
 			}
@@ -378,6 +409,7 @@ func TestReplicaAuthorityRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	full()
+	acknowledgeRefreshMarker(t, dst.Server, sid, stream)
 	lost(remote)
 	e.bump()
 	driveWorker(t, dst)
@@ -391,6 +423,7 @@ func TestReplicaAuthorityRoundTrip(t *testing.T) {
 	lost(local)
 	driveWorker(t, dst)
 	full()
+	acknowledgeRefreshMarker(t, dst.Server, sid, stream)
 	if got := dst.TakeReplicaStats(); got.FullRecords != 1 || got.Authority != 1 || got.LostRecords+got.CompactRecords != 0 {
 		t.Fatalf("previous authority contaminated replica recovery: %+v", got)
 	}

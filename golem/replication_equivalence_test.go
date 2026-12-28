@@ -116,7 +116,12 @@ func (p *parityPeer) receive(t *testing.T, s *Server, packets int, drop bool) ([
 	}
 	var stream, records [][]byte
 	for {
-		batch := decodeWrappedEntityBatch(t, mustReadReliableFrame(t, p.stream))
+		frame := mustReadReliableFrame(t, p.stream)
+		if bytes.Equal(frame, defaultRefreshMarker) {
+			sendRefreshAck(t, s, p.id, p.stream)
+			continue
+		}
+		batch := decodeWrappedEntityBatch(t, frame)
 		if len(batch) == 1 && string(batch[0]) == "end" {
 			break
 		}

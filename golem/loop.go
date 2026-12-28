@@ -2557,6 +2557,9 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 			streamMsgs += sent.streamWireMsgs
 		}
 		tracker := s.eventualTracker(sessionID)
+		for _, id := range result.SpawnIDs {
+			tracker.refreshEntity(id)
+		}
 		var sendStats eventualStateSendStats
 		var err error
 		if !tracker.hasDirty() {
@@ -2566,6 +2569,9 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 				tracker.markDirtyChange(ch)
 			}
 			sendStats, err = s.sendEventualState(sessionID, tracker, eventualCache)
+		}
+		if err == nil {
+			err = tracker.sendRefreshMarker(&sendStats)
 		}
 		if err != nil {
 			return err
@@ -3265,7 +3271,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		// Zero-copy pointer-free SlabFrame fast path for steady-state WebTransport
 		// sessions with only stayed compact deltas and no requeued loss state.
 		if isWT && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd &&
-			!hasOwnership && !hasResyncs && !hasStayedSpawns && !tracker.hasDirty() {
+			!hasOwnership && !hasResyncs && !hasStayedSpawns && !tracker.hasDirty() && !tracker.receiptNeeded {
 			if len(stayedSlots) == 0 {
 				continue
 			}
@@ -3285,7 +3291,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 					continue
 				}
 				flags := sh.AuthLenFlags
-				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 {
+				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 || tracker.needsStream(sh.ID, sh.Mask) {
 					needGeneral = true
 					break
 				}
@@ -3333,7 +3339,11 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		if span.EnterStart < span.EnterEnd {
 			for _, id := range arena.Entered[span.EnterStart:span.EnterEnd] {
 				if isWT {
-					tracker.clearEntity(id)
+					if _, retained := arrivals[sid][id]; retained {
+						tracker.refreshEntity(id)
+					} else {
+						tracker.clearEntity(id)
+					}
 				}
 				data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 				if err != nil {
@@ -3351,8 +3361,8 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				if spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
 						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
-							if isWT && s.Partitioned() {
-								tracker.clearEntity(id)
+							if isWT {
+								tracker.refreshEntity(id)
 							}
 							data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 							if err != nil {
@@ -3453,6 +3463,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 			}
 			sent, err := s.sendEventualState(sid, tracker, &s.eventualCache)
+			if err == nil {
+				err = tracker.sendRefreshMarker(&sent)
+			}
 			total.add(sent)
 			if err != nil {
 				return err
@@ -3501,7 +3514,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 			flags := sh.AuthLenFlags
-			if flags&registry.SlotCompactFallback == 0 {
+			if flags&registry.SlotCompactFallback == 0 && !tracker.needsStream(sh.ID, sh.Mask) {
 				var sf golemnet.SlabFrame
 				var ch eventualStateChange
 				if flags&registry.SlotCompactHasOwnerDiff == 0 {
@@ -3534,12 +3547,12 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 
-			// Fallback slot (oversized compact record, non-direct, or custom entity).
-			baseCh := eventualStateChange{id: sh.ID, mask: sh.Mask, full: sh.Mask == 0}
-			ch, send := s.eventualChangeForSession(sid, baseCh)
+			// Non-direct, oversized or waiting behind a stream refresh.
+			ch, send := s.compactSlotChangeForSession(sid, sh, &slotOwner[slot])
 			if !send {
 				continue
 			}
+			ch.stream = tracker.needsStream(ch.id, ch.mask)
 			frame, live, err := s.eventualCache.frame(s, ch)
 			if err != nil {
 				return err
@@ -3554,8 +3567,8 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 			if !frame.fitsDatagram {
+				tracker.streamed(ch)
 				if frame.replica != 0 {
-					tracker.clearEntity(ch.id)
 					streamReplicas.add(frame.replica, len(frame.stream))
 				}
 				fallbackStreamFrames = append(fallbackStreamFrames, frame.stream)
@@ -3601,6 +3614,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			streamReplicas.commit(s)
 			total.streamBatchedFrames += len(fallbackStreamFrames)
 			total.streamWireMsgs += chunks
+		}
+		if err := tracker.sendRefreshMarker(&total); err != nil {
+			return err
 		}
 	}
 

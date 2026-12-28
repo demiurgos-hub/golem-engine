@@ -14,6 +14,7 @@ type eventualStateChange struct {
 	full   bool
 	public bool // true = serialize public/redacted payload for non-owners
 	retry  bool // contains fields requeued after a lost replica record
+	stream bool // keep this change ordered behind a reliable refresh
 }
 
 type eventualInFlightEntry struct {
@@ -40,6 +41,10 @@ type eventualStateTracker struct {
 	// gated merges changes sent on the stream while a space transition awaits
 	// SpaceAck; releaseGated turns them into dirty state. Nil when unused.
 	gated map[int64]eventualStateChange
+
+	refreshes                     map[int64]streamRefresh
+	receiptNeeded, receiptPending bool
+	receiptTransition             uint64
 
 	// srv and sid register this tracker in Server.eventualDirtyTrackers only
 	// while dirtySet or gated is non-empty, keeping global removal clears O(1).
@@ -76,6 +81,7 @@ type eventualStateFrameKey struct {
 	mask   uint64
 	full   bool
 	public bool
+	stream bool
 }
 
 type eventualStateTickCache struct {
@@ -293,6 +299,11 @@ func (t *eventualStateTracker) markSent(token uint64, changes []eventualStateCha
 	if len(changes) == 0 {
 		return
 	}
+	if len(t.refreshes) != 0 {
+		for _, ch := range changes {
+			delete(t.refreshes, ch.id)
+		}
+	}
 
 	// Handle rare overwrite of an existing token (synthetic tests).
 	if len(t.inFlight) > t.inFlightHead && t.inFlight[len(t.inFlight)-1].token >= token {
@@ -410,6 +421,7 @@ func (t *eventualStateTracker) clearDirtyAndGated(id int64) {
 }
 
 func (t *eventualStateTracker) clearEntity(id int64) {
+	delete(t.refreshes, id)
 	t.clearDirtyAndGated(id)
 	if t.inFlightHead == len(t.inFlight) {
 		return
@@ -744,7 +756,7 @@ func (s *Server) pruneEventualRemoved() {
 }
 
 func (c *eventualStateTickCache) frame(s *Server, ch eventualStateChange) (eventualStateFrame, bool, error) {
-	key := eventualStateFrameKey{id: ch.id, mask: ch.mask, full: ch.full, public: ch.public}
+	key := eventualStateFrameKey{id: ch.id, mask: ch.mask, full: ch.full, public: ch.public, stream: ch.stream}
 	if f, ok := c.frames[key]; ok {
 		return f, true, nil
 	}
@@ -823,7 +835,7 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 
 	var compact []byte
 	var err error
-	if cache != nil {
+	if !ch.stream && cache != nil {
 		start := len(cache.compactBuf)
 		var hasCompact bool
 		cache.compactBuf, hasCompact, err = appendCompactDeltaForEntity(e, ch.id, mask, cache.compactBuf)
@@ -834,7 +846,7 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 			end := len(cache.compactBuf)
 			compact = cache.compactBuf[start:end:end]
 		}
-	} else {
+	} else if !ch.stream {
 		compact, err = compactDeltaForEntity(e, ch.id, mask)
 		if err != nil {
 			return eventualStateFrame{}, true, err
@@ -969,9 +981,17 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		var frame eventualStateFrame
 		var live bool
 		if prepared != nil {
-			ch, frame, live = prepared[i].change, prepared[i].frame, prepared[i].live
+			ch = prepared[i].change
 		} else {
 			ch = changes[i]
+		}
+		ch.stream = t.needsStream(ch.id, ch.mask)
+		if prepared != nil && !ch.stream {
+			frame, live = prepared[i].frame, prepared[i].live
+		} else {
+			if cache == nil {
+				cache = newEventualStateTickCache()
+			}
 			var err error
 			frame, live, err = cache.frame(s, ch)
 			if err != nil {
@@ -1039,11 +1059,7 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		stats.add(sent)
 		streamReplicas.commit(s)
 		for _, ch := range streamChanges {
-			if s.worker != nil && s.worker.replicas[ch.id] != nil {
-				t.clearEntity(ch.id)
-			} else {
-				t.clearDirty(ch.id)
-			}
+			t.streamed(ch)
 		}
 	}
 	return stats, nil
@@ -1057,7 +1073,7 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 // what markSent records, so a retry after datagram loss stays public. cache may
 // be nil (prepared frames).
 func (s *Server) publicEventualFrame(ch eventualStateChange, cache *eventualStateTickCache) (eventualStateChange, eventualStateFrame, bool, error) {
-	pub := eventualStateChange{id: ch.id, full: ch.full, public: true, retry: ch.retry}
+	pub := eventualStateChange{id: ch.id, full: ch.full, public: true, retry: ch.retry, stream: ch.stream}
 	if !ch.full {
 		e, ok := s.reg.Get(ch.id)
 		if !ok {

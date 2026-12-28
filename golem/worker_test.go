@@ -501,6 +501,15 @@ func TestPartitionDatagramArrival(t *testing.T) {
 			if tracker == nil || tracker.inFlightCount() == 0 {
 				t.Fatal("expected outstanding pre-transfer data")
 			}
+			if callback {
+				// Keep an older receipt in flight through the handoff.
+				src.storeEntityResync(sid, old.id)
+				driveWorker(t, src)
+				_ = mustReadReliableFrame(t, stream)
+				if got := mustReadReliableFrame(t, stream); !slices.Equal(got, defaultRefreshMarker) {
+					t.Fatal("missing pre-transfer receipt")
+				}
+			}
 			generation := dst.compactTickGen
 			resident.bump()
 			result := src.Teleport(1, TeleportTarget{Position: p.Vec3{X: 0}})
@@ -524,10 +533,27 @@ func TestPartitionDatagramArrival(t *testing.T) {
 					t.Fatalf("arriving session got %q, want %q", got, token)
 				}
 			}
-			if got := dst.ReplicationStats(); got.StreamBatchedFrames != 2 || got.DatagramBatchedFrames != 1 {
+			frames := 3
+			if callback {
+				frames-- // still waiting for the pre-transfer receipt
+			}
+			if got := dst.ReplicationStats(); got.StreamBatchedFrames != frames || got.DatagramBatchedFrames != 1 {
 				t.Fatalf("unexpected delivery on handoff: %+v", got)
 			}
 			_ = receiveReplicationDatagram(t, local)
+			if callback {
+				sendRefreshAck(t, dst.Server, sid, stream)
+				if !tracker.needsStream(avatar.id, ^uint64(0)) {
+					t.Fatal("pre-transfer receipt released the arrival refresh")
+				}
+				driveWorker(t, dst)
+				// The first post-spawn flush still contains the landing pose.
+				delta, _ := avatar.MarshalDeltaMask(1)
+				if got := mustReadReliableFrame(t, stream); !slices.Equal(got, WrapEntityUpdate(delta)) {
+					t.Fatal("landing delta escaped the receipt gate")
+				}
+			}
+			acknowledgeRefreshMarker(t, dst.Server, sid, stream)
 
 			// A loss reported after the refresh cannot revive the old view.
 			// Loss of a newer delta must still cause a retry at the destination.
