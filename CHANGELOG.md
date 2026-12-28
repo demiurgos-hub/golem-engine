@@ -38,7 +38,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
-- WebTransport reuses a lookup table across clients to reduce the cost of checking unacknowledged fields when several datagrams are in flight.
+- WebTransport reuses a lookup table across clients to check unacknowledged fields and keeps previously encoded records when one entity needs extra fields.
 - Partitioned games skip repeated authority lookups for immediate commands to the same local entity. Each command still checks its sender's current ownership.
 
 - A moving trailer across a Worker boundary no longer resends unchanged border entities to existing viewers. Full replica updates with a shared view can use concurrent WebSocket submission.

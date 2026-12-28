@@ -3269,6 +3269,11 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			tracker = s.eventualTracker(sid)
 		}
 
+		fStart := len(slabFrames)
+		pendingChanges = pendingChanges[:0]
+		pendingBytes := 0
+		var compactReplicas replicaVolume
+
 		// Zero-copy pointer-free SlabFrame fast path for steady-state WebTransport
 		// sessions with only stayed compact deltas and no requeued loss state.
 		if isWT && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd &&
@@ -3277,29 +3282,25 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 			outstanding = s.outstandingMasks(tracker)
-			fStart := len(slabFrames)
 			if cap(slabFrames)-fStart < len(stayedSlots) {
 				slabFrames = slices.Grow(slabFrames, len(stayedSlots))
 			}
 			dstFrames := slabFrames[fStart : fStart+len(stayedSlots)]
-			pendingChanges = pendingChanges[:0]
 			nFrames := 0
-			pendingBytes := 0
 			needGeneral := false
-			var compactReplicas replicaVolume
-			for _, slot := range stayedSlots {
+			for i, slot := range stayedSlots {
 				sh := &slotHot[slot]
 				if sh.Gen != tickGen {
 					continue
 				}
 				flags := sh.AuthLenFlags
-				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 ||
-					outstanding.mask(sh.ID)&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) {
-					needGeneral = true
-					break
-				}
 				fLen := int(flags & registry.SlotDeltaLenMask)
-				if pendingBytes > 0 && pendingBytes+fLen > maxDatagramPayload {
+				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 ||
+					outstanding.mask(sh.ID)&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) ||
+					pendingBytes+fLen > maxDatagramPayload {
+					// Keep the unpublished prefix. This path has no visibility or
+					// ownership changes to reconcile before packing the suffix.
+					stayedSlots = stayedSlots[i:]
 					needGeneral = true
 					break
 				}
@@ -3311,11 +3312,11 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 					compactReplicas.add(fLen)
 				}
 			}
+			slabFrames = slabFrames[:fStart+nFrames]
 			if !needGeneral {
 				if nFrames == 0 {
 					continue
 				}
-				slabFrames = slabFrames[:fStart+nFrames]
 				token := s.nextEventualStateToken()
 				owner := takeSlabRef()
 				if err := wakes.SendEventualSlabPrevalidated(entry.Session, token, slab.buf, slabFrames[fStart:len(slabFrames)], owner, now); err != nil {
@@ -3483,11 +3484,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		}
 		clear(fallbackStreamFrames)
 		fallbackStreamFrames = fallbackStreamFrames[:0]
-		pendingChanges = pendingChanges[:0]
-		fStart := len(slabFrames)
-		pendingBytes := 0
 		disconnected := false
-		var compactReplicas replicaVolume
 		streamReplicas = replicaStreamBatch{}
 
 		flushDatagram := func() error {
@@ -3520,7 +3517,8 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 			flags := sh.AuthLenFlags
-			if flags&registry.SlotCompactFallback == 0 && outstanding.mask(sh.ID)&^sh.Mask == 0 && !tracker.needsStream(sh.ID, sh.Mask) {
+			overlap := outstanding.mask(sh.ID)
+			if flags&registry.SlotCompactFallback == 0 && overlap&^sh.Mask == 0 && !tracker.needsStream(sh.ID, sh.Mask) {
 				var sf golemnet.SlabFrame
 				var ch eventualStateChange
 				if flags&registry.SlotCompactHasOwnerDiff == 0 {
@@ -3560,7 +3558,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			}
 			original := ch.mask
 			if !ch.full {
-				ch.mask |= outstanding.mask(ch.id)
+				ch.mask |= overlap
 			}
 			ch.stream = tracker.needsStream(ch.id, ch.mask)
 			frame, live, err := s.eventualCache.frame(s, ch)
