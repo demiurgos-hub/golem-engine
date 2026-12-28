@@ -96,7 +96,12 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 	}
 	committed = true
 	if s.Partitioned() {
-		s.gateway.audiences.publish(id, s.gateway.authority(id).lifetime)
+		a := s.gateway.authority(id)
+		s.interestMu.Lock()
+		ownerID, _ := s.reg.Owner(id)
+		a.control.set(ownerID)
+		s.interestMu.Unlock()
+		s.gateway.audiences.publish(id, a.lifetime)
 	}
 	registry.NotifySpawn(e)
 	return nil

@@ -34,6 +34,8 @@ type sessionRoute struct {
 	feedback []net.EventualStateDelivery
 	resync   map[int64]struct{}
 	closed   bool
+	commands playerSequence    // owned by the session's Worker
+	finished playerCompletions // protected by mu, posted by destination Workers
 }
 
 // Only one notification is outstanding per session assignment. Check the
@@ -198,6 +200,10 @@ func (g *Gateway) close() {
 		w.upgradeHooked = g.root.upgradeHooked
 		w.onUpgradeAbandoned = g.root.onUpgradeAbandoned
 		w.finishSessionEvents()
+		for _, r := range w.localSessions {
+			r.commands = playerSequence{}
+			r.finished = playerCompletions{}
+		}
 		for _, h := range w.outgoing {
 			h.complete(ErrServerNotRunning)
 		}
@@ -220,17 +226,26 @@ func (w *Worker) drainRoutes() {
 		}
 		id := r.session.ID
 		batch, feedback, resync, closed := r.queued, r.feedback, r.resync, r.closed
+		finished := r.finished
+		r.finished = playerCompletions{}
 		r.queued = r.spare
 		r.feedback = nil
 		r.resync = nil
 		r.listed = false
 		r.mu.Unlock()
+		if finished.count != 0 {
+			w.resumePlayerCommands(r, finished)
+		}
 		for _, m := range batch {
 			w.dispatchSessionEvent(m)
 		}
 		clear(batch)
 		r.spare = batch[:0]
 		if closed {
+			// A completion will wake the current owner, even after a handoff.
+			if r.commands.inFlight != 0 {
+				continue
+			}
 			w.unroute(id)
 			w.gateway.routes.Delete(id)
 			w.dispatchSessionEvent(pendingMsg{kind: msgDisconnect, sess: r.session})
@@ -262,7 +277,7 @@ func (w *Worker) routeSession(r *sessionRoute) {
 	r.mu.Lock()
 	r.owner, r.listed = w, false
 	r.epoch++
-	if len(r.queued) != 0 || len(r.feedback) != 0 || len(r.resync) != 0 || r.closed {
+	if len(r.queued) != 0 || len(r.feedback) != 0 || len(r.resync) != 0 || r.closed || r.finished.count != 0 {
 		r.notifyLocked()
 	}
 	r.mu.Unlock()

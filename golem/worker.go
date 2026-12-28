@@ -85,6 +85,7 @@ type Worker struct {
 	admission      func(int64, Point) error
 	fault          error
 	messages       atomic.Pointer[workerMessaging]
+	players        playerCommandRouter
 	arrive, depart func(Entity, WorkerID)
 	counters       workerCounters
 	handoffStats   HandoffStats // protected by gate, sampled on the tick
@@ -469,7 +470,8 @@ type authority struct {
 	worker               *Worker
 	generation, lifetime uint64
 	landing              Point
-	revoked *authorityFence
+	revoked              *authorityFence
+	control              *playerControl // shared across generations of this lifetime
 }
 
 // AuthorityGeneration captures a fence for asynchronous work on an entity.
@@ -508,7 +510,9 @@ func (w *Worker) claim(id int64) error {
 		return fmt.Errorf("golem: entity ID %d is already present", id)
 	}
 	v := g.version.Add(1)
-	if _, exists := g.owners.LoadOrStore(id, authority{worker: w, generation: v, lifetime: v, revoked: new(authorityFence)}); exists {
+	if _, exists := g.owners.LoadOrStore(id, authority{
+		worker: w, generation: v, lifetime: v, revoked: new(authorityFence), control: new(playerControl),
+	}); exists {
 		return fmt.Errorf("golem: duplicate entity ID %d", id)
 	}
 	for n := atomic.LoadInt64(&g.root.idCounter); id > n && !atomic.CompareAndSwapInt64(&g.root.idCounter, n, id); n = atomic.LoadInt64(&g.root.idCounter) {

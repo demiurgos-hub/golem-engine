@@ -29,7 +29,7 @@ type authorityChange struct {
 func (w *Worker) nextAuthority(id int64, old authority, landing Point) authorityChange {
 	return authorityChange{id, old, authority{
 		worker: w, lifetime: old.lifetime, generation: w.gateway.version.Add(1),
-		landing: landing, revoked: new(authorityFence),
+		landing: landing, revoked: new(authorityFence), control: old.control,
 	}}
 }
 

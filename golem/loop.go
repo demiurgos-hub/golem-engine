@@ -732,7 +732,8 @@ func (s *Server) Owner(entityID int64) (sessionID int64, owned bool) {
 // clears ownership. Ownership transfer does not transfer avatar identity:
 // session↔avatar indexes from SpawnAvatar are unchanged. Re-bind avatars
 // explicitly with SpawnAvatar after disconnect cleanup (or after DeleteEntity)
-// rather than via SetOwner.
+// rather than via SetOwner. In partitioned games, a change also invalidates
+// queued player commands, even if the same session later regains ownership.
 //
 // Concurrent SetOwner calls are serialized under interestMu (lock order:
 // interestMu before the registry mutex). Owner lookup, registry mutation, and
@@ -762,12 +763,17 @@ func (s *Server) Owner(entityID int64) (sessionID int64, owned bool) {
 // bytes serialized before the bump are older than the refresh. Keep the order.
 func (s *Server) SetOwner(entityID, sessionID int64) bool {
 	s.requireLocal()
-	if s.Partitioned() && s.gateway.authority(entityID).worker != s.worker {
-		return false
-	}
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 
+	var control *playerControl
+	if s.Partitioned() {
+		a := s.gateway.authority(entityID)
+		if a.worker != s.worker {
+			return false
+		}
+		control = a.control
+	}
 	e, exists := s.reg.Get(entityID)
 	if !exists {
 		return false
@@ -783,6 +789,11 @@ func (s *Server) SetOwner(entityID, sessionID int64) bool {
 	// ownership re-check relies on this order.
 	if !s.reg.SetOwner(entityID, sessionID) {
 		return false
+	}
+	if control != nil {
+		if _, published := s.reg.PublishedSpace(entityID); published {
+			control.set(sessionID)
+		}
 	}
 	if bumper, ok := e.(registry.StateRevisionBumper); ok {
 		bumper.BumpStateRevision()
