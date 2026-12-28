@@ -12,7 +12,11 @@ func TestWorkerCommandGeneratedConsumers(t *testing.T) {
 	writeGoConsumerModule(t, dir, "workerconsumer")
 	for _, name := range []string{"private", "shared"} {
 		project := filepath.Join(dir, name)
-		workerProjectInputs(t, project, workerProject)
+		config := workerProject
+		if name == "shared" {
+			config += "  go-client: {out: out/client, package: client}\n"
+		}
+		workerProjectInputs(t, project, config)
 		workerOneWayInputs(t, project)
 		// Exercise both standalone clone helpers and partial overlap with
 		// snapshot_reuse (only Leaf already has a clone in entities_pb.go).
@@ -164,35 +168,44 @@ const goWorkerIsolationContract = `package generated
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/demiurgos-hub/golem-engine/golem"
 	"github.com/demiurgos-hub/golem-engine/golem/pb"
+	golemclient "github.com/demiurgos-hub/golem-engine/golem-go-client"
+	"workerconsumer/shared/out/client"
 )
 
 func TestPlayerCannotDispatchWorkerCommand(t *testing.T) {
-	s, rt := NewServer(golem.ServerConfig{TickRate:120})
+	s, rt := NewServer(golem.ServerConfig{TickRate:120, Transport:golem.TransportWebSocket, StateUpdateLane:golem.StateUpdateLaneStream})
 	rt.WorkerCommands.OnSpawnPatrol(func(golem.WorkerID, SpawnPatrolWorkerCommand) {
 		t.Error("client invoked worker handler")
 	})
 	walks := 0
 	rt.Commands.OnWalk(func(int64, *WalkCommand) { walks++ })
-	walk := (&ClientMessage{Payload:&ClientMessage_WalkCommand{WalkCommand:&WalkCommand{}}}).Marshal()
-	sess := &golem.Session{ID:1}
+	rt.Commands.BindStreamHandler(func(_ *golem.Session, err error) { t.Error(err) })
+	walk := client.BuildWalkCommand().Marshal()
+	httpServer := httptest.NewServer(s.WebSocketHandler())
+	defer httpServer.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := golemclient.DialWebSocket(ctx, golemclient.ConnectOptions{URL:"ws"+httpServer.URL[4:]})
+	if err != nil { t.Fatal(err) }
+	defer conn.Close()
+	conn.OnMessage(func([]byte){})
+	var packet client.ClientPacket
 	for _, tag := range []int{2, 3, 4, 101, 100000} {
 		frame := pb.AppendFramedMessage(nil, tag, []byte{8, 3})
 		var message ClientMessage
 		if err := message.Unmarshal(frame); err != nil || message.Payload != nil {
 			t.Fatalf("invented tag %d reached the protocol: %v, %v", tag, message.Payload, err)
 		}
-		if err := rt.Commands.Dispatch(sess.ID, frame); err != nil { t.Fatal(err) }
-		packet := (&ClientPacket{Frames: [][]byte{frame, walk, frame}}).Marshal()
-		if err := rt.Commands.DispatchPacket(sess, packet); err != nil { t.Fatal(err) }
+		packet.Frames = append(packet.Frames, frame, walk, frame)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	s.OnTick(func(float64, *golem.Server) { cancel() })
+	if err := conn.Send(packet.Marshal()); err != nil { t.Fatal(err) }
+	s.OnTick(func(float64, *golem.Server) { if walks >= 5 { cancel() } })
 	if err := s.Run(ctx); !errors.Is(err, context.Canceled) { t.Fatal(err) }
 	if walks != 5 || s.WorkerMessagingStats().Executed != 0 {
 		t.Fatalf("walks %d messaging %+v", walks, s.WorkerMessagingStats())
