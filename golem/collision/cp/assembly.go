@@ -246,7 +246,11 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 		for i, j := range joints {
 			d.installJoint(j.id, remap.Joints[im.constraints[i]], j.desc)
 		}
-		restoreSleep(d.space, next)
+		// A teleport invalidates the old support contacts, idle timers and
+		// solver bias. Keep the newly installed bodies awake.
+		if !move.Teleport {
+			restoreSleep(d.space, next)
+		}
 	}
 	if fn := d.onTransfer; fn != nil {
 		stage.After = func() { fn(remap) }

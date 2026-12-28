@@ -171,6 +171,46 @@ func TestTransferSleeping(t *testing.T) {
 	b.Step(.01)
 }
 
+func TestTeleportWakesSleepingAssembly(t *testing.T) {
+	for _, local := range []bool{true, false} {
+		src, dst := New(), New()
+		if local {
+			dst = src
+		}
+		src.space.SleepTimeThreshold = .2
+		dst.space.SleepTimeThreshold = .2
+		src.space.SetGravity(cp.Vector{Y: -10})
+		dst.space.SetGravity(cp.Vector{Y: -10})
+		src.space.AddShape(cp.NewSegment(src.space.StaticBody, cp.Vector{X: -10}, cp.Vector{X: 10}, 0))
+		src.AddDynamic(1, collision.AABB{W: 1, H: 1}, 1, 1, false, 1, 1, 0, .5)
+		helper := src.AddHelper(1, 1)
+		helper.SetPosition(cp.Vector{X: 2, Y: .5})
+		src.space.AddShape(cp.NewBox(helper, 1, 1, 0))
+		j := mustJoint(t, src, src.Body(1), helper, JointDesc{Kind: Pin})
+		for range 60 {
+			src.Step(.05)
+		}
+		m := moveIDs(1)
+		m.Teleport = true
+		m.Translation.Y = 20
+		m.Members[0].Position.Y = src.Body(1).Position().Y + m.Translation.Y
+		stage := stageMove(t, src, dst, m)
+		if !src.Body(1).IsSleeping() || !helper.IsSleeping() {
+			t.Fatal("expected resting assembly through preparation")
+		}
+		stage.Commit()
+		if dst.Body(1).IsSleeping() || dst.Joint(j).B().IsSleeping() {
+			t.Fatal("teleport retained sleep")
+		}
+		for range 20 {
+			dst.Step(.05)
+		}
+		if dst.Body(1).Position().Y > 19 || dst.Joint(j).B().Position().Y > 19 {
+			t.Fatal("assembly suspended after teleport")
+		}
+	}
+}
+
 func TestSchemaUpgradeLeavesNoSourceBody(t *testing.T) {
 	a, b := New(), New()
 	a.Add(1, collision.Circle{R: 1}, 1, 1, false)
