@@ -70,7 +70,8 @@ func (a *NavAgent) Bind(e navMover) {
 // RemainingDistance drop the old path, so the agent stops instead of walking a
 // route of the previous space. Any space move since SetDestination drops it,
 // even one that returned the entity to the same space before the next Tick.
-// Call SetDestination again to path in the new space.
+// Call SetDestination again to path in the new space. A successful
+// Worker.Teleport cancels the registered entity's path on commit.
 func (a *NavAgent) SetDestination(s *Server, toX, toY float64) bool {
 	a.ResetPath()
 	if a.entity == nil || s == nil {
@@ -95,8 +96,14 @@ func (a *NavAgent) SetDestination(s *Server, toX, toY float64) bool {
 		return false
 	}
 	a.path = path
-	if s.Partitioned() && a.pathEntity > 0 {
+	if s.worker != nil && a.pathEntity > 0 && len(path) > 0 {
+		if _, registered := s.reg.Incarnation(a.pathEntity); !registered {
+			return true
+		}
 		a.goal = NavPoint{X: toX, Y: toY}
+		if s.worker.paths == nil {
+			s.worker.paths = make(map[int64]*NavAgent)
+		}
 		s.worker.paths[a.pathEntity] = a
 	}
 	return true
@@ -158,7 +165,7 @@ func (a *NavAgent) Step(dt, x, y float64) (float64, float64) {
 		d := math.Sqrt(dx*dx + dy*dy)
 
 		if d <= a.StoppingDistance {
-			a.path = a.path[1:]
+			a.advanceWaypoint()
 			continue
 		}
 
@@ -169,7 +176,7 @@ func (a *NavAgent) Step(dt, x, y float64) (float64, float64) {
 
 		if speed >= d {
 			// Would overshoot: snap to waypoint and advance.
-			a.path = a.path[1:]
+			a.advanceWaypoint()
 			return next.X, next.Y
 		}
 
@@ -181,6 +188,19 @@ func (a *NavAgent) Step(dt, x, y float64) (float64, float64) {
 	return x, y
 }
 
+func (a *NavAgent) advanceWaypoint() {
+	if len(a.path) == 1 {
+		a.untrackPath()
+	}
+	a.path = a.path[1:]
+}
+
+func (a *NavAgent) untrackPath() {
+	if a.srv != nil && a.srv.worker != nil && a.srv.worker.paths[a.pathEntity] == a {
+		delete(a.srv.worker.paths, a.pathEntity)
+	}
+}
+
 // HasPath reports whether the agent has a path to follow. A path computed in a
 // space the entity has since left is dropped first.
 func (a *NavAgent) HasPath() bool {
@@ -190,6 +210,9 @@ func (a *NavAgent) HasPath() bool {
 
 // ResetPath clears the current path, stopping all movement immediately.
 func (a *NavAgent) ResetPath() {
+	if len(a.path) > 0 {
+		a.untrackPath()
+	}
 	a.path = nil
 	a.velX = 0
 	a.velY = 0

@@ -702,6 +702,8 @@ func (s *Server) DeleteEntity(id int64) {
 	if s.Partitioned() {
 		s.gateway.audiences.retire(id)
 		s.worker.forget(id)
+	} else if s.worker != nil && s.worker.paths != nil {
+		delete(s.worker.paths, id)
 	}
 	if s.worker != nil && s.worker.groups != nil {
 		s.worker.removeGroupMember(id)
