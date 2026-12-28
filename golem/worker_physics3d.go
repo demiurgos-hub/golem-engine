@@ -99,6 +99,12 @@ type assemblyBinding struct {
 	previous, action *physicsTrajectory
 }
 
+// A controller's support is meaningful only in the world that issued its
+// collider handle. A staged platform can support another arriving body.
+type assemblySupportWorld interface {
+	RefreshAssemblySupport(p.BodyHandle, []p.BodyHandle) (p.CharacterSupport, error)
+}
+
 type physicsAssemblyStage struct {
 	tx                                  *workerTransfer
 	from, to                            p.AssemblyHandles
@@ -286,6 +292,23 @@ func (s *physicsAssemblyStage) admit(world p.AssemblyWorld, image p.Assembly, me
 		}
 		if !clear {
 			return fmt.Errorf("golem: obstructed assembly body %v on Worker %d", h, tx.dst.id)
+		}
+		if d.Controller.Enabled && d.Enabled {
+			probe, ok := world.(assemblySupportWorld)
+			if !ok {
+				return fmt.Errorf("%w: Worker %d backend %T lacks RefreshAssemblySupport", p.ErrUnsupported, tx.dst.id, world)
+			}
+			previous, err := src.world.Body(s.from.Bodies[i])
+			if err != nil {
+				return err
+			}
+			support, err := probe.RefreshAssemblySupport(h, exclude[len(s.to.Bodies):])
+			if err != nil {
+				return err
+			}
+			if !tx.teleport && previous.Support.Grounded && !support.Grounded {
+				return fmt.Errorf("golem: grounded assembly body %v lacks support on Worker %d", h, tx.dst.id)
+			}
 		}
 		if attached {
 			prior := src.agents[m.id]

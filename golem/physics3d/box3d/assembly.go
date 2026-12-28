@@ -10,6 +10,28 @@ import (
 
 var _ p.AssemblyWorld = (*World)(nil)
 
+// RefreshAssemblySupport probes a staged controller after Synchronize. Exclude
+// obsolete proxies and departing bodies, leaving newly staged platforms eligible.
+// The support reported by Body is updated without moving the controller.
+func (w *World) RefreshAssemblySupport(h p.BodyHandle, exclude []p.BodyHandle) (p.CharacterSupport, error) {
+	if err := w.queryReady(); err != nil {
+		return p.CharacterSupport{}, err
+	}
+	v, err := w.findBody(h)
+	if err != nil {
+		return p.CharacterSupport{}, err
+	}
+	if !v.desc.Controller.Enabled {
+		return p.CharacterSupport{}, p.ErrUnsupported
+	}
+	if _, _, err := w.probeControllerExcluding(h, exclude); err != nil {
+		return p.CharacterSupport{}, err
+	}
+	v.committed.Support = v.support
+	w.mutation++
+	return v.support, nil
+}
+
 // JointComponent walks only the joint adjacency of the requested body.
 // Shared static geometry is an authority boundary, never a bridge.
 func (w *World) JointComponent(h p.BodyHandle) ([]p.BodyHandle, bool, error) {

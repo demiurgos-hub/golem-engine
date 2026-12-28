@@ -89,6 +89,10 @@ func (w *World) controllerGeometryFor(h p.BodyHandle, bodyPose p.Pose, cfg p.Cha
 }
 
 func (w *World) probeController(h p.BodyHandle) (controllerGeometry, character.Support, error) {
+	return w.probeControllerExcluding(h, nil)
+}
+
+func (w *World) probeControllerExcluding(h p.BodyHandle, exclude []p.BodyHandle) (controllerGeometry, character.Support, error) {
 	v := w.bodyForHandle(h)
 	g, err := w.controllerGeometry(h)
 	if err != nil {
@@ -98,11 +102,12 @@ func (w *World) probeController(h p.BodyHandle) (controllerGeometry, character.S
 	if v.desc.Mode == p.DrivenCharacter {
 		probe.Skin = max(probe.Skin, v.desc.Controller.SupportPenetration)
 	}
+	g.filter.ExcludeBodies = append(g.filter.ExcludeBodies, exclude...)
 	support, grounded, err := probe.Probe(w, g.pose, g.filter)
 	if err != nil {
 		return g, support, err
 	}
-	v.support = p.CharacterSupport{}
+	var current p.CharacterSupport
 	if grounded {
 		collider, ok := w.colliders[support.Collider]
 		if !ok {
@@ -113,8 +118,9 @@ func (w *World) probeController(h p.BodyHandle) (controllerGeometry, character.S
 			return g, support, staleHandle(p.Handle(collider.desc.Body))
 		}
 		pose := w.bodyState(collider.desc.Body, body).Pose
-		v.support = p.CharacterSupport{Grounded: true, Collider: support.Collider, Body: collider.desc.Body, Feature: support.Feature, Point: support.Point, LocalPoint: pose.Inverse().Transform(support.Point), Normal: support.Normal}
+		current = p.CharacterSupport{Grounded: true, Collider: support.Collider, Body: collider.desc.Body, Feature: support.Feature, Point: support.Point, LocalPoint: pose.Inverse().Transform(support.Point), Normal: support.Normal}
 	}
+	v.support = current
 	return g, support, nil
 }
 

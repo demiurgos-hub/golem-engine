@@ -42,6 +42,11 @@ func (w *Worker) validateBackend(backend any) error {
 		if _, ok := backend.(p.AssemblyWorld); !ok {
 			return missing("physics3d.AssemblyWorld (JointComponent, CaptureReplica, ImportBody, CorrectBody, CaptureAssembly, ImportAssembly and ValidateAssemblyPlacement)")
 		}
+		if _, controllers := backend.(p.CharacterControllerReader); controllers {
+			if _, ok := backend.(assemblySupportWorld); !ok {
+				return missing("controller landing support (RefreshAssemblySupport)")
+			}
+		}
 	}
 	return nil
 }

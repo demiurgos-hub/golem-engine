@@ -273,3 +273,47 @@ func TestAssemblyExternalVelocityAndInvalidCorrection(t *testing.T) {
 		t.Fatal("external pose moved", after, err)
 	}
 }
+
+func TestAssemblySupportExcludesDepartingPlatform(t *testing.T) {
+	src, dst := world(t), world(t)
+	floor := p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: 4, Y: .5, Z: 4}}
+	add(t, src, p.Static, p.Vec3{Y: -.5}, floor)
+	h, _ := capsuleController(t, src, p.Kinematic, p.Vec3{Y: .901})
+	if err := src.SetCharacterVelocity(h, p.Vec3{X: 1}); err != nil {
+		t.Fatal(err)
+	}
+	step(t, src, 1)
+	before, err := src.Body(h)
+	if err != nil || !before.Support.Grounded {
+		t.Fatal(before, err)
+	}
+	image, _, err := src.CaptureAssembly([]p.BodyHandle{h})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsolete, _ := add(t, dst, p.Kinematic, p.Vec3{Y: -.5}, floor)
+	handles, err := dst.ImportAssembly(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := handles.Bodies[0]
+	if err = dst.Synchronize(); err != nil {
+		t.Fatal(err)
+	}
+	exclude := []p.BodyHandle{obsolete}
+	if support, err := dst.RefreshAssemblySupport(next, exclude); err != nil || support.Grounded {
+		t.Fatal("obsolete support", support, err)
+	}
+	platform, collider := add(t, dst, p.Kinematic, p.Vec3{Y: -.5}, floor)
+	support, err := dst.RefreshAssemblySupport(next, exclude)
+	if err != nil || !support.Grounded || support.Body != platform || support.Collider != collider {
+		t.Fatal("missing local platform", support, err)
+	}
+	state, err := dst.Body(next)
+	if err != nil || state.Support != support || state.Pose != before.Pose {
+		t.Fatal(state, err)
+	}
+	if cfg, ok, err := dst.CharacterController(next); err != nil || !ok || cfg.Velocity.X != 1 {
+		t.Fatal(cfg, ok, err)
+	}
+}

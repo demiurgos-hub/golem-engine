@@ -18,6 +18,11 @@ type workerAssemblyWorld struct {
 	projectionError error
 }
 
+type oldControllerAssemblyWorld struct {
+	*workerAssemblyWorld
+	p.CharacterControllerReader
+}
+
 func (w *workerAssemblyWorld) ValidatePlacement(h p.BodyHandle, pose p.Pose, tolerance float32) (bool, error) {
 	return w.physicsTestWorld.ValidatePlacement(h, pose, tolerance)
 }
@@ -224,6 +229,9 @@ func TestWorkerPhysicsProjectionErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := tx.src.validateBackend(legacy); !errors.Is(err, p.ErrUnsupported) || !strings.Contains(err.Error(), "AssemblyWorld") || !strings.Contains(err.Error(), "Worker 0") {
+		t.Fatal(err)
+	}
+	if err := tx.src.validateBackend(&oldControllerAssemblyWorld{workerAssemblyWorld: src}); !errors.Is(err, p.ErrUnsupported) || !strings.Contains(err.Error(), "RefreshAssemblySupport") {
 		t.Fatal(err)
 	}
 }
