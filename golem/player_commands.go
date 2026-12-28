@@ -92,6 +92,8 @@ type playerSequence struct {
 	ordered   int
 	sent      uint64
 	last      workerMessageKey
+	localID   int64
+	local     authority
 }
 
 func (q *playerSequence) blocked(w *Worker, cmd playerInput, a authority) bool {
@@ -216,13 +218,27 @@ func (s *Server) RoutePlayerCommand(senderID, entityID int64, command any, lane 
 	cmd := playerInput{lane: lane, value: command}
 	var a authority
 	if entityID != 0 {
-		a = w.messageAuthority(entityID)
-		if a.worker == nil {
-			return nil
+		// The tick holds the local execution slot. Deletion or handoff
+		// revokes this generation, and a session can move independently.
+		// Reuse only the directory entry, never the entity or its grant.
+		immediate := lane == PlayerCommandUnordered || q.ordered == 0 && len(q.pending) == 0
+		cached := immediate && q.localID == entityID && q.local.worker == w && !q.local.revoked.Load()
+		if cached {
+			a = q.local
+		} else {
+			a = w.messageAuthority(entityID)
+			if a.worker == nil {
+				return nil
+			}
 		}
 		cmd.grant = a.control.grant.Load()
-		if !cmd.grant.authorizes(senderID) && (lane == PlayerCommandUnordered || a.worker != w || q.sessions == 0) {
-			return nil
+		if !cmd.grant.authorizes(senderID) {
+			if lane == PlayerCommandUnordered || a.worker != w || q.sessions == 0 {
+				return nil
+			}
+		} else if immediate && !cached && a.worker == w {
+			// A provisional claim has no grant and can roll back without revocation.
+			q.localID, q.local = entityID, a
 		}
 		cmd.key = workerMessageKey{entityID, a.lifetime}
 	}
