@@ -77,7 +77,7 @@ func TestChipmunkDoorAtSplit(t *testing.T) {
 		check(t, owner.CreateEntity(door))
 		src.AddDynamic(id, collision.AABB{W: 2, H: .25}, 1, 1, false, 2, 3, pivotX+1, float64(y))
 		ground, body := src.Space().StaticBody, src.Body(id)
-		_, err := src.AddJoint(ground, body, cp.JointDesc{Kind: cp.Pivot, AnchorA: native.Vector{X: pivotX, Y: float64(y)}, AnchorB: native.Vector{X: -1}})
+		_, err := src.AddJoint(ground, body, cp.JointDesc{Kind: cp.Pivot, GameplayPivot: true, AnchorA: native.Vector{X: pivotX, Y: float64(y)}, AnchorB: native.Vector{X: -1}})
 		check(t, err)
 		_, err = src.AddJoint(ground, body, cp.JointDesc{Kind: cp.Motor, Rate: 1})
 		check(t, err)
