@@ -159,7 +159,7 @@ func (w *World) DestroyCollider(h p.ColliderHandle, reason p.CleanupReason) erro
 			break
 		}
 	}
-	w.shapes[c.desc.Shape].refs--
+	w.releaseColliderShape(c.desc.Shape)
 	v.reachKnown = false
 	w.cleanup = append(w.cleanup, w.tracker.Remove(h, reason, w.revision+1)...)
 	delete(w.colliders, h)
@@ -214,13 +214,22 @@ func (w *World) SetColliderShape(h p.ColliderHandle, shape p.ShapeHandle, local 
 			id.SetCapsule(&capsule)
 		}
 	}
-	previous.refs--
 	next.refs++
+	w.releaseColliderShape(c.desc.Shape)
 	c.desc.Shape, c.desc.LocalPose = shape, local
 	v.reachKnown = false
 	w.adjustMass(v)
 	w.changedBody(c.desc.Body)
 	return nil
+}
+
+func (w *World) releaseColliderShape(h p.ShapeHandle) {
+	s := w.shapes[h]
+	s.refs--
+	if s.private && s.refs == 0 {
+		delete(w.shapes, h)
+		w.releaseHandle(p.Handle(h))
+	}
 }
 
 // SetColliderEnabled turns one collider off or on without replacing it. Turning

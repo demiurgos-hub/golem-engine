@@ -6,6 +6,41 @@ import (
 	"math"
 )
 
+// A hinge authored at the gameplay anchor has one fixed world pivot. Do not
+// turn the solver's positional compliance into gameplay movement. Keep the
+// actual body pose, COM and all other local anchors solver-owned.
+func (w *World) gameplayAnchor(h p.BodyHandle, v *body, pose p.Pose) p.Pose {
+	anchor := pose.Compose(v.desc.Anchor)
+	if len(v.joints) == 0 || v.desc.Mode == p.Static || !v.desc.Enabled {
+		return anchor
+	}
+	var pivot p.Vec3
+	found := false
+	for j, other := range v.joints {
+		base := w.bodies[other]
+		if base.desc.Mode != p.Static || !base.desc.Enabled {
+			continue
+		}
+		d := w.joints[j].desc
+		local, fixed := d.FrameA, d.FrameB
+		if h == d.B {
+			local, fixed = fixed, local
+		}
+		if d.Kind != p.Hinge || local.Position != v.desc.Anchor.Position {
+			continue
+		}
+		point := pp(base.id.GetPosition()).Add(pq(base.id.GetRotation()).Rotate(fixed.Position))
+		if found && pivot != point {
+			return anchor
+		}
+		pivot, found = point, true
+	}
+	if found {
+		anchor.Position = pivot
+	}
+	return anchor
+}
+
 // CreateJoint creates a constraint in body-origin frames. Body geometry must be
 // assembled before joints so a later centre-of-mass change cannot corrupt frames.
 func (w *World) CreateJoint(d p.JointDesc) (p.JointHandle, error) {
@@ -158,6 +193,13 @@ func (w *World) CreateJoint(d p.JointDesc) (p.JointHandle, error) {
 	}
 	h := p.JointHandle(identity)
 	w.joints[h] = &joint{id: id, desc: d}
+	if a.joints == nil {
+		a.joints = make(map[p.JointHandle]p.BodyHandle)
+	}
+	if z.joints == nil {
+		z.joints = make(map[p.JointHandle]p.BodyHandle)
+	}
+	a.joints[h], z.joints[h] = d.B, d.A
 	w.changed()
 	return h, nil
 }
@@ -172,6 +214,8 @@ func (w *World) DestroyJoint(h p.JointHandle) error {
 		return staleHandle(p.Handle(h))
 	}
 	v.id.Destroy(true)
+	delete(w.bodies[v.desc.A].joints, h)
+	delete(w.bodies[v.desc.B].joints, h)
 	delete(w.joints, h)
 	w.releaseHandle(p.Handle(h))
 	w.changed()

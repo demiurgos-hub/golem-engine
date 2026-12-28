@@ -25,7 +25,7 @@ func (s *motionContactState) bodyState(w *World, key p.BodyHandle, body *body) p
 	if sample, ok := s.bodies[body.id]; ok {
 		pose := p.Pose{Position: pp(sample.End.P), Rotation: pq(sample.End.Q)}
 		return p.BodyState{Handle: key, ID: body.desc.ID, Owner: body.desc.Owner, Mode: body.desc.Mode,
-			Pose: pose, Anchor: pose.Compose(body.desc.Anchor), CenterOfMass: pose.Transform(pv(body.id.GetLocalCenter())),
+			Pose: pose, Anchor: w.gameplayAnchor(key, body, pose), CenterOfMass: pose.Transform(pv(body.id.GetLocalCenter())),
 			LinearVelocity: pv(sample.LinearVelocity), AngularVelocity: pv(sample.AngularVelocity),
 			Mass: body.id.GetMass(), Enabled: body.id.IsEnabled(), Awake: body.id.IsAwake(), Support: body.support}
 	}

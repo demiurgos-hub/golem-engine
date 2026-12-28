@@ -16,12 +16,13 @@ const UpstreamCommit = "2a00e926a8d92ae1d57a2e425aadebc4610b0ed5"
 var nextWorld atomic.Uint64
 
 type shape struct {
-	desc   p.ShapeDesc
-	refs   int
-	cooked *CookedShape
+	desc    p.ShapeDesc
+	refs    int
+	private bool // transferred geometry is reclaimed with its last collider
+	cooked  *CookedShape
 }
 type body struct {
-	imported  []p.ShapeHandle
+	joints    map[p.JointHandle]p.BodyHandle
 	id        b.BodyID
 	desc      p.BodyDesc
 	committed p.BodyState
@@ -259,7 +260,7 @@ func (w *World) CreateBody(d p.BodyDesc) (p.BodyHandle, error) {
 }
 func (w *World) bodyState(h p.BodyHandle, v *body) p.BodyState {
 	pose := p.Pose{Position: pp(v.id.GetPosition()), Rotation: pq(v.id.GetRotation())}
-	return p.BodyState{Handle: h, ID: v.desc.ID, Owner: v.desc.Owner, Mode: v.desc.Mode, Pose: pose, Anchor: pose.Compose(v.desc.Anchor), LinearVelocity: pv(v.id.GetLinearVelocity()), AngularVelocity: pv(v.id.GetAngularVelocity()), CenterOfMass: pp(v.id.GetWorldCenter()), Mass: v.id.GetMass(), Enabled: v.id.IsEnabled(), Awake: v.id.IsAwake(), Support: v.support}
+	return p.BodyState{Handle: h, ID: v.desc.ID, Owner: v.desc.Owner, Mode: v.desc.Mode, Pose: pose, Anchor: w.gameplayAnchor(h, v, pose), LinearVelocity: pv(v.id.GetLinearVelocity()), AngularVelocity: pv(v.id.GetAngularVelocity()), CenterOfMass: pp(v.id.GetWorldCenter()), Mass: v.id.GetMass(), Enabled: v.id.IsEnabled(), Awake: v.id.IsAwake(), Support: v.support}
 }
 
 // Body returns the last committed state while a frame awaits acceptance.
@@ -280,20 +281,13 @@ func (w *World) DestroyBody(h p.BodyHandle, reason p.CleanupReason) error {
 	if err != nil {
 		return err
 	}
-	for j, x := range w.joints {
-		if x.desc.A == h || x.desc.B == h {
-			if err := w.DestroyJoint(j); err != nil {
-				return err
-			}
+	for j := range v.joints {
+		if err := w.DestroyJoint(j); err != nil {
+			return err
 		}
 	}
 	for _, c := range append([]p.ColliderHandle(nil), v.colliders...) {
 		if err := w.DestroyCollider(c, reason); err != nil {
-			return err
-		}
-	}
-	for _, shape := range v.imported {
-		if err := w.DestroyShape(shape); err != nil {
 			return err
 		}
 	}

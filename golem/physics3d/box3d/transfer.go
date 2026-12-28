@@ -6,9 +6,20 @@ import (
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
-// CaptureBody copies one accepted, synchronized body without native handles.
+// CaptureBody copies one accepted, synchronized unjointed body without native handles.
 // Each collider references the shape at the same slice index.
 func (w *World) CaptureBody(h p.BodyHandle) (p.CheckpointBody, []p.CheckpointCollider, []p.ShapeDesc, error) {
+	return w.captureBody(h, false)
+}
+
+// CaptureReplica copies a synchronized body for local collision prediction.
+// A constrained body follows the sampled body origin and anchor exactly. It
+// must not integrate a previous angular velocity about an unconstrained COM.
+func (w *World) CaptureReplica(h p.BodyHandle) (p.CheckpointBody, []p.CheckpointCollider, []p.ShapeDesc, error) {
+	return w.captureBody(h, true)
+}
+
+func (w *World) captureBody(h p.BodyHandle, replica bool) (p.CheckpointBody, []p.CheckpointCollider, []p.ShapeDesc, error) {
 	var out p.CheckpointBody
 	var colliders []p.CheckpointCollider
 	var shapes []p.ShapeDesc
@@ -22,15 +33,40 @@ func (w *World) CaptureBody(h p.BodyHandle) (p.CheckpointBody, []p.CheckpointCol
 	if err != nil {
 		return out, nil, nil, err
 	}
-	for _, j := range w.joints {
-		if j.desc.A == h || j.desc.B == h {
-			return out, nil, nil, fmt.Errorf("%w: joint across Workers", p.ErrUnsupported)
-		}
+	if len(b.joints) != 0 && !replica {
+		return out, nil, nil, fmt.Errorf("%w: use CaptureAssembly for a jointed body", p.ErrUnsupported)
 	}
+	out = bodyRecord(b)
+	if len(b.joints) != 0 {
+		d := p.DefaultBody(p.Kinematic)
+		d.ID, d.Owner, d.Enabled = b.desc.ID, b.desc.Owner, b.committed.Enabled
+		d.Pose, d.Anchor = b.committed.Pose, b.desc.Anchor
+		out = p.CheckpointBody{Description: d}
+	}
+	for _, c := range b.colliders {
+		collider := w.colliders[c].desc
+		shape := w.shapes[collider.Shape]
+		colliders = append(colliders, w.colliderRecord(collider))
+		shapes = append(shapes, copyShape(shape.desc))
+	}
+	return out, colliders, shapes, nil
+}
+
+func (w *World) colliderRecord(d p.ColliderDesc) p.CheckpointCollider {
+	// Interned material IDs are local to the world, like shape handles.
+	key := d.Material
+	key.ID = 0
+	if w.materialKeys[key] == d.Material.ID {
+		d.Material.ID = 0
+	}
+	return p.CaptureCollider(d, w.bodies[d.Body].desc.ID, w.shapes[d.Shape].desc.ID)
+}
+
+func bodyRecord(b *body) p.CheckpointBody {
 	d := b.desc
 	s := b.committed
 	d.Pose, d.LinearVelocity, d.AngularVelocity, d.Enabled, d.Awake = s.Pose, s.LinearVelocity, s.AngularVelocity, s.Enabled, s.Awake
-	out = p.CheckpointBody{Description: d, Torque: b.torque, ControllerFallSpeed: b.fallSpeed}
+	out := p.CheckpointBody{Description: d, Torque: b.torque, ControllerFallSpeed: b.fallSpeed}
 	if d.Mode == p.ExternalPose {
 		out.ExternalVelocity, out.ExternalAngularVelocity = d.LinearVelocity, d.AngularVelocity
 		out.Description.LinearVelocity = p.Vec3{}
@@ -39,13 +75,7 @@ func (w *World) CaptureBody(h p.BodyHandle) (p.CheckpointBody, []p.CheckpointCol
 	for _, f := range b.forces {
 		out.Forces = append(out.Forces, p.CheckpointForce{Force: f.force, Point: f.point})
 	}
-	for _, c := range b.colliders {
-		collider := w.colliders[c].desc
-		shape := w.shapes[collider.Shape]
-		colliders = append(colliders, p.CaptureCollider(collider, d.ID, shape.desc.ID))
-		shapes = append(shapes, copyShape(shape.desc))
-	}
-	return out, colliders, shapes, nil
+	return out
 }
 
 // ImportBody creates an independently owned body and its private collider geometry.
@@ -53,31 +83,15 @@ func (w *World) ImportBody(im p.CheckpointBody, colliders []p.CheckpointCollider
 	if len(colliders) != len(shapes) {
 		return p.BodyHandle{}, p.ErrInvalid
 	}
-	h, err := w.CreateBody(im.Description)
-	if err != nil {
-		return h, err
-	}
-	b := w.bodies[h]
+	a := p.Assembly{Bodies: []p.CheckpointBody{im}, Shapes: shapes, Colliders: make([]p.AssemblyCollider, len(colliders))}
 	for i, c := range colliders {
-		shape, e := w.CreateShape(shapes[i])
-		if e != nil {
-			err = e
-			break
-		}
-		b.imported = append(b.imported, shape)
-		if _, err = w.CreateCollider(c.Description(h, shape)); err != nil {
-			break
-		}
+		a.Colliders[i] = p.AssemblyCollider{Shape: i, Description: c}
 	}
-	if err == nil {
-		err = w.CorrectBody(h, im)
-	}
+	handles, err := w.ImportAssembly(a)
 	if err != nil {
-		_ = w.DestroyBody(h, p.Deleted)
-		_ = w.Synchronize()
 		return p.BodyHandle{}, err
 	}
-	return h, nil
+	return handles.Bodies[0], nil
 }
 
 // CorrectBody resets a predicted body to the latest owner pose, motion and intent.
@@ -91,16 +105,13 @@ func (w *World) CorrectBody(h p.BodyHandle, im p.CheckpointBody) error {
 		return err
 	}
 	d := im.Description
-	if b.desc.Mode != d.Mode || b.desc.Controller.Enabled != d.Controller.Enabled {
+	if len(b.joints) != 0 || b.desc.Mode != d.Mode || b.desc.Controller.Enabled != d.Controller.Enabled || b.desc.Anchor != d.Anchor {
 		return p.ErrUnsupported
 	}
-	if err = d.Validate(); err != nil {
+	if err = (p.Assembly{Bodies: []p.CheckpointBody{im}}).Validate(); err != nil {
 		return err
 	}
 	if err = w.SetPose(h, d.Pose); err != nil {
-		return err
-	}
-	if err = w.SetVelocity(h, d.LinearVelocity, d.AngularVelocity); err != nil {
 		return err
 	}
 	if b.desc.Enabled != d.Enabled {
@@ -108,18 +119,29 @@ func (w *World) CorrectBody(h p.BodyHandle, im p.CheckpointBody) error {
 			return err
 		}
 	}
+	w.restoreMotion(h, im)
+	b.id.SetAwake(d.Awake)
+	return nil
+}
+
+func (w *World) restoreMotion(h p.BodyHandle, im p.CheckpointBody) {
+	b := w.bodies[h]
+	d := im.Description
+	linear, angular := d.LinearVelocity, d.AngularVelocity
+	if d.Mode == p.ExternalPose {
+		// Simulate resets external velocities before integration. Keep the
+		// previous path's reported velocity through intervening synchronizations.
+		linear, angular = im.ExternalVelocity, im.ExternalAngularVelocity
+	}
+	b.id.SetLinearVelocity(bv(linear))
+	b.id.SetAngularVelocity(bv(angular))
 	b.desc.Controller = d.Controller
 	b.fallSpeed = im.ControllerFallSpeed
-	b.id.SetAwake(d.Awake)
+	b.support = p.CharacterSupport{}
 	b.forces = b.forces[:0]
-	b.torque = p.Vec3{}
+	b.torque = im.Torque
 	for _, f := range im.Forces {
-		if err = w.ApplyForce(h, f.Force, f.Point); err != nil {
-			return err
-		}
+		b.forces = append(b.forces, forceCommand{force: f.Force, point: f.Point})
 	}
-	if im.Torque != (p.Vec3{}) {
-		return w.ApplyTorque(h, im.Torque)
-	}
-	return nil
+	w.changedBody(h)
 }
