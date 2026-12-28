@@ -228,6 +228,53 @@ func TestWorkerPhysicsAssemblyAdmissionAndRollback(t *testing.T) {
 	}
 }
 
+func TestWorkerPhysicsHelperPlacement(t *testing.T) {
+	tx, src, dst := workerAssemblyFixture(t)
+	var roots []p.BodyHandle
+	members := make(map[p.BodyHandle]transferMember)
+	for _, m := range tx.members {
+		a := tx.src.physics.agents[m.id]
+		a.config.Placement.MaxPenetration = float32(m.id) * .05
+		roots = append(roots, a.body)
+		members[a.body] = m
+	}
+	image, from, err := src.CaptureAssembly(roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wheel := p.BodyHandle{World: 1, Index: 3, Generation: 1}
+	image.Bodies = append(image.Bodies, p.CheckpointBody{Description: p.DefaultBody(p.FreeDynamic)})
+	from.Bodies = append(from.Bodies, wheel)
+	image.Joints = []p.AssemblyJoint{{A: 0, B: 2}}
+	check := func(want []float32, clear bool) {
+		t.Helper()
+		to, err := dst.ImportAssembly(image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		to.Joints = make([]p.JointHandle, len(image.Joints))
+		stage := physicsAssemblyStage{tx: tx, from: from, to: to}
+		var got []float32
+		dst.landing = func(h p.BodyHandle, tolerance float32, _ []p.BodyHandle) bool {
+			got = append(got, tolerance)
+			return h != to.Bodies[2] || tolerance >= .0125
+		}
+		if err := stage.admit(dst, image, members); (err == nil) != clear || !slices.Equal(got, want) {
+			t.Fatalf("admission %v, allowances %v, want clear=%t allowances %v", err, got, clear, want)
+		}
+		if err := stage.rollback(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check([]float32{.05, .1, .05}, true)
+	image.Joints = append(image.Joints, p.AssemblyJoint{A: 2, B: 1})
+	check([]float32{.05, .1, .1}, true)
+	tx.teleport = true
+	check([]float32{0, 0, 0}, false)
+	tx.placement.MaxPenetration = .025
+	check([]float32{.025, .025, .025}, true)
+}
+
 func TestWorkerPhysicsAssemblyTimedIntent(t *testing.T) {
 	tx, src, dst := workerAssemblyFixture(t)
 	goal := tx.members[0].from

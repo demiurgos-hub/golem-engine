@@ -245,6 +245,40 @@ func transformAssemblyBody(b *p.CheckpointBody, delta, anchor p.Pose, attached b
 	}
 }
 
+// Helpers have no attachment policy of their own. Use the largest allowance
+// on their joint component, without borrowing from an unrelated assembly
+// travelling in the same explicit group.
+func (s *physicsAssemblyStage) helperPlacements(image p.Assembly, members map[p.BodyHandle]transferMember) []PhysicsPlacementPolicy {
+	if s.tx.teleport || len(members) == len(image.Bodies) {
+		return nil
+	}
+	parent := make([]int, len(image.Bodies))
+	for i := range parent {
+		parent[i] = i
+	}
+	root := func(i int) int {
+		for i != parent[i] {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
+		}
+		return i
+	}
+	for _, joint := range image.Joints {
+		parent[root(joint.B)] = root(joint.A)
+	}
+	policies := make([]PhysicsPlacementPolicy, len(parent))
+	for i, h := range s.from.Bodies {
+		if m, ok := members[h]; ok {
+			r := root(i)
+			policies[r] = transferPlacement(policies[r], s.tx.src.physics.agents[m.id].config.Placement)
+		}
+	}
+	for i := range policies {
+		policies[i] = policies[root(i)]
+	}
+	return policies
+}
+
 func (s *physicsAssemblyStage) admit(world p.AssemblyWorld, image p.Assembly, members map[p.BodyHandle]transferMember) error {
 	tx := s.tx
 	src, dst := tx.src.physics, tx.dst.physics
@@ -263,6 +297,7 @@ func (s *physicsAssemblyStage) admit(world p.AssemblyWorld, image p.Assembly, me
 			exclude = append(exclude, r.local.handle)
 		}
 	}
+	helpers := s.helperPlacements(image, members)
 	for i, h := range s.to.Bodies {
 		state, err := dst.world.Body(h)
 		if err != nil {
@@ -276,11 +311,11 @@ func (s *physicsAssemblyStage) admit(world p.AssemblyWorld, image p.Assembly, me
 		policy := tx.placement
 		m, attached := members[s.from.Bodies[i]]
 		if !tx.teleport {
-			var own PhysicsPlacementPolicy
 			if attached {
-				own = src.agents[m.id].config.Placement
+				policy = transferPlacement(PhysicsPlacementPolicy{}, src.agents[m.id].config.Placement)
+			} else {
+				policy = helpers[i]
 			}
-			policy = transferPlacement(PhysicsPlacementPolicy{}, own)
 		}
 		clear, err := world.ValidateAssemblyPlacement(h, state.Pose, policy.MaxPenetration, exclude)
 		if err != nil {
