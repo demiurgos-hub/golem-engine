@@ -120,7 +120,7 @@ func (s *Server) spacesOverridingWorld(name string) map[SpaceID]struct{} {
 // sessionsOutsideSpaces lists the connected sessions whose announced space is
 // not in spaces.
 func (s *Server) sessionsOutsideSpaces(spaces map[SpaceID]struct{}) []int64 {
-	all := s.listener.SessionIDs()
+	all := s.sessionIDs()
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 	out := all[:0]

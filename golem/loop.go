@@ -1266,7 +1266,7 @@ func (s *Server) Send(sessionID int64, data []byte) error {
 }
 
 // Broadcast sends a set of binary messages to every connected session.
-// No-op when no clients are connected.
+// On a Worker it reaches only that Worker's sessions.
 func (s *Server) Broadcast(data [][]byte) error {
 	if s.Partitioned() && s.worker != nil {
 		frames := make([][]byte, len(data))
@@ -1284,7 +1284,8 @@ func (s *Server) Broadcast(data [][]byte) error {
 }
 
 // BroadcastEvent sends a pre-wrapped server event frame to every connected
-// session without applying the entity messageWrapper.
+// session without applying the entity messageWrapper. On a Worker it
+// reaches only that Worker's sessions.
 func (s *Server) BroadcastEvent(data []byte) error {
 	if s.Partitioned() && s.worker != nil {
 		return s.listener.SendRawTo(s.sessionIDs(), data)
@@ -1325,7 +1326,8 @@ func (s *Server) SendServerEvent(sessionID int64, delivery EventDelivery, event 
 
 // BroadcastServerEvent sends one marshalled ServerEvent to every connected
 // session on the chosen delivery lane, with the same stream fallback and
-// space-switch ordering as SendServerEvent.
+// space-switch ordering as SendServerEvent. On a Worker it reaches only
+// that Worker's sessions.
 func (s *Server) BroadcastServerEvent(delivery EventDelivery, event []byte) error {
 	if s.Partitioned() && s.worker != nil {
 		return s.listener.SendEventTo(s.sessionIDs(), delivery, event, WrapServerEvent(event))
@@ -1339,8 +1341,12 @@ func (s *Server) SendUnreliable(sessionID int64, data []byte) error {
 }
 
 // BroadcastUnreliable sends one lossy datagram to every datagram-capable
-// session. A pure WebSocket server returns ErrUnreliableNotSupported.
+// session in this Server's or Worker's scope. A pure WebSocket server
+// returns ErrUnreliableNotSupported.
 func (s *Server) BroadcastUnreliable(data []byte) error {
+	if s.Partitioned() && s.worker != nil {
+		return s.listener.SendUnreliableTo(s.sessionIDs(), data)
+	}
 	return s.listener.BroadcastUnreliable(data)
 }
 
@@ -1350,9 +1356,12 @@ func (s *Server) SendReliableUnordered(sessionID int64, data []byte) error {
 }
 
 // BroadcastReliableUnordered sends one reliable unordered datagram to every
-// datagram-capable session. A pure WebSocket server returns
-// ErrReliableDatagramsNotSupported.
+// datagram-capable session in this Server's or Worker's scope. A pure
+// WebSocket server returns ErrReliableDatagramsNotSupported.
 func (s *Server) BroadcastReliableUnordered(data []byte) error {
+	if s.Partitioned() && s.worker != nil {
+		return s.listener.SendReliableUnorderedTo(s.sessionIDs(), data)
+	}
 	return s.listener.BroadcastReliableUnordered(data)
 }
 
@@ -1362,9 +1371,12 @@ func (s *Server) SendReliableOrdered(sessionID int64, data []byte) error {
 }
 
 // BroadcastReliableOrdered sends one reliable ordered datagram to every
-// datagram-capable session. A pure WebSocket server returns
-// ErrReliableDatagramsNotSupported.
+// datagram-capable session in this Server's or Worker's scope. A pure
+// WebSocket server returns ErrReliableDatagramsNotSupported.
 func (s *Server) BroadcastReliableOrdered(data []byte) error {
+	if s.Partitioned() && s.worker != nil {
+		return s.listener.SendReliableOrderedTo(s.sessionIDs(), data)
+	}
 	return s.listener.BroadcastReliableOrdered(data)
 }
 
@@ -1657,6 +1669,7 @@ func (s *Server) hasFOI(sessionID int64) bool {
 // Reliable frames are capped at 256 KiB; oversized embedded maps should
 // use map_url instead of tile_data.
 //
+// On a Worker only that Worker's sessions receive the push.
 // Sessions whose announced space defines name in its own store
 // (Space(id).World()) keep that space's value and are skipped; use
 // Space(id).PushWorldData for them. Recipient selection and the enqueue are
@@ -1680,6 +1693,9 @@ func (s *Server) PushWorldData(name string) error {
 			s.testHookWorldPushSelected()
 		}
 		return s.listener.SendRawTo(recipients, frame)
+	}
+	if s.Partitioned() && s.worker != nil {
+		return s.listener.SendRawTo(s.sessionIDs(), frame)
 	}
 	return s.listener.BroadcastRaw(frame)
 }
