@@ -222,6 +222,86 @@ func TestWorkerMessagesConcurrentAdmission(t *testing.T) {
 	}
 }
 
+func TestWorkerMessagesReserveServerCapacityAcrossTransfers(t *testing.T) {
+	ws := testWorkers(t)
+	a, b, c := ws[0], ws[1], ws[2]
+	var playerCalls, serverCalls int
+	for _, w := range []*Worker{b, c} {
+		w.SetPlayerCommandRouter(func(int64, Entity, any) error { playerCalls++; return nil }, nil)
+		RegisterWorkerCommand(w, func(WorkerID, testWorkerCommand) (any, error) {
+			serverCalls++
+			return nil, nil
+		})
+	}
+	const sessions = workerPlayerCapacity / playerCommandCapacity
+	for i := range 2 * sessions {
+		id := int64(i + 1)
+		playerCommandSession(t, a, id)
+		dst := b
+		if i >= sessions {
+			dst = c
+		}
+		if err := dst.CreateEntity(person(id, float64(dst.id-1)*100), id); err != nil {
+			t.Fatal(err)
+		}
+		for n := range playerCommandCapacity {
+			if err := a.RoutePlayerCommand(id, id, n, PlayerCommandLane(i%3)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Use a fresh session so a refusal has to come from the Worker budget.
+	playerCommandSession(t, a, 99)
+	for id, dst := range map[int64]*Worker{98: b, 99: c} {
+		if err := dst.CreateEntity(person(id, float64(dst.id-1)*100), 99); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.RoutePlayerCommand(99, id, 0, PlayerCommandStream); !errors.Is(err, ErrWorkerBusy) {
+			t.Fatal("no server reserve", err)
+		}
+	}
+	for i := range workerServerReserve / playerCommandCapacity {
+		moveMessageEntity(t, b, c, int64(i+1), 100)
+	}
+	// The transferred prefix is still charged to B and brings C's depth
+	// to the nominal capacity. Both Workers must retain their reserve.
+	if err := a.RoutePlayerCommand(99, 98, 0, PlayerCommandUnordered); !errors.Is(err, ErrWorkerBusy) {
+		t.Fatal("reused a transferred player reservation", err)
+	}
+	for _, dst := range []*Worker{b, c} {
+		for n := range workerServerReserve {
+			if err := SendWorkerCommand(ws[n%len(ws)], WorkerTarget(dst.id), testWorkerCommand{}); err != nil {
+				t.Fatalf("server command %d to %d: %v", n, dst.id, err)
+			}
+		}
+		if err := SendWorkerCommand(a, WorkerTarget(dst.id), testWorkerCommand{}); !errors.Is(err, ErrWorkerBusy) {
+			t.Fatal("exceeded total reservations", err)
+		}
+		if stats := dst.TakeCommandQueueStats(); stats.Reserved != workerMessageCapacity || stats.RejectedFull < 2 {
+			t.Fatal(stats)
+		}
+	}
+	c.drainRequests()
+	if playerCalls+serverCalls != workerMessageCapacity {
+		t.Fatal("unbounded drain", playerCalls, serverCalls)
+	}
+	if err := a.RoutePlayerCommand(99, 98, 0, PlayerCommandOrdered); err != nil {
+		t.Fatal("B did not recover its player reservation", err)
+	}
+	b.drainRequests()
+	c.drainRequests()
+	a.drainRoutes()
+	if playerCalls != 2*workerPlayerCapacity+1 || serverCalls != 2*workerServerReserve {
+		t.Fatal(playerCalls, serverCalls)
+	}
+	for _, w := range []*Worker{b, c} {
+		m := w.messaging()
+		if m.count != 0 || m.players != 0 || m.reserved.Load() != 0 || m.playerReserved.Load() != 0 {
+			t.Fatalf("leaked capacity on Worker %d", w.id)
+		}
+	}
+}
+
 func TestWorkerMessagesShutdown(t *testing.T) {
 	for _, s := range []*Server{NewServer(ServerConfig{}), testWorkers(t)[0].gateway.root} {
 		w := s.Workers()[0]

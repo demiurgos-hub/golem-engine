@@ -16,7 +16,11 @@ var (
 
 // Each Worker can admit at most this many requests. A transferred request
 // keeps its original reservation until consumed, even if its new owner is full.
-const workerMessageCapacity = 4096
+const (
+	workerMessageCapacity = 4096
+	workerServerReserve   = workerMessageCapacity / 4
+	workerPlayerCapacity  = workerMessageCapacity - workerServerReserve
+)
 
 // WorkerMessagingStats counts internal commands and SendRequest deliveries.
 // Accepted and Rejected belong to the sender, Forwarded to the departing
@@ -81,25 +85,34 @@ type workerMessage struct {
 	completion  workerMessageCompletion
 }
 
+func (msg *workerMessage) playerInput() bool {
+	_, ok := msg.completion.(playerCompletion)
+	return ok
+}
+
 type workerMessaging struct {
-	stats    workerMessageStats
-	replies  atomic.Pointer[workerReplies]
-	handlers sync.Map // concrete Go payload type -> *workerCommandHandler
-	reserved atomic.Int64
-	ready    atomic.Bool
-	mu       sync.Mutex
-	pending  map[workerMessageKey][]*workerMessage
-	order    []workerMessageKey
-	count    int
-	peak     int              // interval maximum, under mu
-	full     uint64           // admissions refused for capacity during the interval
-	batch    []*workerMessage // tick-owned
+	stats          workerMessageStats
+	replies        atomic.Pointer[workerReplies]
+	handlers       sync.Map // concrete Go payload type -> *workerCommandHandler
+	reserved       atomic.Int64
+	playerReserved atomic.Int64 // subset of reserved, charged until consumption even after a transfer
+	ready          atomic.Bool
+	mu             sync.Mutex
+	pending        map[workerMessageKey][]*workerMessage
+	order          []workerMessageKey
+	count          int
+	players        int              // subset of count, follows authority
+	peak           int              // interval maximum, under mu
+	full           uint64           // admissions refused for capacity during the interval
+	batch          []*workerMessage // tick-owned
 }
 
 // CommandQueueStats measures the internal command inbox of one Worker.
 // Pending excludes the batch already draining. It can exceed Capacity after
 // a handoff, since moved commands keep their reservations on the prior Worker.
 // Reserved counts outstanding slots charged here, wherever the commands run.
+// Player input may reserve up to three quarters of Capacity. RejectedFull
+// also counts refusals at this lower limit.
 type CommandQueueStats struct {
 	Capacity, Pending, PeakPending, Reserved int
 	RejectedFull                             uint64
@@ -206,12 +219,15 @@ func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) erro
 			m.mu.Unlock()
 			return w.rejectMessage(err)
 		}
-		if m.count >= workerMessageCapacity || m.reserved.Load() >= workerMessageCapacity {
+		if m.fullLocked(msg.playerInput()) {
 			m.full++
 			m.mu.Unlock()
 			return w.rejectMessage(ErrWorkerBusy)
 		}
 		m.reserved.Add(1)
+		if msg.playerInput() {
+			m.playerReserved.Add(1)
+		}
 		msg.reservation = m
 		m.appendLocked(msg)
 		sender.stats.accepted.Add(1)
@@ -220,6 +236,18 @@ func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) erro
 	}
 	// Do not spin indefinitely if authority keeps changing during admission.
 	return w.rejectMessage(ErrWorkerBusy)
+}
+
+func (m *workerMessaging) fullLocked(player bool) bool {
+	if m.reserved.Load() >= workerMessageCapacity {
+		return true
+	}
+	if player {
+		return m.count >= workerMessageCapacity || m.players >= workerPlayerCapacity || m.playerReserved.Load() >= workerPlayerCapacity
+	}
+	// Imported player prefixes may already exceed the entire inbox. They
+	// cannot consume this Worker's reserve for server-originated messages.
+	return m.count >= workerMessageCapacity && m.count-m.players >= workerServerReserve
 }
 
 func (m *workerMessaging) appendLocked(msg *workerMessage) {
@@ -231,6 +259,9 @@ func (m *workerMessaging) appendLocked(msg *workerMessage) {
 	}
 	m.pending[msg.key] = append(m.pending[msg.key], msg)
 	m.count++
+	if msg.playerInput() {
+		m.players++
+	}
 	m.peak = max(m.peak, m.count)
 	m.ready.Store(true)
 }
@@ -275,6 +306,14 @@ func (w *Worker) takeMovedMessages(src *Worker) {
 			out.order = append(out.order, key)
 		}
 		out.pending[key] = append(older, out.pending[key]...)
+		if in.players != 0 {
+			for _, msg := range older {
+				if msg.playerInput() {
+					in.players--
+					out.players++
+				}
+			}
+		}
 		in.count -= len(older)
 		out.count += len(older)
 		in.stats.forwarded.Add(uint64(len(older)))
@@ -314,7 +353,9 @@ func (m *workerMessaging) take() {
 	}
 	m.order = m.order[:copy(m.order, m.order[consumed:])]
 	m.count -= len(m.batch)
-	m.sequencePlayers()
+	if m.players != 0 {
+		m.sequencePlayers()
+	}
 	m.ready.Store(m.count > 0)
 }
 
@@ -338,6 +379,9 @@ func (w *Worker) dispatchRequests(m *workerMessaging) {
 		m.batch = m.batch[:0]
 	}()
 	for _, msg := range m.batch {
+		if msg.playerInput() {
+			msg.reservation.playerReserved.Add(-1)
+		}
 		msg.reservation.reserved.Add(-1)
 		var entity Entity
 		var err error
@@ -387,9 +431,10 @@ func (s *Server) discardWorkerMessages() {
 			m.mu.Lock()
 			m.stats.expired.Add(uint64(m.count))
 			m.pending, m.order, m.batch = nil, nil, nil
-			m.count = 0
+			m.count, m.players = 0, 0
 			m.ready.Store(false)
 			m.reserved.Store(0)
+			m.playerReserved.Store(0)
 			m.mu.Unlock()
 			m.discardReplies()
 		}

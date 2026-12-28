@@ -154,6 +154,9 @@ func (m *workerMessaging) sequencePlayers() {
 	ready := m.batch[:0]
 	for _, msg := range m.batch {
 		c, ok := msg.completion.(playerCompletion)
+		if ok {
+			m.players-- // appendLocked restores the count for a deferred input.
+		}
 		if !ok || c.seq == 0 {
 			ready = append(ready, msg)
 			continue
