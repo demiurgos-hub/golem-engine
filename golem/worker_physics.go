@@ -160,6 +160,9 @@ func sameCopyShape(a, b *physicalCopy) bool {
 	da, db := a.body.Body.Description, b.body.Body.Description
 	da.Pose, da.LinearVelocity, da.AngularVelocity = db.Pose, db.LinearVelocity, db.AngularVelocity
 	da.Enabled, da.Awake, da.Controller.Velocity = db.Enabled, db.Awake, db.Controller.Velocity
+	if da.Mode == p.Kinematic {
+		da.Anchor = db.Anchor // corrected with the pose, without replacing colliders
+	}
 	return da == db && reflect.DeepEqual(a.body.Colliders, b.body.Colliders) && reflect.DeepEqual(a.body.Shapes, b.body.Shapes)
 }
 

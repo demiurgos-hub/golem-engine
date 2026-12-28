@@ -74,7 +74,7 @@ func TestAssemblyStaticPivotReplica(t *testing.T) {
 		axis := p.Vec3{X: 1}
 		if a.Anchor.Position != (p.Vec3{}) || b.Pose.Position != a.Pose.Position ||
 			b.Pose.Rotation.Rotate(axis).Sub(a.Pose.Rotation.Rotate(axis)).Length() > 1e-6 ||
-			b.Anchor.Position.Sub(a.Anchor.Position).Length() > .01 || b.AngularVelocity != (p.Vec3{}) || dst.Metrics().Joints != 0 {
+			b.Anchor.Position.Sub(a.Anchor.Position).Length() > 1e-6 || b.AngularVelocity != (p.Vec3{}) || dst.Metrics().Joints != 0 {
 			t.Fatalf("tick %d: door %+v proxy %+v", tick, a, b)
 		}
 		if tick == 12 && a.Pose.Position.Y < .3 {

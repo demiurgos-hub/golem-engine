@@ -36,11 +36,17 @@ func (w *World) captureBody(h p.BodyHandle, replica bool) (p.CheckpointBody, []p
 	if len(b.joints) != 0 && !replica {
 		return out, nil, nil, fmt.Errorf("%w: use CaptureAssembly for a jointed body", p.ErrUnsupported)
 	}
-	out = bodyRecord(b)
-	if len(b.joints) != 0 {
+	if len(b.joints) == 0 {
+		out = bodyRecord(b)
+	} else {
 		d := p.DefaultBody(p.Kinematic)
 		d.ID, d.Owner, d.Enabled = b.desc.ID, b.desc.Owner, b.committed.Enabled
 		d.Pose, d.Anchor = b.committed.Pose, b.desc.Anchor
+		if pivot := b.committed.Anchor.Position; pivot != d.Pose.Transform(d.Anchor.Position) {
+			// A fixed hinge's pivot can differ slightly from the solved local
+			// point. Preserve both the actual collider pose and gameplay pivot.
+			d.Anchor.Position = d.Pose.Rotation.Conjugate().Rotate(pivot.Sub(d.Pose.Position))
+		}
 		out = p.CheckpointBody{Description: d}
 	}
 	for _, c := range b.colliders {
@@ -95,6 +101,7 @@ func (w *World) ImportBody(im p.CheckpointBody, colliders []p.CheckpointCollider
 }
 
 // CorrectBody resets a predicted body to the latest owner pose, motion and intent.
+// A kinematic projection may also update its local gameplay pivot.
 // Synchronize before queries. Geometry and motion policy must still match.
 func (w *World) CorrectBody(h p.BodyHandle, im p.CheckpointBody) error {
 	if err := w.guard(); err != nil {
@@ -105,11 +112,15 @@ func (w *World) CorrectBody(h p.BodyHandle, im p.CheckpointBody) error {
 		return err
 	}
 	d := im.Description
-	if len(b.joints) != 0 || b.desc.Mode != d.Mode || b.desc.Controller.Enabled != d.Controller.Enabled || b.desc.Anchor != d.Anchor {
+	if len(b.joints) != 0 || b.desc.Mode != d.Mode || b.desc.Controller.Enabled != d.Controller.Enabled ||
+		b.desc.Anchor != d.Anchor && d.Mode != p.Kinematic {
 		return p.ErrUnsupported
 	}
 	if err = (p.Assembly{Bodies: []p.CheckpointBody{im}}).Validate(); err != nil {
 		return err
+	}
+	if !d.Pose.Compose(d.Anchor).Valid() {
+		return p.ErrInvalid
 	}
 	if err = w.SetPose(h, d.Pose); err != nil {
 		return err
@@ -119,6 +130,7 @@ func (w *World) CorrectBody(h p.BodyHandle, im p.CheckpointBody) error {
 			return err
 		}
 	}
+	b.desc.Anchor = d.Anchor
 	w.restoreMotion(h, im)
 	b.id.SetAwake(d.Awake)
 	return nil
