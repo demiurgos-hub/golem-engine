@@ -24,6 +24,15 @@ func (l *Listener) SetTickStamp(tick uint64, frame []byte) {
 	l.tickStamp.Store(&tickStamp{tick: tick, frame: frame})
 }
 
+// WireTick returns the tick of the currently published stream stamp, or zero
+// if stamping has not started or is disabled. It is safe for concurrent use.
+func (l *Listener) WireTick() uint64 {
+	if st := l.tickStamp.Load(); st != nil {
+		return st.tick
+	}
+	return 0
+}
+
 // StampSessions queues the current stamp on its own to every connected
 // session that has not received it, so idle sessions still learn the tick.
 func (l *Listener) StampSessions() {

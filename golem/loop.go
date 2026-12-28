@@ -150,7 +150,7 @@ type ServerConfig struct {
 	// and the Go client turn it into ServerTick and an estimate of the
 	// current server tick, for example to draw the progress of an action
 	// whose start tick the game replicates. Clients that predate it skip the
-	// frame.
+	// frame. WireTick reads this clock across all Workers.
 	SendServerTicks bool
 	// WorldSnapshotExclude lists world data names omitted from the connect
 	// snapshot. Entries remain in Server.World; callers own on-demand delivery
@@ -871,9 +871,10 @@ func (s *Server) OnTickEnd(fn func(tick uint64, wall time.Duration)) {
 	s.onTickEnd = append(s.onTickEnd, fn)
 }
 
-// Tick returns the current tick counter. The counter is 1-based and is
+// Tick returns the local simulation tick counter. The counter is 1-based and is
 // incremented at the start of each tick before OnTickStart fires.
-// Safe to read from OnTick, OnTickStart, and OnTickEnd.
+// Safe to read from OnTick, OnTickStart, and OnTickEnd. Use WireTick for
+// client-facing timestamps shared across Workers.
 func (s *Server) Tick() uint64 {
 	s.requireLocal()
 	return s.tick
