@@ -1,6 +1,26 @@
 package box3d
 
-import p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
+import (
+	"slices"
+
+	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
+)
+
+// WorkerContactCollider returns a live collider's effective owner and position
+// in its body's transfer records. Both assembly and replica imports preserve
+// this order. The index is local to the current geometry, not a live handle.
+func (w *World) WorkerContactCollider(h p.ColliderHandle) (owner int64, index int, ok bool) {
+	c := w.colliders[h]
+	if c == nil {
+		return 0, 0, false
+	}
+	b := w.bodies[c.desc.Body]
+	owner = c.desc.Owner
+	if owner == 0 {
+		owner = b.desc.Owner
+	}
+	return owner, slices.Index(b.colliders, h), true
+}
 
 // SetOwner binds a previously unowned body to an entity. Collider owners that
 // were inherited from that body follow the binding; explicit other owners remain.
