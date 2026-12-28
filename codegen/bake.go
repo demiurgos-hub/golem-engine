@@ -270,7 +270,11 @@ func bake(projectRoot string, output func(*schema.Config) (string, error)) error
 		}
 	}
 
-	logf("golem-bake: generated code for %d entity type(s), %d command(s), %d world type(s), %d event(s), %d custom type(s), and %d protocol constant set(s)\n", len(entities), len(commands), len(worldTypes), len(events), len(customTypesList), len(protocolConstantSets))
+	commandSummary := fmt.Sprintf("%d command(s)", len(commands))
+	if _, server := cfg.Integrations["go-server"]; server && len(workerCommands) != 0 {
+		commandSummary = fmt.Sprintf("%d player command(s), %d Worker command(s)", len(commands), len(workerCommands))
+	}
+	logf("golem-bake: generated code for %d entity type(s), %s, %d world type(s), %d event(s), %d custom type(s), and %d protocol constant set(s)\n", len(entities), commandSummary, len(worldTypes), len(events), len(customTypesList), len(protocolConstantSets))
 	return nil
 }
 
