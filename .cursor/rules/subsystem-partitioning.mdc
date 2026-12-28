@@ -24,6 +24,8 @@ Resolve each authority group from explicit links and connected physical componen
 
 Hold member deletions through departure, handle remapping, navigation notifications and the last arrival. Apply them on the destination for the original lifetime only. Failed setup may remove only the claim it created. OnSpawn can delete and release an ID for immediate reuse elsewhere.
 
+Reject explicit links that introduce conflicting leads. A later joint between existing groups selects the lowest explicit lead temporarily. Move all explicit associations intact so detaching restores both groups. A topology resolution error must block raw teleports and be diagnosable through WorkerStats.LastRejection. Ordinary followers and static fixtures do not count as rejected handoffs.
+
 An outlying member extends its Worker's coverage by the Worker FOI around its own position. Use one immutable snapshot for conservative reach and exact publication. Reconsider unchanged entities when a peer's footprint changes. Each avatar still uses its own position and visibility policy.
 
 Worker broadcasts use the local session list. Parent broadcasts are global. SessionsKnowing on either scope reads the shared lifetime-aware index. Move each avatar's original known IDs and exit revision floors until a destination commits a visibility diff, including consecutive transfers before a tick. Withdrawal never retires an audience.

@@ -208,11 +208,11 @@ func (tx *workerTransfer) moveEntities() {
 		dst.SetEntityVisibilityGroup(m.id, group)
 	}
 	mustAdopt(dst.reg.CommitProvisional(ids...))
-	if g := src.groups[tx.lead]; g != nil {
-		src.clearGroup(g)
-		dst.installGroup(g)
-	}
 	for _, m := range tx.members {
+		if g := src.groups[m.id]; g != nil {
+			src.clearGroup(g)
+			dst.installGroup(g)
+		}
 		dst.moveSession(src, m.id)
 	}
 	tx.applyPoses()

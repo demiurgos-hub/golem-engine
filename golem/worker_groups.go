@@ -103,8 +103,9 @@ func (w *Worker) RemoveAuthorityGroup(leadID int64) error {
 	return nil
 }
 
-// AuthorityGroup reports the local effective lead on the Worker tick. Without
-// an explicit lead, the lowest attached entity ID leads a jointed component.
+// AuthorityGroup reports the local effective lead on the Worker tick. A joint
+// between existing groups selects the lowest explicit lead until they split.
+// Without an explicit lead, the lowest attached entity ID leads the component.
 func (w *Worker) AuthorityGroup(entityID int64) (leadID int64, grouped bool) {
 	c, err := w.resolveGroup(entityID, nil)
 	if err != nil || !c.grouped() {
@@ -208,13 +209,20 @@ func (w *Worker) resolveGroup(id int64, replacement *authorityGroup) (authorityC
 			if g.lifetimes[key] != a.lifetime {
 				return c, ErrAuthority
 			}
-			if explicit == nil {
+			// A new link must not create competing leads. A later joint can
+			// connect two valid groups, which retain their separate links.
+			if explicit != nil && explicit != g && replacement != nil {
+				return c, fmt.Errorf("%w: conflicting leads %d and %d", ErrAuthorityGroup, explicit.lead, g.lead)
+			}
+			if explicit == nil || g.lead < explicit.lead {
 				explicit = g
+			}
+			if key == g.lead {
 				for member := range g.lifetimes {
 					queue = append(queue, member)
 				}
-			} else if explicit != g {
-				return c, fmt.Errorf("%w: conflicting leads %d and %d", ErrAuthorityGroup, explicit.lead, g.lead)
+			} else if !seen[g.lead] {
+				queue = append(queue, g.lead)
 			}
 		}
 		for dim, adapter := range [...]*transferAdapter{&transfer2D, &transfer3D} {

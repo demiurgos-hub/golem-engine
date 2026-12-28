@@ -198,7 +198,12 @@ func (w *Worker) guardPlanarTeleports(backend any) {
 		if w.transferring || w.outgoing[id] != nil {
 			return false
 		}
-		_, grouped := w.AuthorityGroup(id)
-		return !grouped
+		if !w.Partitioned() && w.groups[id] == nil {
+			if _, published := w.reg.PublishedSpace(id); !published {
+				return true
+			}
+		}
+		c, err := w.resolveGroup(id, nil)
+		return err == nil && !c.grouped()
 	})
 }

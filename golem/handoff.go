@@ -3,6 +3,8 @@ package golem
 import (
 	"cmp"
 	"errors"
+	"fmt"
+	"log"
 	"slices"
 	"sort"
 	"time"
@@ -116,8 +118,26 @@ func (w *Worker) offerCrossing(id int64, to WorkerID) {
 		return
 	}
 	h := &handoff{id: id, source: w, start: time.Now()}
-	if h.resolve() == nil {
-		_ = h.offer(to)
+	if err := h.resolve(); err != nil {
+		// Fixed fixtures and followers stay with their lead by design.
+		if err != ErrAuthorityGroup && err != ErrWorkerBusy {
+			h.reject(to, err)
+		}
+		return
+	}
+	_ = h.offer(to)
+}
+
+func (h *handoff) reject(to WorkerID, err error) {
+	w := h.source
+	reason := fmt.Sprintf("entity %d to Worker %d: %v", h.id, to, err)
+	if last := w.counters.reason.Load(); last == nil || *last != reason {
+		w.counters.reason.Store(&reason)
+	}
+	w.counters.rejected.Add(1)
+	if now := time.Now(); !now.Before(w.nextRejectLog) {
+		w.nextRejectLog = now.Add(time.Second)
+		log.Printf("golem: Worker %d rejected handoff of %s", w.id, reason)
 	}
 }
 
@@ -149,7 +169,7 @@ func (h *handoff) offer(to WorkerID) error {
 		}
 		return nil
 	default:
-		src.counters.rejected.Add(1)
+		h.reject(to, ErrWorkerBusy)
 		return ErrWorkerBusy
 	}
 }
@@ -197,7 +217,7 @@ func (w *Worker) acceptPending() {
 			err := w.adopt(h)
 			h.release()
 			if err != nil {
-				src.counters.rejected.Add(1)
+				h.reject(w.id, err)
 			} else {
 				w.takeMovedMessages(src)
 				src.counters.transfers.Add(1)

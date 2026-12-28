@@ -90,6 +90,7 @@ type Worker struct {
 	players        playerCommandRouter
 	arrive, depart func(Entity, WorkerID)
 	counters       workerCounters
+	nextRejectLog  time.Time    // source execution slot
 	handoffStats   HandoffStats // protected by gate, sampled on the tick
 	replicaStats   ReplicaStats
 	streamWakes    golemnet.StreamWakes
@@ -104,23 +105,32 @@ type Worker struct {
 }
 
 // WorkerStats reports cumulative inter-Worker traffic and authority changes.
+// LastRejection describes the latest failed handoff attempt, or is empty
+// before any rejection. It includes the entity ID and destination Worker.
 type WorkerStats struct {
 	MaxHandoff                                       time.Duration
 	Transfers, Rejected, Updates, Coalesced, Retries uint64
 	Pending                                          int
 	LastHandoff                                      time.Duration
+	LastRejection                                    string
 }
 type workerCounters struct {
 	waiting                                          atomic.Int64
 	transfers, rejected, updates, coalesced, retries atomic.Uint64
 	latency, longest                                 atomic.Int64
+	reason                                           atomic.Pointer[string]
 }
 
 // Stats samples this Worker's counters without reading live game state.
 func (w *Worker) Stats() WorkerStats {
 	c := &w.counters
+	var reason string
+	if last := c.reason.Load(); last != nil {
+		reason = *last
+	}
 	return WorkerStats{
-		Transfers: c.transfers.Load(), Rejected: c.rejected.Load(),
+		LastRejection: reason,
+		Transfers:     c.transfers.Load(), Rejected: c.rejected.Load(),
 		Updates: c.updates.Load(), Coalesced: c.coalesced.Load(), Retries: c.retries.Load(),
 		Pending:     len(w.transfers) + int(c.waiting.Load()),
 		LastHandoff: time.Duration(c.latency.Load()), MaxHandoff: time.Duration(c.longest.Load()),

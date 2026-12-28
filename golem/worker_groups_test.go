@@ -3,6 +3,7 @@ package golem
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision3d"
@@ -65,6 +66,68 @@ func TestAuthorityGroupDeleteDuringHandoff(t *testing.T) {
 				t.Fatal("deferred deletion did not retire only the passenger")
 			}
 		})
+	}
+}
+
+type groupTeleportGuard struct{ allowed func(int64) bool }
+
+func (g *groupTeleportGuard) SetTeleportGuard(allowed func(int64) bool) { g.allowed = allowed }
+
+func TestAuthorityGroupResolutionFailure(t *testing.T) {
+	w := testWorkers(t)[0]
+	groupPeople(t, w, 1)
+	var guard groupTeleportGuard
+	w.guardPlanarTeleports(&guard)
+	old := transfer2D
+	t.Cleanup(func() { transfer2D = old })
+	transfer2D = transferAdapter{component: func(*Worker, int64) (physicalComponent, error) {
+		return physicalComponent{}, errors.New("unmanaged constraint")
+	}}
+	if guard.allowed(1) {
+		t.Fatal("allowed a raw teleport despite unresolved joint topology")
+	}
+	w.offerCrossing(1, 2)
+	if stats := w.Stats(); stats.Rejected != 1 || !strings.Contains(stats.LastRejection, "entity 1 to Worker 2: unmanaged constraint") {
+		t.Fatal(stats)
+	}
+	transfer2D.component = func(*Worker, int64) (physicalComponent, error) {
+		return physicalComponent{anchored: true}, nil
+	}
+	w.offerCrossing(1, 2)
+	if w.Stats().Rejected != 1 {
+		t.Fatal("stationary fixtures are not failed transfers")
+	}
+}
+
+func TestAuthorityGroupTowing(t *testing.T) {
+	workers := testWorkers(t)
+	src, dst := workers[0], workers[1]
+	groupPeople(t, src, 1, 2, 3, 4)
+	for _, lead := range []int64{2, 4} {
+		if err := src.SetAuthorityGroup(lead, lead-1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := transfer2D
+	t.Cleanup(func() { transfer2D = old })
+	hitched := true
+	transfer2D = transferAdapter{component: func(_ *Worker, id int64) (physicalComponent, error) {
+		if hitched && (id == 2 || id == 4) {
+			return physicalComponent{ids: []int64{4, 2}, jointed: true}, nil
+		}
+		return physicalComponent{}, nil
+	}}
+	for id := int64(1); id <= 4; id++ {
+		if lead, ok := src.AuthorityGroup(id); !ok || lead != 2 {
+			t.Fatalf("member %d has lead %d", id, lead)
+		}
+	}
+	moveMessageEntity(t, src, dst, 2, 0)
+	hitched = false
+	for id, want := range map[int64]int64{1: 2, 2: 2, 3: 4, 4: 4} {
+		if lead, ok := dst.AuthorityGroup(id); !ok || lead != want || src.groups[id] != nil {
+			t.Fatalf("member %d after detachment has lead %d, want %d", id, lead, want)
+		}
 	}
 }
 
