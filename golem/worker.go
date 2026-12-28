@@ -64,6 +64,7 @@ type Worker struct {
 	id         WorkerID
 	partition  *Partitioner
 	reach      interest.Reach
+	footprint  footprintState
 	// Transfers claim both execution slots between frames. Never wait on a peer.
 	gate           sync.Mutex
 	sessionMu      sync.RWMutex // writers run in the Worker's execution slot

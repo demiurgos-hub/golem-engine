@@ -94,6 +94,7 @@ func (dst *Worker) adopt(h *handoff) (err error) {
 		}
 	}
 	stages.commit()
+	tx.moveFootprint()
 	if src != dst {
 		tx.moveEntities()
 	} else {
@@ -156,7 +157,7 @@ func (tx *workerTransfer) moveEntities() {
 	ids := make([]int64, len(tx.members))
 	for i, m := range tx.members {
 		q := m.point()
-		exit := !m.entity.IsGlobal() && !src.partition.sees(src.id, q)
+		exit := !m.entity.IsGlobal() && !src.seesLanding(q)
 		ids[i] = m.id
 		changes[i] = dst.nextAuthority(m.id, src.gateway.authority(m.id), q)
 		src.interestMu.Lock()
@@ -202,10 +203,11 @@ func (tx *workerTransfer) publishReplicas() {
 		}
 		pub.peers.set(dst.id, false)
 		pub.generation = a.generation
+		pub.visited = 0
 		pub.last = nil
 		pub.retry = true
 		dst.published[m.id] = pub
-		if m.entity.IsGlobal() || src.partition.sees(src.id, a.landing) {
+		if m.entity.IsGlobal() || src.seesLanding(a.landing) {
 			sample, err := dst.capture(m.entity, a.generation, nil)
 			if err == nil {
 				err = src.acceptSample(sample, a.revoked)

@@ -252,6 +252,7 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 
 func (w *Worker) publish() error {
 	defer w.flushOutboxes()
+	w.refreshFootprints()
 	// Only bare direct reporters have stable positions after the grid pass.
 	// Callbacks and structural changes require a fresh registry snapshot.
 	indexed := false
@@ -282,6 +283,7 @@ func (w *Worker) publish() error {
 			}
 		}
 	}
+	w.publishFootprint()
 	return nil
 }
 
@@ -289,8 +291,13 @@ func (w *Worker) publishEntity(e Entity) error {
 	id := e.EntityID()
 	q := entityPoint(e)
 	dst, inside := w.partition.Locate(q)
-	if inside && dst != w.id && w.outgoing[id] == nil {
-		w.offerCrossing(id, dst)
+	if inside && dst != w.id {
+		if w.outgoing[id] == nil {
+			w.offerCrossing(id, dst)
+		}
+		if h := w.outgoing[id]; h == nil || h.component.grouped() {
+			w.footprint.include(id, q)
+		}
 	}
 	pub := w.published[id]
 	var old *sample
@@ -298,7 +305,7 @@ func (w *Worker) publishEntity(e Entity) error {
 		pub.visited = w.tick
 		old = pub.last
 	}
-	if old != nil && !pub.retry && old.physical == nil && w.physics == nil &&
+	if old != nil && !pub.retry && !w.footprint.changed && old.physical == nil && w.physics == nil &&
 		w.space0.collision == nil && w.space0.collision3D == nil && old.Position == q && old.global == e.IsGlobal() {
 		if v, ok := e.(registry.StateRevisioner); ok && old.Revision == v.StateRevision() {
 			w.interestMu.Lock()
@@ -318,7 +325,8 @@ func (w *Worker) publishEntity(e Entity) error {
 		if peer == w {
 			continue
 		}
-		visible := e.IsGlobal() || w.partition.sees(peer.id, q)
+		visible := e.IsGlobal() || w.partition.sees(peer.id, q) ||
+			w.footprint.peers != nil && w.footprint.peers[peer.id].sees(q, w.partition.margin)
 		if !visible && (pub == nil || !pub.peers.has(peer.id)) {
 			continue
 		}
@@ -356,6 +364,10 @@ func (w *Worker) forget(id int64) {
 	}
 	delete(w.published, id)
 	delete(w.paths, id)
+	if _, ok := w.footprint.pending[id]; ok {
+		delete(w.footprint.pending, id)
+		w.publishFootprint()
+	}
 	if h := w.outgoing[id]; h != nil {
 		h.release()
 		h.complete(ErrAuthority)
@@ -403,7 +415,7 @@ func (w *Worker) receiveReplicas() error {
 		a := w.gateway.authority(id)
 		// A transfer can overtake a pending exit from the previous authority.
 		if a.worker == nil || a.lifetime > r.sample.Generation ||
-			a.generation > r.sample.Generation && !r.sample.global && !w.partition.sees(w.id, a.landing) {
+			a.generation > r.sample.Generation && !r.sample.global && !w.seesLanding(a.landing) {
 			if err := w.dropReplica(id, true); err != nil {
 				return err
 			}
