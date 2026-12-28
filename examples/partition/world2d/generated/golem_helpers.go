@@ -20,8 +20,9 @@ const SchemaFingerprint = "4f4b3bea37524125abb3d8e79182d4f73ee16416865081d45902c
 
 // Runtime wires the generated go-server integration to a golem.Server.
 type Runtime struct {
-	Server   *golem.Server
-	Commands *CommandRouter
+	Server         *golem.Server
+	Commands       *CommandRouter
+	WorkerCommands *WorkerCommandRouter
 }
 
 // NewServer creates a golem.Server and attaches the generated runtime helpers.
@@ -41,7 +42,225 @@ func NewRuntime(srv *golem.Server) *Runtime {
 	srv.SetRemovalAppender(appendEntityRemoved)
 	rt := &Runtime{Server: srv}
 	rt.Commands = NewCommandRouter(srv)
+	rt.WorkerCommands = &WorkerCommandRouter{worker: srv.Worker()}
 	return rt
+}
+
+// WorkerCommandRouter sends internal commands and registers handlers on one
+// Worker. Use NewWorkerRuntime on each Worker of a partitioned server.
+type WorkerCommandRouter struct {
+	worker *golem.Worker
+}
+
+// The clone helpers start with an underscore: no var or protocol message name
+// can produce such a name, so a constructor parameter never shadows them.
+
+// _golemCopyList returns a copy of s. A nil list stays nil.
+func _golemCopyList[T any](s []T) []T {
+	if s == nil {
+		return nil
+	}
+	out := make([]T, len(s))
+	copy(out, s)
+	return out
+}
+
+// _golemCloneList returns an owned copy of s, cloning each element with
+// clone. A nil list stays nil.
+func _golemCloneList[T any](s []T, clone func(*T) T) []T {
+	if s == nil {
+		return nil
+	}
+	out := make([]T, len(s))
+	for i := range s {
+		out[i] = clone(&s[i])
+	}
+	return out
+}
+
+// _golemCopyMap returns a copy of m. A nil map stays nil.
+func _golemCopyMap[K comparable, V any](m map[K]V) map[K]V {
+	if m == nil {
+		return nil
+	}
+	out := make(map[K]V, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// _golemCloner is a pointer to a custom type, which has golemClone.
+type _golemCloner[T any] interface {
+	*T
+	golemClone() T
+}
+
+// _golemCloneCustomList returns an owned copy of s, a list of custom type
+// values. A nil list stays nil.
+func _golemCloneCustomList[T any, P _golemCloner[T]](s []T) []T {
+	if s == nil {
+		return nil
+	}
+	out := make([]T, len(s))
+	for i := range s {
+		out[i] = P(&s[i]).golemClone()
+	}
+	return out
+}
+
+// _golemCloneCustomMap returns an owned copy of m, a dict of custom type
+// values. A nil map stays nil.
+func _golemCloneCustomMap[K comparable, V any, P _golemCloner[V]](m map[K]V) map[K]V {
+	if m == nil {
+		return nil
+	}
+	out := make(map[K]V, len(m))
+	for k, v := range m {
+		out[k] = P(&v).golemClone()
+	}
+	return out
+}
+
+// _golemCloneMap returns an owned copy of m, cloning each value with clone.
+// A nil map stays nil.
+func _golemCloneMap[K comparable, V any](m map[K]V, clone func(*V) V) map[K]V {
+	if m == nil {
+		return nil
+	}
+	out := make(map[K]V, len(m))
+	for k, v := range m {
+		out[k] = clone(&v)
+	}
+	return out
+}
+
+// _golemCloneBytes returns an owned copy of *b. Nil stays nil.
+func _golemCloneBytes(b *[]byte) []byte {
+	if *b == nil {
+		return nil
+	}
+	out := make([]byte, len(*b))
+	copy(out, *b)
+	return out
+}
+
+// AwardStepsWorkerCommand is the in-memory payload for AwardSteps.
+type AwardStepsWorkerCommand struct {
+	Steps uint32
+}
+
+func (m AwardStepsWorkerCommand) golemClone() AwardStepsWorkerCommand {
+	return m
+}
+
+// SendAwardSteps queues an owned copy for deferred one-way delivery.
+// A nil error reports admission only.
+func (r *WorkerCommandRouter) SendAwardSteps(entityID int64, cmd AwardStepsWorkerCommand) error {
+	return golem.SendWorkerCommand(r.worker, golem.WorkerEntityTarget(entityID), cmd.golemClone())
+}
+
+// OnAwardSteps installs this Worker's tick handler. Pass nil to unregister it.
+// The runtime supplies the sender's Worker ID.
+func (r *WorkerCommandRouter) OnAwardSteps(fn func(from golem.WorkerID, target golem.Entity, cmd AwardStepsWorkerCommand)) {
+	var handler func(golem.WorkerID, golem.Entity, AwardStepsWorkerCommand) (any, error)
+	if fn != nil {
+		handler = func(from golem.WorkerID, target golem.Entity, cmd AwardStepsWorkerCommand) (any, error) {
+			fn(from, target, cmd)
+			return nil, nil
+		}
+	}
+	golem.RegisterEntityWorkerCommand(r.worker, handler)
+}
+
+// RecordLapWorkerCommand is the in-memory payload for RecordLap.
+type RecordLapWorkerCommand struct {
+	Steps    uint32
+	WalkerID int64
+}
+
+func (m RecordLapWorkerCommand) golemClone() RecordLapWorkerCommand {
+	return m
+}
+
+// SendRecordLap queues an owned copy for deferred one-way delivery.
+// A nil error reports admission only.
+func (r *WorkerCommandRouter) SendRecordLap(workerID golem.WorkerID, cmd RecordLapWorkerCommand) error {
+	return golem.SendWorkerCommand(r.worker, golem.WorkerTarget(workerID), cmd.golemClone())
+}
+
+// OnRecordLap installs this Worker's tick handler. Pass nil to unregister it.
+// The runtime supplies the sender's Worker ID.
+func (r *WorkerCommandRouter) OnRecordLap(fn func(from golem.WorkerID, cmd RecordLapWorkerCommand)) {
+	var handler func(golem.WorkerID, RecordLapWorkerCommand) (any, error)
+	if fn != nil {
+		handler = func(from golem.WorkerID, cmd RecordLapWorkerCommand) (any, error) {
+			fn(from, cmd)
+			return nil, nil
+		}
+	}
+	golem.RegisterWorkerCommand(r.worker, handler)
+}
+
+// RequestStepsWorkerCommand is the in-memory payload for RequestSteps.
+type RequestStepsWorkerCommand struct {
+	Token []byte
+}
+
+func (m RequestStepsWorkerCommand) golemClone() RequestStepsWorkerCommand {
+	m.Token = _golemCloneBytes(&m.Token)
+	return m
+}
+
+// RequestStepsWorkerReply is the result returned by the RequestSteps handler.
+type RequestStepsWorkerReply struct {
+	Steps uint32
+	Token []byte
+}
+
+func (m RequestStepsWorkerReply) golemClone() RequestStepsWorkerReply {
+	m.Token = _golemCloneBytes(&m.Token)
+	return m
+}
+
+// SendRequestSteps queues an owned copy for deferred one-way delivery.
+// A nil error reports admission only. The handler's result is discarded.
+func (r *WorkerCommandRouter) SendRequestSteps(entityID int64, cmd RequestStepsWorkerCommand) error {
+	return golem.SendWorkerCommand(r.worker, golem.WorkerEntityTarget(entityID), cmd.golemClone())
+}
+
+// RequestSteps queues an owned copy and delivers the result on this Worker.
+// The default timeout is five seconds when ctx has no deadline.
+func (r *WorkerCommandRouter) RequestSteps(ctx context.Context, entityID int64, cmd RequestStepsWorkerCommand, done func(RequestStepsWorkerReply, error)) error {
+	return golem.RequestWorkerCommand[RequestStepsWorkerReply](ctx, r.worker, golem.WorkerEntityTarget(entityID), cmd.golemClone(), done)
+}
+
+// RequestStepsFrom follows the source entity to its current Worker.
+// Use the callback's Worker and entity, avoiding mutable state captured from
+// the original Worker. A stale source completes there with a nil entity.
+func (r *WorkerCommandRouter) RequestStepsFrom(ctx context.Context, sourceID int64, entityID int64, cmd RequestStepsWorkerCommand, done func(*golem.Worker, golem.Entity, RequestStepsWorkerReply, error)) error {
+	return golem.RequestWorkerCommandFrom[RequestStepsWorkerReply](ctx, r.worker, sourceID, golem.WorkerEntityTarget(entityID), cmd.golemClone(), done)
+}
+
+// OnRequestSteps installs this Worker's tick handler. Pass nil to unregister it.
+// The runtime supplies the sender's Worker ID.
+func (r *WorkerCommandRouter) OnRequestSteps(fn func(from golem.WorkerID, target *SyncedWalker, cmd RequestStepsWorkerCommand) (RequestStepsWorkerReply, error)) {
+	type _provider interface {
+		golem.Entity
+		GetSyncedWalker() *SyncedWalker
+	}
+	var handler func(golem.WorkerID, _provider, RequestStepsWorkerCommand) (any, error)
+	if fn != nil {
+		handler = func(from golem.WorkerID, raw _provider, cmd RequestStepsWorkerCommand) (any, error) {
+			target := raw.GetSyncedWalker()
+			if target == nil {
+				return nil, golem.ErrWorkerCommandType
+			}
+			reply, err := fn(from, target, cmd)
+			return reply.golemClone(), err
+		}
+	}
+	golem.RegisterEntityWorkerCommand(r.worker, handler)
 }
 
 // SaveSnapshot writes a schema-checked entity snapshot using the generated
