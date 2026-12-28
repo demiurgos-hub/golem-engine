@@ -14,6 +14,8 @@ import (
 type workerAssemblyWorld struct {
 	*physicsTestWorld
 	next            uint32
+	jointed         []p.BodyHandle
+	componentErr    error
 	landing         func(p.BodyHandle, float32, []p.BodyHandle) bool
 	projectionError error
 }
@@ -32,7 +34,7 @@ func (w *workerAssemblyWorld) ValidateAssemblyPlacement(h p.BodyHandle, _ p.Pose
 }
 
 func (w *workerAssemblyWorld) JointComponent(p.BodyHandle) ([]p.BodyHandle, bool, error) {
-	return nil, false, nil
+	return w.jointed, false, w.componentErr
 }
 
 func (w *workerAssemblyWorld) CaptureReplica(h p.BodyHandle) (p.CheckpointBody, []p.CheckpointCollider, []p.ShapeDesc, error) {
@@ -110,6 +112,77 @@ func workerAssemblyFixture(t *testing.T) (*workerTransfer, *workerAssemblyWorld,
 		tx.members = append(tx.members, transferMember{id: id, entity: e, from: pose, to: pose})
 	}
 	return tx, src, dst
+}
+
+func TestWorkerPhysicsIndividualGroupGuards(t *testing.T) {
+	for _, worker := range []*Worker{NewServer(ServerConfig{}).Worker(), testWorkers(t)[0]} {
+		world := &workerAssemblyWorld{physicsTestWorld: &physicsTestWorld{}}
+		if err := worker.SetPhysicsWorld(world); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []int64{1, 2} {
+			if err := worker.CreateEntity(&navigationTestEntity{id: id}); err != nil {
+				t.Fatal(err)
+			}
+			h := physicsTestAttach(t, worker.Server, world.physicsTestWorld, id, p.FreeDynamic, PhysicsAttachmentConfig{})
+			world.jointed = append(world.jointed, h)
+		}
+		target := p.Identity()
+		target.Position.X = 7
+		blocked := func(want error) {
+			t.Helper()
+			if err := worker.TeleportPhysicsWithPolicy(2, target, PhysicsPlacementPolicy{}); !errors.Is(err, want) {
+				t.Fatalf("teleport: %v, want %v", err, want)
+			}
+			if err := worker.DetachPhysics(2); !errors.Is(err, want) {
+				t.Fatalf("detach: %v, want %v", err, want)
+			}
+			if len(world.destroyed) != 0 {
+				t.Fatal("destroyed a grouped body")
+			}
+		}
+		if worker.Partitioned() {
+			blocked(ErrAuthorityGroup)
+		} else if err := worker.TeleportPhysics(2, target); err != nil {
+			t.Fatal("ordinary part reset", err)
+		}
+		groupPeople(t, worker, 3)
+		if err := worker.SetAuthorityGroup(1, 3); err != nil {
+			t.Fatal(err)
+		}
+		blocked(ErrAuthorityGroup) // Only the joint links body 2 to the explicit group.
+		world.componentErr = p.ErrUnsupported
+		blocked(p.ErrUnsupported)
+		world.componentErr = nil
+		worker.DeleteEntity(2)
+		if len(world.destroyed) != 1 {
+			t.Fatal("group guard blocked lifetime cleanup")
+		}
+	}
+}
+
+func TestWorkerPhysicsQueuedDetachRechecksMembership(t *testing.T) {
+	tx, src, _ := workerAssemblyFixture(t)
+	w := tx.src
+	w.physics.dispatching = true
+	err := w.DetachPhysics(1)
+	w.physics.dispatching = false
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetAuthorityGroup(1, 2); err != nil {
+		t.Fatal(err)
+	}
+	w.tick++
+	if err := w.physics.drain(); err != nil || len(src.destroyed) != 0 {
+		t.Fatal("stale detach split group or faulted the worker", err, src.destroyed)
+	}
+	if err := w.RemoveAuthorityGroup(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.DetachPhysics(1); err != nil || len(src.destroyed) != 1 {
+		t.Fatal("independent body should detach", err)
+	}
 }
 
 func TestWorkerPhysicsAssemblyAdmissionAndRollback(t *testing.T) {

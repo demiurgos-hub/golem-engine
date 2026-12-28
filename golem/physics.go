@@ -320,14 +320,52 @@ func (s *Server) foreignPhysicsBody(ps *physicsService, body p.BodyHandle) error
 }
 
 // DetachPhysics destroys an attachment and its owned body. It is idempotent.
+// Remove explicit group links first. On partitioned Workers, release any
+// physical joints too. Deleting the entity still cleans up its attachment.
 // During accepted-frame callbacks of the entity's space it queues removal for
-// the next tick. It returns an error wrapping physics3d.ErrBusy during a space
+// the next tick, skipped if the body is replaced or becomes grouped.
+// It returns an error wrapping physics3d.ErrBusy during a space
 // transfer (SpaceTransfer.RebuildPhysics and MoveShapes).
 func (s *Server) DetachPhysics(id int64) error {
 	if err := s.transferBusy("DetachPhysics"); err != nil {
 		return err
 	}
-	return s.runtimeOf(id).phys().detachEntity(id)
+	ps := s.runtimeOf(id).phys()
+	if ps == nil || ps.agents[id] == nil {
+		return nil
+	}
+	if err := s.checkIndividualPhysicsChange(id); err != nil {
+		return err
+	}
+	return ps.detachEntity(id)
+}
+
+// Ordinary games may reset jointed parts individually until they opt into
+// explicit groups. An explicit link can be reached through another body.
+func (s *Server) checkIndividualPhysicsChange(id int64) error {
+	w := s.worker
+	if w == nil {
+		return nil
+	}
+	if w.transferring || w.outgoing[id] != nil {
+		return ErrWorkerBusy
+	}
+	if !s.Partitioned() && len(w.groups) == 0 {
+		return nil
+	}
+	component, err := w.resolveGroup(id, nil)
+	if err != nil {
+		return err
+	}
+	if s.Partitioned() && component.grouped() {
+		return ErrAuthorityGroup
+	}
+	for _, m := range component.members {
+		if w.groups[m.id] != nil {
+			return ErrAuthorityGroup
+		}
+	}
+	return nil
 }
 
 func (ps *physicsService) detachEntity(id int64) error {
@@ -338,6 +376,12 @@ func (ps *physicsService) detachEntity(id int64) error {
 		body := ps.agents[id].body
 		return ps.queue(func(p.World) error {
 			if a := ps.agents[id]; a != nil && a.body == body {
+				if err := ps.server.checkIndividualPhysicsChange(id); err != nil {
+					if errors.Is(err, ErrAuthorityGroup) || errors.Is(err, ErrAuthority) || errors.Is(err, ErrWorkerBusy) {
+						return nil
+					}
+					return err
+				}
 				return ps.detach(id, p.Deleted)
 			}
 			return nil
@@ -404,6 +448,8 @@ func (s *Server) SetPhysicsControllerVelocity(id int64, velocity p.Vec3) error {
 
 // TeleportPhysics sets the gameplay anchor, preserving the body-local anchor
 // transform. It synchronizes query visibility and entity bindings together.
+// Explicit groups and partitioned jointed bodies require Worker.Teleport on
+// the lead. Ordinary servers may still reset ungrouped jointed parts directly.
 // The complete solid volume must pass zero-penetration placement admission.
 // Call before a frame, never from accepted-frame callbacks; queue a Server.Post
 // callback there instead. The next navigation pass revalidates actual support.
@@ -415,7 +461,7 @@ func (s *Server) TeleportPhysics(id int64, anchor p.Pose) error {
 // tolerance. This explicit teleport checks final placement, cancels active timed
 // intent, and does not sweep intervening space. ExternalPose movement should use
 // StartPhysicsTrajectory. Rejection changes neither body/entity poses nor intent.
-// Grouped entities must use Worker.Teleport on the lead.
+// The same group restrictions as TeleportPhysics apply.
 func (s *Server) TeleportPhysicsWithPolicy(id int64, anchor p.Pose, policy PhysicsPlacementPolicy) error {
 	ps := s.runtimeOf(id).phys()
 	if err := ps.mutable(); err != nil {
@@ -428,17 +474,8 @@ func (s *Server) TeleportPhysicsWithPolicy(id int64, anchor p.Pose, policy Physi
 	if !anchor.Valid() {
 		return p.ErrInvalid
 	}
-	if w := s.worker; w != nil {
-		if w.transferring || w.outgoing[id] != nil {
-			return ErrWorkerBusy
-		}
-		component, err := w.resolveGroup(id, nil)
-		if err != nil {
-			return err
-		}
-		if component.grouped() {
-			return ErrAuthorityGroup
-		}
+	if err := s.checkIndividualPhysicsChange(id); err != nil {
+		return err
 	}
 	pose := anchor.Compose(a.localAnchor.Inverse())
 	if err := ps.world.Synchronize(); err != nil {
