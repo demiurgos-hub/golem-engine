@@ -43,6 +43,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Consecutive player commands to a remote Worker can now execute in order in the same tick. A queued boarding command can grant control before a local driving command runs. Remote player traffic leaves a quarter of the inbox reserved for server commands.
+
 - Two occupied vehicles joined for towing can cross together. The lower explicit lead ID controls the combined assembly until detachment. Check `Worker.Stats().LastRejection` for the cause of a failed handoff.
 
 - Creating another generated command router on a Worker leaves its active handlers intact. Bound stream handlers report each failed command in a packet. Default partitioned command logs are limited to one message per session per second. Regenerate the Go server bindings for these changes.
