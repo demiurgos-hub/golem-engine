@@ -171,6 +171,22 @@ func TestTransferSleeping(t *testing.T) {
 	b.Step(.01)
 }
 
+func TestSchemaUpgradeLeavesNoSourceBody(t *testing.T) {
+	a, b := New(), New()
+	a.Add(1, collision.Circle{R: 1}, 1, 1, false)
+	original := a.Body(1)
+	a.AddDynamic(1, collision.AABB{W: 2, H: 1}, 1, 1, false, 2, 3, 7, 0)
+	if a.space.ContainsBody(original) {
+		t.Fatal("schema shape survived upgrade")
+	}
+	stageMove(t, a, b, moveIDs(1)).Commit()
+	a.space.EachBody(func(*cp.Body) { t.Fatal("orphaned body after migration") })
+	a.space.EachShape(func(*cp.Shape) { t.Fatal("orphaned shape after migration") })
+	if b.Body(1).GetType() != cp.BODY_DYNAMIC {
+		t.Fatal("lost dynamic body")
+	}
+}
+
 func TestTransferPlacementAndRejection(t *testing.T) {
 	src, dst := New(), New()
 	a, z := jointFixture(t, src)

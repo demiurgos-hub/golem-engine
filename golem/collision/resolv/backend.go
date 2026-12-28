@@ -17,6 +17,7 @@ type entry struct {
 	layer     uint32
 	mask      uint32
 	trigger   bool
+	proxy     bool
 }
 
 // ResolvBackend implements collision.Backend using solarlune/resolv for

@@ -96,6 +96,33 @@ func TestTransferCoincidentAndFiltered(t *testing.T) {
 	}
 }
 
+func TestProjectionCannotReplaceLocalShape(t *testing.T) {
+	a, b := New(), New()
+	a.Add(1, collision.Circle{R: 1}, 1, 1, false)
+	b.Add(1, collision.Circle{R: 2}, 1, 1, false)
+	proxy, err := a.ProjectBody(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy(b, nil); err == nil {
+		t.Fatal("overwrote a local shape")
+	}
+	move := collision.Transfer{Members: []collision.TransferMember{{ID: 1, ReplaceReplica: true}}}
+	if _, err := a.PrepareTransfer(b, move); err == nil {
+		t.Fatal("replaced a non-replica")
+	}
+	if b.entries[1].origShape != (collision.Circle{R: 2}) {
+		t.Fatal("changed original")
+	}
+	b.Remove(1)
+	if err := proxy(b, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.PrepareTransfer(New(), move); err == nil {
+		t.Fatal("promoted a proxy")
+	}
+}
+
 func TestTransferConcurrentWorkers(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 4 {

@@ -94,6 +94,8 @@ func (b *CpBackend) Space() *cp.Space {
 }
 
 // Add registers a collision shape for the given entity as a kinematic body.
+// Re-registration replaces the previous body and removes incident joints.
+// Use Set to change shape without disconnecting an assembly.
 // Game logic drives the entity position each tick via Update; cp reports
 // contacts but does not autonomously move kinematic bodies.
 // Unrecognised shape types are silently ignored.
@@ -125,6 +127,7 @@ func (b *CpBackend) Add(entityID int64, shape collision.Shape, layer, mask uint3
 // When trigger is true the shape is a sensor: overlaps are detected and
 // reported, but cp does not generate collision-response impulses for it.
 //
+// Re-registration retires the prior body, shapes and incident joints.
 // Unrecognised shape types are silently ignored.
 func (b *CpBackend) AddDynamic(entityID int64, shape collision.Shape, layer, mask uint32, trigger bool, mass, moment, x, y float64) {
 	b.materializeSpace()
@@ -150,6 +153,11 @@ func (b *CpBackend) registerBody(entityID int64, body *cp.Body, shape collision.
 	cpShape.SetFilter(cp.NewShapeFilter(cp.NO_GROUP, uint(layer), uint(mask)))
 	cpShape.SetSensor(trigger)
 
+	// A game can upgrade an automatic schema registration to a dynamic
+	// body. Never leave the old kinematic body in the source space.
+	if b.entries[entityID].body != nil {
+		b.Remove(entityID)
+	}
 	b.space.AddBody(body)
 	b.space.AddShape(cpShape)
 

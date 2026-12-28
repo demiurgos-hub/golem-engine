@@ -37,8 +37,15 @@ func (b *ResolvBackend) ProjectBody(id int64) (collision.Projection, error) {
 		if filter != nil {
 			l, m = filter.Layer, filter.Mask
 		}
-		if old, ok := d.entries[id]; !ok || old.origShape != shape || old.layer != l || old.mask != m || old.trigger != trigger {
+		old, exists := d.entries[id]
+		if exists && !old.proxy {
+			return errors.New("resolv: projection would overwrite a local shape")
+		}
+		if !exists || old.origShape != shape || old.layer != l || old.mask != m || old.trigger != trigger {
 			d.Add(id, shape, l, m, trigger)
+			e := d.entries[id]
+			e.proxy = true
+			d.entries[id] = e
 		}
 		d.Update(id, pos.X, pos.Y)
 		return nil
@@ -67,6 +74,9 @@ func (b *ResolvBackend) PrepareTransfer(dst collision.Backend, move collision.Tr
 		if !ok {
 			continue
 		}
+		if e.proxy {
+			return stage, fmt.Errorf("resolv: entity %d is a replica", m.ID)
+		}
 		if d == nil {
 			return stage, fmt.Errorf("resolv: missing compatible destination for entity %d", m.ID)
 		}
@@ -93,7 +103,7 @@ func (b *ResolvBackend) PrepareTransfer(dst collision.Backend, move collision.Tr
 			if b.entries[e.id] != c.old || c.old.shape.Position().X != c.origin.X || c.old.shape.Position().Y != c.origin.Y {
 				return fmt.Errorf("resolv: stale source entity %d", e.id)
 			}
-			if _, exists := d.entries[e.id]; exists && !exclude[e.id] {
+			if current, exists := d.entries[e.id]; exists && b != d && (!exclude[e.id] || !current.proxy) {
 				return fmt.Errorf("resolv: occupied destination ID %d", e.id)
 			}
 			pos := e.shape.Position()
