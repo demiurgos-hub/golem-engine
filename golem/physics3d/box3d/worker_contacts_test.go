@@ -54,3 +54,28 @@ func TestWorkerContactCollider(t *testing.T) {
 		t.Fatal("looked up a retired collider")
 	}
 }
+
+func TestWorkerContactAtStart(t *testing.T) {
+	w := &World{config: p.DefaultConfig()}
+	paths := []p.BodyPath{{Fractions: []float32{0, 0, .1, .25, .5, .75, 1}}}
+	e := p.ContactEvent{Phase: p.Enter, Pair: p.ContactPair{Kind: p.SensorContact}}
+	if !w.WorkerContactAtStart(e, paths) {
+		t.Fatal("initial overlap split")
+	}
+	e.Fraction = .05
+	if w.WorkerContactAtStart(e, paths) {
+		t.Fatal("swept re-entry treated as continuous")
+	}
+	w.config.Continuous = false
+	for _, kind := range []p.ContactKind{p.SensorContact, p.SolidContact} {
+		e.Pair.Kind = kind
+		e.Fraction = .1
+		if !w.WorkerContactAtStart(e, paths) {
+			t.Fatal("first discrete observation split")
+		}
+		e.Fraction = .25
+		if w.WorkerContactAtStart(e, paths) {
+			t.Fatal("later discrete observation treated as continuous")
+		}
+	}
+}

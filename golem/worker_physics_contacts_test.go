@@ -159,6 +159,39 @@ func TestWorkerPhysicsContactsReusedOwner(t *testing.T) {
 	}
 }
 
+type sweptContactWorld struct{ *workerAssemblyWorld }
+
+func (*sweptContactWorld) WorkerContactAtStart(e p.ContactEvent, _ []p.BodyPath) bool {
+	return e.Fraction == 0
+}
+
+func TestWorkerPhysicsContactsSweepReentry(t *testing.T) {
+	tx, _, dst := workerAssemblyFixture(t)
+	a, b := tx.src, tx.dst
+	b.physics.world = &sweptContactWorld{dst}
+	var got []p.ContactEvent
+	if err := b.OnPhysicsContact(func(events []p.ContactEvent) { got = events }); err != nil {
+		t.Fatal(err)
+	}
+	old := physicsOverlap(p.SensorContact, 1, 1, 2)
+	contactFrame(t, a, old)
+	if err := contactHandoff(t, a, b, 1, -49); err != nil {
+		t.Fatal(err)
+	}
+	reentry := physicsOverlap(p.SensorContact, 2, 2, 1)
+	reentry.Fraction = .65
+	dst.simulate = func(_ p.Frame, r *p.FrameResult) {
+		r.Events = []p.ContactEvent{reentry}
+	}
+	b.tick++
+	if err := b.physics.step(.05); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Phase != p.Exit || got[0].Fraction != 0 || got[0].Force != (p.Vec3{}) || got[1] != reentry {
+		t.Fatalf("teleport exit swallowed swept re-entry: %+v", got)
+	}
+}
+
 func TestWorkerContactsRawDetector3D(t *testing.T) {
 	for _, trigger := range []bool{false, true} {
 		ws := testWorkers(t)

@@ -22,6 +22,25 @@ func (w *World) WorkerContactCollider(h p.ColliderHandle) (owner int64, index in
 	return owner, slices.Index(b.colliders, h), true
 }
 
+// WorkerContactAtStart reports whether an Enter in the accepted frame can
+// continue a pre-handoff overlap. Continuous sensors report exact crossings.
+// Discrete contacts first become observable at the first solver endpoint.
+func (w *World) WorkerContactAtStart(e p.ContactEvent, paths []p.BodyPath) bool {
+	if e.Pair.Kind == p.SensorContact && w.config.Continuous {
+		return e.Fraction == 0
+	}
+	// All body paths share the native observations, with optional additional
+	// zero-time projections. Motion boundaries can subdivide a fixed step.
+	if len(paths) > 0 {
+		for _, fraction := range paths[0].Fractions {
+			if fraction > 0 {
+				return e.Fraction <= fraction
+			}
+		}
+	}
+	return true
+}
+
 // SetOwner binds a previously unowned body to an entity. Collider owners that
 // were inherited from that body follow the binding; explicit other owners remain.
 // Metadata publishes immediately with a new revision and does not dirty geometry.

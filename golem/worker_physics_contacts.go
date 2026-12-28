@@ -74,6 +74,10 @@ type workerContactWorld interface {
 	WorkerContactCollider(p.ColliderHandle) (owner int64, index int, ok bool)
 }
 
+type workerContactCadence interface {
+	WorkerContactAtStart(p.ContactEvent, []p.BodyPath) bool
+}
+
 func (ps *physicsService) identifyContact(e *p.ContactEvent) (nativeContact, bool) {
 	var a, b int
 	if world, ok := ps.world.(workerContactWorld); ok {
@@ -104,7 +108,8 @@ func (n nativeContact) setOwners(e *p.ContactEvent) {
 	}
 }
 
-func (ps *physicsService) dispatchPhysicsContacts(events []p.ContactEvent, frame, revision uint64) {
+func (ps *physicsService) dispatchPhysicsContacts(result *p.FrameResult) {
+	events := result.Events
 	h := ps.contactHistory
 	if ps.onContact == nil || len(events) == 0 && (h == nil || len(h.pending) == 0) {
 		return
@@ -114,6 +119,7 @@ func (ps *physicsService) dispatchPhysicsContacts(events []p.ContactEvent, frame
 		return
 	}
 	w := ps.server.worker
+	var exits []p.ContactEvent
 	out := make([]p.ContactEvent, 0, len(events))
 	for _, e := range events {
 		old, known := h.native[e.Pair]
@@ -145,7 +151,7 @@ func (ps *physicsService) dispatchPhysicsContacts(events []p.ContactEvent, frame
 			// A replica can be corrected in place even across numeric ID reuse.
 			delete(h.native, e.Pair)
 			out = h.exit(w, out, old.key, p.ContactEvent{Pair: e.Pair, OwnerA: e.OwnerA, OwnerB: e.OwnerB,
-				Phase: p.Exit, Reason: p.Deleted, Frame: frame, Revision: revision, Fraction: e.Fraction})
+				Phase: p.Exit, Reason: p.Deleted, Frame: result.ID, Revision: result.Revision, Fraction: e.Fraction})
 			known = false
 		}
 		if !valid {
@@ -154,10 +160,15 @@ func (ps *physicsService) dispatchPhysicsContacts(events []p.ContactEvent, frame
 		key := current.key
 		// Only the first observation of a replacement may inherit a stay.
 		// Do not coalesce any later transitions within this accepted frame.
-		if _, rebuilding := h.pending[key]; rebuilding {
+		if last, rebuilding := h.pending[key]; rebuilding {
 			delete(h.pending, key)
 			if e.Phase == p.Enter {
-				e.Phase = p.Stay
+				if world, ok := ps.world.(workerContactCadence); ok && !world.WorkerContactAtStart(e, result.Paths) {
+					// The landing was clear, then motion crossed back in.
+					exits = h.exit(w, exits, key, transferExit(last, result))
+				} else {
+					e.Phase = p.Stay
+				}
 			}
 		} else if !known && e.Phase == p.Stay && key.managed() {
 			e.Phase = p.Enter
@@ -182,16 +193,24 @@ func (ps *physicsService) dispatchPhysicsContacts(events []p.ContactEvent, frame
 	// Even an empty accepted frame settles a teleport out of all contacts.
 	// Terminal events carry the last witness, never a repeated solver force.
 	for key, last := range h.pending {
-		last.Phase, last.Reason = p.Exit, p.Teleported
+		last = transferExit(last, result)
 		if ps.closed {
 			last.Reason = p.Shutdown
 		}
-		last.Force, last.Frame, last.Revision, last.Fraction = p.Vec3{}, frame, revision, 1
-		out = h.exit(w, out, key, last)
+		exits = h.exit(w, exits, key, last)
+	}
+	if len(exits) != 0 {
+		out = append(exits, out...)
 	}
 	if len(out) > 0 {
 		ps.onContact(out)
 	}
+}
+
+func transferExit(e p.ContactEvent, result *p.FrameResult) p.ContactEvent {
+	e.Phase, e.Reason, e.Force = p.Exit, p.Teleported, p.Vec3{}
+	e.Frame, e.Revision, e.Fraction = result.ID, result.Revision, 0
+	return e
 }
 
 func (key physicsContactKey) managed() bool {

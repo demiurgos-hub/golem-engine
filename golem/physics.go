@@ -860,7 +860,7 @@ func (ps *physicsService) step(dt float64) (stepErr error) {
 	if f != nil {
 		n.commitResults(f, accepted)
 	}
-	ps.dispatchPhysicsContacts(result.Events, result.ID, result.Revision)
+	ps.dispatchPhysicsContacts(&result)
 	return nil
 }
 
@@ -906,7 +906,7 @@ func (ps *physicsService) stop() {
 		if err != nil {
 			ps.fault = err
 		}
-		ps.dispatchPhysicsContacts(events, ps.server.tick, revision)
+		ps.dispatchPhysicsContacts(&p.FrameResult{ID: ps.server.tick, Revision: revision, Events: events})
 	} else if err := ps.world.Close(); err != nil {
 		ps.fault = err
 	}
