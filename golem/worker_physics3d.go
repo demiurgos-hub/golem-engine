@@ -444,6 +444,49 @@ func (s *physicsAssemblyStage) rollback() error {
 	return err
 }
 
+func (ps *physicsService) removeReplicaBody(body p.BodyHandle) error {
+	if ps.retireEpoch == math.MaxUint64 {
+		return p.ErrInvalid
+	}
+	var handles p.AssemblyHandles
+	// Most replica exits have no outstanding commands. Only collect private
+	// child identities when an earlier command could still refer to one.
+	if len(ps.commands) != 0 {
+		if err := ps.world.Synchronize(); err != nil {
+			return err
+		}
+		var err error
+		_, handles, err = ps.world.(p.AssemblyWorld).CaptureAssembly([]p.BodyHandle{body})
+		if err != nil {
+			return err
+		}
+		if len(handles.Bodies) != 1 || handles.Bodies[0] != body || len(handles.Joints) != 0 {
+			return fmt.Errorf("%w: invalid physics replica assembly", p.ErrInvalid)
+		}
+	}
+	if err := ps.world.DestroyBody(body, p.Teleported); err != nil {
+		return err
+	}
+	if len(ps.commands) != 0 {
+		ps.retire(body)
+		ps.retireAssemblyChildren(handles)
+	}
+	return synchronizeRetired("Worker replica removal", []*physicsService{ps})
+}
+
+func (ps *physicsService) retireAssemblyChildren(handles p.AssemblyHandles) {
+	epoch := ps.retireEpoch + 1
+	for _, h := range handles.Joints {
+		ps.retired[p.Handle(h)] = epoch
+	}
+	for _, h := range handles.Colliders {
+		ps.retired[p.Handle(h)] = epoch
+	}
+	for _, h := range handles.RetiringShapes {
+		ps.retired[p.Handle(h)] = epoch
+	}
+}
+
 func (s *physicsAssemblyStage) commit() {
 	src, dst := s.tx.src.physics, s.tx.dst.physics
 	for _, h := range s.from.Bodies {
@@ -455,16 +498,7 @@ func (s *physicsAssemblyStage) commit() {
 		}
 		src.retire(h)
 	}
-	epoch := src.retireEpoch + 1
-	for _, h := range s.from.Joints {
-		src.retired[p.Handle(h)] = epoch
-	}
-	for _, h := range s.from.Colliders {
-		src.retired[p.Handle(h)] = epoch
-	}
-	for _, h := range s.from.RetiringShapes {
-		src.retired[p.Handle(h)] = epoch
-	}
+	src.retireAssemblyChildren(s.from)
 	if err := synchronizeRetired("Worker assembly transfer", []*physicsService{src}); err != nil {
 		s.tx.src.fault, s.tx.dst.fault = err, err
 	}

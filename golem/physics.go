@@ -115,11 +115,11 @@ type physicsService struct {
 	geometryPending      map[string]PhysicsGeometryPending
 	trajectories         map[int64]*physicsTrajectory
 	trajectoryGeneration uint64
-	// retireEpoch advances whenever MoveToSpace destroys bodies of this world.
+	// retireEpoch advances on space transfers, Worker transfers and replica removal.
 	retireEpoch uint64
-	// retired maps each source body handle a transfer destroyed to the
+	// retired maps each handle a transfer or replica removal destroyed to the
 	// retireEpoch that destruction started. A queued command whose error
-	// consists only of physics3d.StaleHandleErrors for such bodies, and that
+	// consists only of physics3d.StaleHandleErrors for such handles, and that
 	// was queued before that epoch, is dropped instead of faulting. An entry
 	// goes once no queued command predates it (drain), on restore and on stop.
 	retired map[p.Handle]uint64
@@ -569,9 +569,9 @@ func (ps *physicsService) setFrameObserver(fn func(PhysicsFrameMetrics)) error {
 // recursively. It is tick-owned; use Server.Post when submitting from another
 // goroutine. A command error faults the space and ends Run unless it consists
 // entirely of *physics3d.StaleHandleErrors for handles retired by a transfer
-// after this command was queued. Such a command is dropped. MoveToSpace
-// retires body handles. Worker assembly transfers also retire collider,
-// joint and private shape handles destroyed by the transfer. An unrelated
+// or replica removal after this command was queued. Such a command is dropped.
+// MoveToSpace retires body handles. Worker transfers and replica removals also
+// retire destroyed collider, joint and private shape handles. An unrelated
 // stale handle, a bare ErrStale or any additional failure still faults.
 func (s *Server) QueuePhysicsCommand(command PhysicsCommand) error {
 	return s.space0.physics.queue(command)

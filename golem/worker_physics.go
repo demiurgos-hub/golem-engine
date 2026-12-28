@@ -129,14 +129,13 @@ func (w *Worker) removeCopy(id int64, r *replica) error {
 	} else if c.shape3D != nil {
 		w.space0.collision3D.Remove(id)
 	}
-	r.local.source = nil
 	if c.body != nil {
-		if err := w.physics.world.DestroyBody(r.local.handle, p.Teleported); err != nil {
+		if err := w.physics.removeReplicaBody(r.local.handle); err != nil {
 			return err
 		}
 		r.local.handle = p.BodyHandle{}
-		return w.physics.world.Synchronize()
 	}
+	r.local.source = nil
 	return nil
 }
 

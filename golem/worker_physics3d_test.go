@@ -311,6 +311,59 @@ func TestWorkerPhysicsAssemblyTimedIntent(t *testing.T) {
 	}
 }
 
+type replicaHandleWorld struct {
+	*workerAssemblyWorld
+	handles p.AssemblyHandles
+}
+
+func (w *replicaHandleWorld) CaptureAssembly(roots []p.BodyHandle) (p.Assembly, p.AssemblyHandles, error) {
+	if !slices.Equal(roots, w.handles.Bodies) {
+		return p.Assembly{}, p.AssemblyHandles{}, p.ErrInvalid
+	}
+	return p.Assembly{}, w.handles, nil
+}
+
+func TestWorkerPhysicsReplicaRetirement(t *testing.T) {
+	tx, _, dst := workerAssemblyFixture(t)
+	w := tx.dst
+	sample, err := tx.src.capture(tx.members[0].entity, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &replica{sample: sample}
+	if err := w.correctBody(r); err != nil {
+		t.Fatal(err)
+	}
+	body := r.local.handle
+	collider := p.ColliderHandle{World: body.World, Index: 2, Generation: 1}
+	private := p.ShapeHandle{World: body.World, Index: 3, Generation: 1}
+	shared := p.ShapeHandle{World: body.World, Index: 4, Generation: 1}
+	w.physics.world = &replicaHandleWorld{dst, p.AssemblyHandles{
+		Bodies: []p.BodyHandle{body}, Colliders: []p.ColliderHandle{collider},
+		Shapes: []p.ShapeHandle{private, shared}, RetiringShapes: []p.ShapeHandle{private},
+	}}
+	stale := func(h p.Handle) error { return &p.StaleHandleError{Handle: h} }
+	epoch := w.physics.retireEpoch
+	if err := w.QueuePhysicsCommand(func(world p.World) error {
+		_, err := world.Body(body)
+		return errors.Join(err, stale(p.Handle(collider)), stale(p.Handle(private)))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.removeCopy(1, r); err != nil {
+		t.Fatal(err)
+	}
+	if w.physics.retiredBefore(stale(p.Handle(shared)), epoch) ||
+		w.physics.retiredBefore(errors.Join(stale(p.Handle(body)), p.ErrInvalid), epoch) ||
+		w.physics.retiredBefore(stale(p.Handle(body)), w.physics.retireEpoch) {
+		t.Fatal("replica retirement hid an unrelated or later error")
+	}
+	w.tick++
+	if err := w.physics.drain(); err != nil || len(w.physics.retired) != 0 {
+		t.Fatal("stale replica command faulted or leaked handles", err)
+	}
+}
+
 func TestWorkerPhysicsProjectionErrors(t *testing.T) {
 	tx, src, dst := workerAssemblyFixture(t)
 	e := tx.members[0].entity
