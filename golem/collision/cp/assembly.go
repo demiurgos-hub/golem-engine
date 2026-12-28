@@ -134,12 +134,6 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 	if !ok || d == nil {
 		return stage, errors.New("collisioncp: missing compatible destination")
 	}
-	if err := transferReady(b.space); err != nil {
-		return stage, err
-	}
-	if err := transferReady(d.space); err != nil {
-		return stage, err
-	}
 	members := make(map[int64]collision.TransferMember)
 	ids := make([]collision.TransferMember, len(move.Members))
 	for i, m := range move.Members {
@@ -192,6 +186,12 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 		remap.Joints[im.constraints[i]] = c
 	}
 	tolerance := move.MaxPenetration
+	retiring := make(map[*cp.Body]bool, len(im.handles))
+	for _, body := range im.handles {
+		if body != nil {
+			retiring[body] = true
+		}
+	}
 	validate := func() error {
 		if err := transferReady(b.space); err != nil {
 			return err
@@ -201,9 +201,9 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 		}
 		exclude := make(map[*cp.Body]bool)
 		if b == d {
-			for _, body := range im.handles {
-				exclude[body] = true
-			}
+			exclude = retiring
+		} else if err := checkTransferHandlers(b.space, next, retiring); err != nil {
+			return err
 		}
 		for id, m := range members {
 			if e, exists := d.entries[id]; exists && d != b {
@@ -212,6 +212,9 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 				}
 				exclude[e.body] = true
 			}
+		}
+		if err := checkTransferHandlers(d.space, next, exclude); err != nil {
+			return err
 		}
 		return d.validatePlacement(next, exclude, members, tolerance)
 	}

@@ -309,7 +309,8 @@ func TestTransferRejectsNativeState(t *testing.T) {
 		func(_ *CpBackend, a *cp.Body) { a.SetPositionUpdateFunc(func(*cp.Body, float64) {}) },
 		func(b *CpBackend, _ *cp.Body) { b.entries[1].shape.UserData = map[int]int{} },
 		func(b *CpBackend, _ *cp.Body) { b.space.AddPostStepCallback(nil, nil, nil) },
-		func(b *CpBackend, _ *cp.Body) { b.space.NewCollisionHandler(1, 2) },
+		func(b *CpBackend, _ *cp.Body) { b.space.NewCollisionHandler(0, 2).UserData = 1 },
+		func(b *CpBackend, _ *cp.Body) { b.space.NewWildcardCollisionHandler(0).UserData = 1 },
 		func(b *CpBackend, a *cp.Body) { b.space.AddConstraint(cp.NewSimpleMotor(a, b.Body(2), 1)) },
 		func(b *CpBackend, a *cp.Body) { mustJoint(t, b, a, b.space.StaticBody, JointDesc{Kind: Pivot}) },
 		func(b *CpBackend, a *cp.Body) {
@@ -322,6 +323,61 @@ func TestTransferRejectsNativeState(t *testing.T) {
 		mutate(b, a)
 		if _, err := b.PrepareTransfer(d, moveIDs(1, 2)); err == nil || b.Body(1) != a || len(d.entries) != 0 {
 			t.Fatal("unsafe transfer", i)
+		}
+	}
+}
+
+func TestTransferScopesCollisionHandlers(t *testing.T) {
+	src, dst := New(), New()
+	a, _ := jointFixture(t, src)
+	for _, b := range []*CpBackend{src, dst} {
+		b.space.NewCollisionHandler(77, 78).UserData = b
+		b.space.NewWildcardCollisionHandler(79).UserData = b
+	}
+	helper := src.AddHelper(1, 1)
+	helper.SetPosition(cp.Vector{X: 3})
+	shape := src.space.AddShape(cp.NewCircle(helper, .25, cp.Vector{}))
+	shape.SetCollisionType(30)
+	mustJoint(t, src, a, helper, JointDesc{Kind: Pin})
+	stage := stageMove(t, src, dst, moveIDs(1))
+	dst.space.NewCollisionHandler(1, 30).UserData = dst
+	if stage.Validate() == nil || src.Body(1) != a || dst.Body(1) != nil {
+		t.Fatal("late destination handler for helper missed")
+	}
+	shape.SetCollisionType(78)
+	if _, err := src.PrepareTransfer(New(), moveIDs(1)); err == nil {
+		t.Fatal("source handler for helper missed")
+	}
+}
+
+func TestTransferRejectsWildcardSeparation(t *testing.T) {
+	for _, onProxy := range []bool{false, true} {
+		src, dst := New(), New()
+		src.AddDynamic(1, collision.Circle{R: .5}, 1, 1, true, 1, 1, 0, 0)
+		b := src
+		m := moveIDs(1)
+		if onProxy {
+			b = dst
+			project, err := src.ProjectBody(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := project(dst, nil); err != nil {
+				t.Fatal(err)
+			}
+			m.Members[0].ReplaceReplica = true
+		}
+		b.Add(2, collision.Circle{R: 1}, 1, 1, true)
+		b.entries[2].shape.SetCollisionType(77)
+		called := false
+		b.space.NewWildcardCollisionHandler(77).SeparateFunc = func(*cp.Arbiter, *cp.Space, any) { called = true }
+		b.Step(.01)
+		if _, err := src.PrepareTransfer(dst, m); err == nil || called {
+			t.Fatal("active wildcard callback not protected")
+		}
+		b.Remove(1)
+		if !called {
+			t.Fatal("fixture did not exercise separation")
 		}
 	}
 }

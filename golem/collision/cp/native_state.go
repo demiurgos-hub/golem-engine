@@ -2,6 +2,7 @@ package collisioncp
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 
 	cp "github.com/jakecoffman/cp/v2"
@@ -29,12 +30,69 @@ func transferReady(s *cp.Space) error {
 		return errors.New("collisioncp: space busy")
 	}
 	pending := nativeField[[]*cp.PostStepCallback](s, "postStepCallbacks")
-	handlers := nativeField[*cp.HashSet[*cp.CollisionHandler, *cp.CollisionHandler]](s, "collisionHandlers")
-	if pending == nil || len(*pending) != 0 || handlers == nil || *handlers == nil || (*handlers).Count() != 0 ||
-		nativeField[[]*cp.Body](s, "sleepingComponents") == nil {
+	if pending == nil || len(*pending) != 0 || nativeField[[]*cp.Body](s, "sleepingComponents") == nil {
 		return errors.New("collisioncp: unsupported native space callbacks or state")
 	}
 	return nil
+}
+
+// Handlers belong to a space. Unrelated collision types need no portable
+// state, but a handler for a migrating type could change its solver policy.
+func checkTransferHandlers(s *cp.Space, next []stagedBody, retiring map[*cp.Body]bool) error {
+	handlers := nativeField[*cp.HashSet[*cp.CollisionHandler, *cp.CollisionHandler]](s, "collisionHandlers")
+	if handlers == nil || *handlers == nil {
+		return errors.New("collisioncp: cannot inspect native collision handlers")
+	}
+	if (*handlers).Count() == 0 {
+		return nil
+	}
+	types := make(map[cp.CollisionType]bool)
+	for _, item := range next {
+		for _, shape := range item.shapes {
+			types[shape.CollisionType()] = true
+		}
+	}
+	for body := range retiring {
+		if body != nil {
+			body.EachShape(func(shape *cp.Shape) { types[shape.CollisionType()] = true })
+		}
+	}
+	var err error
+	(*handlers).Each(func(h *cp.CollisionHandler) {
+		if types[h.TypeA] || types[h.TypeB] {
+			err = fmt.Errorf("collisioncp: nonportable collision handler for types %d and %d", h.TypeA, h.TypeB)
+		}
+	})
+	if err != nil || len(retiring) == 0 {
+		return err
+	}
+	// Removing a shape can call Separate on a cached pair, including a
+	// sensor or a wildcard on the *other* shape. Sleeping contacts are
+	// uncached until removal activates the body. Check both sets.
+	cache := nativeField[*cp.HashSet[cp.ShapePair, *cp.Arbiter]](s, "cachedArbiters")
+	if cache == nil || *cache == nil {
+		return errors.New("collisioncp: cannot inspect native collision pairs")
+	}
+	check := func(a *cp.Arbiter) {
+		x, y := a.Bodies()
+		if !retiring[x] && !retiring[y] {
+			return
+		}
+		for _, name := range []string{"handler", "handlerA", "handlerB"} {
+			h := nativeField[*cp.CollisionHandler](a, name)
+			if h == nil || *h != nil && *h != &cp.CollisionHandlerDoNothing && *h != &cp.CollisionHandlerDefault {
+				err = errors.New("collisioncp: removing a body could invoke a native collision handler")
+				return
+			}
+		}
+	}
+	(*cache).Each(check)
+	for body := range retiring {
+		if body != nil && body.IsSleeping() {
+			body.EachArbiter(check)
+		}
+	}
+	return err
 }
 
 func checkIntegration(body *cp.Body) error {
