@@ -89,8 +89,11 @@ const (
 type ServerConfig struct {
 	// DedicatedWorkerCores asks Linux to reserve one physical core per tick
 	// loop within this process. Use one Server per process. Other threads
-	// share the remaining cores. If placement is unavailable Run logs why
-	// and continues with ordinary scheduling. Off by default.
+	// share the remaining cores. Allow at least one Go execution slot for
+	// background work in addition to the Workers. If the background mask
+	// could cause Go to reduce GOMAXPROCS, Run logs why and uses ordinary
+	// scheduling. To fix parallelism, launch with an explicit GOMAXPROCS
+	// or GODEBUG=updatemaxprocs=0. Placement is off by default.
 	DedicatedWorkerCores bool
 	// WorkerCPUs enables dedicated cores with explicit logical CPU IDs in
 	// Worker order. Each must belong to a different allowed physical core.

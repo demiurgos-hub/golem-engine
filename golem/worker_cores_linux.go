@@ -1,11 +1,13 @@
 package golem
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -79,6 +81,65 @@ func workerCorePlan(allowed unix.CPUSet, n int, explicit []int, group func(int) 
 	return cpus, background, nil
 }
 
+// Go's system monitor samples its own affinity when recomputing GOMAXPROCS.
+// It will see only the background mask, even while the Workers are running.
+func workerCoreCapacity(workers, background, procs int, fixed bool) error {
+	if procs <= workers {
+		return fmt.Errorf("GOMAXPROCS=%d leaves no background capacity, need at least %d for the Worker loops and background work", procs, workers+1)
+	}
+	if procs > background && !fixed {
+		return fmt.Errorf("only %d background logical CPUs would remain and Go may automatically reduce GOMAXPROCS=%d. Allow more CPUs or launch with GOMAXPROCS=%d or GODEBUG=updatemaxprocs=0", background, procs, procs)
+	}
+	return nil
+}
+
+// Only launch settings establish a fixed limit here. Later os.Setenv calls
+// cannot disable the runtime's automatic updates. There is no public query
+// for a programmatic override, so prefer a conservative fallback.
+func workerParallelismFixed(procs int) bool {
+	env, err := os.ReadFile("/proc/self/environ")
+	if err != nil {
+		return false
+	}
+	lookup := func(key string) string {
+		prefix := []byte(key + "=")
+		for entry := range bytes.SplitSeq(env, []byte{0}) {
+			if value, ok := bytes.CutPrefix(entry, prefix); ok {
+				return string(value)
+			}
+		}
+		return ""
+	}
+	if n, err := strconv.ParseInt(lookup("GOMAXPROCS"), 10, 32); err == nil && n == int64(procs) {
+		return true
+	}
+	var defaults string
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "DefaultGODEBUG" {
+				defaults = setting.Value
+				break
+			}
+		}
+	}
+	return workerUpdatesDisabled(defaults, lookup("GODEBUG"))
+}
+
+func workerUpdatesDisabled(defaults, launch string) bool {
+	// Startup applies valid settings left to right, environment last.
+	disabled := false
+	for _, settings := range []string{defaults, launch} {
+		for field := range strings.SplitSeq(settings, ",") {
+			if value, ok := strings.CutPrefix(field, "updatemaxprocs="); ok {
+				if n, err := strconv.ParseInt(value, 10, 32); err == nil {
+					disabled = n == 0
+				}
+			}
+		}
+	}
+	return disabled
+}
+
 // Linux affinity is per thread. New threads inherit the creator's mask.
 // Check for a uniform starting mask, then repeat until a complete pass
 // sees no remaining threads with the old mask. Never widen a custom mask.
@@ -131,6 +192,12 @@ func dedicateWorkerCores(n int, explicit []int) (*workerThreads, error) {
 		return nil, err
 	}
 	cpus, bg, err := workerCorePlan(original, n, explicit, siblingGroup)
+	if err == nil {
+		procs := runtime.GOMAXPROCS(0)
+		background := bg.Count()
+		fixed := procs > background && workerParallelismFixed(procs)
+		err = workerCoreCapacity(n, background, procs, fixed)
+	}
 	if err == nil {
 		err = changeThreadMasks(original, original)
 	}

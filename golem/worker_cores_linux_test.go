@@ -57,7 +57,9 @@ func TestWorkerCoreAffinity(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWorkerCoreAffinity$", "-test.v")
-		cmd.Env = append(os.Environ(), child+"=1")
+		// Leave room for both Workers and background execution, including
+		// on hosts where the default would trigger automatic fallback.
+		cmd.Env = append(os.Environ(), child+"=1", "GOMAXPROCS=3")
 		out, err := cmd.CombinedOutput()
 		t.Log(string(out))
 		if err != nil {
