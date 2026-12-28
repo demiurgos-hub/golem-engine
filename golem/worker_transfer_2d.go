@@ -49,13 +49,8 @@ func pose2D(w *Worker, id int64) (p.Pose, bool, error) {
 	return p.Pose{Position: p.Vec3{X: float32(pos.X), Y: float32(pos.Y)}, Rotation: planarRotation(angle)}, true, nil
 }
 
-type planarRotationBinding interface {
-	AuthorityRotation() p.Quat
-	SetAuthorityRotation(p.Quat)
-}
-
 func readBackRotation2D(b collision.Backend, e Entity, id int64) {
-	writer, ok := e.(planarRotationBinding)
+	writer, ok := e.(AuthorityRotation)
 	if !ok {
 		return
 	}
@@ -83,6 +78,23 @@ func prepareTransfer2D(tx *workerTransfer) (transferStage, error) {
 	}
 	b, ok := from.(collision.WorkerBackend)
 	if !ok {
+		if !src.Partitioned() && tx.teleport && len(tx.members) == 1 {
+			// A legacy local backend needs only its original placement and
+			// teleport hooks. finishServices updates entity-driven shapes.
+			m := tx.members[0]
+			x, y := float64(m.to.Position.X), float64(m.to.Position.Y)
+			if probe, ok := from.(interface {
+				LandingTest(int64) func(collision.Backend, float64, float64, float64) bool
+			}); ok {
+				if test := probe.LandingTest(m.id); test != nil && !test(from, x, y, float64(tx.placement.MaxPenetration)) {
+					return transferStage{}, fmt.Errorf("golem: obstructed 2D landing for entity %d", m.id)
+				}
+			}
+			if mobile, ok := from.(interface{ TeleportBody(int64, float64, float64) }); ok {
+				return transferStage{commit: func() { mobile.TeleportBody(m.id, x, y) }}, nil
+			}
+			return transferStage{}, nil
+		}
 		return transferStage{}, src.validateBackend(from)
 	}
 	move := collision.Transfer{Members: make([]collision.TransferMember, len(tx.members)), Teleport: tx.teleport, MaxPenetration: float64(tx.placement.MaxPenetration)}
@@ -184,10 +196,7 @@ func (w *Worker) guardPlanarTeleports(backend any) {
 		if w.transferring || w.outgoing[id] != nil {
 			return false
 		}
-		if groups, ok := any(w).(interface{ AuthorityGroup(int64) (int64, bool) }); ok {
-			_, grouped := groups.AuthorityGroup(id)
-			return !grouped
-		}
-		return true
+		_, grouped := w.AuthorityGroup(id)
+		return !grouped
 	})
 }

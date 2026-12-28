@@ -17,6 +17,38 @@ import (
 type oldCollision struct{ collision.Backend }
 type oldCollision3D struct{ collision3d.Backend }
 
+type legacyMover struct {
+	*recordingBackend2D
+	blocked bool
+	x       float64
+}
+
+func (b *legacyMover) LandingTest(int64) func(collision.Backend, float64, float64, float64) bool {
+	return func(collision.Backend, float64, float64, float64) bool { return !b.blocked }
+}
+
+func (b *legacyMover) TeleportBody(_ int64, x, _ float64) { b.x = x }
+
+func TestOrdinaryWorkerTeleportWithoutPlanarTransfer(t *testing.T) {
+	s := NewServer(ServerConfig{})
+	b := &legacyMover{recordingBackend2D: newRecordingBackend2D()}
+	s.SetCollisionBackend(b)
+	e := person(1, 0)
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-s.Worker().Teleport(1, TeleportTarget{Position: p.Vec3{X: 5}}); err != nil {
+		t.Fatal(err)
+	}
+	b.blocked = true
+	if err := <-s.Worker().Teleport(1, TeleportTarget{}); err == nil {
+		t.Fatal("ignored legacy placement check")
+	}
+	if b.x != 5 || e.x != 5 {
+		t.Fatalf("backend x=%g, entity x=%g", b.x, e.x)
+	}
+}
+
 func TestOrdinaryWorkerTeleportWithoutAssemblyBackend(t *testing.T) {
 	s := NewServer(ServerConfig{})
 	handle := p.BodyHandle{World: 1, Index: 1, Generation: 1}

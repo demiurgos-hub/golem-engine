@@ -14,27 +14,19 @@ import (
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
-// Optional backend capabilities use existing portable descriptions, so the
-// runtime also builds against released backends without migration support.
-type mobile2D interface {
-	CaptureBody(int64) (func(collision.Backend), bool)
-	TeleportBody(int64, float64, float64)
-}
 type bodyImage struct {
 	Body      p.CheckpointBody
 	Colliders []p.CheckpointCollider
 	Shapes    []p.ShapeDesc
 }
 type physicalCopy struct {
-	legacy                       colliderAdd
-	shape                        CollisionShape
-	shape3D                      CollisionShape3D
-	layer, mask, layer3D, mask3D uint32
-	trigger, trigger3D           bool
-	planar                       func(collision.Backend)
-	projection                   collision.Projection
-	projectionLayer              string
-	body                         *bodyImage
+	legacy          colliderAdd
+	shape3D         CollisionShape3D
+	layer3D, mask3D uint32
+	trigger3D       bool
+	projection      collision.Projection
+	projectionLayer string
+	body            *bodyImage
 }
 type localBody struct {
 	handle            p.BodyHandle
@@ -100,12 +92,7 @@ func (w *Worker) checkBody(c *physicalCopy) error {
 			return p.ErrUnsupported
 		}
 	}
-	if c.planar != nil {
-		if _, ok := w.space0.collision.(mobile2D); !ok {
-			return p.ErrUnsupported
-		}
-	}
-	if c.shape != nil && w.space0.collision == nil || c.shape3D != nil && w.space0.collision3D == nil {
+	if c.shape3D != nil && w.space0.collision3D == nil {
 		return p.ErrUnsupported
 	}
 	if c.legacy.add2D {
@@ -137,8 +124,6 @@ func (w *Worker) removeCopy(id int64, r *replica) error {
 	}
 	if c.legacy.add2D {
 		w.space0.layers.Remove(id)
-	} else if c.planar != nil || c.shape != nil {
-		w.space0.collision.Remove(id)
 	}
 	if c.legacy.add3D {
 		w.space0.layers3D.Remove(id)
@@ -158,9 +143,6 @@ func (w *Worker) removeCopy(id int64, r *replica) error {
 
 func (w *Worker) addShapes(id int64, c *physicalCopy) {
 	w.space0.applyColliderAdd(id, c.legacy)
-	if c.shape != nil {
-		w.space0.collision.Add(id, c.shape, c.layer, c.mask, c.trigger)
-	}
 	if c.shape3D != nil {
 		w.space0.collision3D.Add(id, c.shape3D, c.layer3D, c.mask3D, c.trigger3D)
 	}
@@ -168,9 +150,8 @@ func (w *Worker) addShapes(id int64, c *physicalCopy) {
 
 func sameCopyShape(a, b *physicalCopy) bool {
 	if (a.projection == nil) != (b.projection == nil) || !reflect.DeepEqual(a.legacy, b.legacy) ||
-		a.shape != b.shape || a.layer != b.layer || a.mask != b.mask || a.trigger != b.trigger ||
 		a.shape3D != b.shape3D || a.layer3D != b.layer3D || a.mask3D != b.mask3D || a.trigger3D != b.trigger3D ||
-		(a.planar == nil) != (b.planar == nil) || (a.body == nil) != (b.body == nil) {
+		(a.body == nil) != (b.body == nil) {
 		return false
 	}
 	if a.body == nil {
@@ -225,10 +206,7 @@ func (w *Worker) correctBody(r *replica) error {
 	if c.projection != nil {
 		w.correctProjection2D(id, &r.local, c)
 	}
-	if c.planar != nil {
-		c.planar(w.space0.collision)
-	}
-	if (c.legacy.add2D || c.shape != nil) && c.planar == nil {
+	if c.legacy.add2D {
 		w.space0.collision.Update(id, r.sample.Position.X, r.sample.Position.Y)
 	}
 	if c.legacy.add3D || c.shape3D != nil {

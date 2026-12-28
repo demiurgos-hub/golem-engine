@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"github.com/demiurgos-hub/golem-engine/golem/collision3d"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
@@ -13,8 +12,7 @@ import (
 // axis-aligned and its shapes have no body handles or orientation channel.
 func prepareLegacyCollision(tx *workerTransfer) (transferStage, error) {
 	src := tx.src
-	if src.space0.collision3D == nil && src.space0.layers3D == nil &&
-		(transfer2D.prepare != nil || src.space0.collision == nil && src.space0.layers == nil) {
+	if src.space0.collision3D == nil && src.space0.layers3D == nil {
 		return transferStage{}, nil
 	}
 	var moves []func()
@@ -25,11 +23,6 @@ func prepareLegacyCollision(tx *workerTransfer) (transferStage, error) {
 		}
 		if err := tx.prepareDetector(m, legacy, &moves); err != nil {
 			return transferStage{}, err
-		}
-		if transfer2D.prepare == nil {
-			if err := tx.preparePlanar(m, legacy, &moves); err != nil {
-				return transferStage{}, err
-			}
 		}
 	}
 	return transferStage{commit: func() {
@@ -90,57 +83,5 @@ func (tx *workerTransfer) prepareDetector(m transferMember, legacy colliderAdd, 
 			to.Add(id, shape, layer, mask, trigger)
 		})
 	}
-	return nil
-}
-
-// Older single-body adapters cannot safely reconstruct a jointed assembly.
-func (tx *workerTransfer) preparePlanar(m transferMember, legacy colliderAdd, moves *[]func()) error {
-	src, dst := &tx.src.space0, &tx.dst.space0
-	id := m.id
-	c := physicalCopy{legacy: legacy}
-	c.legacy.add3D = false
-	if b, ok := src.collision.(interface {
-		ShapeFor(int64) (CollisionShape, uint32, uint32, bool, bool)
-	}); ok && !legacy.add2D {
-		c.shape, c.layer, c.mask, c.trigger, _ = b.ShapeFor(id)
-	}
-	if b, ok := src.collision.(mobile2D); ok {
-		c.planar, _ = b.CaptureBody(id)
-	}
-	if c.shape == nil && c.planar == nil && !legacy.add2D {
-		return nil
-	}
-	if len(tx.members) > 1 {
-		return p.ErrUnsupported
-	}
-	if err := tx.dst.checkBody(&c); err != nil {
-		return err
-	}
-	x, y := float64(m.to.Position.X), float64(m.to.Position.Y)
-	if tx.teleport {
-		if b, ok := src.collision.(interface {
-			LandingTest(int64) func(collision.Backend, float64, float64, float64) bool
-		}); ok {
-			if test := b.LandingTest(id); test != nil && !test(dst.collision, x, y, float64(tx.placement.MaxPenetration)) {
-				return errors.New("golem: obstructed 2D teleport")
-			}
-		}
-	}
-	*moves = append(*moves, func() {
-		if src != dst {
-			if legacy.add2D {
-				src.layers.Remove(id)
-			} else {
-				src.collision.Remove(id)
-			}
-			tx.dst.addShapes(id, &c)
-			if c.planar != nil {
-				c.planar(dst.collision)
-			}
-		}
-		if tx.teleport && c.planar != nil {
-			dst.collision.(mobile2D).TeleportBody(id, x, y)
-		}
-	})
 	return nil
 }
