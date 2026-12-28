@@ -12,6 +12,8 @@ github.com/demiurgos-hub/golem-engine/golem/collision v0.4.2-0.20261228153449-2f
 github.com/demiurgos-hub/golem-engine/golem/collision v0.4.2-0.20261228153449-2f5e8c0bdd25/go.mod h1:hXRsmSn8GeDFzsPqCEE5meFLruEPLecBKIm5qTgCOrI=
 github.com/demiurgos-hub/golem-engine/golem/collision/cp v0.4.2-0.20261228192426-c86ad47176de h1:voY/JGdReT1BwWTqYiGwDphQyUfX8wd0vjn98vTRGjk=
 github.com/demiurgos-hub/golem-engine/golem/collision/cp v0.4.2-0.20261228192426-c86ad47176de/go.mod h1:IpNirbfPtHBhhd7Uw/I7N5kaOUUt2wYBY4Rsk/OGdPY=
+github.com/demiurgos-hub/golem-engine/golem/collision/resolv v0.4.2-0.20261228192426-c86ad47176de h1:8sLs+QaP52cW2Y1MKQrSVuxSzA3FIc2YxMgZvw2vyBA=
+github.com/demiurgos-hub/golem-engine/golem/collision/resolv v0.4.2-0.20261228192426-c86ad47176de/go.mod h1:YmTYBvnux1nvO0jzMuV4nKxqzndU/nHl+9lOqvzcAiQ=
 github.com/demiurgos-hub/golem-engine/golem/geometry v0.1.1 h1:e5IArFoze1Uq/8+BgWcfc3PzrUeyUNQ27XYdW0fMSIQ=
 github.com/demiurgos-hub/golem-engine/golem/geometry v0.1.1/go.mod h1:r5JEDgAvE/+trShzySM2ksuKPetPvk006VIUcM53yZI=
 github.com/demiurgos-hub/golem-engine/golem/nav v0.4.1 h1:7uSQyaaLsKlmfP5VvmRubLYNVnMB+Oi1iXyJL1FF0yg=
@@ -44,6 +46,8 @@ github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4
 github.com/quic-go/go-ossfuzz-seeds v0.1.0/go.mod h1:3IOHRbJIc+L6YKMwfDtJAM9Vj9k0YY4muhuyUYk5tbk=
 github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
 github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
+github.com/solarlune/resolv v0.8.1 h1:QkjnTJYB59EJmw+0+f52UbfE149ERU4FTCRICJTYz9k=
+github.com/solarlune/resolv v0.8.1/go.mod h1:iqRbXy78XQ7aDXGZY3abI41Wr80Yv1DqnxzzPvGG6yE=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 go.uber.org/mock v0.5.2 h1:LbtPTcP8A5k9WPXj54PPPbjcI4Y6lhyOZXn+VS7wNko=

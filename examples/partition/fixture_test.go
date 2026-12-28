@@ -74,6 +74,14 @@ func onWorker(t *testing.T, ctx context.Context, w *golem.Worker, fn func()) {
 	receive(t, ctx, done)
 }
 
+func waitOnWorker(t *testing.T, ctx context.Context, w *golem.Worker, ready func() bool) {
+	t.Helper()
+	var ok bool
+	for !ok {
+		onWorker(t, ctx, w, func() { ok = ready() })
+	}
+}
+
 func teleport(t *testing.T, ctx context.Context, w *golem.Worker, id int64, target golem.TeleportTarget) error {
 	t.Helper()
 	var result <-chan error

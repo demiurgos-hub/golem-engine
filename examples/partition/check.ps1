@@ -15,7 +15,7 @@ Push-Location -LiteralPath $root
 try {
     $env:GOTOOLCHAIN = 'go1.27.5'
     $env:GOWORK = Join-Path $work 'go.work'
-    $modules = @('.', 'golem/collision', 'golem/collision/cp', 'golem/nav', 'golem/geometry',
+    $modules = @('.', 'golem/collision', 'golem/collision/cp', 'golem/collision/resolv', 'golem/nav', 'golem/geometry',
         'golem/physics3d', 'golem/physics3d/box3d', 'examples/partition')
     $paths = $modules | ForEach-Object { '    "' + (Resolve-Path -LiteralPath $_).Path.Replace('\', '/') + '"' }
     @('go 1.27.5', 'use (') + $paths + ')' | Set-Content -LiteralPath $env:GOWORK -Encoding ascii
