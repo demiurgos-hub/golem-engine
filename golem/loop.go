@@ -3896,7 +3896,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	}
 	// Mark retained slots requiring a full refresh. Other recipients
 	// can still use the single-chunk path.
-	s.markReplicaStreamSlots()
+	replicaReasons := s.markReplicaStreamSlots()
 	hasStayedSpawns := false
 	if hasSpawns {
 		spawnGen := s.spawnGen
@@ -3977,7 +3977,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		}
 
 		// Zero-copy pointer-free SlabFrame fast path for steady-state sessions
-		// with only stayed deltas.
+		// with only stayed updates.
 		if defaultWrap && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd && !hasOwnership {
 			if len(stayedSlots) == 0 {
 				continue
@@ -3992,7 +3992,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				}
 				dst := slabFrames[fStart : fStart+len(stayedSlots)]
 				nFrames := 0
-				var replicas replicaVolume
+				var replicas replicaStreamChunk
 				for _, slot := range stayedSlots {
 					sh := slotHot[slot]
 					size := sh.AuthLenFlags &^ replicaSlot
@@ -4002,7 +4002,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 					}
 					if size != 0 {
 						if sh.AuthLenFlags&replicaSlot != 0 {
-							replicas.add(int(size))
+							replicas.add(replicaReasons[slot], size)
 						}
 						dst[nFrames] = golemnet.SlabFrame{Off: sh.AuthOff, Len: size}
 						nFrames++
@@ -4029,7 +4029,11 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 						}
 						return err
 					}
-					s.commitStreamDeltas(replicas)
+					if replicas.deltaBytes != 0 || replicas.fullBytes != 0 {
+						var accepted replicaStreamBatch
+						accepted.addChunk(&replicas)
+						accepted.commit(s)
+					}
 					total.streamBatchedFrames += nFrames
 					total.streamWireMsgs++
 					continue
@@ -4082,11 +4086,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 					}
 					if sh.AuthLenFlags&replicaSlot != 0 && len(streamFrames) > before {
 						size := len(streamFrames[before])
-						if sh.AuthLenFlags&refreshedSlot != 0 {
-							streamReplicas.record(s, slotOwner[slot].ID, 0, size)
-						} else {
-							streamReplicas.deltas.add(size)
-						}
+						streamReplicas.add(replicaReasons[slot], size)
 					}
 				}
 				if hasStayedSpawns && spawnGen[slot] == tickGen {

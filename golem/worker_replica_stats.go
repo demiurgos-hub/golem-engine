@@ -34,14 +34,20 @@ func (w *Worker) TakeReplicaStats() ReplicaStats {
 }
 
 // Dense descriptors reserve bits 28 and 29 above the length and below
-// the two visibility flags. Bit 29 already means fallback for compact slots.
-// Marking bit 28 once per replica avoids a map lookup per player and record.
+// the two visibility flags. Bit 29 forces fallback for a retained spawn on
+// the stream path and for non-compact records on the datagram path.
 const replicaSlot uint32 = registry.SlotDeltaLenMask + 1
 const refreshedSlot uint32 = replicaSlot << 1
 
-func (s *Server) markReplicaStreamSlots() {
-	if s.worker == nil {
-		return
+func (s *Server) markReplicaStreamSlots() []replicaReason {
+	if s.worker == nil || len(s.worker.replicas) == 0 {
+		return nil
+	}
+	// Only read reasons for slots marked this tick. Full replica records
+	// with identical views can use the same validated slab as deltas.
+	pass := &s.worker.streamPass
+	if len(pass.reasons) < len(s.slotHot) {
+		pass.reasons = make([]replicaReason, len(s.slotHot))
 	}
 	for id, r := range s.worker.replicas {
 		slot, ok := s.interest.LookupSlot(id)
@@ -49,12 +55,9 @@ func (s *Server) markReplicaStreamSlots() {
 			continue
 		}
 		s.slotHot[slot].AuthLenFlags |= replicaSlot
-		if !r.incremental {
-			// Full states need a reason, so use general stream submission.
-			s.slotHot[slot].AuthLenFlags |= refreshedSlot
-			s.slotOwner[slot].ID = id
-		}
+		pass.reasons[slot] = r.reason
 	}
+	return pass.reasons
 }
 
 type replicaVolume struct{ records, bytes uint64 }
@@ -85,6 +88,35 @@ func (s *Server) commitStreamDeltas(v replicaVolume) {
 type replicaStreamBatch struct {
 	deltas, full replicaVolume
 	reasons      [replicaResync + 1]uint64
+}
+
+// SingleChunkFrameBudget bounds both bytes and records by 32,000 per
+// submission. Keep jobs small and widen only accepted chunks on each lane.
+type replicaStreamChunk struct {
+	deltaBytes, fullBytes uint16
+	records               [replicaResync + 1]uint16
+}
+
+func (c *replicaStreamChunk) add(reason replicaReason, size uint32) {
+	c.records[reason]++
+	if reason == replicaDelta {
+		c.deltaBytes += uint16(size)
+	} else {
+		c.fullBytes += uint16(size)
+	}
+}
+
+func (b *replicaStreamBatch) addChunk(c *replicaStreamChunk) {
+	b.deltas.records += uint64(c.records[replicaDelta])
+	b.deltas.bytes += uint64(c.deltaBytes)
+	if c.fullBytes != 0 {
+		b.full.bytes += uint64(c.fullBytes)
+		for i := replicaInitial; i <= replicaResync; i++ {
+			n := uint64(c.records[i])
+			b.full.records += n
+			b.reasons[i] += n
+		}
+	}
 }
 
 func (b *replicaStreamBatch) record(s *Server, id int64, reason replicaReason, n int) {

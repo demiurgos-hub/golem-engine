@@ -13,11 +13,12 @@ import (
 type streamJob struct {
 	session  *Session
 	from, to int
-	replicas replicaVolume
+	replicas replicaStreamChunk
 }
 
 type workerStreamPass struct {
 	jobs    []streamJob
+	reasons []replicaReason
 	slab    *tickSlab
 	stats   eventualStateSendStats
 	flushed int
@@ -30,7 +31,7 @@ type submissionLane struct {
 	frames   int
 	writes   int
 	err      error
-	replicas replicaVolume
+	replicas replicaStreamBatch
 }
 
 func (p *workerStreamPass) add(slab *tickSlab, s *Session, from, to int) *streamJob {
@@ -71,8 +72,7 @@ func (p *workerStreamPass) submit(lane *submissionLane, wakes *golemnet.StreamWa
 		}
 		result.frames += len(batch)
 		result.writes++
-		result.replicas.records += job.replicas.records
-		result.replicas.bytes += job.replicas.bytes
+		result.replicas.addChunk(&job.replicas)
 	}
 	*lane = result
 }
@@ -102,7 +102,7 @@ func (w *Worker) publishWithStreams() (err error) {
 		}
 		for i := range lanes {
 			lane := &p.lanes[i]
-			w.commitStreamDeltas(lane.replicas)
+			lane.replicas.commit(w.Server)
 			p.stats.streamBatchedFrames += lane.frames
 			p.stats.streamWireMsgs += lane.writes
 			if lane.err != nil {
