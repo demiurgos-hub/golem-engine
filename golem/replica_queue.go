@@ -119,14 +119,14 @@ func (w *Worker) flushReplicas(peer *Worker, box *replicaOutbox) {
 		p := box.records[i]
 		p.pending--
 		if rejected&(1<<i) != 0 {
-			p.retry = true
+			p.retry.set(peer.id, true)
 			continue
 		}
 		p.peers.set(peer.id, u.value != nil)
 		if u.value != nil {
 			w.replicaStats.Samples++
 		}
-		if u.value == nil && p.pending == 0 && !p.retry && p.peers.empty() {
+		if u.value == nil && p.pending == 0 && p.retry.empty() && p.peers.empty() {
 			delete(w.published, u.id)
 		}
 	}

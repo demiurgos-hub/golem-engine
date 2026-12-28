@@ -246,7 +246,7 @@ func (tx *workerTransfer) publishReplicas() {
 		pub.generation = a.generation
 		pub.visited = 0
 		pub.last = nil
-		pub.retry = true
+		pub.retry = peerSet{}
 		dst.published[m.id] = pub
 		if m.entity.IsGlobal() || src.seesLanding(a.landing) {
 			sample, err := dst.capture(m.entity, a.generation, nil)

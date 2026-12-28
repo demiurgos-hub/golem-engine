@@ -59,6 +59,7 @@ type sample struct {
 	mask, publicMask           uint64
 	publicFields               uint64
 	baseSequence, base         uint64
+	replayOf                   uint64 // original publication when a peer subscribes on a quiet tick
 	publicBase, publicRevision uint64
 	physical                   *physicalCopy
 }
@@ -93,14 +94,18 @@ const (
 
 func (r *replica) classify(s *sample) replicaReason {
 	prev := r.sample
+	baseline := prev.Sequence
+	if prev.replayOf != 0 {
+		baseline = prev.replayOf
+	}
 	switch {
 	case prev.Generation != s.Generation || prev.Authority != s.Authority:
 		return replicaAuthority
 	case prev.owner != s.owner:
 		return replicaOwnership
-	case r.dirty || s.baseSequence != 0 && prev.Sequence != s.baseSequence:
+	case r.dirty || s.baseSequence != 0 && baseline != s.baseSequence:
 		return replicaCoalesced
-	case prev.Type != s.Type || prev.Sequence != s.baseSequence || prev.Revision != s.base ||
+	case prev.Type != s.Type || baseline != s.baseSequence || prev.Revision != s.base ||
 		prev.publicRevision != s.publicBase:
 		return replicaBaseline
 	case s.mask == 0 || len(s.delta) == 0 || s.publicMask != 0 && len(s.publicDelta) == 0:
@@ -207,7 +212,7 @@ type publication struct {
 	last       *sample
 	peers      peerSet
 	pending    int
-	retry      bool
+	retry      peerSet
 }
 type update struct {
 	id              int64
@@ -418,29 +423,35 @@ func (w *Worker) publishEntity(e Entity) error {
 		pub.visited = w.tick
 		old = pub.last
 	}
-	if old != nil && !pub.retry && !w.footprint.changed && old.physical == nil && w.physics == nil &&
+	unchanged := false
+	if old != nil && old.physical == nil && w.physics == nil &&
 		w.space0.collision == nil && w.space0.collision3D == nil && old.Position == q && old.global == e.IsGlobal() {
 		if v, ok := e.(registry.StateRevisioner); ok && old.Revision == v.StateRevision() {
 			w.interestMu.Lock()
 			group := w.visibility.EntityGroup(id)
 			owner, _ := w.reg.Owner(id)
 			w.interestMu.Unlock()
-			if old.owner == owner && old.group == group {
+			unchanged = old.owner == owner && old.group == group
+			if unchanged && pub.retry.empty() && w.footprint.changed.empty() {
 				return nil
 			}
 		}
-	}
-	if pub != nil {
-		pub.retry = false
 	}
 	var snapshot *sample
 	for _, peer := range w.gateway.workers {
 		if peer == w {
 			continue
 		}
+		retry := pub != nil && pub.retry.has(peer.id)
+		if retry {
+			pub.retry.set(peer.id, false)
+		} else if unchanged && !w.footprint.changed.has(peer.id) {
+			continue
+		}
 		visible := e.IsGlobal() || w.partition.sees(peer.id, q) ||
 			w.footprint.peers != nil && w.footprint.peers[peer.id].sees(q, w.partition.margin)
-		if !visible && (pub == nil || !pub.peers.has(peer.id)) {
+		subscribed := pub != nil && pub.peers.has(peer.id)
+		if !visible && !subscribed || unchanged && !retry && visible && subscribed {
 			continue
 		}
 		// Interior entities need neither publication state nor a shared
@@ -451,7 +462,13 @@ func (w *Worker) publishEntity(e Entity) error {
 		}
 		u := update{id: id, generation: pub.generation, seq: w.tick}
 		if visible {
-			if snapshot == nil {
+			if snapshot == nil && unchanged {
+				// Supersede queued exits without advancing the shared baseline
+				// for peers that saw no change. All payloads remain immutable.
+				replay := *old
+				replay.Sequence, replay.replayOf = w.tick, old.Sequence
+				snapshot = &replay
+			} else if snapshot == nil {
 				var err error
 				snapshot, err = w.capture(e, pub.generation, old)
 				if err != nil {
@@ -463,8 +480,10 @@ func (w *Worker) publishEntity(e Entity) error {
 		w.queueReplica(peer, u, pub)
 	}
 	if pub != nil {
-		pub.last = snapshot
-		if pub.pending == 0 && !pub.retry && pub.peers.empty() {
+		if !unchanged {
+			pub.last = snapshot
+		}
+		if pub.pending == 0 && pub.retry.empty() && pub.peers.empty() {
 			delete(w.published, id)
 		}
 	}

@@ -25,7 +25,7 @@ type footprintState struct {
 	pending     map[int64]Point
 	peers       []*workerFootprint
 	staticRects int
-	changed     bool
+	changed     peerSet
 }
 
 func (f *workerFootprint) contains(id int64) bool {
@@ -118,7 +118,8 @@ func (f *workerFootprint) sees(q Point, radius float64) bool {
 // remote member moves. With no outlying members, keep the static grid path.
 func (w *Worker) refreshFootprints() {
 	f := &w.footprint
-	f.changed = false
+	f.changed.near = 0
+	clear(f.changed.far)
 	for i, peer := range w.gateway.workers {
 		if peer == w {
 			continue
@@ -133,10 +134,10 @@ func (w *Worker) refreshFootprints() {
 		}
 		if f.peers[i] != remote {
 			f.peers[i] = remote
-			f.changed = true
+			f.changed.set(peer.id, true)
 		}
 	}
-	if f.changed {
+	if !f.changed.empty() {
 		w.reach.Peers = w.reach.Peers[:f.staticRects]
 		for _, remote := range f.peers {
 			if remote != nil {

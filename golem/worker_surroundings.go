@@ -27,7 +27,7 @@ func (w *Worker) trackSubscription(sub inheritedSubscription) {
 		w.published[sub.id] = pub
 	}
 	pub.peers.set(sub.peer, true)
-	pub.retry = true
+	pub.retry.set(sub.peer, true)
 }
 
 // Capture the part of a moving group's surroundings beyond the destination's
