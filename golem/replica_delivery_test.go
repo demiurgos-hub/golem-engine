@@ -12,6 +12,43 @@ import (
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
 
+func TestReplicaFeedbackRetiredInBatch(t *testing.T) {
+	workers := testWorkers(t)
+	src, dst := workers[0], workers[1]
+	const n = eventualRemovedPruneThreshold + 1
+	changes := make([]eventualStateChange, n)
+	for i := range changes {
+		e := sampledActor()
+		e.id = int64(i + 1)
+		if err := src.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		changes[i] = eventualStateChange{id: e.id, mask: visibleField}
+	}
+	driveWorker(t, src)
+	driveWorker(t, dst)
+	tracker := dst.eventualTracker(1)
+	token := dst.nextEventualStateToken()
+	tracker.markSent(token, changes)
+	for _, ch := range changes {
+		tracker.markDirtyChange(ch)
+		if !src.SetOwner(ch.id, 1) {
+			t.Fatal("grant")
+		}
+	}
+	driveWorker(t, src)
+	if err := dst.receiveReplicas(); err != nil {
+		t.Fatal(err)
+	}
+	if len(dst.eventualRemoved) != n || len(dst.eventualScratch.retiredReplicas) != 0 || tracker.hasDirty() {
+		t.Fatalf("fences %d, pending %d, dirty %d", len(dst.eventualRemoved), len(dst.eventualScratch.retiredReplicas), len(tracker.dirtySet))
+	}
+	tracker.applySingleFeedback(golemnet.EventualStateDelivery{Token: token}, dst.reg, nil, dst.eventualRemoved)
+	if tracker.hasDirty() || tracker.inFlightCount() != 0 {
+		t.Fatal("pre-grant feedback escaped the batch")
+	}
+}
+
 func TestReplicaDatagramDelivery(t *testing.T) {
 	for _, callback := range []bool{false, true} {
 		t.Run(fmt.Sprintf("callback=%t", callback), func(t *testing.T) {

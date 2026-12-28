@@ -509,6 +509,10 @@ func (w *Worker) forget(id int64) {
 // Check revocations even on idle ticks. Deletion never relies on space in
 // the coalescing update queue. Only a new generation needs a directory read.
 func (w *Worker) receiveReplicas() error {
+	defer func() {
+		w.clearEventualEntities(w.eventualScratch.retiredReplicas)
+		w.eventualScratch.retiredReplicas = w.eventualScratch.retiredReplicas[:0]
+	}()
 	batch := w.inbox.drain()
 	defer w.inbox.recycle(batch)
 	for _, u := range batch {
@@ -612,7 +616,7 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 			r.ignoreExitsThrough = 0
 		}
 		if r.reason == replicaAuthority || r.reason == replicaOwnership {
-			w.clearEventualEntities([]int64{id})
+			w.retireReplicaFeedback(id)
 		}
 	}
 	r.revoked = revoked
@@ -625,7 +629,7 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 			delete(w.ownershipRefresh, id)
 			if len(w.eventualTrackers) != 0 {
 				if _, retained := w.interest.LookupSlot(id); retained {
-					w.clearEventualEntities([]int64{id})
+					w.retireReplicaFeedback(id)
 				}
 			}
 		}
@@ -645,7 +649,7 @@ func (w *Worker) dropReplica(id int64, exit bool) error {
 		return err
 	}
 	w.reg.Withdraw(id, exit)
-	w.clearEventualEntities([]int64{id})
+	w.retireReplicaFeedback(id)
 	delete(w.replicas, id)
 	w.interestMu.Lock()
 	w.visibility.RemoveEntity(id)

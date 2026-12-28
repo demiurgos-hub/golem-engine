@@ -99,10 +99,19 @@ func (c *eventualStateTickCache) reset() {
 }
 
 type eventualStateSendScratch struct {
-	dirtyChanges   []eventualStateChange
-	pendingChanges []eventualStateChange
-	streamChanges  []eventualStateChange
-	streamFrames   [][]byte
+	retiredReplicas []int64
+	dirtyChanges    []eventualStateChange
+	pendingChanges  []eventualStateChange
+	streamChanges   []eventualStateChange
+	streamFrames    [][]byte
+}
+
+// Handoffs and the inbox can both replace projections before the next
+// feedback drain. Collect their fences so pruning scans the trackers once.
+func (s *Server) retireReplicaFeedback(id int64) {
+	if len(s.eventualTrackers) != 0 {
+		s.eventualScratch.retiredReplicas = append(s.eventualScratch.retiredReplicas, id)
+	}
 }
 
 // eventualPayloadBuf is a pooled datagram payload buffer implementing
