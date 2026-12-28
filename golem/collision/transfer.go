@@ -25,6 +25,14 @@ type WorkerBackend interface {
 	PrepareTransfer(dst Backend, move Transfer) (TransferStage, error)
 }
 
+// TransferSourceFactory is an optional destination capability for entities
+// entering a region with schema colliders for the first time. The returned
+// empty backend is private to one transfer. Its registrations are staged
+// with PrepareTransfer like existing bodies, without handle remapping.
+type TransferSourceFactory interface {
+	NewTransferSource() WorkerBackend
+}
+
 // Component identifies a connected assembly. IDs contains only entity IDs,
 // never helper bodies. Anchored components cannot move between Workers.
 type Component struct {
@@ -53,12 +61,17 @@ type TransferMember struct {
 
 // Transfer is borrowed during PrepareTransfer. Members are in stable order.
 // Rotate by Angle radians then add Translation for unattached helpers.
-// Ordinary migrations have an identity transform.
+// Ordinary migrations have an identity transform and may retain existing
+// solid overlaps. Teleports always use MaxPenetration alone.
 type Transfer struct {
 	Members               []TransferMember
 	Teleport              bool
 	Translation           Vec2
 	Angle, MaxPenetration float64
+	// SameEntity can veto matching an external collider by ID across spaces
+	// (for example after ID reuse). Only called during preparation and
+	// revalidation. A nil callback assumes IDs are stable.
+	SameEntity func(id int64) bool
 }
 
 // Validate checks finite coordinates, rotation, tolerance and unique IDs.
