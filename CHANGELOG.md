@@ -43,6 +43,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Cross-Worker events can reach existing viewers during `OnRemove`. A new viewer becomes eligible after the spawn batch enters its reliable queue. Worker world-data pushes now include assigned connections awaiting `OnConnect`.
+
 - Replication reports refused reliable batches when a connection closes or its send queue fills. Traffic counters exclude those batches.
 
 - Chipmunk pivots report the moving body position by default. To report a door's stationary hinge instead, set `GameplayPivot: true` on its managed static pivot. Kinematic facing stays under game control.

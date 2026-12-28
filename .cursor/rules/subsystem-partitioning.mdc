@@ -32,6 +32,8 @@ Carry immutable surroundings outside the target border at group handoff before t
 
 Worker broadcasts use the local session list. Parent broadcasts are global. SessionsKnowing on either scope reads the shared lifetime-aware index. Move each avatar's original known IDs and exit revision floors until a destination commits a visibility diff, including consecutive transfers before a tick. Withdrawal never retires an audience.
 
+World pushes also include assignments awaiting their first Worker drain. Commit audience exits with the visibility decision. Publish new viewers after reliable queue acceptance, including partial delivery failures, and recheck lifetime and visibility during publication. Retain the old audience through OnRemove until a new claim or the end of the callback.
+
 Internal messages drain after session input and before navigation. Keep inboxes lazy, bounded and ordered by target lifetime. A transfer takes the queued prefix with takeMovedMessages after authority publication under both gates, before the next drain. Keep the original reservation until consumption. Handler selection belongs to the destination and gameplay callbacks run outside inbox locks. Ordinary servers use Worker zero and registry incarnations.
 
 Reserve reply capacity on the originating Worker before exposing a command. Poll cancellation and deadlines on ticks. Move callback responsibility with the source lifetime even when a group member moves before completion. A stale source returns to the sender with ErrWorkerSourceStale and a nil entity. Shutdown releases reservations without running gameplay callbacks. Test real generated callers as well as runtime scheduling.
