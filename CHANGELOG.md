@@ -8,6 +8,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Call `Worker.TakeHandoffStats()` on the tick to measure transfer latency, incoming batch processing and execution-slot waits over each reporting interval. The main tick timer still excludes handoff processing and slot waits.
+
 - On Linux, set `ServerConfig.DedicatedWorkerCores` to give each simulation Worker a separate physical core within the game process. Use `WorkerCPUs` for explicit placement or `GOLEM_WORKER_CPUS` with `ServerConfigFromEnv`. Unsupported layouts log a warning and use normal scheduling.
 
 - Use `golem.NewPartitionedServer` to divide one continuous map between independently ticking Workers in one process. A shared Gateway keeps players connected across region changes and direct teleports. Set fixed Voronoi sites and a Worker visibility margin in Go. Cross-border physics is approximate. Multi-Worker snapshots, Inspector and transfers between Spaces are unavailable.

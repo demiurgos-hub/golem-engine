@@ -87,6 +87,7 @@ type Worker struct {
 	retryRequests  []*request
 	arrive, depart func(Entity, WorkerID)
 	counters       workerCounters
+	handoffStats   HandoffStats // protected by gate, sampled on the tick
 	streamWakes    golemnet.StreamWakes
 	streamPass     workerStreamPass
 	diffPass       workerDiffPass
@@ -335,14 +336,14 @@ func (w *Worker) run(ctx context.Context) error {
 		select {
 		case <-retry.C:
 			if len(w.pending) > 0 {
-				w.gate.Lock()
+				w.lockExecutionSlot()
 				w.acceptPending()
 				w.gate.Unlock()
 			}
 		case <-ctx.Done():
 			return ctx.Err()
 		case h := <-offers:
-			w.gate.Lock()
+			w.lockExecutionSlot()
 			w.pending[h] = true
 			w.counters.waiting.Store(int64(len(w.pending)))
 			w.acceptPending()
@@ -352,7 +353,7 @@ func (w *Worker) run(ctx context.Context) error {
 				ticker.Reset(interval)
 				phase = 0
 			}
-			w.gate.Lock()
+			w.lockExecutionSlot()
 			w.acceptPending()
 			err := w.step(interval.Seconds(), interval)
 			w.gate.Unlock()

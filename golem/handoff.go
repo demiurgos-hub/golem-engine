@@ -203,6 +203,13 @@ func (w *Worker) acceptPending() {
 	if len(w.pending) == 0 {
 		return
 	}
+	start := time.Now()
+	defer func() {
+		elapsed := time.Since(start)
+		w.handoffStats.Batches++
+		w.handoffStats.Processing += elapsed
+		w.handoffStats.MaxProcessing = max(w.handoffStats.MaxProcessing, elapsed)
+	}()
 	batch := make([]*handoff, 0, len(w.pending))
 	for h := range w.pending {
 		batch = append(batch, h)
@@ -231,6 +238,9 @@ func (w *Worker) acceptPending() {
 			} else {
 				src.counters.transfers.Add(1)
 				elapsed := int64(time.Since(h.start))
+				src.handoffStats.Completed++
+				src.handoffStats.Latency += time.Duration(elapsed)
+				src.handoffStats.MaxLatency = max(src.handoffStats.MaxLatency, time.Duration(elapsed))
 				src.counters.latency.Store(elapsed)
 				src.counters.longest.Store(max(elapsed, src.counters.longest.Load()))
 			}
