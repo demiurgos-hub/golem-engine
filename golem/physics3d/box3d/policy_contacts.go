@@ -26,8 +26,8 @@ func (w *World) policyPairEnabled(pair p.ContactPair) bool {
 	if a == nil || z == nil {
 		return false
 	}
-	for _, joint := range w.joints {
-		if !joint.desc.CollideConnected && (joint.desc.A == a.desc.Body && joint.desc.B == z.desc.Body || joint.desc.A == z.desc.Body && joint.desc.B == a.desc.Body) {
+	for joint, other := range w.bodies[a.desc.Body].joints {
+		if other == z.desc.Body && !w.joints[joint].desc.CollideConnected {
 			return false
 		}
 	}

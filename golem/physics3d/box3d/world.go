@@ -88,6 +88,7 @@ type World struct {
 	nextMaterial    uint64
 
 	workerHingePivots bool
+	workerResting     map[p.ContactPair]p.ContactEvent
 }
 
 // New creates an isolated physics world with validated simulation settings.
@@ -503,6 +504,7 @@ func (w *World) CloseWithEvents() ([]p.ContactEvent, error) {
 	w.handleBindings = nil
 	w.pending, w.cleanup = nil, nil
 	w.pendingTracker = nil
+	w.workerResting = nil
 	w.sensorReplay = stationarySensorReplay{}
 	w.tracker = p.ContactTracker{}
 	w.materials, w.materialKeys = nil, nil

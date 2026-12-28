@@ -207,6 +207,9 @@ func (w *World) Simulate(f p.Frame) (result p.FrameResult, err error) {
 	}
 	result = p.FrameResult{ID: f.ID, Revision: w.revision + 1, Substeps: w.config.Substeps, Paths: paths, RejectedMotions: rejected, Events: append([]p.ContactEvent(nil), w.cleanup...)}
 	started = true
+	if err = w.refreshWorkerRestingContacts(); err != nil {
+		return
+	}
 	if err = w.integrateIntervals(f, motions, keys, paths, &result); err != nil {
 		return
 	}

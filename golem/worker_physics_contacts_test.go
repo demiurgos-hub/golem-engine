@@ -106,6 +106,42 @@ func TestWorkerPhysicsContactsGroupTransfer(t *testing.T) {
 	}
 }
 
+type restingContactWorld struct {
+	*workerAssemblyWorld
+	pairs [][2]p.BodyHandle
+}
+
+func (w *restingContactWorld) RestoreWorkerRestingContact(a p.BodyHandle, slotA int, b p.BodyHandle, slotB int) {
+	w.pairs = append(w.pairs, [2]p.BodyHandle{a, b})
+}
+
+func TestWorkerPhysicsContactsRebuildOnlyLiveSolids(t *testing.T) {
+	tx, src, _ := workerAssemblyFixture(t)
+	w := tx.src
+	world := &restingContactWorld{workerAssemblyWorld: src}
+	w.physics.world = world
+	if err := w.OnPhysicsContact(func([]p.ContactEvent) {}); err != nil {
+		t.Fatal(err)
+	}
+	owners, valid := w.contactPair(1, 2)
+	if !valid {
+		t.Fatal("missing owners")
+	}
+	pending := w.physics.contactHistory.pending
+	pending[physicsContactKey{owners: owners, kind: p.SolidContact}] = p.ContactEvent{}
+	pending[physicsContactKey{owners: owners, kind: p.SensorContact}] = p.ContactEvent{}
+	owners[1].lifetime++
+	pending[physicsContactKey{owners: owners, kind: p.SolidContact}] = p.ContactEvent{}
+	w.tick++
+	if err := w.physics.step(.05); err != nil {
+		t.Fatal(err)
+	}
+	want := [2]p.BodyHandle{w.physics.agents[1].body, w.physics.agents[2].body}
+	if len(world.pairs) != 1 || world.pairs[0] != want {
+		t.Fatal("wrong contacts nominated for recheck", world.pairs)
+	}
+}
+
 func TestWorkerPhysicsContactsProxyCleanup(t *testing.T) {
 	tx, _, _ := workerAssemblyFixture(t)
 	a, b := tx.src, tx.dst

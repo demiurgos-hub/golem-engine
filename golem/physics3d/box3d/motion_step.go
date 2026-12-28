@@ -143,6 +143,13 @@ func (s *motionContactState) capturePrepared(w *World, sample b.MotionStepSample
 	for _, c := range sample.ImpulseContacts {
 		captureContact(c, true)
 	}
+	for pair, event := range w.workerResting {
+		if _, observed := s.current[pair]; observed || !w.sleepingPair(pair) {
+			delete(w.workerResting, pair)
+			continue
+		}
+		add(event)
+	}
 	for _, event := range sample.SensorEvents.EndEvents {
 		delete(s.sensors, motionSensorKey(event.SensorShapeId, event.VisitorShapeId))
 	}

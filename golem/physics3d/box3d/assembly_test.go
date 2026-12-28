@@ -219,6 +219,70 @@ func TestTeleportBodyWakesSleepingCrate(t *testing.T) {
 	}
 }
 
+func TestAssemblySleepingContactRebuild(t *testing.T) {
+	src := recoveryWorld(t, p.Vec3{Y: -10})
+	base, _ := add(t, src, p.Kinematic, p.Vec3{Y: -.5}, p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: 2, Y: .5, Z: 2}})
+	crate, _ := add(t, src, p.FreeDynamic, p.Vec3{Y: .5}, p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: .5, Y: .5, Z: .5}})
+	for tick := uint64(1); tick <= 60; tick++ {
+		step(t, src, tick)
+	}
+	image, _, err := src.CaptureAssembly([]p.BodyHandle{base, crate})
+	if err != nil || image.Bodies[0].Description.Awake || image.Bodies[1].Description.Awake {
+		t.Fatal("crate and platform must start asleep", err)
+	}
+	for _, change := range []string{"separate", "disable", "wake"} {
+		t.Run(change, func(t *testing.T) {
+			dst := recoveryWorld(t, p.Vec3{Y: -10})
+			h, err := dst.ImportAssembly(image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := dst.Synchronize(); err != nil {
+				t.Fatal(err)
+			}
+			dst.RestoreWorkerRestingContact(h.Bodies[1], 0, h.Bodies[0], 0)
+			for tick := uint64(1); tick <= 3; tick++ {
+				frame := step(t, dst, tick)
+				if len(frame.Events) == 0 {
+					t.Fatal("lost sleeping contact")
+				}
+				for i, event := range frame.Events {
+					want := p.Stay
+					if tick == 1 && i == 0 {
+						want = p.Enter // Worker history converts the first local Enter to Stay.
+					}
+					if event.Phase != want || event.Pair.A != h.Colliders[0] || event.Pair.B != h.Colliders[1] ||
+						event.Pair.Kind != p.SolidContact || event.Force != (p.Vec3{}) {
+						t.Fatal("invalid sleeping contact", event)
+					}
+				}
+				if state, err := dst.Body(h.Bodies[1]); err != nil || state.Awake {
+					t.Fatal("rebuilding contact woke the crate", state, err)
+				}
+			}
+			pose := p.Identity()
+			pose.Position.Y = 5
+			switch change {
+			case "separate":
+				err = dst.SetPose(h.Bodies[1], pose)
+			case "disable":
+				err = dst.SetEnabled(h.Bodies[1], false)
+			case "wake":
+				err = dst.TeleportBody(h.Bodies[1], pose)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if events := step(t, dst, 4).Events; len(events) != 1 || events[0].Phase != p.Exit || events[0].Force != (p.Vec3{}) {
+				t.Fatal("missing or duplicate separation", events)
+			}
+			if events := step(t, dst, 5).Events; len(events) != 0 {
+				t.Fatal("stale contact", events)
+			}
+		})
+	}
+}
+
 func TestAssemblyCycleImportRollbackAndSharedShapes(t *testing.T) {
 	src, dst := motionWorld(t), motionWorld(t)
 	shape, err := src.CreateShape(p.ShapeDesc{Kind: p.Sphere, Radius: .15})

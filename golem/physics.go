@@ -822,6 +822,9 @@ func (ps *physicsService) step(dt float64) (stepErr error) {
 	if err := n.validateFrame(f); err != nil {
 		return err
 	}
+	if ps.contactHistory != nil && len(ps.contactHistory.pending) != 0 {
+		ps.restoreRestingContacts()
+	}
 	ps.stepping = true
 	defer func() { ps.stepping, ps.dispatching = false, false }()
 	solveStarted := NavigationNow()

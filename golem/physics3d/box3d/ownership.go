@@ -41,6 +41,50 @@ func (w *World) WorkerContactAtStart(e p.ContactEvent, paths []p.BodyPath) bool 
 	return true
 }
 
+// RestoreWorkerRestingContact nominates a previously touching solid pair
+// after Worker handoff. Only sleeping pairs with confirmed geometry can
+// contribute a zero-force observation to the next frame.
+func (w *World) RestoreWorkerRestingContact(a p.BodyHandle, slotA int, z p.BodyHandle, slotZ int) {
+	left, right := w.bodies[a], w.bodies[z]
+	if w.pending != nil || left == nil || right == nil || left == right ||
+		slotA < 0 || slotA >= len(left.colliders) || slotZ < 0 || slotZ >= len(right.colliders) ||
+		left.id.IsAwake() || right.id.IsAwake() {
+		return
+	}
+	pair := p.ContactPair{A: left.colliders[slotA], B: right.colliders[slotZ], Kind: p.SolidContact}
+	if pair.B.Index < pair.A.Index {
+		pair.A, pair.B = pair.B, pair.A
+	}
+	if w.workerResting == nil {
+		w.workerResting = make(map[p.ContactPair]p.ContactEvent)
+	}
+	w.workerResting[pair] = p.ContactEvent{}
+}
+
+func (w *World) sleepingPair(pair p.ContactPair) bool {
+	a, z := w.colliders[pair.A], w.colliders[pair.B]
+	return a != nil && z != nil && !w.bodies[a.desc.Body].id.IsAwake() && !w.bodies[z.desc.Body].id.IsAwake()
+}
+
+func (w *World) refreshWorkerRestingContacts() error {
+	for pair := range w.workerResting {
+		if !w.sleepingPair(pair) {
+			delete(w.workerResting, pair)
+			continue
+		}
+		event, touching, err := w.policyPairEndpoint(pair)
+		if err != nil {
+			return err
+		}
+		if touching {
+			w.workerResting[pair] = event
+		} else {
+			delete(w.workerResting, pair)
+		}
+	}
+	return nil
+}
+
 // SetOwner binds a previously unowned body to an entity. Collider owners that
 // were inherited from that body follow the binding; explicit other owners remain.
 // Metadata publishes immediately with a new revision and does not dirty geometry.

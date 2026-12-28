@@ -78,6 +78,36 @@ type workerContactCadence interface {
 	WorkerContactAtStart(p.ContactEvent, []p.BodyPath) bool
 }
 
+// Newly imported sleeping bodies have no solver manifold. Offer only
+// continuing solid pairs, resolved to the current lifetime and child slot.
+func (ps *physicsService) restoreRestingContacts() {
+	world, ok := ps.world.(interface {
+		RestoreWorkerRestingContact(a p.BodyHandle, slotA int, b p.BodyHandle, slotB int)
+	})
+	if !ok {
+		return
+	}
+	body := func(owner contactIdentity) p.BodyHandle {
+		if a := ps.agents[owner.id]; a != nil {
+			return a.body
+		}
+		if r := ps.server.worker.replicas[owner.id]; r != nil {
+			return r.local.handle
+		}
+		return p.BodyHandle{}
+	}
+	for key := range ps.contactHistory.pending {
+		if key.kind != p.SolidContact || key.static != (p.ColliderHandle{}) {
+			continue
+		}
+		a, b := key.owners[0], key.owners[1]
+		if live, valid := ps.server.contactPair(a.id, b.id); !valid || live != key.owners {
+			continue
+		}
+		world.RestoreWorkerRestingContact(body(a), key.slots[0], body(b), key.slots[1])
+	}
+}
+
 func (ps *physicsService) identifyContact(e *p.ContactEvent) (nativeContact, bool) {
 	var a, b int
 	if world, ok := ps.world.(workerContactWorld); ok {
