@@ -52,11 +52,15 @@ type sample struct {
 	ReplicaView
 	owner int64
 
-	group                    string
-	global                   bool
-	full, delta, publicDelta []byte
-	base                     uint64
-	physical                 *physicalCopy
+	group                      string
+	global                     bool
+	full, delta, publicDelta   []byte
+	compact, publicCompact     []byte
+	mask, publicMask           uint64
+	publicFields               uint64
+	baseSequence, base         uint64
+	publicBase, publicRevision uint64
+	physical                   *physicalCopy
 }
 
 // A replica is a read-only registry projection, with no simulation interfaces.
@@ -66,7 +70,43 @@ type replica struct {
 	revoked            *authorityFence
 	handle             *registry.DirtyHandle
 	dirty, incremental bool
+	suppressPublic     bool
+	reason             replicaReason
 	local              localBody
+}
+
+type replicaReason uint8
+
+const (
+	replicaDelta replicaReason = iota + 1
+	replicaInitial
+	replicaAuthority
+	replicaOwnership
+	replicaBaseline
+	replicaCoalesced
+	replicaUnsupported
+	replicaOversized
+	replicaRecovery
+	replicaResync
+)
+
+func (r *replica) classify(s *sample) replicaReason {
+	prev := r.sample
+	switch {
+	case prev.Generation != s.Generation || prev.Authority != s.Authority:
+		return replicaAuthority
+	case prev.owner != s.owner:
+		return replicaOwnership
+	case r.dirty || s.baseSequence != 0 && prev.Sequence != s.baseSequence:
+		return replicaCoalesced
+	case prev.Type != s.Type || prev.Sequence != s.baseSequence || prev.Revision != s.base ||
+		prev.publicRevision != s.publicBase || s.Revision <= s.base:
+		return replicaBaseline
+	case s.mask == 0 || len(s.delta) == 0 || s.publicMask != 0 && len(s.publicDelta) == 0:
+		return replicaUnsupported
+	default:
+		return replicaDelta
+	}
 }
 
 func (r *replica) EntityID() int64  { return r.sample.ID }
@@ -79,13 +119,18 @@ func (r *replica) StateRevision() uint64             { return r.sample.Revision 
 func (r *replica) FullUpdate() ([]byte, error)       { return r.sample.full, nil }
 func (r *replica) PublicFullUpdate() ([]byte, error) { return r.sample.State, nil }
 
-// Replicas have two immutable encodings. The local mask selects a view,
-// never a set of fields in a game's schema.
+// Stream full states have no schema mask. These selectors are local to the
+// direct stream encoder and must never enter the eventual-state tracker.
 const replicaPublic uint64 = 1
 const replicaPrivate uint64 = 2
 
 // PublicReplicationMask selects the public view of the current update.
-func (r *replica) PublicReplicationMask(m uint64) uint64 { return m & replicaPublic }
+func (r *replica) PublicReplicationMask(m uint64) uint64 {
+	if r.incremental && r.sample.mask != 0 {
+		return m & r.sample.publicFields
+	}
+	return m & replicaPublic
+}
 
 // BindDirtyHandle connects accepted updates to the local dirty queue.
 func (r *replica) BindDirtyHandle(h *registry.DirtyHandle) bool {
@@ -104,7 +149,8 @@ func (r *replica) Golem_AppendFullUpdate(dst []byte, public bool) []byte {
 	return append(dst, r.sample.full...)
 }
 
-// Golem_AppendFlushUpdate appends the current change and returns its view mask.
+// Golem_AppendFlushUpdate appends a stream change and returns its field mask
+// or a pair of view selectors for full states.
 func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHandle) ([]byte, uint64, error) {
 	if !r.dirty {
 		queued.ClearQueued()
@@ -114,9 +160,14 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 	full, public := r.sample.full, r.sample.State
 	if r.incremental {
 		full, public = r.sample.delta, r.sample.publicDelta
+		if r.sample.mask != 0 {
+			return append(dst, full...), r.sample.mask, nil
+		}
 		if len(public) == 0 {
 			return append(dst, full...), replicaPrivate, nil
 		}
+	} else if r.suppressPublic {
+		return append(dst, full...), replicaPrivate, nil
 	}
 	mask := replicaPublic
 	if !slices.Equal(full, public) {
@@ -127,7 +178,7 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 
 // Golem_AppendDeltaMask appends the public counterpart of a direct flush.
 func (r *replica) Golem_AppendDeltaMask(dst []byte, mask uint64) ([]byte, error) {
-	if mask&replicaPublic == 0 {
+	if r.PublicReplicationMask(mask) == 0 {
 		return dst, nil
 	}
 	if r.incremental {
@@ -189,6 +240,65 @@ func (w *Worker) replicaDelta(d registry.ReplicationDeltaEntity, mask uint64) ([
 	return slices.Clone(b), err
 }
 
+func (w *Worker) replicaCompact(e Entity, mask uint64) ([]byte, error) {
+	b, written, err := appendCompactDeltaForEntity(e, e.EntityID(), mask, w.replicaBuffer())
+	if err != nil || !written {
+		return nil, err
+	}
+	return w.sealReplica(b), nil
+}
+
+func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerScopedEntity) error {
+	s.publicFields = ^uint64(0)
+	if scoped != nil {
+		// Loss can refer to fields absent from this particular flush.
+		s.publicFields = scoped.PublicReplicationMask(s.publicFields)
+	}
+	s.publicRevision = s.Revision
+	if prev == nil || prev.Generation != s.Generation || prev.Authority != s.Authority ||
+		prev.owner != s.owner || prev.Type != s.Type || prev.Sequence >= s.Sequence {
+		return nil
+	}
+	// Sequence is a source tick, not a publication count. Quiet ticks can
+	// be skipped. A skipped publication, even at equal revision, is a gap.
+	s.baseSequence, s.base, s.publicBase = prev.Sequence, prev.Revision, prev.publicRevision
+	if s.Revision == prev.Revision {
+		s.publicRevision = prev.publicRevision
+	}
+	d, ok := e.(registry.ReplicationDeltaEntity)
+	if !ok || s.Revision <= prev.Revision {
+		return nil
+	}
+	s.mask = d.LastFlushMask()
+	if s.mask == 0 {
+		return nil
+	}
+	s.publicMask = s.mask & s.publicFields
+	if s.publicMask == 0 {
+		s.publicRevision = prev.publicRevision
+	}
+	var err error
+	if s.delta, err = w.replicaDelta(d, s.mask); err != nil {
+		return err
+	}
+	if w.usesDatagramStateUpdates() {
+		if s.compact, err = w.replicaCompact(e, s.mask); err != nil {
+			return err
+		}
+	}
+	if s.publicMask == s.mask {
+		s.publicDelta, s.publicCompact = s.delta, s.compact
+	} else if s.publicMask != 0 {
+		if s.publicDelta, err = w.replicaDelta(d, s.publicMask); err != nil {
+			return err
+		}
+		if w.usesDatagramStateUpdates() {
+			s.publicCompact, err = w.replicaCompact(e, s.publicMask)
+		}
+	}
+	return err
+}
+
 func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 	id := e.EntityID()
 	s := &sample{ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
@@ -196,13 +306,13 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 		_, y, _ := spatial.Position3D()
 		s.Elevation = float64(y)
 	}
-	if r, ok := e.(registry.StateRevisioner); ok {
-		s.Revision = r.StateRevision()
-	}
 	w.interestMu.Lock()
 	s.group = w.visibility.EntityGroup(id)
 	s.owner, _ = w.reg.Owner(id)
 	w.interestMu.Unlock()
+	if r, ok := e.(registry.StateRevisioner); ok {
+		s.Revision = r.StateRevision()
+	}
 	var err error
 	scoped, private := e.(registry.OwnerScopedEntity)
 	if a, ok := e.(fullAppender); ok && a.Golem_DirectFlushSelf() == any(e) {
@@ -228,23 +338,15 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 	}
 	// Each message includes a shared immutable recovery baseline. A slow peer
 	// that missed any intermediate mask can immediately resume from it.
-	if d, ok := e.(registry.ReplicationDeltaEntity); ok && prev != nil && prev.owner == s.owner && prev.Generation == gen && prev.Sequence+1 == s.Sequence {
-		if mask := d.LastFlushMask(); mask != 0 {
-			s.base = prev.Revision
-			if s.delta, err = w.replicaDelta(d, mask); err != nil {
-				return nil, err
-			}
-			s.publicDelta = s.delta
-			if private {
-				if public := scoped.PublicReplicationMask(mask); public == 0 {
-					s.publicDelta = nil
-				} else if public != mask {
-					if s.publicDelta, err = w.replicaDelta(d, public); err != nil {
-						return nil, err
-					}
-				}
-			}
-		}
+	if err = w.captureDelta(e, s, prev, scoped); err != nil {
+		return nil, err
+	}
+	if private && s.owner != 0 && !w.sessionOwnsEntity(s.owner, id) {
+		// A concurrent SetOwner may have advanced the revision while we
+		// encoded. Never attach those bytes to the old owner's identity.
+		s.owner = 0
+		s.delta, s.publicDelta, s.compact, s.publicCompact = nil, nil, nil, nil
+		s.publicRevision = s.Revision
 	}
 	s.physical, err = w.capturePhysical(e)
 	return s, err
@@ -383,8 +485,10 @@ func (w *Worker) receiveReplicas() error {
 		id := u.id
 		r := w.replicas[id]
 		var revoked *authorityFence
+		var source WorkerID
 		if r != nil && r.sample.Generation == u.generation {
 			revoked = r.revoked
+			source = r.sample.Authority
 			if r.sample.Sequence >= u.seq || revoked.Load() {
 				continue
 			}
@@ -394,6 +498,12 @@ func (w *Worker) receiveReplicas() error {
 				continue
 			}
 			revoked = a.revoked
+			source = a.worker.id
+		}
+		if u.value != nil {
+			if u.value.ID != id || u.value.Generation != u.generation || u.value.Sequence != u.seq || u.value.Authority != source {
+				continue
+			}
 		}
 		if u.value == nil {
 			if err := w.dropReplica(id, true); err != nil {
@@ -425,6 +535,9 @@ func (w *Worker) receiveReplicas() error {
 }
 
 func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
+	if revoked.Load() {
+		return nil
+	}
 	id := s.ID
 	r := w.replicas[id]
 	if r != nil {
@@ -441,18 +554,27 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 	}
 	metadataChanged := r == nil || r.sample.owner != s.owner || r.sample.group != s.group
 	if r == nil {
-		r = &replica{sample: s}
+		r = &replica{sample: s, reason: replicaAuthority}
 		if err := w.reg.AddWithoutSpawn(r); err != nil {
 			return err
 		}
 		w.replicas[id] = r
 	} else {
 		prev := r.sample
-		r.incremental = prev.Generation == s.Generation && prev.Revision == s.base && s.delta != nil && !r.dirty
+		r.reason = r.classify(s)
+		r.incremental = r.reason == replicaDelta
+		// Several private-only publications may have collapsed to one full
+		// owner refresh. A skipped public change still needs public recovery.
+		r.suppressPublic = prev.Generation == s.Generation && prev.owner == s.owner &&
+			s.mask != 0 && s.publicMask == 0 && prev.publicRevision == s.publicRevision &&
+			(!r.dirty || r.suppressPublic)
 		r.dirty = r.dirty || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
 		r.sample = s
 		if r.dirty {
 			r.handle.Mark()
+		}
+		if r.reason == replicaAuthority || r.reason == replicaOwnership {
+			w.clearEventualEntities([]int64{id})
 		}
 	}
 	r.revoked = revoked
@@ -474,6 +596,7 @@ func (w *Worker) dropReplica(id int64, exit bool) error {
 		return err
 	}
 	w.reg.Withdraw(id, exit)
+	w.clearEventualEntities([]int64{id})
 	delete(w.replicas, id)
 	w.interestMu.Lock()
 	w.visibility.RemoveEntity(id)

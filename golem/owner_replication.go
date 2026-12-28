@@ -200,6 +200,9 @@ func (s *Server) eventualChangeForSession(sessionID int64, ch eventualStateChang
 	if s.viewForSession(sessionID, e) == authoritativeView {
 		return ch, true
 	}
+	if r, ok := e.(*replica); ok && r.suppressPublic {
+		return eventualStateChange{}, false
+	}
 	if ch.full {
 		return eventualStateChange{id: ch.id, full: true, public: true}, true
 	}
@@ -235,8 +238,16 @@ func (s *Server) streamDeltaForSession(sessionID, entityID int64, authDelta []by
 		}
 		return wrapped, true, nil
 	}
-	if r, ok := e.(*replica); ok && r.incremental && r.sample.publicDelta != nil {
-		return s.listener.Wrap(r.sample.publicDelta), true, nil
+	if r, ok := e.(*replica); ok {
+		if r.suppressPublic {
+			publicCache[entityID] = nil
+			return nil, false, nil
+		}
+		if r.incremental {
+			wrapped := s.listener.Wrap(r.sample.publicDelta)
+			publicCache[entityID] = wrapped
+			return wrapped, true, nil
+		}
 	}
 	scoped := e.(registry.OwnerScopedEntity)
 	deltaEnt, ok := e.(registry.ReplicationDeltaEntity)
