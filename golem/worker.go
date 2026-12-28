@@ -67,8 +67,7 @@ type Worker struct {
 	// Transfers claim both execution slots between frames. Never wait on a peer.
 	gate           sync.Mutex
 	sessionMu      sync.RWMutex // writers run in the Worker's execution slot
-	audienceMu     sync.RWMutex
-	audiences      map[int64][]int64
+	audience       *audiencePass
 	updatingGrid   bool
 	localSessions  map[int64]*sessionRoute
 	ordered        []golemnet.SessionEntry
@@ -169,16 +168,15 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 		return nil, errors.New("golem: partitioning requires a positive finite CellSize")
 	}
 	s := newRuntime(cfg)
-	g := &Gateway{root: s, partition: p}
+	g := &Gateway{root: s, partition: p, audiences: new(audienceIndex)}
 	s.gateway = g
 	for id := range p.regions {
 		local := newRuntime(s.config)
-		local.interest.EnableSlotFilter()
 		local.gateway = g
 		local.World = s.World
 		w := &Worker{Server: local, id: WorkerID(id), partition: p,
+			audience:      new(audiencePass),
 			streamWakes:   golemnet.StreamWakes{UntilFlush: true},
-			audiences:     make(map[int64][]int64),
 			localSessions: make(map[int64]*sessionRoute), inbox: newReplicaQueue(),
 			outboxes: make([]replicaOutbox, len(p.regions)),
 			replicas: make(map[int64]*replica), published: make(map[int64]*publication),

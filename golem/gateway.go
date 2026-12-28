@@ -17,8 +17,9 @@ type Gateway struct {
 	listener       *net.Listener
 	partition      *Partitioner
 	workers        []*Worker
-	routes         sync.Map // session ID -> *sessionRoute
-	owners         sync.Map // entity ID -> authority
+	audiences      *audienceIndex // partitioned servers only
+	routes         sync.Map       // session ID -> *sessionRoute
+	owners         sync.Map       // entity ID -> authority
 	version, token atomic.Uint64
 }
 

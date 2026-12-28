@@ -133,7 +133,7 @@ func (p *workerDiffPass) takeArrivals() map[int64]map[int64]uint64 {
 
 func (w *Worker) computeStreamDiff(hasArrivals bool) {
 	defer w.diffPass.ready.Done()
-	defer w.endInterestPass()
+	defer w.endInterestPass(nil)
 	w.interest.ComputeDiffsInto(&w.diffArena, nil)
 	if hasArrivals {
 		w.diffPass.arrivals = w.reconcileArrivalsLocked()

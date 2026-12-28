@@ -699,6 +699,7 @@ func (s *Server) DeleteEntity(id int64) {
 		s.interestMu.Unlock()
 	}
 	if s.Partitioned() {
+		s.gateway.audiences.retire(id)
 		s.worker.forget(id)
 	}
 	s.reg.DeleteEntity(id)
@@ -1425,28 +1426,22 @@ func (s *Server) WaitReady(ctx context.Context) error {
 	return s.listener.WaitReady(ctx)
 }
 
-// SessionsKnowing returns the IDs of all sessions that currently have
+// SessionsKnowing returns the sorted IDs of all sessions that currently have
 // entityID in their actual replication known set. In interest mode this is the
 // FOI known set; in broadcast mode it is the broadcast known set seeded by
 // successful connect snapshots and updated by replication decisions. It never
 // consults raw visibility-group membership — a session that just joined a
 // group is not returned until the next replication pass queues full state.
-// Safe to call concurrently with AssignFOI / RemoveFOI / visibility APIs /
-// SpawnAvatar. A concurrent grid pass exposes the complete pre-pass audience.
+// On a partitioned Server or any Worker the audience spans all Workers.
+// Handoffs preserve the previous decision until the destination commits its
+// first diff. Deletion retires the entity's audience even if the ID is reused.
+// The returned slice belongs to the caller. Safe to call concurrently.
 func (s *Server) SessionsKnowing(entityID int64) []int64 {
 	if s.interest != nil {
 		var result []int64
-		var frozen bool
-		if s.Partitioned() && s.worker != nil {
-			w := s.worker
-			w.audienceMu.RLock()
-			frozen = w.updatingGrid
-			if frozen {
-				result = slices.Clone(w.audiences[entityID])
-			}
-			w.audienceMu.RUnlock()
-		}
-		if !frozen {
+		if s.Partitioned() {
+			result = s.gateway.audiences.sessions(entityID)
+		} else {
 			if !s.interest.MayHaveSlot(entityID) {
 				return nil
 			}
@@ -1572,6 +1567,11 @@ func (s *Server) removeFOI(sessionID int64, keepOrphans bool) {
 	}
 	s.interestMu.Lock()
 	known := s.interest.RemoveFOI(sessionID)
+	if s.Partitioned() {
+		previous := s.worker.restoreKnown[sessionID]
+		delete(s.worker.restoreKnown, sessionID)
+		s.worker.removeAudience(sessionID, known, previous)
+	}
 	pending := s.switchPendingLocked(sessionID)
 	if keepOrphans && len(known) > 0 {
 		s.keepFOIOrphansLocked(sessionID, known)
@@ -2832,26 +2832,19 @@ func (s *Server) snapshotInterestDiffs(in map[int64]*interest.Diff) map[int64]*i
 	return s.tickDiffs
 }
 
-// A neighbouring Worker can ask about an event audience mid-pass. Give it
-// the complete pre-pass known set instead of making it wait for the grid
-// scan. Session changes outside the pass still use the live inverse index.
+// Keep the shared audience unchanged during the grid scan. The diff helper
+// can take over this critical section for a large stream pass.
 func (s *Server) beginInterestPass() {
 	s.interestMu.Lock()
 	if s.Partitioned() {
-		w := s.worker
-		w.audienceMu.Lock()
-		s.interest.RefreshAudiences(w.audiences)
-		w.updatingGrid = true
-		w.audienceMu.Unlock()
+		s.worker.updatingGrid = true
 	}
 }
 
-func (s *Server) endInterestPass() {
+func (s *Server) endInterestPass(diffs map[int64]*interest.Diff) {
 	if s.Partitioned() {
-		w := s.worker
-		w.audienceMu.Lock()
-		w.updatingGrid = false
-		w.audienceMu.Unlock()
+		s.worker.commitAudiences(diffs)
+		s.worker.updatingGrid = false
 	}
 	s.interestMu.Unlock()
 }
@@ -2867,7 +2860,9 @@ func (s *Server) runInterestTick() error {
 	s.beginInterestPass()
 	s.interest.UpdateGrid(s.reg)
 	if s.Partitioned() {
+		s.worker.resetReusedIDs()
 		for sid, known := range s.worker.restoreKnown {
+			s.worker.filterArrival(sid, known)
 			s.interest.RestoreKnown(sid, known)
 		}
 	}
@@ -2899,7 +2894,7 @@ func (s *Server) runInterestTick() error {
 				pass.slots = s.interest.SlotCapacity()
 				pass.arrivals = s.reconcileArrivalsLocked()
 			}
-			s.endInterestPass()
+			s.endInterestPass(nil)
 		}
 		return s.deliverInterestArenaTick(ownershipPending, resyncs, pass)
 	}
@@ -2908,7 +2903,7 @@ func (s *Server) runInterestTick() error {
 	if s.Partitioned() {
 		for sid := range s.worker.restoreKnown {
 			if d := computed[sid]; d != nil {
-				d.Entered = append(d.Entered, d.Stayed...)
+				d.Entered, _ = s.appendArrivalLocked(d.Entered[:0], sid)
 				d.Stayed = nil
 			}
 			delete(s.worker.restoreKnown, sid)
@@ -2924,7 +2919,7 @@ func (s *Server) runInterestTick() error {
 	// Sessions with an FOI again exit what they kept from a removed FOI.
 	orphanRevisions := s.takeFOIOrphansLocked(diffs)
 	ownershipPending := s.snapshotOwnershipRefreshLocked()
-	s.endInterestPass()
+	s.endInterestPass(diffs)
 	// Before onUpdates can send events: switching sessions hold their events
 	// until their transition frames are queued.
 	s.beginSpaceTransitionEvents(spacePlans)

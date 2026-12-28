@@ -95,6 +95,9 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 		return err
 	}
 	committed = true
+	if s.Partitioned() {
+		s.gateway.audiences.publish(id, s.gateway.authority(id).lifetime)
+	}
 	registry.NotifySpawn(e)
 	return nil
 }

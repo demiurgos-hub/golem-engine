@@ -495,6 +495,28 @@ func (m *Manager) RestoreKnown(sessionID int64, ids map[int64]struct{}) {
 	ss.certValid = false
 }
 
+// ForgetEntity detaches and returns the sessions that knew a replaced
+// entity. Call after UpdateGrid and before the next diff to require fresh
+// entries. The caller must reconcile prior recipients that do not re-enter.
+func (m *Manager) ForgetEntity(id int64) []int64 {
+	slot, ok := m.slotByID[id]
+	if !ok {
+		return nil
+	}
+	es := &m.entSlots[slot]
+	knowers := es.knowers
+	es.knowers = nil
+	for _, sid := range knowers {
+		ss := m.sessions[sid]
+		ss.certValid = false
+		m.removeKnownBySlot(ss, slot)
+	}
+	if m.changedAudiences != nil {
+		m.changedAudiences[id] = struct{}{}
+	}
+	return knowers
+}
+
 // RemoveFOI removes a session's field of interest and clears its known set
 // and space. It returns the cleared known set (nil without an FOI), which the
 // caller now owns: those entities were never exited, so a caller that keeps

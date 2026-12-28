@@ -369,16 +369,24 @@ func (w *Worker) moveSession(src *Worker, id int64) {
 	src.interestMu.Lock()
 	foi, has := src.interest.SessionFOI(sid)
 	known := src.interest.RemoveFOI(sid)
+	// A second move can precede the destination's first grid pass. In
+	// that case the Manager is still empty and the original known IDs
+	// and revision floors are already detached from the previous Worker.
+	previous, inTransit := src.restoreKnown[sid]
 	delete(src.restoreKnown, sid)
 	groups := src.visibility.SessionGroups(sid)
 	src.visibility.RemoveSession(sid)
 	revisions := src.foiOrphanKnown[sid]
 	delete(src.foiOrphanKnown, sid)
-	if revisions == nil {
+	if revisions == nil && has {
 		revisions = make(map[int64]uint64)
 	}
-	for eid := range known {
-		revisions[eid] = src.reg.ExitRevision(eid)
+	if inTransit {
+		known = previous
+	} else {
+		for eid := range known {
+			revisions[eid] = src.reg.ExitRevision(eid)
+		}
 	}
 	src.interestMu.Unlock()
 	w.interestMu.Lock()
@@ -387,8 +395,10 @@ func (w *Worker) moveSession(src *Worker, id int64) {
 	}
 	if has {
 		w.interest.AssignFOI(sid, foi.EntityID, foi.Radius, foi.Margin)
-		w.foiOrphanKnown[sid] = revisions
 		w.restoreKnown[sid] = known
+	}
+	if revisions != nil {
+		w.foiOrphanKnown[sid] = revisions
 	}
 	w.interestMu.Unlock()
 	if t := src.eventualTrackers[sid]; t != nil {
@@ -422,6 +432,18 @@ func (s *Server) onlyWorkerArrivals() bool {
 	return true
 }
 
+// appendArrivalLocked builds the reliable refresh from the complete decision.
+// With a missing FOI anchor frozen local members are absent from Stayed.
+func (s *Server) appendArrivalLocked(dst []int64, sid int64) ([]int64, map[int64]struct{}) {
+	known := s.interest.Known(sid)
+	start := len(dst)
+	for id := range known {
+		dst = append(dst, id)
+	}
+	slices.Sort(dst[start:])
+	return dst, known
+}
+
 // reconcileArrivalsLocked refreshes just the transferred sessions. Their
 // restored known sets already contributed to hysteresis in ComputeDiffsInto.
 // On the datagram lane, the resulting enters and exits also retire any
@@ -436,13 +458,10 @@ func (s *Server) reconcileArrivalsLocked() map[int64]map[int64]uint64 {
 			continue
 		}
 		span := &a.Sessions[i]
-		known := s.interest.Known(sid)
 		span.EnterStart = int32(len(a.Entered))
-		for id := range known {
-			a.Entered = append(a.Entered, id)
-		}
+		var known map[int64]struct{}
+		a.Entered, known = s.appendArrivalLocked(a.Entered, sid)
 		span.EnterEnd = int32(len(a.Entered))
-		slices.Sort(a.Entered[span.EnterStart:])
 		span.StayedDirect = nil
 		span.StayEnd = span.StayStart
 		// Old surroundings can be entirely unknown on the destination.
