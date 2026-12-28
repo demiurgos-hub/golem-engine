@@ -683,7 +683,7 @@ func TestPartitionConcurrentDiffAndStreamSubmission(t *testing.T) {
 		if err := w.runInterestTick(); err != nil {
 			t.Fatal(err)
 		}
-		if w.updatingGrid || len(w.diffArena.Sessions) != 0 {
+		if len(w.audience.queued) != 0 || len(w.diffArena.Sessions) != 0 {
 			t.Fatal("delivery did not finish the interest pass")
 		}
 		if i != 0 && len(w.streamPass.jobs) != n {

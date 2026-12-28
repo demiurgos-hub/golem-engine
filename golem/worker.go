@@ -69,7 +69,6 @@ type Worker struct {
 	gate           sync.Mutex
 	sessionMu      sync.RWMutex // writers run in the Worker's execution slot
 	audience       *audiencePass
-	updatingGrid   bool
 	localSessions  map[int64]*sessionRoute
 	ordered        []golemnet.SessionEntry
 	inbox          replicaTransport

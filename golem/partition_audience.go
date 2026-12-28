@@ -109,12 +109,14 @@ func (w *Worker) filterArrival(sid int64, known map[int64]struct{}) {
 }
 
 type audienceChange struct {
-	id, sid int64
-	enter   bool
+	id, sid  int64
+	enter    bool
+	lifetime uint64 // captured under the shard lock for pending enters
 }
 
 type audiencePass struct {
 	changes [audienceShards][]audienceChange // Worker-local, reused across ticks
+	queued  map[int64]bool                   // sessions awaiting a reliable spawn batch
 	mu      sync.Mutex
 	retired map[int64]struct{} // written by deleting Workers
 }
@@ -163,18 +165,24 @@ func (w *Worker) stageAudience(sid int64, entered, exited []int64) {
 	}
 	for _, id := range exited {
 		i := audienceBucket(id)
-		w.audience.changes[i] = append(w.audience.changes[i], audienceChange{id, sid, false})
+		w.audience.changes[i] = append(w.audience.changes[i], audienceChange{id: id, sid: sid})
 	}
+	if len(entered) == 0 {
+		return
+	}
+	if w.audience.queued == nil {
+		w.audience.queued = make(map[int64]bool)
+	}
+	w.audience.queued[sid] = false
 	for _, id := range entered {
 		i := audienceBucket(id)
-		w.audience.changes[i] = append(w.audience.changes[i], audienceChange{id, sid, true})
+		w.audience.changes[i] = append(w.audience.changes[i], audienceChange{id: id, sid: sid, enter: true})
 	}
 }
 
-// Commit only the changed memberships, after reconciliation has supplied
-// exits for missing prior IDs. A shard lock covers all of this pass's
-// changes for an entity so a query cannot see a half-applied audience.
-func (w *Worker) commitAudiences(diffs map[int64]*interest.Diff) {
+// Commit exits before any replication callbacks and keep prior members
+// eligible through arrival refreshes. New members wait for their spawns.
+func (w *Worker) prepareAudiences(diffs map[int64]*interest.Diff) {
 	if diffs != nil {
 		for sid, d := range diffs {
 			w.stageAudience(sid, d.Entered, d.Exited)
@@ -188,11 +196,13 @@ func (w *Worker) commitAudiences(diffs map[int64]*interest.Diff) {
 			w.stageAudience(d.SessionID, a.Entered[d.EnterStart:d.EnterEnd], a.Exited[d.ExitStart:d.ExitEnd])
 		}
 	}
-	for i, changes := range w.audience.changes {
+	p := w.audience
+	for i, changes := range p.changes {
 		if len(changes) == 0 {
 			continue
 		}
 		shard := &w.gateway.audiences[i]
+		pending := changes[:0]
 		shard.Lock()
 		for _, c := range changes {
 			e, ok := shard.entities[c.id]
@@ -210,6 +220,50 @@ func (w *Worker) commitAudiences(diffs map[int64]*interest.Diff) {
 				}
 				continue
 			}
+			if e.sessions[c.sid] != nil {
+				e.sessions[c.sid] = w
+				continue
+			}
+			c.lifetime = e.lifetime
+			pending = append(pending, c)
+		}
+		shard.Unlock()
+		p.changes[i] = pending
+	}
+}
+
+// Each recipient's enters share one reliable batch, even in datagram mode.
+func (s *Server) audienceSpawnsQueued(sid int64) {
+	if s.Partitioned() {
+		s.worker.audience.queued[sid] = true
+	}
+}
+
+// Publish accepted batches together per shard, including on an error after
+// partial submission. OnUpdates or a concurrent RemoveFOI can revoke a
+// decision while we serialize, and another Worker can replace a lifetime.
+func (w *Worker) commitAudienceEnters() {
+	p := w.audience
+	if len(p.queued) == 0 {
+		return
+	}
+	w.interestMu.Lock()
+	defer w.interestMu.Unlock()
+	for i, changes := range p.changes {
+		if len(changes) == 0 {
+			continue
+		}
+		shard := &w.gateway.audiences[i]
+		shard.Lock()
+		for _, c := range changes {
+			e := shard.entities[c.id]
+			if c.lifetime != e.lifetime {
+				p.invalidate(c.id)
+				continue
+			}
+			if !p.queued[c.sid] || !w.interest.SessionKnows(c.sid, c.id) {
+				continue
+			}
 			if e.sessions == nil {
 				e.sessions = make(map[int64]*Worker)
 				shard.entities[c.id] = e
@@ -217,6 +271,7 @@ func (w *Worker) commitAudiences(diffs map[int64]*interest.Diff) {
 			e.sessions[c.sid] = w
 		}
 		shard.Unlock()
-		w.audience.changes[i] = changes[:0]
+		p.changes[i] = changes[:0]
 	}
+	clear(p.queued)
 }

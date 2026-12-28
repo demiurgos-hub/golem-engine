@@ -339,6 +339,9 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 			return stats, false, err
 		}
 		stats.add(sent)
+		if len(diff.Entered) != 0 {
+			s.audienceSpawnsQueued(sessionID)
+		}
 		streamReplicas.commit(s)
 	}
 	if sessionDatagrams {

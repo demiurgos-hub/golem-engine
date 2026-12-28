@@ -2888,19 +2888,10 @@ func (s *Server) snapshotInterestDiffs(in map[int64]*interest.Diff) map[int64]*i
 	return s.tickDiffs
 }
 
-// Keep the shared audience unchanged during the grid scan. The diff helper
-// can take over this critical section for a large stream pass.
-func (s *Server) beginInterestPass() {
-	s.interestMu.Lock()
-	if s.Partitioned() {
-		s.worker.updatingGrid = true
-	}
-}
-
+// The diff helper can take over this critical section for a large stream pass.
 func (s *Server) endInterestPass(diffs map[int64]*interest.Diff) {
 	if s.Partitioned() {
-		s.worker.commitAudiences(diffs)
-		s.worker.updatingGrid = false
+		s.worker.prepareAudiences(diffs)
 	}
 	s.interestMu.Unlock()
 }
@@ -2913,9 +2904,12 @@ func (s *Server) runInterestTick() error {
 	// no later than this pass's known-set decision.
 	resyncs := s.takeEntityResyncs()
 
-	s.beginInterestPass()
+	s.interestMu.Lock()
 	s.interest.UpdateGrid(s.reg)
 	if s.Partitioned() {
+		// Also finish partial submissions and the parallel stream path,
+		// which bypasses finishInterestPass and only defers stayed deltas.
+		defer s.worker.commitAudienceEnters()
 		s.worker.resetReusedIDs()
 		for sid, known := range s.worker.restoreKnown {
 			s.worker.filterArrival(sid, known)
@@ -3040,6 +3034,9 @@ func (s *Server) runInterestTick() error {
 // finishInterestPass runs only after successful delivery. The stream arena
 // can flush deltas straight to slots without populating result.Deltas.
 func (s *Server) finishInterestPass(result *registry.FlushResult, total eventualStateSendStats, deltasFlushed int) {
+	if s.Partitioned() {
+		s.worker.commitAudienceEnters() // before replication observers
+	}
 	s.recordOrphanRemovals(result)
 	s.cleanupVisibilityForRemovals(result.Removals)
 	s.storeReplicationSnapshot(total.streamBatchedFrames, total.streamWireMsgs, total.datagramBatchedFrames, total.datagramWirePayloads, deltasFlushed)
@@ -3428,6 +3425,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 					continue
 				}
 				return err
+			}
+			if span.EnterStart < span.EnterEnd {
+				s.audienceSpawnsQueued(sid)
 			}
 			streamReplicas.commit(s)
 			total.streamBatchedFrames += len(streamFrames)
@@ -4139,6 +4139,9 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 					continue
 				}
 				return err
+			}
+			if span.EnterStart < span.EnterEnd {
+				s.audienceSpawnsQueued(sid)
 			}
 			streamReplicas.commit(s)
 			total.streamBatchedFrames += len(streamFrames)

@@ -109,7 +109,7 @@ func TestPartitionAudienceVisibilityAndReuse(t *testing.T) {
 	if err := b.AssignFOI(second, 2, 10, 2); err != nil {
 		t.Fatal(err)
 	}
-	b.beginInterestPass()
+	b.interestMu.Lock()
 	b.interest.UpdateGrid(b.reg)
 	b.interest.ComputeDiffsInto(&b.diffArena, nil)
 	a.DeleteEntity(3)
@@ -118,6 +118,8 @@ func TestPartitionAudienceVisibilityAndReuse(t *testing.T) {
 	}
 	a.SetEntityVisibilityGroup(3, "private")
 	b.endInterestPass(nil)
+	b.audienceSpawnsQueued(second) // even if the old replica's batch succeeded
+	b.commitAudienceEnters()
 	b.diffArena.Reset()
 	requireAudience(t, root, 3)
 	driveWorker(t, a)
