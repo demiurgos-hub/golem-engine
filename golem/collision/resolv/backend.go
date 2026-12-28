@@ -2,6 +2,7 @@ package collisionresolv
 
 import (
 	"math"
+	"sync"
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"github.com/demiurgos-hub/golem-engine/golem/collision/internal/querygeom"
@@ -36,6 +37,19 @@ func New() *ResolvBackend {
 // Add registers a collision shape for the given entity.
 // Unrecognised shape types are silently ignored.
 func (b *ResolvBackend) Add(entityID int64, shape collision.Shape, layer, mask uint32, trigger bool) {
+	rs := makeShape(shape)
+	if rs != nil {
+		b.entries[entityID] = entry{id: entityID, shape: rs, origShape: shape, layer: layer, mask: mask, trigger: trigger}
+	}
+}
+
+// Resolv assigns process-wide IDs in both constructors. Simulation and
+// intersection tests remain independent across Workers.
+var shapeConstruction sync.Mutex
+
+func makeShape(shape collision.Shape) resolv.IShape {
+	shapeConstruction.Lock()
+	defer shapeConstruction.Unlock()
 	var rs resolv.IShape
 	switch s := shape.(type) {
 	case collision.Circle:
@@ -49,10 +63,8 @@ func (b *ResolvBackend) Add(entityID int64, shape collision.Shape, layer, mask u
 			hw, hh,
 			-hw, hh,
 		})
-	default:
-		return
 	}
-	b.entries[entityID] = entry{id: entityID, shape: rs, origShape: shape, layer: layer, mask: mask, trigger: trigger}
+	return rs
 }
 
 // LandingTest captures a shape and its filtering for a teleport query.
@@ -67,19 +79,7 @@ func (b *ResolvBackend) LandingTest(id int64) func(collision.Backend, float64, f
 		if !ok {
 			return false
 		}
-		probe := New()
-		probe.Add(id, shape, layer, mask, false)
-		probe.Update(id, x, y)
-		for other, v := range d.entries {
-			if other == id || v.trigger || v.mask&layer == 0 || mask&v.layer == 0 {
-				continue
-			}
-			hit := probe.entries[id].shape.Intersection(v.shape)
-			if !hit.IsEmpty() && math.Hypot(hit.MTV.X, hit.MTV.Y) > tolerance {
-				return false
-			}
-		}
-		return true
+		return d.canPlace(shape, layer, mask, x, y, tolerance, map[int64]bool{id: true})
 	}
 }
 
