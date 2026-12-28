@@ -1,11 +1,11 @@
 ---
-description: Single-process partitioning with independent Worker ticks, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery and physical replicas.
+description: Single-process partitioning with independent Worker ticks, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas.
 globs:
   - golem/partition*.go
   - golem/worker*.go
   - golem/gateway.go
   - golem/replica*.go
-  - golem/eventual_state*.go
+  - golem/eventual_*.go
   - golem/owner_replication.go
   - golem/handoff.go
   - examples/partition/**/*
@@ -13,6 +13,8 @@ alwaysApply: false
 ---
 
 # Single-process partitioning
+
+Move pending stream refreshes with the session tracker. Route ordered receipts through the Gateway to the current session Worker. Batch invalidations of retired replica feedback before loss processing and keep feedback for unrelated entities.
 
 Retain an authorized full state for each replica projection. Compact datagram delivery needs a matching generation, ownership, revision and field mask. Fence late feedback when local authority changes. Retry only records covered by the current immutable projection and refresh reliably when necessary. Suppress private-only changes for public viewers. Stream-only servers skip compact encoding. Sample TakeReplicaStats once per interval on the Worker tick.
 

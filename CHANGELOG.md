@@ -45,6 +45,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- WebTransport clients no longer miss a reliable ownership or recovery update when a newer datagram arrives first. The server keeps updates for the affected entities on the stream until the client acknowledges the refresh.
+
 - Cross-Worker events can reach existing viewers during `OnRemove`. A new viewer becomes eligible after the spawn batch enters its reliable queue. Worker world-data pushes now include assigned connections awaiting `OnConnect`.
 
 - Replication reports refused reliable batches when a connection closes or its send queue fills. Traffic counters exclude those batches.
