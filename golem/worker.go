@@ -464,9 +464,7 @@ type authority struct {
 	worker               *Worker
 	generation, lifetime uint64
 	landing              Point
-	// Each generation has a single invalidation flag. Local replicas can
-	// verify a cached directory entry without reading the shared map.
-	revoked *atomic.Bool
+	revoked *authorityFence
 }
 
 // AuthorityGeneration captures a fence for asynchronous work on an entity.
@@ -487,6 +485,12 @@ func (g *Gateway) authority(id int64) authority {
 	if a == nil {
 		return authority{}
 	}
+	if pending, ok := a.(*authorityChange); ok {
+		if !pending.previous.revoked.Load() {
+			return pending.previous
+		}
+		return pending.next
+	}
 	return a.(authority)
 }
 
@@ -499,7 +503,7 @@ func (w *Worker) claim(id int64) error {
 		return fmt.Errorf("golem: entity ID %d is already present", id)
 	}
 	v := g.version.Add(1)
-	if _, exists := g.owners.LoadOrStore(id, authority{worker: w, generation: v, lifetime: v, revoked: new(atomic.Bool)}); exists {
+	if _, exists := g.owners.LoadOrStore(id, authority{worker: w, generation: v, lifetime: v, revoked: new(authorityFence)}); exists {
 		return fmt.Errorf("golem: duplicate entity ID %d", id)
 	}
 	for n := atomic.LoadInt64(&g.root.idCounter); id > n && !atomic.CompareAndSwapInt64(&g.root.idCounter, n, id); n = atomic.LoadInt64(&g.root.idCounter) {

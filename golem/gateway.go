@@ -19,7 +19,7 @@ type Gateway struct {
 	workers        []*Worker
 	audiences      *audienceIndex // partitioned servers only
 	routes         sync.Map       // session ID -> *sessionRoute
-	owners         sync.Map       // entity ID -> authority
+	owners         sync.Map       // entity ID -> authority, briefly *authorityChange during handoff
 	version, token atomic.Uint64
 }
 

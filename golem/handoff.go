@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"sync/atomic"
 	"time"
 
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
@@ -261,12 +260,9 @@ func (w *Worker) adopt(h *handoff) error {
 	}
 	w.finishServices(e)
 	w.SetEntityVisibilityGroup(id, group)
-	a.worker = w
-	a.landing = q
-	a.generation = w.gateway.version.Add(1)
-	a.revoked.Store(true)
-	a.revoked = new(atomic.Bool)
-	w.gateway.owners.Store(id, a)
+	change := w.nextAuthority(id, a, q)
+	w.gateway.publishAuthority([]authorityChange{change})
+	a = change.next
 	pub := src.published[id]
 	delete(src.published, id)
 	if pub == nil {

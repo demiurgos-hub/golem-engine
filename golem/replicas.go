@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"iter"
 	"slices"
-	"sync/atomic"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
@@ -64,7 +63,7 @@ type sample struct {
 // The backend's predicted pose never overwrites the accepted network sample.
 type replica struct {
 	sample             *sample
-	revoked            *atomic.Bool
+	revoked            *authorityFence
 	handle             *registry.DirtyHandle
 	dirty, incremental bool
 	local              localBody
@@ -353,7 +352,7 @@ func (w *Worker) publishEntity(e Entity) error {
 
 func (w *Worker) forget(id int64) {
 	if a, ok := w.gateway.owners.LoadAndDelete(id); ok {
-		a.(authority).revoked.Store(true)
+		a.(authority).revoked.revoke()
 	}
 	delete(w.published, id)
 	delete(w.paths, id)
@@ -371,7 +370,7 @@ func (w *Worker) receiveReplicas() error {
 	for _, u := range batch {
 		id := u.id
 		r := w.replicas[id]
-		var revoked *atomic.Bool
+		var revoked *authorityFence
 		if r != nil && r.sample.Generation == u.generation {
 			revoked = r.revoked
 			if r.sample.Sequence >= u.seq || revoked.Load() {
@@ -413,7 +412,7 @@ func (w *Worker) receiveReplicas() error {
 	return nil
 }
 
-func (w *Worker) acceptSample(s *sample, revoked *atomic.Bool) error {
+func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 	id := s.ID
 	r := w.replicas[id]
 	if r != nil {
