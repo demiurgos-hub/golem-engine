@@ -43,6 +43,9 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Chipmunk pivots report the moving body position by default. To report a door's stationary hinge instead, set `GameplayPivot: true` on its managed static pivot. Kinematic facing stays under game control.
+- Chipmunk and Resolv preserve existing overlaps across ordinary crossings, validate newly applicable schema colliders and honor explicit teleport tolerances. Chipmunk wakes teleported assemblies. Unrelated native collision handlers no longer block a transfer.
+
 - Box3D preserves ordinary hinge behavior and older checkpoints. Removing or disabling a hinge keeps the accepted pose valid. Existing single-Worker games can still reset jointed parts outside explicit groups.
 - Box3D transfers preserve sleeping contacts and apply each assembly's placement allowance to helper bodies. Teleports wake enabled movable bodies. Queued operations against retired replica handles no longer stop the server.
 

@@ -1,9 +1,12 @@
 package golem
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"math"
+	"sync/atomic"
+	"time"
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
@@ -69,11 +72,11 @@ func (w *Worker) layerFilter2D(layer string) (*collision.LayerFilter, error) {
 func prepareTransfer2D(tx *workerTransfer) (transferStage, error) {
 	src, dst := tx.src, tx.dst
 	from := src.backend2D()
-	if from == nil {
+	if from == nil && dst.space0.layers == nil {
 		return transferStage{}, nil
 	}
 	b, ok := from.(collision.WorkerBackend)
-	if !ok {
+	if from != nil && !ok {
 		if !src.Partitioned() && tx.teleport && len(tx.members) == 1 {
 			// A legacy local backend needs only its original placement and
 			// teleport hooks. finishServices updates entity-driven shapes.
@@ -94,14 +97,26 @@ func prepareTransfer2D(tx *workerTransfer) (transferStage, error) {
 		return transferStage{}, src.validateBackend(from)
 	}
 	move := collision.Transfer{Members: make([]collision.TransferMember, len(tx.members)), Teleport: tx.teleport, MaxPenetration: float64(tx.placement.MaxPenetration)}
+	if !tx.teleport {
+		move.SameEntity = func(id int64) bool {
+			a, left := src.contactIdentity(id)
+			b, right := dst.contactIdentity(id)
+			return left && right && a == b
+		}
+	}
 	if tx.teleport {
 		q := tx.transform.Rotation
 		if q.X != 0 || q.Y != 0 {
 			// A 3D-only group may rotate freely on a Worker which also
 			// hosts a planar simulation for unrelated entities.
 			for _, m := range tx.members {
-				if projection, err := b.ProjectBody(m.id); err != nil || projection != nil {
+				if _, schema := m.entity.(ColliderProvider); schema && dst.space0.layers != nil {
 					return transferStage{}, fmt.Errorf("golem: nonplanar rotation of 2D body %d: %w", m.id, p.ErrUnsupported)
+				}
+				if b != nil {
+					if projection, err := b.ProjectBody(m.id); err != nil || projection != nil {
+						return transferStage{}, fmt.Errorf("golem: nonplanar rotation of 2D body %d: %w", m.id, p.ErrUnsupported)
+					}
 				}
 			}
 			return transferStage{}, nil
@@ -109,30 +124,110 @@ func prepareTransfer2D(tx *workerTransfer) (transferStage, error) {
 		move.Angle = math.Remainder(2*math.Atan2(float64(q.Z), float64(q.W)), 2*math.Pi)
 		move.Translation = collision.Vec2{X: float64(tx.transform.Position.X), Y: float64(tx.transform.Position.Y)}
 	}
+	additions, err := tx.planarMembers(b, move.Members)
+	if err != nil {
+		return transferStage{}, err
+	}
+	var stage transferStage
+	if b != nil {
+		existing, err := b.PrepareTransfer(dst.backend2D(), move)
+		if err != nil {
+			return transferStage{}, fmt.Errorf("golem: 2D transfer from Worker %d (%T) to Worker %d (%T): %w", src.id, b, dst.id, dst.backend2D(), err)
+		}
+		stage = transferStage{validate: existing.Validate, rollback: existing.Rollback, commit: existing.Commit, after: existing.After}
+	}
+	if additions == nil {
+		return stage, nil
+	}
+	// Use the full member list for both stages so each excludes all of the
+	// group's destination replicas. Only the live source has handles to remap.
+	stages := transferStages{stage}
+	added, err := additions.PrepareTransfer(dst.backend2D(), move)
+	if err != nil {
+		return transferStage{}, errors.Join(fmt.Errorf("golem: Worker %d staging new 2D colliders: %w", dst.id, err), stages.rollback())
+	}
+	stages = append(stages, transferStage{validate: added.Validate, rollback: added.Rollback, commit: added.Commit})
+	return transferStage{validate: stages.validate, rollback: stages.rollback, commit: stages.commit, after: stages.after}, nil
+}
+
+// A region without layers may have direct registrations or no backend at
+// all. Only synthesize a schema collider when no source registration exists.
+func (tx *workerTransfer) planarMembers(b collision.WorkerBackend, members []collision.TransferMember) (collision.WorkerBackend, error) {
+	src, dst := tx.src, tx.dst
+	var additions collision.WorkerBackend
 	for i, m := range tx.members {
-		member := &move.Members[i]
+		member := &members[i]
 		member.ID = m.id
 		member.Position = collision.Vec2{X: float64(m.to.Position.X), Y: float64(m.to.Position.Y)}
 		if r := dst.replicas[m.id]; r != nil && r.local.projectionBackend != nil {
 			member.ReplaceReplica = sameService(dst.backend2D(), r.local.projectionBackend)
 		}
-		if provider, ok := m.entity.(ColliderProvider); ok && src.space0.layers != nil {
-			_, name, _ := provider.Collider()
-			if _, err := src.layerFilter2D(name); err != nil {
-				return transferStage{}, err
-			}
-			filter, err := dst.layerFilter2D(name)
-			if err != nil {
-				return transferStage{}, err
-			}
-			member.Filter = filter
+		provider, schema := m.entity.(ColliderProvider)
+		if !schema || src.space0.layers == nil && dst.space0.layers == nil {
+			continue
 		}
+		shape, name, trigger := provider.Collider()
+		if src.space0.layers != nil {
+			if _, err := src.layerFilter2D(name); err != nil {
+				return nil, err
+			}
+		}
+		exists := src == dst
+		if !exists && b != nil {
+			project, err := b.ProjectBody(m.id)
+			if err != nil {
+				return nil, fmt.Errorf("golem: Worker %d cannot inspect 2D registration for entity %d: %w", src.id, m.id, err)
+			}
+			exists = project != nil
+		}
+		if exists && src.space0.layers == nil {
+			continue // Keep a direct registration's own filter.
+		}
+		filter, err := dst.layerFilter2D(name)
+		if err != nil {
+			return nil, err
+		}
+		member.Filter = filter
+		if exists {
+			continue
+		}
+		if additions == nil {
+			factory, ok := dst.backend2D().(collision.TransferSourceFactory)
+			if !ok {
+				return nil, fmt.Errorf("golem: Worker %d backend %T lacks NewTransferSource for schema collider %d: %w", dst.id, dst.backend2D(), m.id, p.ErrUnsupported)
+			}
+			additions = factory.NewTransferSource()
+			if nilService(additions) || sameService(additions, b) || sameService(additions, dst.backend2D()) {
+				return nil, fmt.Errorf("golem: Worker %d needs a private 2D transfer source: %w", dst.id, p.ErrUnsupported)
+			}
+		}
+		if !validSchemaShape2D(shape) {
+			return nil, fmt.Errorf("golem: invalid 2D schema collider for entity %d: %w", m.id, p.ErrInvalid)
+		}
+		additions.Add(m.id, shape, filter.Layer, filter.Mask, trigger)
+		additions.Update(m.id, member.Position.X, member.Position.Y)
 	}
-	stage, err := b.PrepareTransfer(dst.backend2D(), move)
-	if err != nil {
-		return transferStage{}, fmt.Errorf("golem: 2D transfer from Worker %d (%T) to Worker %d (%T): %w", src.id, b, dst.id, dst.backend2D(), err)
+	return additions, nil
+}
+
+func validSchemaShape2D(shape collision.Shape) bool {
+	switch s := shape.(type) {
+	case collision.Circle:
+		return s.R > 0 && !math.IsInf(s.R, 0)
+	case collision.AABB:
+		return s.W > 0 && s.H > 0 && !math.IsInf(s.W, 0) && !math.IsInf(s.H, 0)
 	}
-	return transferStage{validate: stage.Validate, rollback: stage.Rollback, commit: stage.Commit, after: stage.After}, nil
+	return false
+}
+
+// A region may intentionally have no physical replicas. Bound diagnostics
+// across all its neighbours without retaining any Worker or entity IDs.
+var captureLog2D, correctionLog2D atomic.Int64
+
+func allowProjectionLog(next *atomic.Int64) bool {
+	now := time.Now().UnixNano()
+	prev := next.Load()
+	return now >= prev && next.CompareAndSwap(prev, now+int64(time.Second))
 }
 
 func (w *Worker) captureProjection2D(id int64, c *physicalCopy, b collision.WorkerBackend) {
@@ -142,7 +237,9 @@ func (w *Worker) captureProjection2D(id int64, c *physicalCopy, b collision.Work
 	}
 	project, err := b.ProjectBody(id)
 	if err != nil {
-		log.Printf("golem: Worker %d entity %d skipping 2D projection from %T: %v", w.id, id, b, err)
+		if allowProjectionLog(&captureLog2D) {
+			log.Printf("golem: Worker %d entity %d skipping 2D projection from %T: %v", w.id, id, b, err)
+		}
 		return
 	}
 	c.projection = project
@@ -180,7 +277,9 @@ func (w *Worker) correctProjection2D(id int64, local *localBody, c *physicalCopy
 	}
 	if err != nil {
 		local.removeProjection2D(id)
-		log.Printf("golem: Worker %d entity %d skipping 2D projection on %T: %v", w.id, id, b, err)
+		if allowProjectionLog(&correctionLog2D) {
+			log.Printf("golem: Worker %d entity %d skipping 2D projection on %T: %v", w.id, id, b, err)
+		}
 		return
 	}
 	local.projectionBackend = b

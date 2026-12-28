@@ -17,7 +17,9 @@ SimpleBackend.CanTransfer may preserve an existing overlap with the same solid o
 
 RemoveProjection must check that the registration is still a replica. A direct registration can replace a remote copy before a failed correction or exit. Cleanup must leave the local replacement intact.
 
-Keep Chipmunk joint identity separate from native pointers. Retain authored settings without public getters, inspect native adjacency for unmanaged constraints and stop at static endpoints. Read a directly attached pivot from the static side. Keep the Chipmunk body and Resolv shape construction locks around their respective process-wide ID allocations. Placement must respect both filters, triggers, penetration tolerance and the complete group exclusion set.
+Keep Chipmunk joint identity separate from native pointers. Retain authored settings without public getters, inspect native adjacency for unmanaged constraints and stop at static endpoints. Only a managed static pivot with GameplayPivot enabled changes readback to the static endpoint. Kinematic facing remains game-owned. Keep the Chipmunk body and Resolv shape construction locks around their respective process-wide ID allocations. Placement must respect both filters, triggers, penetration tolerance and the complete group exclusion set.
+
+On ordinary crossings, SameEntity prevents treating an ID reused for a different lifetime as an existing overlap. Matching raw static terrain must have the same transform and geometry. Use TransferSourceFactory to stage newly applicable schema colliders alongside existing registrations. Wake teleported assemblies. Keep ordinary handoff sleep and limit diagnostic volume without suppressing subsequent projection attempts.
 
 Partitioned transfer uses the optional collision.WorkerBackend extension. Keep portable pose, topology, placement, immutable replica projections and staged migration separate from the ordinary Backend interface. Project only the authoritative pose of anchored fixtures. A transfer stages the complete component and excludes its own destination copies during placement.
 
