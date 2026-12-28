@@ -8,6 +8,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Use Chipmunk's `AddJoint` with a `JointDesc` to create managed constraints. Use `Joint` to resolve a `JointID` on its current backend. Directly registered Resolv shapes now support staged placement checks and transfer with their filters and trigger settings.
+
 - Keep vehicles, occupants and other related entities together with `Worker.SetAuthorityGroup`. Query the lead with `AuthorityGroup` and remove explicit links with `RemoveAuthorityGroup`. The lead controls region changes. Teleporting it moves the entire group and rejects the move if any member cannot land.
 - Box3D can capture and import complete jointed assemblies, including helper bodies and shared collider shapes. A hinge anchored to static geometry keeps its gameplay pivot fixed when the body anchor is at the hinge.
 
