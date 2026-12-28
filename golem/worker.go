@@ -78,6 +78,7 @@ type Worker struct {
 	transfers      chan *handoff
 	pending        map[*handoff]bool
 	outgoing       map[int64]*handoff
+	groups         map[int64]*authorityGroup
 	paths          map[int64]*NavAgent
 	restoreKnown   map[int64]map[int64]struct{}
 	admission      func(int64, Point) error
@@ -148,9 +149,12 @@ func (w *Worker) OnTick(fn func(float64, *Worker)) {
 }
 
 // OnDeparture registers cleanup of local indexes at a committed handoff.
+// Every member still belongs to the source during these notifications.
+// Do not mutate transferred entities, attachments, or backend topology.
 func (w *Worker) OnDeparture(fn func(Entity, WorkerID)) { w.depart = fn }
 
 // OnArrival registers setup of local indexes after a committed handoff.
+// All members, authority records and avatar routes are installed first.
 func (w *Worker) OnArrival(fn func(Entity, WorkerID)) { w.arrive = fn }
 
 // NewPartitionedServer prepares independent simulation loops sharing one endpoint.

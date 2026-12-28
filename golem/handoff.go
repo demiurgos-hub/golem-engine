@@ -3,7 +3,6 @@ package golem
 import (
 	"cmp"
 	"errors"
-	"fmt"
 	"slices"
 	"sort"
 	"time"
@@ -27,12 +26,12 @@ type TeleportTarget struct {
 }
 
 type handoff struct {
-	id     int64
-	source *Worker
-	gen    uint64
-	target *TeleportTarget
-	result chan error
-	start  time.Time
+	id        int64
+	source    *Worker
+	component authorityComponent
+	target    *TeleportTarget
+	result    chan error
+	start     time.Time
 }
 
 func (h *handoff) complete(err error) {
@@ -50,83 +49,58 @@ func targetPoint(e Entity, t TeleportTarget) Point {
 	return Point{float64(t.Position.X), float64(t.Position.Y)}
 }
 
-// Teleport requests a direct transfer on the authoritative Worker tick.
-// Read the single completion asynchronously. Never wait from a tick callback.
+// Teleport moves a lead and its complete authority group on the authoritative
+// Worker tick. Placement and admission must succeed for every member. Read
+// the single completion asynchronously. Never wait from a tick callback.
 func (w *Worker) Teleport(id int64, t TeleportTarget) <-chan error {
 	result := make(chan error, 1)
-	complete := func(err error) <-chan error {
-		result <- err
-		close(result)
-		return result
+	h := &handoff{id: id, source: w, target: &t, result: result, start: time.Now()}
+	if err := w.requestTeleport(h); err != nil {
+		h.complete(err)
 	}
+	return result
+}
+
+func (w *Worker) requestTeleport(h *handoff) error {
 	w.lifeMu.Lock()
 	stopped := w.life == lifecycleStopped || w.life == lifecycleStopping
 	w.lifeMu.Unlock()
 	if stopped {
-		return complete(ErrServerNotRunning)
+		return ErrServerNotRunning
 	}
-	e, ok := w.Get(id)
-	if !ok {
-		return complete(ErrAuthority)
+	if w.transferring || w.outgoing[h.id] != nil {
+		return ErrWorkerBusy
 	}
+	t := h.target
 	if !t.Position.Valid() || !p.Finite(t.Placement.MaxPenetration) || t.Placement.MaxPenetration < 0 || t.Rotation != (p.Quat{}) && !t.Rotation.Valid() {
-		return complete(p.ErrInvalid)
+		return p.ErrInvalid
 	}
-	q := targetPoint(e, t)
-	dest, valid := w.partition.Locate(q)
+	e, ok := w.Get(h.id)
+	if !ok {
+		return ErrAuthority
+	}
+	dest, valid := w.partition.Locate(targetPoint(e, *t))
 	if !valid {
-		return complete(p.ErrInvalid)
+		return p.ErrInvalid
 	}
-	if _, ok := e.(registry.Spatial3DEntity); ok {
-		if _, ok := e.(registry.Position3DWriter); !ok {
-			return complete(p.ErrUnsupported)
+	if err := h.resolve(); err != nil {
+		return err
+	}
+	for _, m := range h.component.members {
+		entity, _ := w.Get(m.id)
+		if _, spatial := entity.(registry.Spatial3DEntity); spatial {
+			if _, ok := entity.(registry.Position3DWriter); !ok {
+				return p.ErrUnsupported
+			}
+		} else if _, ok := entity.(PositionWriter); !ok {
+			return p.ErrUnsupported
 		}
-	} else if _, ok := e.(PositionWriter); !ok {
-		return complete(p.ErrUnsupported)
-	}
-	if w.outgoing[id] != nil {
-		return complete(ErrWorkerBusy)
 	}
 	if dest == w.id {
-		if err := w.checkLanding(w, id, t); err != nil {
-			return complete(err)
-		}
-		if w.admission != nil {
-			if err := w.admission(id, q); err != nil {
-				return complete(err)
-			}
-		}
-
-		if ps := w.physics; ps != nil && ps.agents[id] != nil {
-			state, err := w.PhysicsBody(id)
-			if err != nil {
-				return complete(err)
-			}
-			pose := state.Anchor
-			pose.Position = t.Position
-			if t.Rotation != (p.Quat{}) {
-				pose.Rotation = t.Rotation
-			}
-			if err := w.TeleportPhysicsWithPolicy(id, pose, t.Placement); err != nil {
-				return complete(err)
-			}
-		} else {
-			if b, ok := w.space0.collision.(mobile2D); ok {
-				b.TeleportBody(id, q.X, q.Y)
-			}
-			setTarget(e, t)
-		}
-		if path := w.paths[id]; path != nil {
-			path.ResetPath()
-		}
-		if n := w.navigation; n != nil && n.agents[id] != nil {
-			w.StopNavigation(id)
-			w.ReprojectNavigation(id)
-		}
-		return complete(nil)
+		h.complete(w.adopt(h))
+		return nil
 	}
-	w.offerMove(id, dest, &t, result)
-	return result
+	return h.offer(dest)
 }
 
 func setTarget(e Entity, t TeleportTarget) {
@@ -137,15 +111,54 @@ func setTarget(e Entity, t TeleportTarget) {
 	}
 }
 
-func (w *Worker) offerMove(id int64, to WorkerID, t *TeleportTarget, result chan error) {
-	h := &handoff{id: id, source: w, gen: w.AuthorityGeneration(id), target: t, result: result, start: time.Now()}
-	// The source is still running. No live pointer is read through the offer.
+func (w *Worker) offerCrossing(id int64, to WorkerID) {
+	if group := w.groups[id]; group != nil && group.lead != id {
+		return
+	}
+	h := &handoff{id: id, source: w, start: time.Now()}
+	if h.resolve() == nil {
+		_ = h.offer(to)
+	}
+}
+
+func (h *handoff) resolve() error {
+	c, err := h.source.resolveGroup(h.id, nil)
+	if err != nil {
+		return err
+	}
+	if c.anchored || c.lead != h.id {
+		return ErrAuthorityGroup
+	}
+	for _, m := range c.members {
+		if h.source.outgoing[m.id] != nil {
+			return ErrWorkerBusy
+		}
+	}
+	h.component = c
+	return nil
+}
+
+func (h *handoff) offer(to WorkerID) error {
+	src := h.source
+	// The receiver cannot examine the source's reservations until it claims
+	// the source slot. One queue admission reserves the entire component.
 	select {
-	case w.gateway.workers[to].transfers <- h:
-		w.outgoing[id] = h
+	case src.gateway.workers[to].transfers <- h:
+		for _, m := range h.component.members {
+			src.outgoing[m.id] = h
+		}
+		return nil
 	default:
-		h.complete(ErrWorkerBusy)
-		w.counters.rejected.Add(1)
+		src.counters.rejected.Add(1)
+		return ErrWorkerBusy
+	}
+}
+
+func (h *handoff) release() {
+	for _, m := range h.component.members {
+		if h.source.outgoing[m.id] == h {
+			delete(h.source.outgoing, m.id)
+		}
 	}
 }
 
@@ -182,7 +195,7 @@ func (w *Worker) acceptPending() {
 		w.counters.waiting.Store(int64(len(w.pending)))
 		if src.outgoing[h.id] == h {
 			err := w.adopt(h)
-			delete(src.outgoing, h.id)
+			h.release()
 			if err != nil {
 				src.counters.rejected.Add(1)
 			} else {
@@ -201,95 +214,6 @@ func (w *Worker) acceptPending() {
 	}
 }
 
-func (w *Worker) adopt(h *handoff) error {
-	src, id := h.source, h.id
-	a := w.gateway.authority(id)
-	if a.worker != src || a.generation != h.gen {
-		return ErrAuthority
-	}
-	e, ok := src.Get(id)
-	if !ok {
-		return ErrAuthority
-	}
-	q := entityPoint(e)
-	if h.target != nil {
-		q = targetPoint(e, *h.target)
-	}
-	if dst, ok := w.partition.Locate(q); !ok || dst != w.id {
-		return ErrAuthority
-	}
-	if w.admission != nil {
-		if err := w.admission(id, q); err != nil {
-			return err
-		}
-	}
-	if _, exists := w.Get(id); exists {
-		return fmt.Errorf("golem: destination already owns %d", id)
-	}
-	if err := src.servicesQuiescent("handoff"); err != nil {
-		return err
-	}
-	if err := w.servicesQuiescent("handoff"); err != nil {
-		return err
-	}
-	if err := w.moveServices(src, e, h.target); err != nil {
-		return err
-	}
-
-	// No fallible preparation remains. Both tick loops stay excluded through
-	// publication, including rebinding the dirty reporter and the session.
-	owner, owned := src.reg.Owner(id)
-	src.interestMu.Lock()
-	group := src.visibility.EntityGroup(id)
-	src.visibility.RemoveEntity(id)
-	src.interestMu.Unlock()
-	src.reg.Withdraw(id, !e.IsGlobal() && !w.partition.sees(src.id, q))
-	if b, ok := e.(ServerBinder); ok {
-		b.BindServer(w.Server)
-	}
-	if owned {
-		mustAdopt(w.reg.AddOwnedWithoutSpawn(e, owner))
-	} else {
-		mustAdopt(w.reg.AddWithoutSpawn(e))
-	}
-	if h.target != nil {
-		setTarget(e, *h.target)
-		if b, ok := e.(registry.StateRevisionBumper); ok {
-			b.BumpStateRevision()
-		}
-	}
-	w.finishServices(e)
-	w.SetEntityVisibilityGroup(id, group)
-	change := w.nextAuthority(id, a, q)
-	w.gateway.publishAuthority([]authorityChange{change})
-	a = change.next
-	pub := src.published[id]
-	delete(src.published, id)
-	if pub == nil {
-		pub = &publication{}
-	}
-	pub.peers.set(w.id, false)
-	pub.generation = a.generation
-	pub.last = nil
-	pub.retry = true
-	w.published[id] = pub
-	if e.IsGlobal() || w.partition.sees(src.id, q) {
-		snap, err := w.capture(e, a.generation, nil)
-		if err == nil {
-			err = src.acceptSample(snap, a.revoked)
-		}
-		if err != nil {
-			w.fault = err
-		}
-		pub.peers.set(src.id, true)
-	}
-	w.moveSession(src, id)
-	if w.arrive != nil {
-		w.arrive(e, src.id)
-	}
-	return nil
-}
-
 func mustAdopt(err error) {
 	if err != nil {
 		panic(err)
@@ -297,7 +221,8 @@ func mustAdopt(err error) {
 }
 
 // AdmitTransfer installs the destination's terrain/streaming coverage check.
-// It runs on the destination tick before any mutation.
+// It runs once per proposed member on the destination tick before any mutation.
+// The check must not change the entities or their services.
 func (w *Worker) AdmitTransfer(fn func(int64, Point) error) { w.admission = fn }
 
 func (w *Worker) moveSession(src *Worker, id int64) {

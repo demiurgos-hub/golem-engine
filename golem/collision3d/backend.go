@@ -48,16 +48,26 @@ func (b *SimpleBackend) LandingTest(id int64) func(Backend, Vec3, float64) bool 
 		if !ok {
 			return false
 		}
-		for other, v := range d.entries {
-			if other == id || v.trigger || v.mask&e.layer == 0 || e.mask&v.layer == 0 {
-				continue
-			}
-			if _, depth, hit := overlap(e.shape, pos, v.shape, v.pos); hit && depth > tolerance {
-				return false
-			}
-		}
-		return true
+		return d.canPlace(e, pos, tolerance, nil)
 	}
+}
+
+// CanPlace checks a proposed solid registration against external geometry,
+// excluding the moving group's members and their local prediction copies.
+func (b *SimpleBackend) CanPlace(shape Shape, layer, mask uint32, pos Vec3, tolerance float64, exclude map[int64]bool) bool {
+	return b.canPlace(entry{shape: shape, layer: layer, mask: mask}, pos, tolerance, exclude)
+}
+
+func (b *SimpleBackend) canPlace(e entry, pos Vec3, tolerance float64, exclude map[int64]bool) bool {
+	for other, v := range b.entries {
+		if (exclude == nil && other == e.id) || exclude[other] || v.trigger || v.mask&e.layer == 0 || e.mask&v.layer == 0 {
+			continue
+		}
+		if _, depth, hit := overlap(e.shape, pos, v.shape, v.pos); hit && depth > tolerance {
+			return false
+		}
+	}
+	return true
 }
 
 // ShapeFor returns this body's registration without sharing mutable backend state.

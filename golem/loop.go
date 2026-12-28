@@ -703,6 +703,9 @@ func (s *Server) DeleteEntity(id int64) {
 		s.gateway.audiences.retire(id)
 		s.worker.forget(id)
 	}
+	if s.worker != nil && s.worker.groups != nil {
+		s.worker.removeGroupMember(id)
+	}
 	s.reg.DeleteEntity(id)
 	ps.clearPendingDelete(id)
 }

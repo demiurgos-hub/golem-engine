@@ -290,7 +290,7 @@ func (w *Worker) publishEntity(e Entity) error {
 	q := entityPoint(e)
 	dst, inside := w.partition.Locate(q)
 	if inside && dst != w.id && w.outgoing[id] == nil {
-		w.offerMove(id, dst, nil, nil)
+		w.offerCrossing(id, dst)
 	}
 	pub := w.published[id]
 	var old *sample
@@ -357,8 +357,8 @@ func (w *Worker) forget(id int64) {
 	delete(w.published, id)
 	delete(w.paths, id)
 	if h := w.outgoing[id]; h != nil {
+		h.release()
 		h.complete(ErrAuthority)
-		delete(w.outgoing, id)
 	}
 }
 

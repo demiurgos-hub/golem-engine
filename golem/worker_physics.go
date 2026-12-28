@@ -8,7 +8,6 @@ import (
 	"slices"
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
-	"github.com/demiurgos-hub/golem-engine/golem/collision3d"
 	"github.com/demiurgos-hub/golem-engine/golem/nav/surface"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
@@ -255,26 +254,6 @@ func (w *Worker) prepareBody(c *physicalCopy, source *physicsAttachment, t *Tele
 	return &a, nil
 }
 
-func (w *Worker) checkLanding(src *Worker, id int64, t TeleportTarget) error {
-	pos := t.Position
-	epsilon := float64(t.Placement.MaxPenetration)
-	if b, ok := src.space0.collision.(interface {
-		LandingTest(int64) func(collision.Backend, float64, float64, float64) bool
-	}); ok {
-		if test := b.LandingTest(id); test != nil && !test(w.space0.collision, float64(pos.X), float64(pos.Y), epsilon) {
-			return errors.New("golem: obstructed 2D teleport")
-		}
-	}
-	if b, ok := src.space0.collision3D.(interface {
-		LandingTest(int64) func(collision3d.Backend, collision3d.Vec3, float64) bool
-	}); ok {
-		if test := b.LandingTest(id); test != nil && !test(w.space0.collision3D, collision3d.Vec3{X: float64(pos.X), Y: float64(pos.Y), Z: float64(pos.Z)}, epsilon) {
-			return errors.New("golem: obstructed 3D teleport")
-		}
-	}
-	return nil
-}
-
 // A loaded profile can still have holes at the requested destination. Do
 // this before removing either physical copy, using only destination handles.
 func (w *Worker) checkNavigationLanding(cfg NavigationAgentConfig, pos p.Vec3) error {
@@ -301,146 +280,11 @@ func (w *Worker) checkNavigationLanding(cfg NavigationAgentConfig, pos p.Vec3) e
 	if projected.Code != surface.Complete || projected.Location == nil || navDistance(point, projected.Location.Position()) > tol {
 		return errors.New("golem: teleport destination lacks navigation support")
 	}
-	if n.backend.CurrentRevision(cfg.Profile) != view.Revision() {
+	if safety := n.regionalSafety(cfg.Profile); safety != nil && (!safety.SafeLocation(projected.Location) || !safety.SafeSegment(point, projected.Location.Position())) {
 		return p.ErrBusy
 	}
-	return nil
-}
-
-func (w *Worker) moveServices(src *Worker, e Entity, t *TeleportTarget) (err error) {
-	id := e.EntityID()
-	if t != nil {
-		if err = w.checkLanding(src, id, *t); err != nil {
-			return err
-		}
-	}
-	c, err := src.capturePhysical(e)
-	if err != nil {
-		return err
-	}
-	if err = w.checkBody(c); err != nil {
-		return err
-	}
-	var agent *navigationAgent
-	if n := src.navigation; n != nil {
-		agent = n.agents[id]
-	}
-	if agent != nil {
-		n := w.navigation
-		if n == nil || !w.NavigationReady().Ready || n.backend.CurrentRevision(agent.config.Profile) == 0 {
-			return p.ErrBusy
-		}
-		if t != nil {
-			if err := w.checkNavigationLanding(agent.config, t.Position); err != nil {
-				return err
-			}
-		}
-	}
-	if src.paths[id] != nil && len(src.paths[id].path) > 0 && w.space0.navBackend == nil {
-		return p.ErrUnsupported
-	}
-	if c != nil && c.body != nil {
-		ps := src.physics
-		if ps.geometryOwns(ps.agents[id].body) {
-			return p.ErrUnsupported
-		}
-		if _, pending := ps.pendingDeletes[id]; pending {
-			return p.ErrBusy
-		}
-		if t == nil && ps.trajectories[id].active() {
-			return p.ErrBusy
-		}
-	}
-	// Exclude the old predicted copy from placement queries. On rejection
-	// rebuild it from its last immutable owner sample.
-	old := w.replicas[id]
-	if old != nil {
-		if err = w.removeCopy(id, old); err != nil {
-			return err
-		}
-		defer func() {
-			if err != nil && w.replicas[id] == old {
-				if restore := w.correctBody(old); restore != nil {
-					w.fault = restore
-				}
-			}
-		}()
-	}
-	var next *physicsAttachment
-	if c != nil && c.body != nil {
-		ps := src.physics
-		prior := ps.agents[id]
-		if next, err = w.prepareBody(c, prior, t); err != nil {
-			return err
-		}
-	}
-	var navState NavigationState
-	if agent != nil {
-		navState = agent.state
-	}
-	if src.depart != nil {
-		src.depart(e, w.id)
-	}
-	if next != nil {
-		ps := src.physics
-		handle := ps.agents[id].body
-		if err = ps.detach(id, p.Teleported); err != nil {
-			src.fault = err
-			return errors.Join(err, w.physics.world.DestroyBody(next.body, p.Deleted))
-		}
-		ps.retire(handle)
-		if err = synchronizeRetired("Worker transfer", []*physicsService{ps}); err != nil {
-			src.fault = err
-			return err
-		}
-		w.physics.agents[id] = next
-		w.physics.bodies[next.body] = id
-	}
-	src.navigation.detach(id)
-	if old != nil {
-		if err = w.dropReplica(id, false); err != nil {
-			return err
-		}
-	}
-	if c != nil {
-		src.unregisterCollider(e)
-		if c.shape != nil {
-			src.space0.collision.Remove(id)
-		}
-		if c.shape3D != nil {
-			src.space0.collision3D.Remove(id)
-		}
-		w.addShapes(id, c)
-		if c.planar != nil {
-			if !c.legacy.add2D {
-				src.space0.collision.Remove(id)
-			}
-			c.planar(w.space0.collision)
-			if t != nil {
-				q := targetPoint(e, *t)
-				w.space0.collision.(mobile2D).TeleportBody(id, q.X, q.Y)
-			}
-		}
-	}
-	if agent != nil {
-		w.navigation.addAgent(id, agent.config)
-		a := w.navigation.agents[id]
-		if t == nil && navState.HasDestination {
-			a.state.HasDestination = true
-			a.state.Destination = navState.Destination
-			a.state.Mode = NavigationPending
-			a.needsPath = true
-		}
-	}
-	if path := src.paths[id]; path != nil {
-		delete(src.paths, id)
-		path.srv = w.Server
-		path.pathMoveGen = 0
-		if t != nil {
-			path.ResetPath()
-		} else if len(path.path) > 0 {
-			path.SetDestination(w.Server, path.goal.X, path.goal.Y)
-		}
+	if n.backend.CurrentRevision(cfg.Profile) != view.Revision() {
+		return p.ErrBusy
 	}
 	return nil
 }

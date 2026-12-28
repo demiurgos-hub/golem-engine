@@ -408,6 +408,7 @@ func (s *Server) TeleportPhysics(id int64, anchor p.Pose) error {
 // tolerance. This explicit teleport checks final placement, cancels active timed
 // intent, and does not sweep intervening space. ExternalPose movement should use
 // StartPhysicsTrajectory. Rejection changes neither body/entity poses nor intent.
+// Grouped entities must use Worker.Teleport on the lead.
 func (s *Server) TeleportPhysicsWithPolicy(id int64, anchor p.Pose, policy PhysicsPlacementPolicy) error {
 	ps := s.runtimeOf(id).phys()
 	if err := ps.mutable(); err != nil {
@@ -420,6 +421,22 @@ func (s *Server) TeleportPhysicsWithPolicy(id int64, anchor p.Pose, policy Physi
 	if !anchor.Valid() {
 		return p.ErrInvalid
 	}
+	if w := s.worker; w != nil {
+		if w.transferring || w.outgoing[id] != nil {
+			return ErrWorkerBusy
+		}
+		component, err := w.resolveGroup(id, nil)
+		if err != nil {
+			return err
+		}
+		if component.grouped() {
+			return ErrAuthorityGroup
+		}
+	}
+	return ps.teleportBody(id, a, anchor, policy)
+}
+
+func (ps *physicsService) teleportBody(id int64, a *physicsAttachment, anchor p.Pose, policy PhysicsPlacementPolicy) error {
 	pose := anchor.Compose(a.localAnchor.Inverse())
 	if err := ps.world.Synchronize(); err != nil {
 		return err
