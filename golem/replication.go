@@ -428,7 +428,7 @@ func (s *Server) sendReplicationStream(sessionID int64, transport golemnet.Trans
 			return stats, err
 		}
 	}
-	if err := s.listener.SendBatch(sessionID, frames); err != nil {
+	if err := s.listener.SendReplicationBatch(sessionID, frames); err != nil {
 		return stats, err
 	}
 	if order == countAfterSend {

@@ -43,6 +43,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Replication reports refused reliable batches when a connection closes or its send queue fills. Traffic counters exclude those batches.
+
 - Chipmunk pivots report the moving body position by default. To report a door's stationary hinge instead, set `GameplayPivot: true` on its managed static pivot. Kinematic facing stays under game control.
 - Chipmunk and Resolv preserve existing overlaps across ordinary crossings, validate newly applicable schema colliders and honor explicit teleport tolerances. Chipmunk wakes teleported assemblies. Unrelated native collision handlers no longer block a transfer.
 

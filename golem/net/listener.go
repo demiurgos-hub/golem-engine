@@ -550,6 +550,17 @@ func (l *Listener) Wrap(data []byte) []byte { return l.wrap(data) }
 // SendBatch queues a set of pre-wrapped frames to a specific session. The
 // caller is responsible for wrapping each entity frame before enqueueing.
 func (l *Listener) SendBatch(sessionID int64, frames [][]byte) error {
+	return l.sendBatch(sessionID, frames, false)
+}
+
+// SendReplicationBatch queues pre-wrapped frames and reports
+// ErrSessionNotFound if the stream closes or refuses the batch. Replication
+// can publish visibility and account traffic only after successful admission.
+func (l *Listener) SendReplicationBatch(sessionID int64, frames [][]byte) error {
+	return l.sendBatch(sessionID, frames, true)
+}
+
+func (l *Listener) sendBatch(sessionID int64, frames [][]byte, requireAdmission bool) error {
 	if len(frames) == 0 {
 		return nil
 	}
@@ -562,7 +573,9 @@ func (l *Listener) SendBatch(sessionID int64, frames [][]byte) error {
 	if !ok {
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
 	}
-	s.SendBatch(frames)
+	if !s.queueStreamWithWakes(frames, nil, nil) && requireAdmission {
+		return fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
+	}
 	return nil
 }
 

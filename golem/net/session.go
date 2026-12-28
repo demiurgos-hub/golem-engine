@@ -695,7 +695,8 @@ func (s *Session) SendBatch(frames [][]byte) {
 
 // SendBatchOwned validates and queues pre-wrapped frames for delivery on the
 // reliable stream lane, releasing owner once the transport finishes writing
-// the batch (or immediately if validation fails or the session is closing).
+// the batch (or immediately if validation fails or admission is refused).
+// A closed or overflowing queue returns ErrSessionNotFound.
 func (s *Session) SendBatchOwned(frames [][]byte, owner Releaser) error {
 	if len(frames) == 0 {
 		if owner != nil {
@@ -715,12 +716,15 @@ func (s *Session) SendBatchOwned(frames [][]byte, owner Releaser) error {
 		}
 		return err
 	}
-	s.queueStreamWithOwner(frames, owner)
+	if !s.queueStreamWithWakes(frames, owner, nil) {
+		return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
+	}
 	return nil
 }
 
 // SendBatchOwnedPrevalidated queues already-size-validated pre-wrapped frames
 // on the reliable stream lane, releasing owner once written or discarded.
+// A closed or overflowing queue returns ErrSessionNotFound.
 func (s *Session) SendBatchOwnedPrevalidated(frames [][]byte, owner Releaser) error {
 	return (*StreamWakes)(nil).SendBatchOwnedPrevalidated(s, frames, owner)
 }
@@ -734,13 +738,9 @@ func (b *StreamWakes) SendBatchOwnedPrevalidated(s *Session, frames [][]byte, ow
 		}
 		return nil
 	}
-	if s.isClosing() {
-		if owner != nil {
-			owner.Release()
-		}
+	if !s.queueStreamWithWakes(frames, owner, b) {
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
 	}
-	s.queueStreamWithWakes(frames, owner, b)
 	return nil
 }
 
@@ -749,6 +749,7 @@ func (b *StreamWakes) SendBatchOwnedPrevalidated(s *Session, frames [][]byte, ow
 // owner once written or discarded. Both slab and frames must remain immutable
 // until owner.Release runs (or indefinitely when owner is nil). When
 // checkStamp is false the caller guarantees tick stamping is disabled.
+// A closed or overflowing queue returns ErrSessionNotFound.
 func (b *StreamWakes) SendSlabBatchPrevalidated(s *Session, slab []byte, frames []SlabFrame, owner Releaser, checkStamp bool) error {
 	if len(frames) == 0 {
 		if owner != nil {
@@ -762,11 +763,10 @@ func (b *StreamWakes) SendSlabBatchPrevalidated(s *Session, slab []byte, frames 
 			if owner != nil {
 				owner.Release()
 			}
-			if closed {
-				return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
+			if !closed {
+				s.closeOnQueueFailure("reliable batch", sendBufSize)
 			}
-			s.closeOnQueueFailure("reliable batch", sendBufSize)
-			return nil
+			return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
 		}
 		if wasEmpty {
 			b.add(s)
@@ -781,11 +781,10 @@ func (b *StreamWakes) SendSlabBatchPrevalidated(s *Session, slab []byte, frames 
 		if owner != nil {
 			owner.Release()
 		}
-		if closed {
-			return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
+		if !closed {
+			s.closeOnQueueFailure("reliable batch", sendBufSize)
 		}
-		s.closeOnQueueFailure("reliable batch", sendBufSize)
-		return nil
+		return fmt.Errorf("%w: %d", ErrSessionNotFound, s.ID)
 	}
 	if wasEmpty {
 		b.add(s)
@@ -939,12 +938,12 @@ func (s *Session) queueStreamWithOwner(frames [][]byte, owner Releaser) {
 	s.queueStreamWithWakes(frames, owner, nil)
 }
 
-func (s *Session) queueStreamWithWakes(frames [][]byte, owner Releaser, wakes *StreamWakes) {
+func (s *Session) queueStreamWithWakes(frames [][]byte, owner Releaser, wakes *StreamWakes) bool {
 	if s.isClosing() {
 		if owner != nil {
 			owner.Release()
 		}
-		return
+		return false
 	}
 	if s.tickStamps == nil || s.tickStamps.Load() == nil {
 		ok, closed, wasEmpty := s.streamQ.push(frames, nil, owner)
@@ -955,12 +954,12 @@ func (s *Session) queueStreamWithWakes(frames [][]byte, owner Releaser, wakes *S
 			if !closed {
 				s.closeOnQueueFailure("reliable batch", sendBufSize)
 			}
-			return
+			return false
 		}
 		if wasEmpty {
 			wakes.add(s)
 		}
-		return
+		return true
 	}
 	s.streamMu.Lock()
 	prepend := s.takeStampLocked()
@@ -973,11 +972,12 @@ func (s *Session) queueStreamWithWakes(frames [][]byte, owner Releaser, wakes *S
 		if !closed {
 			s.closeOnQueueFailure("reliable batch", sendBufSize)
 		}
-		return
+		return false
 	}
 	if wasEmpty {
 		wakes.add(s)
 	}
+	return true
 }
 
 func (s *Session) queueStreamCopy(data []byte, wakes *StreamWakes) {
