@@ -662,8 +662,11 @@ func (s *Server) CreateEntityIn(space SpaceID, e Entity, owner ...int64) error {
 // APIs, deletion is deferred until MoveToSpace has finished (on the same tick),
 // so the transfer stays atomic. During Worker handoff notifications a member
 // is removed on the destination after all arrival hooks have finished.
+// Partitioned audiences remain available to OnRemove until it returns or
+// another entity claims the ID, whichever comes first.
 func (s *Server) DeleteEntity(id int64) {
 	s.requireLocal()
+	var lifetime uint64
 	if s.Partitioned() {
 		a := s.gateway.authority(id)
 		if a.worker != s.worker {
@@ -673,6 +676,7 @@ func (s *Server) DeleteEntity(id int64) {
 			tx.deletions = append(tx.deletions, memberIdentity{id: id, lifetime: a.lifetime})
 			return
 		}
+		lifetime = a.lifetime
 	}
 	if s.transferring {
 		s.transferDeletes = append(s.transferDeletes, id)
@@ -712,7 +716,7 @@ func (s *Server) DeleteEntity(id int64) {
 		s.interestMu.Unlock()
 	}
 	if s.Partitioned() {
-		s.gateway.audiences.retire(id)
+		defer s.gateway.audiences.retire(id, lifetime)
 		s.worker.forget(id)
 	} else if s.worker != nil && s.worker.paths != nil {
 		delete(s.worker.paths, id)
@@ -1482,7 +1486,8 @@ func (s *Server) WaitReady(ctx context.Context) error {
 // group is not returned until the next replication pass queues full state.
 // On a partitioned Server or any Worker the audience spans all Workers.
 // Handoffs preserve the previous decision until the destination commits its
-// first diff. Deletion retires the entity's audience even if the ID is reused.
+// first diff. OnRemove can still address that audience until it returns
+// or the ID is claimed for a new lifetime.
 // The returned slice belongs to the caller. Safe to call concurrently.
 func (s *Server) SessionsKnowing(entityID int64) []int64 {
 	if s.interest != nil {

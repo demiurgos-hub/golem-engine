@@ -24,24 +24,36 @@ type entityAudience struct {
 
 func audienceBucket(id int64) uint64 { return uint64(id) % audienceShards }
 
-func (idx *audienceIndex) publish(id int64, lifetime uint64) {
+// A new claim can reuse an ID inside OnRemove. Detach the old audience
+// before any binding, setup or spawn callback can observe the replacement.
+func (idx *audienceIndex) claim(id int64, lifetime uint64) {
 	shard := &idx[audienceBucket(id)]
 	shard.Lock()
 	if shard.entities == nil {
 		shard.entities = make(map[int64]entityAudience)
 	}
+	old := shard.entities[id]
 	shard.entities[id] = entityAudience{lifetime: lifetime}
 	shard.Unlock()
+	old.invalidate(id)
 }
 
 // Only authoritative deletion ends a lifetime. Neither withdrawal of a
 // replica nor adoption of a new authority generation retires an audience.
-func (idx *audienceIndex) retire(id int64) {
+func (idx *audienceIndex) retire(id int64, lifetime uint64) {
 	shard := &idx[audienceBucket(id)]
 	shard.Lock()
 	old := shard.entities[id]
+	if old.lifetime != lifetime {
+		shard.Unlock()
+		return
+	}
 	delete(shard.entities, id)
 	shard.Unlock()
+	old.invalidate(id)
+}
+
+func (old entityAudience) invalidate(id int64) {
 	// The detached map has no other writers. If a replacement arrives
 	// before a subscriber's next diff, its old slot must not count as a stay.
 	for _, w := range old.sessions {

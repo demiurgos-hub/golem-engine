@@ -64,9 +64,11 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 			return err
 		}
 		claim = s.gateway.authority(id)
+		s.gateway.audiences.claim(id, claim.lifetime)
 		defer func() {
 			// A rollback or spawn callback can release and reuse the ID.
 			if !committed {
+				s.gateway.audiences.retire(id, claim.lifetime)
 				s.gateway.owners.CompareAndDelete(id, claim)
 			}
 		}()
@@ -103,7 +105,6 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 		ownerID, _ := s.reg.Owner(id)
 		claim.control.set(ownerID)
 		s.interestMu.Unlock()
-		s.gateway.audiences.publish(id, claim.lifetime)
 	}
 	registry.NotifySpawn(e)
 	return nil
