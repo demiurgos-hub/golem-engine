@@ -98,11 +98,7 @@ func prepareTransfer2D(tx *workerTransfer) (transferStage, error) {
 	}
 	move := collision.Transfer{Members: make([]collision.TransferMember, len(tx.members)), Teleport: tx.teleport, MaxPenetration: float64(tx.placement.MaxPenetration)}
 	if !tx.teleport {
-		move.SameEntity = func(id int64) bool {
-			a, left := src.contactIdentity(id)
-			b, right := dst.contactIdentity(id)
-			return left && right && a == b
-		}
+		move.SameEntity = tx.sameEntity
 	}
 	if tx.teleport {
 		q := tx.transform.Rotation

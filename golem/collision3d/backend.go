@@ -48,33 +48,35 @@ func (b *SimpleBackend) LandingTest(id int64) func(Backend, Vec3, float64) bool 
 		if !ok {
 			return false
 		}
-		return d.canPlace(e, pos, tolerance, nil, nil)
+		return d.canPlace(e, pos, tolerance, nil, nil, nil)
 	}
 }
 
 // CanPlace checks a proposed solid registration against external geometry,
 // excluding the moving group's members and their local prediction copies.
 func (b *SimpleBackend) CanPlace(shape Shape, layer, mask uint32, pos Vec3, tolerance float64, exclude map[int64]bool) bool {
-	return b.canPlace(entry{shape: shape, layer: layer, mask: mask}, pos, tolerance, exclude, nil)
+	return b.canPlace(entry{shape: shape, layer: layer, mask: mask}, pos, tolerance, exclude, nil, nil)
 }
 
 // CanTransfer allows an ordinary crossing to retain an existing solid overlap
-// with the same participant. New overlaps still block placement.
-func (b *SimpleBackend) CanTransfer(src *SimpleBackend, id int64, shape Shape, layer, mask uint32, pos Vec3, exclude map[int64]bool) bool {
-	return b.canPlace(entry{id: id, shape: shape, layer: layer, mask: mask}, pos, 0, exclude, src)
+// with the same participant. New or deeper overlaps block placement. The
+// optional sameEntity callback can reject matches across different lifetimes.
+func (b *SimpleBackend) CanTransfer(src *SimpleBackend, id int64, shape Shape, layer, mask uint32, pos Vec3, exclude map[int64]bool, sameEntity func(int64) bool) bool {
+	return b.canPlace(entry{id: id, shape: shape, layer: layer, mask: mask}, pos, 0, exclude, src, sameEntity)
 }
 
-func (b *SimpleBackend) canPlace(e entry, pos Vec3, tolerance float64, exclude map[int64]bool, src *SimpleBackend) bool {
+func (b *SimpleBackend) canPlace(e entry, pos Vec3, tolerance float64, exclude map[int64]bool, src *SimpleBackend, sameEntity func(int64) bool) bool {
 	for other, v := range b.entries {
 		if (exclude == nil && other == e.id) || exclude[other] || v.trigger || v.mask&e.layer == 0 || e.mask&v.layer == 0 {
 			continue
 		}
 		if _, depth, hit := overlap(e.shape, pos, v.shape, v.pos); hit && depth > tolerance {
-			if src != nil {
+			if src != nil && (sameEntity == nil || sameEntity(other)) {
 				moving, registered := src.entries[e.id]
 				prev, found := src.entries[other]
-				if registered && found && !prev.trigger && !moving.trigger && prev.mask&moving.layer != 0 && moving.mask&prev.layer != 0 {
-					if _, _, touching := overlap(moving.shape, pos, prev.shape, prev.pos); touching {
+				if registered && found && prev.shape == v.shape && moving.shape == e.shape &&
+					!prev.trigger && !moving.trigger && prev.mask&moving.layer != 0 && moving.mask&prev.layer != 0 {
+					if _, prior, touching := overlap(moving.shape, pos, prev.shape, prev.pos); touching && depth <= prior {
 						continue
 					}
 				}

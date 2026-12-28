@@ -8,6 +8,14 @@ import (
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
+// A stale replica must not authorize penetration of a replacement entity
+// that happens to have the same ID and shape.
+func (tx *workerTransfer) sameEntity(id int64) bool {
+	a, left := tx.src.contactIdentity(id)
+	b, right := tx.dst.contactIdentity(id)
+	return left && right && a == b
+}
+
 // The legacy detector is independent of the physics3d world. Its boxes are
 // axis-aligned and its shapes have no body handles or orientation channel.
 func prepareLegacyCollision(tx *workerTransfer) (transferStage, error) {
@@ -72,7 +80,7 @@ func (tx *workerTransfer) prepareDetector(m transferMember, legacy colliderAdd, 
 		pos := collision3d.Vec3{X: float64(m.to.Position.X), Y: float64(m.to.Position.Y), Z: float64(m.to.Position.Z)}
 		origin, _ := from.(*collision3d.SimpleBackend)
 		if b, ok := to.(*collision3d.SimpleBackend); ok && !tx.teleport && origin != nil {
-			if !b.CanTransfer(origin, id, shape, layer, mask, pos, tx.exclude) {
+			if !b.CanTransfer(origin, id, shape, layer, mask, pos, tx.exclude, tx.sameEntity) {
 				return fmt.Errorf("golem: obstructed 3D crossing for entity %d", id)
 			}
 		} else if b, ok := to.(interface {
