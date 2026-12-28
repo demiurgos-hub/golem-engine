@@ -632,6 +632,9 @@ func (s *Server) stepCollision2D(dt float64) {
 		if rt.collision == nil || rt.physicsAttached(e.EntityID()) {
 			return
 		}
+		if _, remote := e.(*replica); remote {
+			return
+		}
 		x, y := e.Position()
 		rt.collision.Update(e.EntityID(), float64(x), float64(y))
 	}
@@ -641,6 +644,11 @@ func (s *Server) stepCollision2D(dt float64) {
 		// Without spaces: the plain list, as before spaces existed.
 		for _, e := range all {
 			if s.space0.physicsAttached(e.EntityID()) {
+				continue
+			}
+			// A replica's physical origin can differ from its network
+			// position (for example a door rotating about its hinge).
+			if _, remote := e.(*replica); remote {
 				continue
 			}
 			x, y := e.Position()
@@ -663,6 +671,7 @@ func (s *Server) stepCollision2D(dt float64) {
 			if pw, ok := e.(registry.PositionWriter); ok {
 				pw.SetPosition(float32(x), float32(y))
 			}
+			readBackRotation2D(b, e, id)
 		})
 		merged = mergeContacts(merged, &s.contactScratch, &copied, contacts)
 	}

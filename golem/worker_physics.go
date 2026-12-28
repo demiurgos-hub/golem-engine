@@ -32,12 +32,15 @@ type physicalCopy struct {
 	layer, mask, layer3D, mask3D uint32
 	trigger, trigger3D           bool
 	planar                       func(collision.Backend)
+	projection                   collision.Projection
+	projectionLayer              string
 	body                         *bodyImage
 }
 type localBody struct {
-	handle           p.BodyHandle
-	source           *physicalCopy
-	projectionFailed bool
+	handle            p.BodyHandle
+	source            *physicalCopy
+	projectionFailed  bool
+	projectionBackend collision.Backend
 }
 
 func (w *Worker) capturePhysical(e Entity) (*physicalCopy, error) {
@@ -48,20 +51,13 @@ func (w *Worker) capturePhysical(e Entity) (*physicalCopy, error) {
 	}
 	var c physicalCopy
 	c.legacy = legacy
-	if b, ok := w.space0.collision.(interface {
-		ShapeFor(int64) (CollisionShape, uint32, uint32, bool, bool)
-	}); ok && !legacy.add2D {
-		c.shape, c.layer, c.mask, c.trigger, _ = b.ShapeFor(id)
+	if b, ok := w.backend2D().(collision.WorkerBackend); ok {
+		w.captureProjection2D(id, &c, b)
 	}
 	if b, ok := w.space0.collision3D.(interface {
 		ShapeFor(int64) (CollisionShape3D, uint32, uint32, bool, bool)
 	}); ok && !legacy.add3D {
 		c.shape3D, c.layer3D, c.mask3D, c.trigger3D, _ = b.ShapeFor(id)
-	}
-	if b, ok := w.space0.collision.(mobile2D); ok {
-		if im, found := b.CaptureBody(id); found {
-			c.planar = im
-		}
 	}
 	if ps := w.physics; ps != nil && ps.agents[id] != nil {
 		tw, ok := ps.world.(p.AssemblyWorld)
@@ -81,7 +77,7 @@ func (w *Worker) capturePhysical(e Entity) (*physicalCopy, error) {
 			c.body = &bodyImage{im, colliders, shapes}
 		}
 	}
-	if c.planar == nil && c.body == nil && c.shape == nil && c.shape3D == nil && !legacy.add2D && !legacy.add3D {
+	if c.projection == nil && c.body == nil && c.shape3D == nil && !c.legacy.add2D && !legacy.add3D {
 		return nil, nil
 	}
 	return &c, nil
@@ -134,6 +130,7 @@ func (w *Worker) checkBody(c *physicalCopy) error {
 }
 
 func (w *Worker) removeCopy(id int64, r *replica) error {
+	r.local.removeProjection2D(id)
 	c := r.local.source
 	if c == nil {
 		return nil
@@ -170,7 +167,7 @@ func (w *Worker) addShapes(id int64, c *physicalCopy) {
 }
 
 func sameCopyShape(a, b *physicalCopy) bool {
-	if !reflect.DeepEqual(a.legacy, b.legacy) ||
+	if (a.projection == nil) != (b.projection == nil) || !reflect.DeepEqual(a.legacy, b.legacy) ||
 		a.shape != b.shape || a.layer != b.layer || a.mask != b.mask || a.trigger != b.trigger ||
 		a.shape3D != b.shape3D || a.layer3D != b.layer3D || a.mask3D != b.mask3D || a.trigger3D != b.trigger3D ||
 		(a.planar == nil) != (b.planar == nil) || (a.body == nil) != (b.body == nil) {
@@ -224,6 +221,9 @@ func (w *Worker) correctBody(r *replica) error {
 	}
 	if old == nil {
 		w.addShapes(id, c)
+	}
+	if c.projection != nil {
+		w.correctProjection2D(id, &r.local, c)
 	}
 	if c.planar != nil {
 		c.planar(w.space0.collision)

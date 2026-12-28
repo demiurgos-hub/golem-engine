@@ -16,17 +16,8 @@ func (w *Worker) validateBackend(backend any) error {
 	}
 	switch backend.(type) {
 	case collision.Backend:
-		_, bodies := backend.(mobile2D)
-		_, shapes := backend.(interface {
-			ShapeFor(int64) (collision.Shape, uint32, uint32, bool, bool)
-		})
-		if !bodies && !shapes {
-			return missing("2D body capture (CaptureBody and TeleportBody) or shape capture (ShapeFor)")
-		}
-		if _, ok := backend.(interface {
-			LandingTest(int64) func(collision.Backend, float64, float64, float64) bool
-		}); !ok {
-			return missing("2D placement checks (LandingTest)")
+		if _, ok := backend.(collision.WorkerBackend); !ok {
+			return missing("2D assembly transfer (WorkerComponent, WorkerPose, ProjectBody and PrepareTransfer). Legacy CaptureBody, ShapeFor or LandingTest alone are insufficient")
 		}
 	case collision3d.Backend:
 		if _, ok := backend.(interface {
@@ -57,6 +48,7 @@ func (w *Worker) validateBackends() error {
 		if err := w.validateBackend(backend); err != nil {
 			return err
 		}
+		w.guardPlanarTeleports(backend)
 	}
 	return nil
 }
@@ -66,6 +58,7 @@ func (w *Worker) validateBackends() error {
 // convention and leave the installed backend unchanged.
 func (s *Server) checkLiveBackend(backend any) {
 	if !s.Partitioned() {
+		s.worker.guardPlanarTeleports(backend)
 		return
 	}
 	s.requireLocal()
@@ -77,4 +70,5 @@ func (s *Server) checkLiveBackend(backend any) {
 			panic(err)
 		}
 	}
+	s.worker.guardPlanarTeleports(backend)
 }
