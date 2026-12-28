@@ -1,5 +1,5 @@
 ---
-description: golem runtime — tick loop, bounded Worker messaging, multi-subscriber replication observers, entity spaces, session spaces and space transitions, per-space runtimes (collision, spatial queries, 2D navigation, physics, surface navigation) and attached-entity space transfer, provisional entity setup, strict entity restoration, staged native physics safety/metrics, attachments and timed trajectories, paired versioned recovery, geometry publication, replication and networking, pooled interest replication and partitioned single-process Workers, Gateway and Partitioner.
+description: golem runtime — tick loop, shared wire timestamps, replication logging, bounded Worker messaging, multi-subscriber replication observers, entity spaces, session spaces and space transitions, per-space runtimes (collision, spatial queries, 2D navigation, physics, surface navigation) and attached-entity space transfer, provisional entity setup, strict entity restoration, staged native physics safety/metrics, attachments and timed trajectories, paired versioned recovery, geometry publication, replication and networking, pooled interest replication and partitioned single-process Workers, Gateway and Partitioner.
 globs:
   - golem/*.go
   - examples/partition/**/*
@@ -7,6 +7,8 @@ alwaysApply: false
 ---
 
 # `golem` (runtime)
+
+Use the local Tick for simulation and the listener's atomic WireTick for replicated deadlines across Workers. One Server logger samples the combined ReplicationStats and shared backlog once per interval. Aggregate the latest complete counts from each Worker and the minimum completed tick without synchronizing simulation. Join the logger during shutdown.
 
 `ServerConfigFromEnv` reads `GOLEM_WORKER_CPUS` (auto, off or a CPU ID per Worker). `DedicatedWorkerCores` or an explicit `WorkerCPUs` list opts into process-wide placement during simulation. Keep the default path free of affinity work. See the partitioning rule for thread lifetime.
 

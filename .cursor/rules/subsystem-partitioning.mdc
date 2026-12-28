@@ -1,17 +1,22 @@
 ---
-description: Single-process partitioning with independent Worker ticks, optional CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation and physical replicas.
+description: Single-process partitioning with independent Worker ticks, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery and physical replicas.
 globs:
   - golem/partition*.go
   - golem/worker*.go
   - golem/gateway.go
-  - golem/replicas.go
-  - golem/replica_queue.go
+  - golem/replica*.go
+  - golem/eventual_state*.go
+  - golem/owner_replication.go
   - golem/handoff.go
   - examples/partition/**/*
 alwaysApply: false
 ---
 
 # Single-process partitioning
+
+Retain an authorized full state for each replica projection. Compact datagram delivery needs a matching generation, ownership, revision and field mask. Fence late feedback when local authority changes. Retry only records covered by the current immutable projection and refresh reliably when necessary. Suppress private-only changes for public viewers. Stream-only servers skip compact encoding. Sample TakeReplicaStats once per interval on the Worker tick.
+
+Before changing affinity, require a distinct physical core per Worker and spare execution capacity. When the proposed background logical CPU count falls below GOMAXPROCS, require evidence of a compatible fixed launch setting or disabled automatic adjustment. Keep Go parallelism under application control. SMT is optional.
 
 The session route owns player command sequencing. Preserve the route across avatar moves, including pending and completed commands. Keep ordered streams and ordered datagrams behind the preceding remote completion. Unordered inputs bypass this queue. Finish admitted work before OnDisconnect. Preserve each ownership grant during handoff and replace it on an actual SetOwner change, even if a player later regains the entity.
 

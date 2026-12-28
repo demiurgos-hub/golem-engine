@@ -1,8 +1,9 @@
 ---
-description: golem/net — Worker-scoped broadcasts, integrated WebSocket/WebTransport routing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable and eventual-state queues, owned and borrowed ACK callbacks and the Gateway transport boundary.
+description: golem/net — Worker-scoped broadcasts, shared wire timestamps, integrated WebSocket/WebTransport routing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable and eventual-state queues, owned and borrowed ACK callbacks and the Gateway transport boundary.
 globs:
   - golem/net/**/*.go
   - golem/gateway.go
+  - golem/server_tick.go
 alwaysApply: false
 ---
 
@@ -13,6 +14,8 @@ The Gateway carries player completion notices on the persistent session route. N
 Worker broadcasts select assigned sessions before approaching the shared Listener. Keep whole-listener datagram sends distinct from an explicitly empty recipient list. Preserve transport checks and payload validation even with zero recipients. Explicit sends can cross Worker boundaries.
 
 Keep session transport state on one Listener through Worker changes. Gateway routes partitioned gameplay input, feedback, resync and disconnects via per-session queues. Only the current Worker drains a session. The Gateway owns admission and the process wire clock. No entity authority policy belongs in golem/net.
+
+Read Listener.WireTick from the same atomic stamp as stream delivery. It is zero before the first publication and while stamps are disabled. Keep backlog sampling on the single Server logger because sampling consumes interval deltas.
 
 At startup the integrated WebTransport listener resolves a zero `WebTransportSocketCount` to `min(4, runtime.GOMAXPROCS(0))` on Linux and one elsewhere. Pass explicit counts unchanged to the fork's `NewServerTransport`. The fork claims the port before sharing it across the group and owns platform fallback, shared connection routing and cleanup. Propagate bind errors through both `ListenAndServe` and `WaitReady`. Keep the transport alive through WebTransport shutdown and `WebTransportSocketStats` available until session disconnect hooks finish.
 

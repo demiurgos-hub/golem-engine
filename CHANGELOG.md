@@ -8,6 +8,9 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Use `Server.WireTick()` or `Worker.WireTick()` for client-facing timestamps that survive a region change. They return zero until the first server tick stamp is published and when tick transmission is disabled. Continue using `Tick()` for local simulation time.
+- Call `Worker.TakeReplicaStats()` on the tick for interval counts of compact records, reliable fallbacks, loss recovery and traffic between Workers.
+
 - Define internal Worker commands in `schemas/worker_commands/` or set `worker_command_schema` in `golem.yaml`. Regenerate the Go server bindings to use `rt.WorkerCommands` for entity or Worker destinations. Client bindings and wire fingerprints stay unchanged.
 - Add `reply` to a Worker command to request a typed result asynchronously. Use the generated `Request…From` method to follow a source entity across transfers. Requests default to a five-second timeout when the context has no deadline.
 
@@ -39,6 +42,10 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 - Partitioned servers skip publication work for entities outside peer visibility and batch stream writer wakeups until the Worker finishes replication. When a player changes Workers, both stream and datagram replication refresh only that player's view.
 
 ### Fixed
+
+- WebTransport clients receive compact datagram updates for entities on other Workers when the baseline and visibility match. Missing baselines and unrecoverable losses still use reliable state.
+- Partitioned servers now honor `LogReplicationStats` and `GOLEM_LOG_REPLICATION_STATS`. The parent Server and admin endpoint report combined replication counts and the lowest completed Worker tick.
+- Linux dedicated-core placement falls back to ordinary scheduling when the proposed CPU mask could reduce Go's parallelism. The warning explains how to configure a compatible limit.
 
 - Continuing 2D overlaps and 3D physics contacts retain their history when authority changes. Enable contact callbacks on each participating Worker. A remote 2D partner exposes only public state. A game still decides which authoritative entity applies an effect.
 - A successful `Worker.Teleport` cancels a registered `NavAgent` path on ordinary servers. A rejected teleport keeps the original path.
