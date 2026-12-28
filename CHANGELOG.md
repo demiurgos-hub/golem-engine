@@ -43,6 +43,9 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Box3D preserves ordinary hinge behavior and older checkpoints. Removing or disabling a hinge keeps the accepted pose valid. Existing single-Worker games can still reset jointed parts outside explicit groups.
+- Box3D transfers preserve sleeping contacts and apply each assembly's placement allowance to helper bodies. Teleports wake enabled movable bodies. Queued operations against retired replica handles no longer stop the server.
+
 - The 3D overlap detector preserves existing contacts during ordinary crossings and installs schema colliders when an entity first enters a region with a configured detector. New obstructions still block transfers.
 
 - Passengers crossing with a group keep their view of nearby entities through the first destination tick. A rejected crossing keeps the avatar's field of interest active beyond its Worker's border.

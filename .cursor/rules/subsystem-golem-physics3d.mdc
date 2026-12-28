@@ -15,6 +15,8 @@ alwaysApply: false
 
 # Physics 3D
 
+Only partitioned worlds opt into Box3D's EnableWorkerHingePivots. Preserve the composed anchor for ordinary servers and checkpoints. Existing ungrouped single-Worker games may reset jointed parts individually. Use TeleportBody for admitted moves, wake movable bodies on teleport and preserve sleep on ordinary crossings. Check inherited sleeping solid contacts against live geometry. Apply helper tolerance per joint-connected assembly. Retire obsolete replica handles before executing queued commands.
+
 OnPhysicsContact delivers accepted pair transitions on each participating Worker. Preserve authoritative contact history by lifetime and collider slot. Reconcile rebuilt pairs at the first accepted frame, including an empty frame. Use WorkerContactCollider and WorkerContactAtStart on Box3D to distinguish child colliders and genuine swept re-entry after a clear landing. Keep terminal exits separate from solver forces. Never dispatch replica-only contacts. Unowned geometry uses world-local identity.
 
 Worker transfers retire destroyed body, joint, collider and private shape handles. Commands enqueued before retirement may ignore a stale-handle result only when every underlying error names a retired handle. MoveToSpace keeps its existing body-only rule. Notify PhysicsTransferReceiver after group publication and before arrival callbacks. Preserve the existing handle for an ungrouped ordinary-server teleport, including adapters without AssemblyWorld.
