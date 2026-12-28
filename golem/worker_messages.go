@@ -379,7 +379,15 @@ func (w *Worker) dispatchRequests(m *workerMessaging) {
 		m.batch = m.batch[:0]
 	}()
 	for _, msg := range m.batch {
-		if msg.playerInput() {
+		if c, ok := msg.completion.(playerCompletion); ok {
+			// A predecessor in this snapshot may have failed. Keep the
+			// reservation until its asynchronous error hook has run.
+			if c.seq != 0 && c.route.doneSeq.Load()+1 != c.seq {
+				m.mu.Lock()
+				m.appendLocked(msg)
+				m.mu.Unlock()
+				continue
+			}
 			msg.reservation.playerReserved.Add(-1)
 		}
 		msg.reservation.reserved.Add(-1)

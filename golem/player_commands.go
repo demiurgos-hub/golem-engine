@@ -109,6 +109,7 @@ func (q *playerSequence) blocked(w *Worker, cmd playerInput, a authority) bool {
 type playerFailure struct {
 	lane PlayerCommandLane
 	err  error
+	seq  uint64
 }
 
 type playerCompletions struct {
@@ -135,10 +136,13 @@ func (c playerCompletion) complete(_ any, err error) {
 	r.finished.count++
 	if c.seq != 0 {
 		r.finished.ordered++
-		r.doneSeq.Store(c.seq)
 	}
 	if err != nil && !errors.Is(err, ErrAuthority) {
-		r.finished.failures = append(r.finished.failures, playerFailure{c.lane, err})
+		// The error hook is part of this turn and runs on the session's
+		// current Worker. Only it can release the rest of the run.
+		r.finished.failures = append(r.finished.failures, playerFailure{c.lane, err, c.seq})
+	} else if c.seq != 0 {
+		r.doneSeq.Store(c.seq)
 	}
 	r.notifyLocked()
 	r.mu.Unlock()
@@ -340,6 +344,9 @@ func (w *Worker) resumePlayerCommands(r *sessionRoute, finished playerCompletion
 	q.ordered -= finished.ordered
 	for _, failure := range finished.failures {
 		w.reportPlayerError(r.session, failure.lane, failure.err)
+		if failure.seq != 0 {
+			r.doneSeq.Store(failure.seq)
+		}
 	}
 	for len(q.pending) != 0 {
 		cmd := q.pending[0]

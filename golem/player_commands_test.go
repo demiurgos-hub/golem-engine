@@ -113,6 +113,48 @@ func TestPlayerCommandsPipelineSplitByHandoff(t *testing.T) {
 	}
 }
 
+func TestPlayerCommandsPipelineReportsErrorBeforeNextOrder(t *testing.T) {
+	ws := testWorkers(t)
+	a, b, c := ws[0], ws[1], ws[2]
+	r := playerCommandSession(t, a, 17)
+	if err := c.CreateEntity(person(1, 100), 17); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, w := range ws {
+		w.SetPlayerCommandRouter(func(_ int64, _ Entity, v any) error {
+			if v == "missing" {
+				return ErrPlayerCommandHandler
+			}
+			got = append(got, v.(string))
+			return nil
+		}, func(s *Session, lane PlayerCommandLane, err error) {
+			if w != b || s != r.session || lane != PlayerCommandOrdered || !errors.Is(err, ErrPlayerCommandHandler) {
+				t.Fatal("wrong error hook")
+			}
+			got = append(got, "error")
+		})
+	}
+	for i, v := range []string{"missing", "next", "last"} {
+		if err := a.RoutePlayerCommand(17, 1, v, PlayerCommandLane((i+1)%2)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.drainRequests()
+	c.drainRequests()
+	if len(got) != 0 || c.TakeCommandQueueStats().Reserved != 2 {
+		t.Fatal("passed an unreported failure", got)
+	}
+	a.unroute(17)
+	b.routeSession(r)
+	b.drainRoutes()
+	c.drainRequests()
+	b.drainRoutes()
+	if !slices.Equal(got, []string{"error", "next", "last"}) || r.commands.inFlight != 0 || c.TakeCommandQueueStats().Reserved != 0 {
+		t.Fatal(got)
+	}
+}
+
 func TestPlayerCommandsAcrossGroupTransfers(t *testing.T) {
 	ws := testWorkers(t)
 	a, b, c := ws[0], ws[1], ws[2]
