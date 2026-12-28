@@ -40,6 +40,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Players can command owned entities on other Workers, including units outside the player's field of interest. Regenerate the partitioned game's Go server bindings and register handlers on every Worker. Existing clients and ordinary single-Worker bindings remain compatible. Ordered commands wait for prior remote execution, which can add tick latency.
+
 - Chipmunk and Resolv keep a replacement local shape when an older remote copy leaves view or fails a correction.
 
 - `SessionsKnowing` and generated field-of-interest events now include players on every Worker that knows the entity. Visibility survives rapid handoffs until the receiving Worker reconciles the session. Remove manual unions of Worker audiences.

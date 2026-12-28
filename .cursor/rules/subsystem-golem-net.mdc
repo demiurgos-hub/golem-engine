@@ -8,6 +8,8 @@ alwaysApply: false
 
 # `golem/net`
 
+The Gateway carries player completion notices on the persistent session route. Notify the new owner of pending completions after reassignment. Gameplay and command handlers stay outside listener locks.
+
 Worker broadcasts select assigned sessions before approaching the shared Listener. Keep whole-listener datagram sends distinct from an explicitly empty recipient list. Preserve transport checks and payload validation even with zero recipients. Explicit sends can cross Worker boundaries.
 
 Keep session transport state on one Listener through Worker changes. Gateway routes partitioned gameplay input, feedback, resync and disconnects via per-session queues. Only the current Worker drains a session. The Gateway owns admission and the process wire clock. No entity authority policy belongs in golem/net.
