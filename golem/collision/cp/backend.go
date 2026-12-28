@@ -32,9 +32,12 @@ type bodyEntry struct {
 // SetVelocity and Space are additional methods available on the concrete
 // *CpBackend type only; they are not part of collision.Backend.
 type CpBackend struct {
-	circles circleGrid
-	space   *cp.Space
-	entries map[int64]bodyEntry
+	circles      circleGrid
+	space        *cp.Space
+	entries      map[int64]bodyEntry
+	joints       map[JointID]*managedJoint
+	byConstraint map[*cp.Constraint]*managedJoint
+	degree       map[*cp.Body]int
 	// dirty holds shapes whose body moved (Update) or that were just
 	// registered since the space last indexed them. Chipmunk reindexes shapes
 	// only in Space.Step, so the BBQuery-based queries flush these first to
@@ -186,7 +189,7 @@ func spaceLocked(s *cp.Space) bool {
 	return reflect.ValueOf(s).Elem().FieldByIndex(spaceLockedField.Index).Int() != 0
 }
 
-// Remove unregisters the entity's body and shape from the space.
+// Remove unregisters the entity's body, its shapes and incident joints.
 func (b *CpBackend) Remove(entityID int64) {
 	e, ok := b.entries[entityID]
 	if !ok {
@@ -197,10 +200,24 @@ func (b *CpBackend) Remove(entityID int64) {
 		delete(b.entries, entityID)
 		return
 	}
-	b.space.RemoveShape(e.shape)
-	b.space.RemoveBody(e.body)
+	e.body.EachConstraint(func(c *cp.Constraint) {
+		if j := b.byConstraint[c]; j != nil {
+			b.forgetJoint(j)
+		}
+		b.space.RemoveConstraint(c)
+	})
+	b.removeBody(e.body)
 	delete(b.entries, entityID)
-	delete(b.dirty, e.shape)
+}
+
+func (b *CpBackend) removeBody(body *cp.Body) {
+	var shapes []*cp.Shape
+	body.EachShape(func(s *cp.Shape) { shapes = append(shapes, s) })
+	for _, s := range shapes {
+		b.space.RemoveShape(s)
+		delete(b.dirty, s)
+	}
+	b.space.RemoveBody(body)
 }
 
 // Set replaces the shape, layer, mask, and trigger flag for a registered
@@ -211,8 +228,7 @@ func (b *CpBackend) Remove(entityID int64) {
 // also dynamic with the same mass, moment, and velocity. If kinematic, the
 // new body is kinematic.
 //
-// Chipmunk shapes cannot be resized in place, so Set removes the existing
-// body and shape from the space and creates new ones.
+// Only the primary shape is replaced, keeping the body and its joints live.
 func (b *CpBackend) Set(entityID int64, shape collision.Shape, layer, mask uint32, trigger bool) {
 	e, ok := b.entries[entityID]
 	if !ok {
@@ -224,20 +240,24 @@ func (b *CpBackend) Set(entityID int64, shape collision.Shape, layer, mask uint3
 		b.Update(entityID, c.x, c.y)
 		return
 	}
-	pos := e.body.Position()
-	isDynamic := e.dynamic
-	if isDynamic {
-		mass := e.body.Mass()
-		moment := e.body.Moment()
-		vel := e.body.Velocity()
+	var s *cp.Shape
+	switch v := shape.(type) {
+	case collision.Circle:
+		s = cp.NewCircle(e.body, v.R, cp.Vector{})
+	case collision.AABB:
+		s = cp.NewBox(e.body, v.W, v.H, 0)
+	default:
 		b.Remove(entityID)
-		b.AddDynamic(entityID, shape, layer, mask, trigger, mass, moment, pos.X, pos.Y)
-		b.SetVelocity(entityID, vel.X, vel.Y)
-	} else {
-		b.Remove(entityID)
-		b.Add(entityID, shape, layer, mask, trigger)
-		b.Update(entityID, pos.X, pos.Y)
+		return
 	}
+	s.SetFilter(cp.NewShapeFilter(cp.NO_GROUP, uint(layer), uint(mask)))
+	s.SetSensor(trigger)
+	delete(b.dirty, e.shape)
+	b.space.RemoveShape(e.shape)
+	b.space.AddShape(s)
+	e.shape, e.geometry, e.trigger = s, shape, trigger
+	b.entries[entityID] = e
+	b.markDirty(s)
 }
 
 // Update synchronises the entity's world-space position into its cp body.
@@ -352,7 +372,8 @@ func (b *CpBackend) Step(dt float64) []collision.Contact {
 }
 
 // ReadBack calls fn for each registered entity with its current body position.
-// For kinematic bodies this mirrors what was last set by Update. For dynamic
+// A direct static pivot reports its stationary world anchor. For kinematic
+// bodies this otherwise mirrors what was last set by Update. For dynamic
 // bodies the position reflects cp's post-step integration and collision
 // resolution, which is how physics-corrected positions are written back to
 // entities via PositionWriter each tick.
@@ -372,7 +393,7 @@ func (b *CpBackend) ReadBack(fn func(entityID int64, x, y float64)) {
 		if !ok {
 			return
 		}
-		p := body.Position()
+		p := gameplayAnchor(body)
 		fn(id, p.X, p.Y)
 	})
 }
