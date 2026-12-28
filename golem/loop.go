@@ -136,7 +136,8 @@ type ServerConfig struct {
 	StateUpdateLane         StateUpdateLane // incremental entity update transport lane (default: datagram)
 	// LogReplicationStats emits a log line about once per second with batched
 	// state-update counts, wire message counts, and registry delta flush size
-	// for the most recently completed tick (reliable stream vs datagrams).
+	// for the latest replication pass (reliable stream vs datagrams). A
+	// partitioned Server logs one combined report and one listener backlog.
 	// The environment variable GOLEM_LOG_REPLICATION_STATS=1 (or "true", case
 	// insensitive) also turns this on for quick debugging without recompiling.
 	LogReplicationStats bool
@@ -1011,8 +1012,26 @@ func (s *Server) SessionCount() int {
 	return len(s.sessionIDs())
 }
 
-// ReplicationStats returns counts from the most recently completed replication pass.
+// ReplicationStats returns the latest completed replication counts. It is
+// safe to call from any goroutine. A partitioned parent sums independently
+// sampled Worker passes and reports the lowest completed tick, including
+// zero for a Worker that has yet to finish its first pass.
 func (s *Server) ReplicationStats() ReplicationStats {
+	if s.Partitioned() && s.worker == nil {
+		var total ReplicationStats
+		for i, w := range s.gateway.workers {
+			r := w.ReplicationStats()
+			if i == 0 || r.LastTick < total.LastTick {
+				total.LastTick = r.LastTick
+			}
+			total.DeltasFlushed += r.DeltasFlushed
+			total.StreamBatchedFrames += r.StreamBatchedFrames
+			total.StreamWireMsgs += r.StreamWireMsgs
+			total.DatagramBatchedFrames += r.DatagramBatchedFrames
+			total.DatagramWirePayloads += r.DatagramWirePayloads
+		}
+		return total
+	}
 	s.replStatsMu.Lock()
 	defer s.replStatsMu.Unlock()
 	return ReplicationStats{
@@ -2274,6 +2293,12 @@ func (s *Server) Run(ctx context.Context) error {
 		cancel()
 	})
 	defer stopAfter()
+	if s.config.LogReplicationStats {
+		log.Print("golem: LogReplicationStats enabled (1 Hz; GOLEM_LOG_REPLICATION_STATS=1 or ServerConfig.LogReplicationStats)")
+		var logger sync.WaitGroup
+		logger.Go(func() { s.replicationStatsLoop(runCtx) })
+		defer logger.Wait() // finalizeLifecycle cancels runCtx first, even on tick errors.
+	}
 	defer s.finalizeLifecycle()
 
 	if s.config.Addr != "" {
@@ -2317,10 +2342,6 @@ func (s *Server) runLoop(ctx context.Context) error {
 	defer ticker.Stop()
 
 	dt := interval.Seconds()
-	if s.config.LogReplicationStats {
-		log.Print("golem: LogReplicationStats enabled (1 Hz; GOLEM_LOG_REPLICATION_STATS=1 or ServerConfig.LogReplicationStats)")
-		go s.replicationStatsLoop(ctx)
-	}
 
 	for {
 		select {
@@ -4160,13 +4181,9 @@ func (s *Server) storeReplicationSnapshot(streamBatched, streamWireMsgs, datagra
 }
 
 func (s *Server) logReplicationStatsLine() {
-	s.replStatsMu.Lock()
-	lastTick := s.replLastTick
-	df := s.replDeltasFlushed
-	sb, sm, db, dm := s.replStreamBatched, s.replStreamMsgs, s.replDatagramBatched, s.replDatagramMsgs
-	s.replStatsMu.Unlock()
+	r := s.ReplicationStats()
 	log.Printf("golem: replication last_tick=%d flushed_entity_deltas=%d stream{batched_frames=%d wire_msgs=%d} datagram{batched_frames=%d wire_payloads=%d}",
-		lastTick, df, sb, sm, db, dm)
+		r.LastTick, r.DeltasFlushed, r.StreamBatchedFrames, r.StreamWireMsgs, r.DatagramBatchedFrames, r.DatagramWirePayloads)
 	log.Printf("golem: net outbound backlog %s", s.listener.OutboundBacklogForLog(time.Now()))
 }
 

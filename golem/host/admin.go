@@ -466,6 +466,7 @@ func (a *adminServer) handleStats(w http.ResponseWriter) {
 	stats := adminStatsResponse{
 		UptimeSeconds: time.Since(a.started).Seconds(),
 		Sessions:      a.server.SessionCount(),
+		Replication:   adminReplicationStats(a.server.ReplicationStats()),
 		Tick: adminTickStats{
 			Tick:     tick.Tick,
 			Rate:     tick.TickRate,
@@ -476,30 +477,18 @@ func (a *adminServer) handleStats(w http.ResponseWriter) {
 		},
 	}
 	if a.server.Partitioned() && a.server.Worker() == nil {
-		for i, worker := range a.server.Workers() {
-			stats.addLocal(worker.Server, i == 0)
+		for _, worker := range a.server.Workers() {
+			stats.addLocal(worker.Server)
 		}
 	} else {
-		stats.addLocal(a.server, true)
+		stats.addLocal(a.server)
 	}
 	writeAdminJSON(w, http.StatusOK, stats)
 }
 
-// Sample each simulation independently. Len excludes remote replicas. As with
-// TickStats, report the lowest completed tick across independently advancing
-// Workers. A transfer can occur between samples.
-func (s *adminStatsResponse) addLocal(srv *golem.Server, first bool) {
+// Len excludes remote replicas. A transfer can occur between samples.
+func (s *adminStatsResponse) addLocal(srv *golem.Server) {
 	s.Entities += srv.Len()
-	r := srv.ReplicationStats()
-	if first || r.LastTick < s.Replication.LastTick {
-		s.Replication.LastTick = r.LastTick
-	}
-	s.Replication.DeltasFlushed += r.DeltasFlushed
-	s.Replication.StreamBatchedFrames += r.StreamBatchedFrames
-	s.Replication.StreamWireMsgs += r.StreamWireMsgs
-	s.Replication.DatagramBatchedFrames += r.DatagramBatchedFrames
-	s.Replication.DatagramWirePayloads += r.DatagramWirePayloads
-
 	t := srv.TaskStats()
 	s.Tasks.QueuedTasks += t.QueuedTasks
 	s.Tasks.RunningTasks += t.RunningTasks
