@@ -748,18 +748,21 @@ func validateSnapshotReuse(ed EntityData) error {
 	return nil
 }
 
-// LoadCommands reads all .yaml files from the command schemas directory and returns
-// parsed commands. customTypes maps type name to resolved CustomTypeData so
-// that command fields may reference custom composite types. Returns an empty
-// slice (not an error) if the directory does not exist, so commands are optional.
-// LoadCommands reads all .yaml files from the commands directory and returns
-// parsed commands. Returns an empty slice (not an error) if the directory
-// does not exist, so commands are optional. Returns an error if a file has an
-// empty command name or if two files declare the same command name.
+// LoadCommands reads player commands from an optional directory. It rejects
+// empty or duplicate names and misplaced server-only Worker commands.
 func LoadCommands(commandsDir string, customTypes map[string]CustomTypeData) ([]CommandData, error) {
+	type playerFile struct {
+		CommandSchemaFile `yaml:",inline"`
+		WorkerCommand     yaml.Node `yaml:"worker_command"`
+		Reply             yaml.Node `yaml:"reply"`
+	}
 	var commands []CommandData
 	seen := make(map[string]string) // command name -> first YAML filename
-	_, err := visitYAMLDirectory[CommandSchemaFile](commandsDir, "commands", true, func(filename string, cf CommandSchemaFile) error {
+	_, err := visitYAMLDirectory[playerFile](commandsDir, "commands", true, func(filename string, file playerFile) error {
+		cf := file.CommandSchemaFile
+		if file.WorkerCommand.Kind != 0 || file.Reply.Kind != 0 || strings.TrimSpace(cf.Target) == "worker" {
+			return fmt.Errorf("%s: Worker commands belong in worker_command_schema, not command_schema", filename)
+		}
 		name := strings.TrimSpace(cf.Command)
 		if name == "" {
 			return fmt.Errorf("%s: command schema must set a non-empty command name", filename)
