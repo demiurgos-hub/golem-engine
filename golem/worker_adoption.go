@@ -50,8 +50,18 @@ func (dst *Worker) adopt(h *handoff) (err error) {
 			}
 		}
 	}()
+	// A standalone body on an ordinary server can teleport in place.
+	// Preserve its handle even when the world lacks assembly support.
+	prepare3D := transfer3D.prepare
+	var inPlace *physicsAttachment
+	if tx.teleport && !src.Partitioned() && !h.component.grouped() && src.physics != nil {
+		inPlace = src.physics.agents[h.id]
+		if inPlace != nil {
+			prepare3D = nil
+		}
+	}
 	for _, prepare := range [...]func(*workerTransfer) (transferStage, error){
-		prepareLegacyCollision, prepareFallbackPhysics, transfer2D.prepare, transfer3D.prepare, prepareContactTransfer,
+		prepareLegacyCollision, transfer2D.prepare, prepare3D, prepareContactTransfer,
 	} {
 		if prepare == nil {
 			continue
@@ -71,6 +81,15 @@ func (dst *Worker) adopt(h *handoff) (err error) {
 	}
 	if len(src.transferDeletes) > 0 || len(dst.transferDeletes) > 0 {
 		return ErrAuthority
+	}
+	if inPlace != nil {
+		pose := tx.members[0].to.Compose(inPlace.localAnchor.Inverse())
+		if err := src.physics.validatePlacement(inPlace.body, pose, tx.placement); err != nil {
+			return err
+		}
+		if err := src.physics.commitTeleportBody(h.id, inPlace, pose); err != nil {
+			return err
+		}
 	}
 	if src != dst && src.depart != nil {
 		for _, m := range tx.members {

@@ -8,6 +8,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Implement `PhysicsTransferReceiver.OnPhysicsTransfer` to rebind Box3D body, collider, joint and shape handles after a Worker transfer. Partitioned physics worlds must implement `physics3d.AssemblyWorld`. Ordinary games can still teleport a standalone body in place.
+
 - Use Chipmunk's `AddJoint` with a `JointDesc` to create managed constraints. Use `Joint` to resolve a `JointID` on its current backend. Directly registered Resolv shapes now support staged placement checks and transfer with their filters and trigger settings.
 
 - Keep vehicles, occupants and other related entities together with `Worker.SetAuthorityGroup`. Query the lead with `AuthorityGroup` and remove explicit links with `RemoveAuthorityGroup`. The lead controls region changes. Teleporting it moves the entire group and rejects the move if any member cannot land.

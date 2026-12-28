@@ -14,6 +14,8 @@ alwaysApply: false
 
 # Physics 3D
 
+Worker transfers retire destroyed body, joint, collider and private shape handles. Commands enqueued before retirement may ignore a stale-handle result only when every underlying error names a retired handle. MoveToSpace keeps its existing body-only rule. Notify PhysicsTransferReceiver after group publication and before arrival callbacks. Preserve the existing handle for an ungrouped ordinary-server teleport, including adapters without AssemblyWorld.
+
 AssemblyWorld uses transfer-local indices for bodies, shared shapes, colliders and joint endpoints. Follow joint adjacency through helpers and stop at static geometry. Preserve a static hinge pivot when the gameplay anchor matches the hinge frame. Replica projections omit constraints. Import bodies and colliders before joints and restore activation last. On failure roll back only the staged import. Keep unrelated handles and application-owned shapes alive.
 
 Box3D CaptureBody, ImportBody and CorrectBody apply to synchronized unjointed bodies between frames. Capture portable body state and pair colliders and shapes by index. Imported shapes belong to that body. A replica's local physical outcome never writes the entity projection. Landing validation must exclude the prior replica, reject obstruction and preserve the original on rejection.

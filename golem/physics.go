@@ -133,7 +133,8 @@ type physicsService struct {
 // world already serves another space. The server closes it on shutdown. Legacy
 // collision backends may coexist for other entities.
 // Space(id).SetPhysicsWorld configures other spaces. Partitioned Workers
-// require a world that supports body capture, import and correction.
+// require a world implementing physics3d.AssemblyWorld for replica projection,
+// placement checks and migration of connected bodies.
 func (s *Server) SetPhysicsWorld(world p.World) error {
 	if s.Partitioned() && s.worker == nil {
 		return ErrPartitioned
@@ -514,14 +515,12 @@ func (ps *physicsService) setFrameObserver(fn func(PhysicsFrameMetrics)) error {
 // QueuePhysicsCommand schedules a command on space 0's world for the next tick's
 // input boundary. The queue is bounded by PostQueueCapacity and never executes
 // recursively. It is tick-owned; use Server.Post when submitting from another
-// goroutine. A command error faults the space (Run ends), except a
-// *physics3d.StaleHandleError naming a body that MoveToSpace removed from this
-// world after the command was queued: that command addressed a moved body and
-// is dropped. Any other error, including a stale handle the transfer did not
-// retire, an ErrStale without a handle, or such a stale handle joined with
-// another failure (errors.Join, several %w), still faults. Collider and joint
-// handles destroyed with a moved body are not recognized: a command that fails
-// on one of those alone still faults.
+// goroutine. A command error faults the space and ends Run unless it consists
+// entirely of *physics3d.StaleHandleErrors for handles retired by a transfer
+// after this command was queued. Such a command is dropped. MoveToSpace
+// retires body handles. Worker assembly transfers also retire collider,
+// joint and private shape handles destroyed by the transfer. An unrelated
+// stale handle, a bare ErrStale or any additional failure still faults.
 func (s *Server) QueuePhysicsCommand(command PhysicsCommand) error {
 	return s.space0.physics.queue(command)
 }

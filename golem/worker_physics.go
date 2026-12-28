@@ -20,11 +20,6 @@ type mobile2D interface {
 	CaptureBody(int64) (func(collision.Backend), bool)
 	TeleportBody(int64, float64, float64)
 }
-type transferWorld interface {
-	CaptureBody(p.BodyHandle) (p.CheckpointBody, []p.CheckpointCollider, []p.ShapeDesc, error)
-	ImportBody(p.CheckpointBody, []p.CheckpointCollider, []p.ShapeDesc) (p.BodyHandle, error)
-	CorrectBody(p.BodyHandle, p.CheckpointBody) error
-}
 type bodyImage struct {
 	Body      p.CheckpointBody
 	Colliders []p.CheckpointCollider
@@ -264,39 +259,6 @@ func (w *Worker) correctBody(r *replica) error {
 	r.local.source = c
 	r.local.projectionFailed = false
 	return nil
-}
-
-// prepareBody stages an unattached destination body. No entity setters or
-// source-world mutations run before final placement has passed.
-func (w *Worker) prepareBody(c *physicalCopy, source *physicsAttachment, t *TeleportTarget) (*physicsAttachment, error) {
-	im := *c.body
-	d := &im.Body.Description
-	policy := transferPlacement(PhysicsPlacementPolicy{}, source.config.Placement)
-	if t != nil {
-		anchor := d.Pose.Compose(source.localAnchor)
-		anchor.Position = t.Position
-		if t.Rotation != (p.Quat{}) {
-			anchor.Rotation = t.Rotation
-		}
-		d.Pose = anchor.Compose(source.localAnchor.Inverse())
-		policy = t.Placement
-	}
-	ps := w.physics
-	h, err := ps.world.(transferWorld).ImportBody(im.Body, im.Colliders, im.Shapes)
-	if err != nil {
-		return nil, err
-	}
-	if err = ps.world.Synchronize(); err == nil {
-		err = ps.validatePlacement(h, d.Pose, policy)
-	}
-	if err != nil {
-		cleanup := ps.world.DestroyBody(h, p.Deleted)
-		return nil, errors.Join(err, cleanup, ps.world.Synchronize())
-	}
-	a := *source
-	a.body = h
-	a.policyGeneration++
-	return &a, nil
 }
 
 // A loaded profile can still have holes at the requested destination. Do
