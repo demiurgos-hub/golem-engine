@@ -88,7 +88,7 @@ func TestGenerateGoSharedTemplateIncludesDispatchPacket(t *testing.T) {
 		"type CommandErrorHandler func(sess *golem.Session, err error)",
 		"func (r *CommandRouter) BindStreamHandler(onError CommandErrorHandler) {",
 		"r.srv.OnMessage(func(sess *golem.Session, data []byte) {",
-		"if err := r.DispatchPacket(sess, data); err != nil {",
+		"if err := r.dispatchPacket(sess, data, true); err != nil {",
 		"r.report(sess, golem.PlayerCommandStream, err)",
 		"func (r *CommandRouter) BindReliableUnorderedHandler(onError CommandErrorHandler) {",
 		"r.srv.OnReliableUnordered(func(sess *golem.Session, data []byte) {",

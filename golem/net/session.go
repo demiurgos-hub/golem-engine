@@ -75,8 +75,22 @@ type Session struct {
 	eventHeld    []heldEvent
 
 	// Cumulative successful writes (for LogReplicationStats deltas).
-	wireDatagramOK atomic.Uint64
-	streamBatchOK  atomic.Uint64
+	wireDatagramOK  atomic.Uint64
+	streamBatchOK   atomic.Uint64
+	commandLogAfter atomic.Int64
+}
+
+// LogCommandError logs at most one command failure per second for this
+// connection, across all input lanes and Worker changes.
+func (s *Session) LogCommandError(err error) {
+	if err == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	next := s.commandLogAfter.Load()
+	if now >= next && s.commandLogAfter.CompareAndSwap(next, now+int64(time.Second)) {
+		log.Printf("golem: player command from session %d: %v", s.ID, err)
+	}
 }
 
 func newSession(id int64, reliable reliableMessageChannel, datagrams datagramChannel, closeTransport func() error) *Session {

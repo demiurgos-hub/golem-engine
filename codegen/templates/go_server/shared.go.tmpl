@@ -5,9 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-{{- if .Commands}}
-	_log "log"
-{{- end}}
 	"os"
 {{- if .Events}}
 	_sync "sync"
@@ -364,11 +361,11 @@ type CommandRouter struct {
 {{- end}}
 }
 
-// NewCommandRouter creates a router bound to the given server. In partitioned
-// games install one per Worker before Run, including on remote destinations.
+// NewCommandRouter creates a router for the given server. The first router
+// on a Worker handles remote commands until a router explicitly binds a lane.
 func NewCommandRouter(srv *golem.Server) *CommandRouter {
 	r := &CommandRouter{srv: srv}
-	if srv.Partitioned() {
+	if srv.Partitioned() && !srv.HasPlayerCommandRouter() {
 		srv.SetPlayerCommandRouter(r.deliver, r.report)
 	}
 	return r
@@ -483,6 +480,10 @@ func (r *CommandRouter) deliver(senderID int64, raw golem.Entity, payload any) e
 // ClientMessage in FIFO order. Malformed packets or commands close the session.
 // A routing failure leaves the connection open and later frames are still tried.
 func (r *CommandRouter) DispatchPacket(sess *golem.Session, data []byte) error {
+	return r.dispatchPacket(sess, data, false)
+}
+
+func (r *CommandRouter) dispatchPacket(sess *golem.Session, data []byte, report bool) error {
 	var packet ClientPacket
 	if err := packet.Unmarshal(data); err != nil {
 		sess.RequestCloseWithReason("")
@@ -495,8 +496,12 @@ func (r *CommandRouter) DispatchPacket(sess *golem.Session, data []byte) error {
 			sess.RequestCloseWithReason("")
 			return err
 		}
-		if err := r.route(sess.ID, msg.Payload, golem.PlayerCommandStream); err != nil && first == nil {
-			first = err
+		if err := r.route(sess.ID, msg.Payload, golem.PlayerCommandStream); err != nil {
+			if report {
+				r.report(sess, golem.PlayerCommandStream, err)
+			} else if first == nil {
+				first = err
+			}
 		}
 	}
 	return first
@@ -531,16 +536,23 @@ func (r *CommandRouter) report(sess *golem.Session, lane golem.PlayerCommandLane
 	if int(lane) < len(r._errors) && r._errors[lane] != nil {
 		r._errors[lane](sess, err)
 	} else if r.srv.Partitioned() {
-		_log.Printf("golem: player command from session %d: %v", sess.ID, err)
+		sess.LogCommandError(err)
 	}
 }
 
-// BindStreamHandler installs DispatchPacket as the server's OnMessage hook.
-// Calling this replaces any previously registered OnMessage callback.
+func (r *CommandRouter) bind(lane golem.PlayerCommandLane, onError CommandErrorHandler) {
+	r._errors[lane] = onError
+	if r.srv.Partitioned() {
+		r.srv.SetPlayerCommandRouter(r.deliver, r.report)
+	}
+}
+
+// BindStreamHandler replaces the server's OnMessage hook. It reports each
+// routing failure in a batch and continues processing subsequent frames.
 func (r *CommandRouter) BindStreamHandler(onError CommandErrorHandler) {
-	r._errors[golem.PlayerCommandStream] = onError
+	r.bind(golem.PlayerCommandStream, onError)
 	r.srv.OnMessage(func(sess *golem.Session, data []byte) {
-		if err := r.DispatchPacket(sess, data); err != nil {
+		if err := r.dispatchPacket(sess, data, true); err != nil {
 			r.report(sess, golem.PlayerCommandStream, err)
 		}
 	})
@@ -549,7 +561,7 @@ func (r *CommandRouter) BindStreamHandler(onError CommandErrorHandler) {
 // BindReliableUnorderedHandler installs DispatchReliableUnordered as the server's reliable unordered datagram hook.
 // Calling this replaces any previously registered OnReliableUnordered callback.
 func (r *CommandRouter) BindReliableUnorderedHandler(onError CommandErrorHandler) {
-	r._errors[golem.PlayerCommandUnordered] = onError
+	r.bind(golem.PlayerCommandUnordered, onError)
 	r.srv.OnReliableUnordered(func(sess *golem.Session, data []byte) {
 		if err := r.DispatchReliableUnordered(sess, data); err != nil {
 			r.report(sess, golem.PlayerCommandUnordered, err)
@@ -560,7 +572,7 @@ func (r *CommandRouter) BindReliableUnorderedHandler(onError CommandErrorHandler
 // BindReliableOrderedHandler installs DispatchReliableOrdered as the server's reliable ordered datagram hook.
 // Calling this replaces any previously registered OnReliableOrdered callback.
 func (r *CommandRouter) BindReliableOrderedHandler(onError CommandErrorHandler) {
-	r._errors[golem.PlayerCommandOrdered] = onError
+	r.bind(golem.PlayerCommandOrdered, onError)
 	r.srv.OnReliableOrdered(func(sess *golem.Session, data []byte) {
 		if err := r.DispatchReliableOrdered(sess, data); err != nil {
 			r.report(sess, golem.PlayerCommandOrdered, err)

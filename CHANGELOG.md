@@ -43,6 +43,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Creating another generated command router on a Worker leaves its active handlers intact. Bound stream handlers report each failed command in a packet. Default partitioned command logs are limited to one message per session per second. Regenerate the Go server bindings for these changes.
+
 - Deleting a group member during a handoff now leaves it available through the last arrival callback. The destination then removes it. Reusing an ID during `OnSpawn` no longer loses the replacement's authority.
 
 - WebTransport clients receive compact datagram updates for entities on other Workers when the baseline and visibility match. Missing baselines and unrecoverable losses still use reliable state.

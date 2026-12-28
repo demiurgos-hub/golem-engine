@@ -137,6 +137,7 @@ func run(t *testing.T, scenario string) {
 		connected <- sess.ID
 	})
 	for _, w := range workers {
+		_ = server.NewCommandRouter(w.Server) // A subsequent explicit binding takes precedence.
 		r := server.NewWorkerRuntime(w).Commands
 		r.BindAllHandlers(func(sess *golem.Session, err error) {
 			if errors.Is(err, golem.ErrWorkerBusy) {
@@ -169,6 +170,9 @@ func run(t *testing.T, scenario string) {
 		if w != remote {
 			r.OnMissing(func(int64, *server.SyncedUnit, *server.MissingCommand) { t.Error("source handled remote command") })
 		}
+		// Constructing extra helpers must leave the bound router in place.
+		_ = server.NewCommandRouter(w.Server)
+		_ = server.NewWorkerRuntime(w)
 		w.OnDisconnect(func(sess *golem.Session) {
 			if _, ok := w.Avatar(sess.ID); !ok { t.Error("lost avatar") }
 			events <- fmt.Sprintf("disconnect:%d", w.ID())
@@ -238,14 +242,14 @@ func run(t *testing.T, scenario string) {
 		return client.BuildActCommand(id, []byte{byte(seq)}, seq).Marshal()
 	}
 	if scenario == "WebSocketBacklog" {
-		// One in flight, 255 waiting, one over the limit. The overload
+		// One in flight, 255 waiting, three over the limit. The overload
 		// diagnostic must leave the connection and admitted prefix intact.
 		packet := client.ClientPacket{Frames: [][]byte{act(2, 1)}}
-		for range 256 {
+		for range 258 {
 			packet.Frames = append(packet.Frames, client.BuildMarkCommand(0).Marshal())
 		}
 		if err := socket.Send(packet.Marshal()); err != nil { t.Fatal(err) }
-		expect("busy")
+		expect("busy", "busy", "busy")
 		close(release)
 		expect("receiver:2:1", "act:2:1")
 		for range 255 { expect("mark:0:0") }

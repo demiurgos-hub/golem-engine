@@ -11,6 +11,8 @@ alwaysApply: false
 
 # `codegen`
 
+The first generated player router on a Worker handles direct dispatch until an explicit lane binding selects a router. Constructing another helper must not replace active gameplay handlers. A bound stream reports each failed input. Direct DispatchPacket returns the first routing error. Leave default diagnostic throttling on the session.
+
 Generated player commands keep the ordinary OwnedEntity lookup. On partitioned servers decode on the current session Worker and dispatch on the current authoritative Worker through its own receiver and callbacks. Keep the decoded payload owned until completion. Report delayed routing failures through the originating lane on the session's current Worker. Keep this router independent of WorkerCommandRouter and never forward a client payload as an internal command type.
 
 Generate WorkerCommandRouter only for go-server projects that declare Worker commands. Reserve its Go identifiers alongside content and public declarations. Use concrete server-only payload types and destination-local handlers. Clone mutable request and reply fields recursively, including nested bytes. Check typed entity providers without calling getters on the sender. Invoke the getter only on the receiving tick.

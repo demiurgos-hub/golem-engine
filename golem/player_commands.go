@@ -3,7 +3,6 @@ package golem
 import (
 	"errors"
 	"fmt"
-	"log"
 	"sync/atomic"
 )
 
@@ -22,6 +21,12 @@ const (
 type playerCommandRouter struct {
 	dispatch func(int64, Entity, any) error
 	report   func(*Session, PlayerCommandLane, error)
+}
+
+// HasPlayerCommandRouter reports whether this Worker already has a command
+// dispatcher. Generated routers use it during initialization before Run.
+func (s *Server) HasPlayerCommandRouter() bool {
+	return s.worker != nil && s.worker.players.dispatch != nil
 }
 
 // SetPlayerCommandRouter installs the generated Go dispatch and error hooks on
@@ -192,7 +197,7 @@ func (w *Worker) reportPlayerError(sess *Session, lane PlayerCommandLane, err er
 	if w.players.report != nil {
 		w.players.report(sess, lane, err)
 	} else {
-		log.Printf("golem: player command from session %d: %v", sess.ID, err)
+		sess.LogCommandError(err)
 	}
 }
 
