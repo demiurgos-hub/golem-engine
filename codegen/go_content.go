@@ -12,8 +12,8 @@ import (
 	"github.com/demiurgos-hub/golem-engine/schema"
 )
 
-func renderGoContent(data *schema.ContentData, pkg string, proto schema.ProtoTemplateData) ([]byte, error) {
-	if err := validateGoContentNames(data.Schema, proto); err != nil {
+func renderGoContent(data *schema.ContentData, pkg string, names map[string]string) ([]byte, error) {
+	if err := validateGoContentNames(data.Schema, names); err != nil {
 		return nil, err
 	}
 	types := append([]content.Type(nil), data.Schema.Types...)
@@ -220,8 +220,7 @@ func contentReadExpr(typ, value, definitions string) string {
 	return value
 }
 
-func validateGoContentNames(s content.Schema, proto schema.ProtoTemplateData) error {
-	names := map[string]string{}
+func validateGoContentNames(s content.Schema, names map[string]string) error {
 	claim := func(name, source string) error {
 		if !token.IsIdentifier(name) || !ast.IsExported(name) {
 			return fmt.Errorf("content %s generates invalid exported Go name %q", source, name)
@@ -231,28 +230,6 @@ func validateGoContentNames(s content.Schema, proto schema.ProtoTemplateData) er
 		}
 		names[name] = source
 		return nil
-	}
-	for _, typ := range proto.CustomTypes {
-		names[typ.Name] = "protocol custom type " + typ.Name
-	}
-	for _, entity := range proto.Entities {
-		for _, name := range []string{"Synced" + entity.Name, entity.Name + "State", entity.Name + "Delta"} {
-			names[name] = "replicated entity " + entity.Name
-		}
-	}
-	for _, world := range proto.WorldTypes {
-		names[world.DataName] = "replicated world type " + world.Name
-	}
-	for _, command := range proto.Commands {
-		names[commandPayload(command).Name] = "command " + command.Name
-	}
-	for _, event := range proto.Events {
-		names[eventPayload(event).Name] = "event " + event.Name
-	}
-	for _, set := range proto.ProtocolConstantSets {
-		for _, member := range set.Members {
-			names[set.Name+member.Name] = "protocol constant " + set.SnakeName + "." + member.SnakeName
-		}
 	}
 	for _, name := range []string{"Definitions", "LoadDefinitions", "ContentSchemaHash"} {
 		if err := claim(name, "generated helper"); err != nil {

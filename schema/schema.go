@@ -391,6 +391,7 @@ type SharedData struct {
 	Content                 *ContentData   // nil unless portable definition generation is enabled
 	Entities                []EntityData
 	Commands                []CommandData
+	WorkerCommands          []WorkerCommandData // Go server only
 	WorldTypes              []WorldTypeData
 	Events                  []EventData
 	CustomTypes             []CustomTypeData

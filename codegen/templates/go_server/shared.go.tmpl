@@ -38,6 +38,9 @@ type Runtime struct {
 {{- if .Events}}
 	Events *EventBroadcaster
 {{- end}}
+{{- if .WorkerCommands}}
+	WorkerCommands *WorkerCommandRouter
+{{- end}}
 }
 
 // NewServer creates a golem.Server and attaches the generated runtime helpers.
@@ -62,8 +65,14 @@ func NewRuntime(srv *golem.Server) *Runtime {
 {{- if .Events}}
 	rt.Events = NewEventBroadcaster(srv)
 {{- end}}
+{{- if .WorkerCommands}}
+	rt.WorkerCommands = &WorkerCommandRouter{worker: srv.Worker()}
+{{- end}}
 	return rt
 }
+{{- if .WorkerCommands}}
+{{template "worker_commands.go.tmpl" .}}
+{{- end}}
 {{- if .Collision}}
 {{- if .Is3D}}
 
