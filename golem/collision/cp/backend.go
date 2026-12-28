@@ -189,8 +189,8 @@ var spaceLockedField, spaceLockedKnown = reflect.TypeOf((*cp.Space)(nil)).Elem()
 
 // spaceLocked reports whether s is inside Step or a query callback.
 func spaceLocked(s *cp.Space) bool {
-	if !spaceLockedKnown {
-		return false
+	if s == nil || !spaceLockedKnown || len(spaceLockedField.Index) != 1 || spaceLockedField.Type != reflect.TypeFor[int]() {
+		return true
 	}
 	return reflect.ValueOf(s).Elem().FieldByIndex(spaceLockedField.Index).Int() != 0
 }

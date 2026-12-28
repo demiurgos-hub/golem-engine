@@ -238,6 +238,14 @@ func TestTransferLocalRotatedBoxAndDeferredCircle(t *testing.T) {
 }
 
 func TestTransferRejectsNativeState(t *testing.T) {
+	for _, invalid := range []any{nil, 1, new(int), (*cp.Space)(nil), &struct{ Field string }{}} {
+		if nativeField[int](invalid, "Field") != nil {
+			t.Fatal("accepted invalid native field")
+		}
+	}
+	if transferReady(nil) == nil || checkIntegration(nil) == nil {
+		t.Fatal("accepted missing native solver state")
+	}
 	for i, mutate := range []func(*CpBackend, *cp.Body){
 		func(_ *CpBackend, a *cp.Body) {
 			a.SetVelocityUpdateFunc(func(*cp.Body, cp.Vector, float64, float64) {})

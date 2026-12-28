@@ -224,13 +224,15 @@ func (j *managedJoint) snapshot() (JointDesc, float64, error) {
 	bad := func() (JointDesc, float64, error) {
 		return JointDesc{}, 0, fmt.Errorf("collisioncp: nonportable state on joint %d", j.id)
 	}
+	base := nativeField[*cp.Constraint](c.Class, "Constraint")
+	collide := nativeField[bool](c, "collideBodies")
 	if c.Class != j.class || c.PreSolve != nil || c.PostSolve != nil || c.UserData != nil ||
-		reflect.ValueOf(c.Class).Elem().FieldByName("Constraint").Pointer() != reflect.ValueOf(c).Pointer() {
+		base == nil || *base != c || collide == nil {
 		return bad()
 	}
 	d.OverrideLimits = true
 	d.MaxForce, d.MaxBias, d.ErrorBias = c.MaxForce(), c.MaxBias(), c.ErrorBias()
-	d.DisableCollision = !reflect.ValueOf(c).Elem().FieldByName("collideBodies").Bool()
+	d.DisableCollision = !*collide
 	switch k := c.Class.(type) {
 	case *cp.PivotJoint:
 		d.AnchorA, d.AnchorB = k.AnchorA, k.AnchorB

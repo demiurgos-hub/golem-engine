@@ -12,10 +12,15 @@ import (
 // never by layout offsets. Only freshly reconstructed bodies and their
 // destination sleep list are written, between steps on the owning tick.
 func nativeField[T any](object any, name string) *T {
-	v := reflect.ValueOf(object).Elem().FieldByName(name)
-	if !v.IsValid() || !v.CanAddr() || v.Type() != reflect.TypeFor[T]() {
+	ptr := reflect.ValueOf(object)
+	if ptr.Kind() != reflect.Pointer || ptr.IsNil() || ptr.Elem().Kind() != reflect.Struct {
 		return nil
 	}
+	field, ok := ptr.Elem().Type().FieldByName(name)
+	if !ok || len(field.Index) != 1 || field.Type != reflect.TypeFor[T]() {
+		return nil
+	}
+	v := ptr.Elem().Field(field.Index[0])
 	return (*T)(v.Addr().UnsafePointer())
 }
 
@@ -23,11 +28,9 @@ func transferReady(s *cp.Space) error {
 	if !spaceLockedKnown || spaceLocked(s) {
 		return errors.New("collisioncp: space busy")
 	}
-	v := reflect.ValueOf(s).Elem()
-	pending := v.FieldByName("postStepCallbacks")
-	handlers := v.FieldByName("collisionHandlers")
-	if !pending.IsValid() || !handlers.IsValid() || handlers.IsNil() || pending.Len() != 0 ||
-		!handlers.Elem().FieldByName("entries").IsValid() || handlers.Elem().FieldByName("entries").Uint() != 0 ||
+	pending := nativeField[[]*cp.PostStepCallback](s, "postStepCallbacks")
+	handlers := nativeField[*cp.HashSet[*cp.CollisionHandler, *cp.CollisionHandler]](s, "collisionHandlers")
+	if pending == nil || len(*pending) != 0 || handlers == nil || *handlers == nil || (*handlers).Count() != 0 ||
 		nativeField[[]*cp.Body](s, "sleepingComponents") == nil {
 		return errors.New("collisioncp: unsupported native space callbacks or state")
 	}
@@ -35,10 +38,10 @@ func transferReady(s *cp.Space) error {
 }
 
 func checkIntegration(body *cp.Body) error {
-	v := reflect.ValueOf(body).Elem()
-	vel, pos := v.FieldByName("velocity_func"), v.FieldByName("position_func")
-	if !vel.IsValid() || !pos.IsValid() || vel.Pointer() != reflect.ValueOf(cp.BodyUpdateVelocity).Pointer() ||
-		pos.Pointer() != reflect.ValueOf(cp.BodyUpdatePosition).Pointer() ||
+	vel := nativeField[cp.BodyVelocityFunc](body, "velocity_func")
+	pos := nativeField[cp.BodyPositionFunc](body, "position_func")
+	if vel == nil || pos == nil || reflect.ValueOf(*vel).Pointer() != reflect.ValueOf(cp.BodyUpdateVelocity).Pointer() ||
+		reflect.ValueOf(*pos).Pointer() != reflect.ValueOf(cp.BodyUpdatePosition).Pointer() ||
 		nativeField[float64](body, "sleepingIdleTime") == nil ||
 		nativeField[cp.Vector](body, "v_bias") == nil || nativeField[float64](body, "w_bias") == nil {
 		return errors.New("collisioncp: unsupported native integration callback or state")
