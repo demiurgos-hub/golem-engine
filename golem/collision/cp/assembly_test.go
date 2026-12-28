@@ -321,6 +321,31 @@ func TestProjectionFollowsFixedHinge(t *testing.T) {
 	}
 }
 
+func TestRemoveProjectionRetainsReplacements(t *testing.T) {
+	a, b := New(), New()
+	a.Add(1, collision.Circle{R: 1}, 1, 1, false)
+	project, err := a.ProjectBody(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := project(b, nil); err != nil {
+		t.Fatal(err)
+	}
+	b.RemoveProjection(1)
+	if b.Body(1) != nil {
+		t.Fatal("left the remote body installed")
+	}
+	if err := project(b, nil); err != nil {
+		t.Fatal(err)
+	}
+	b.AddDynamic(1, collision.Circle{R: 2}, 1, 1, false, 1, 1, 0, 0)
+	local := b.Body(1)
+	b.RemoveProjection(1)
+	if local == nil || b.Body(1) != local || !b.Space().ContainsBody(local) {
+		t.Fatal("cleanup removed a local replacement")
+	}
+}
+
 func TestConcurrentAssemblyTransfer(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 4 {

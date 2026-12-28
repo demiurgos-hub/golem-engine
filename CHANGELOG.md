@@ -38,6 +38,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Chipmunk and Resolv keep a replacement local shape when an older remote copy leaves view or fails a correction.
+
 - `SessionsKnowing` and generated field-of-interest events now include players on every Worker that knows the entity. Visibility survives rapid handoffs until the receiving Worker reconciles the session. Remove manual unions of Worker audiences.
 - Worker broadcasts, including raw datagrams and world-data pushes, reach only assigned sessions. Use the parent Server for a game-wide broadcast.
 

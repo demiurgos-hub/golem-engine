@@ -153,8 +153,14 @@ func (w *Worker) captureProjection2D(id int64, c *physicalCopy, b collision.Work
 }
 
 func (local *localBody) removeProjection2D(id int64) {
-	if local.projectionBackend != nil {
-		local.projectionBackend.Remove(id)
+	if b := local.projectionBackend; b != nil {
+		// Game code may have replaced the proxy with a direct registration
+		// since the previous sample. Never remove that replacement by ID.
+		if projections, ok := b.(interface{ RemoveProjection(int64) }); ok {
+			projections.RemoveProjection(id)
+		} else {
+			b.Remove(id)
+		}
 		local.projectionBackend = nil
 	}
 }

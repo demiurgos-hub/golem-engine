@@ -171,6 +171,22 @@ func TestWorkerPlanarStage(t *testing.T) {
 
 type singleShapeAdapter struct{ *recordingBackend2D }
 
+type projectionCleaner struct {
+	*planarTestBackend
+	cleaned int64
+}
+
+func (b *projectionCleaner) RemoveProjection(id int64) { b.cleaned = id }
+
+func TestWorkerPlanarCleanupAfterReplacement(t *testing.T) {
+	b := &projectionCleaner{planarTestBackend: &planarTestBackend{recordingBackend2D: newRecordingBackend2D()}}
+	local := localBody{projectionBackend: b}
+	local.removeProjection2D(19)
+	if b.cleaned != 19 || len(b.removed) != 0 || local.projectionBackend != nil {
+		t.Fatal("cleanup must let the adapter check the registration")
+	}
+}
+
 func (*singleShapeAdapter) ShapeFor(int64) (collision.Shape, uint32, uint32, bool, bool) {
 	return nil, 0, 0, false, false
 }

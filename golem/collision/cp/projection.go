@@ -67,6 +67,13 @@ func (b *CpBackend) ProjectBody(id int64) (collision.Projection, error) {
 	}, nil
 }
 
+// RemoveProjection removes a remote copy only if it is still registered as one.
+func (b *CpBackend) RemoveProjection(id int64) {
+	if b.entries[id].proxy != nil {
+		b.Remove(id)
+	}
+}
+
 // SetTeleportGuard installs the owning Worker's additional group guard.
 // The runtime installs this for partitioned simulations.
 func (b *CpBackend) SetTeleportGuard(allow func(int64) bool) { b.guardTeleport = allow }

@@ -52,6 +52,13 @@ func (b *ResolvBackend) ProjectBody(id int64) (collision.Projection, error) {
 	}, nil
 }
 
+// RemoveProjection removes a remote copy only if it is still registered as one.
+func (b *ResolvBackend) RemoveProjection(id int64) {
+	if b.entries[id].proxy {
+		b.Remove(id)
+	}
+}
+
 // PrepareTransfer builds private shape copies and checks every external solid.
 // Shapes remain axis-aligned. The common rigid transform moves their centres.
 func (b *ResolvBackend) PrepareTransfer(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {

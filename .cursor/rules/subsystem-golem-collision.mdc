@@ -9,6 +9,8 @@ alwaysApply: false
 
 # Collision
 
+RemoveProjection must check that the registration is still a replica. A direct registration can replace a remote copy before a failed correction or exit. Cleanup must leave the local replacement intact.
+
 Keep Chipmunk joint identity separate from native pointers. Retain authored settings without public getters, inspect native adjacency for unmanaged constraints and stop at static endpoints. Read a directly attached pivot from the static side. Keep the Chipmunk body and Resolv shape construction locks around their respective process-wide ID allocations. Placement must respect both filters, triggers, penetration tolerance and the complete group exclusion set.
 
 Partitioned transfer uses the optional collision.WorkerBackend extension. Keep portable pose, topology, placement, immutable replica projections and staged migration separate from the ordinary Backend interface. Project only the authoritative pose of anchored fixtures. A transfer stages the complete component and excludes its own destination copies during placement.

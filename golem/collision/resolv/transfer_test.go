@@ -121,6 +121,18 @@ func TestProjectionCannotReplaceLocalShape(t *testing.T) {
 	if _, err := b.PrepareTransfer(New(), move); err == nil {
 		t.Fatal("promoted a proxy")
 	}
+	b.RemoveProjection(1)
+	if _, ok := b.entries[1]; ok {
+		t.Fatal("left the remote shape installed")
+	}
+	if err := proxy(b, nil); err != nil {
+		t.Fatal(err)
+	}
+	b.Add(1, collision.Circle{R: 3}, 1, 1, false)
+	b.RemoveProjection(1)
+	if b.entries[1].origShape != (collision.Circle{R: 3}) {
+		t.Fatal("cleanup removed a local replacement")
+	}
 }
 
 func TestTransferConcurrentWorkers(t *testing.T) {
