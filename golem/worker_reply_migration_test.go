@@ -225,6 +225,9 @@ func TestWorkerRepliesSaturatedMigration(t *testing.T) {
 		driveWorker(t, c)
 	}
 	moveMessageEntity(t, a, b, 1, -10)
+	if len(a.messaging().replyQueue().sources) != 0 || len(b.messaging().replyQueue().sources) != 2 {
+		t.Fatal("migrated reply sources were not indexed at the destination")
+	}
 	driveWorker(t, b)
 	if got := a.gateway.root.WorkerMessagingStats(); next[0]+next[1] != workerReplyCapacity || got.PendingReplies != workerReplyCapacity {
 		t.Fatal("unbounded drain or lost reservation", next, got)
@@ -232,6 +235,9 @@ func TestWorkerRepliesSaturatedMigration(t *testing.T) {
 	driveWorker(t, b)
 	if next != [2]int{workerReplyCapacity, workerReplyCapacity} || a.gateway.root.WorkerMessagingStats().PendingReplies != 0 {
 		t.Fatal("missing callbacks", next)
+	}
+	if len(b.messaging().replyQueue().sources) != 0 {
+		t.Fatal("completed replies retained source lifetimes")
 	}
 }
 

@@ -266,21 +266,35 @@ func (m *workerMessaging) appendLocked(msg *workerMessage) {
 	m.ready.Store(true)
 }
 
+// Most crossings have no work in flight for the moving members. Probe just
+// their lifetimes before examining either queue's delivery order.
+func containsMovingKey[V any](keys map[workerMessageKey]V, members []memberIdentity) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	for _, m := range members {
+		if _, ok := keys[workerMessageKey{m.id, m.lifetime}]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // Both simulation gates are held. No other operation takes two inbox locks.
 // The directory already reflects the entire transfer, so this also picks up
 // every moving group member. Arrival hooks may have enqueued newer commands
 // on the destination already. Those must stay behind the transferred prefix.
-func (w *Worker) takeMovedMessages(src *Worker) {
+func (w *Worker) takeMovedMessages(src *Worker, members []memberIdentity) {
 	in := src.messages.Load()
 	if in == nil || src == w {
 		return
 	}
 	if q := in.replies.Load(); q != nil {
-		w.takeMovedReplies(q)
+		w.takeMovedReplies(q, members)
 	}
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	if in.count == 0 {
+	if !containsMovingKey(in.pending, members) {
 		return
 	}
 	out := w.messaging()

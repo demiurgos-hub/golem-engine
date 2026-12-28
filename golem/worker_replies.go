@@ -60,9 +60,30 @@ type workerReply struct {
 type workerReplies struct {
 	mu           sync.Mutex
 	next         uint64
-	pending      map[uint64]*workerReply // owned by the sender until callback or shutdown
+	pending      map[uint64]*workerReply  // owned by the sender until callback or shutdown
+	sources      map[workerMessageKey]int // live source lifetimes polled here
 	poll         atomic.Bool
 	local, spare []*workerReply // tick responsibility follows source authority
+}
+
+// Stale-source completions sent back to the original Worker no longer
+// migrate, but may still carry an old source ID.
+func (q *workerReplies) trackSource(key workerMessageKey) {
+	if key.lifetime == 0 {
+		return
+	}
+	if q.sources == nil {
+		q.sources = make(map[workerMessageKey]int)
+	}
+	q.sources[key]++
+}
+
+func (q *workerReplies) releaseSource(key workerMessageKey) {
+	if q.sources[key] > 1 {
+		q.sources[key]--
+	} else {
+		delete(q.sources, key)
+	}
 }
 
 func (m *workerMessaging) replyQueue() *workerReplies {
@@ -134,6 +155,9 @@ func requestWorkerCommand[R any](ctx context.Context, from *Worker, sourceID *in
 		return err
 	}
 	m.stats.pendingReplies.Add(1)
+	if from.partition != nil {
+		q.trackSource(source)
+	}
 	q.local = append(q.local, r)
 	q.poll.Store(true)
 	return nil
@@ -186,16 +210,21 @@ func (id workerReplyID) complete(result any, err error) {
 // Both execution gates are held after authority publication. Move the
 // polling responsibility even for requests still waiting on another Worker.
 // Like command prefixes these retain their original reservation.
-func (w *Worker) takeMovedReplies(in *workerReplies) {
+func (w *Worker) takeMovedReplies(in *workerReplies, members []memberIdentity) {
 	// Even a currently empty queue can have its first admission underway.
 	// The lock pairs with the sender's authority check before publication.
 	in.mu.Lock()
+	if !containsMovingKey(in.sources, members) {
+		in.mu.Unlock()
+		return
+	}
 	keep := in.local[:0]
 	var moved []*workerReply
 	for _, r := range in.local {
 		if r.source.lifetime != 0 {
 			a := w.messageAuthority(r.source.id)
 			if a.worker == w && a.lifetime == r.source.lifetime {
+				in.releaseSource(r.source)
 				moved = append(moved, r)
 				continue
 			}
@@ -209,6 +238,9 @@ func (w *Worker) takeMovedReplies(in *workerReplies) {
 	if len(moved) != 0 {
 		out := w.messaging().replyQueue()
 		out.mu.Lock()
+		for _, r := range moved {
+			out.trackSource(r.source)
+		}
 		out.local = append(moved, out.local...)
 		out.poll.Store(true)
 		out.mu.Unlock()
@@ -230,6 +262,11 @@ func (w *Worker) drainReplies(q *workerReplies) {
 		if budget == 0 || w.gateway.root.messagesStopped.Load() || !w.deliverReply(r, now) {
 			keep = append(keep, r)
 		} else {
+			if w.partition != nil && r.source.lifetime != 0 {
+				q.mu.Lock()
+				q.releaseSource(r.source)
+				q.mu.Unlock()
+			}
 			budget--
 		}
 	}
@@ -286,6 +323,6 @@ func (m *workerMessaging) discardReplies() {
 		}
 	}
 	m.stats.pendingReplies.Store(0)
-	q.pending, q.local, q.spare = nil, nil, nil
+	q.pending, q.sources, q.local, q.spare = nil, nil, nil, nil
 	q.poll.Store(false)
 }

@@ -227,7 +227,7 @@ func (w *Worker) acceptPending() {
 					}
 				}
 			} else {
-				w.takeMovedMessages(src)
+				w.takeMovedMessages(src, h.component.members)
 				src.counters.transfers.Add(1)
 				elapsed := int64(time.Since(h.start))
 				src.handoffStats.Completed++
