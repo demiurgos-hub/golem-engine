@@ -1037,7 +1037,8 @@ func (s *Server) SetRemovalAppender(fn func([]byte, int64, uint64) []byte) {
 // Call before Run or on the tick goroutine (not enforced). Panics when b
 // already serves another space, as its backend or bound to its layer helper:
 // each space needs its own backend. A typed nil (such as a nil backend
-// pointer) is treated as nil.
+// pointer) is treated as nil. For partitioned games, Run rejects backends
+// without capture and placement support. Installing one during Run panics.
 func (s *Server) SetCollisionBackend(b collision.Backend) {
 	s.requireLocal()
 
@@ -1055,6 +1056,8 @@ func (s *Server) SetCollisionBackend(b collision.Backend) {
 // SetCollisionBackend, shapes the game registers itself move only through
 // SpaceTransfer.MoveShapes. Panics when b already serves another space, as its
 // backend or bound to its layer helper. A typed nil is treated as nil.
+// Partitioned games require shape capture and placement support. Run rejects
+// incompatible backends and installing one during Run panics.
 func (s *Server) SetCollision3DBackend(b collision3d.Backend) {
 	s.requireLocal()
 

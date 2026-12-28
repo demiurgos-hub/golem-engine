@@ -231,6 +231,9 @@ func (w *Worker) AssignFOI(sid, id int64, radius, margin float64) error {
 // Checking here also covers backends installed after Worker construction.
 func (g *Gateway) validateWorkers() error {
 	for i, w := range g.workers {
+		if err := w.validateBackends(); err != nil {
+			return err
+		}
 		for _, other := range g.workers[:i] {
 			for _, get := range []func(*spaceRuntime) any{physicsWorldOf, surfaceBackendOf, navBackendOf, collisionOf, collision3DOf, layersOf, layers3DOf, layersBackendOf, layers3DBackendOf} {
 				if sameService(get(&w.space0), get(&other.space0)) {

@@ -211,6 +211,7 @@ func (s *Server) mustBackendUnshared(op, what string, space SpaceID, b any, back
 	if b == nil {
 		return
 	}
+	s.checkLiveBackend(b)
 	s.mustUnshared(op, what, space, b, backendOf)
 	if owner, shared := s.serviceOwner(space, b, helperBackendOf); shared {
 		panic(fmt.Sprintf("golem: %s: %s for space %d is bound to the collision layers of space %d; each space needs its own", op, what, space, owner))

@@ -132,7 +132,8 @@ type physicsService struct {
 // fails once Run has started, when space 0 already has a world, or when the
 // world already serves another space. The server closes it on shutdown. Legacy
 // collision backends may coexist for other entities.
-// Space(id).SetPhysicsWorld configures other spaces.
+// Space(id).SetPhysicsWorld configures other spaces. Partitioned Workers
+// require a world that supports body capture, import and correction.
 func (s *Server) SetPhysicsWorld(world p.World) error {
 	if s.Partitioned() && s.worker == nil {
 		return ErrPartitioned
@@ -149,6 +150,14 @@ func (s *Server) setPhysicsWorld(space SpaceID, world p.World) error {
 	defer s.lifeMu.Unlock()
 	if s.life != lifecycleCreated || s.runtime(space).phys() != nil {
 		return errors.New("golem: configure physics once before Run")
+	}
+	if s.Partitioned() {
+		if s.worker == nil {
+			return ErrPartitioned
+		}
+		if err := s.worker.validateBackend(world); err != nil {
+			return err
+		}
 	}
 	if owner, shared := s.serviceOwner(space, world, physicsWorldOf); shared {
 		return fmt.Errorf("golem: physics world already serves space %d", owner)

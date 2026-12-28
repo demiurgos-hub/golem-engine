@@ -57,7 +57,8 @@ func MustCollisionBackend3D(backend CollisionBackend3D) {
 // Runtime.LoadSnapshot). EnableCollision generated helpers set this after
 // binding the backend. Panics when l already serves another space, or when
 // the backend l is bound to serves another space (as its backend or bound to
-// its helper): each space needs its own helper and backend.
+// its helper): each space needs its own helper and backend. The bound backend
+// has the same partitioning requirements as SetCollisionBackend.
 func (s *Server) SetCollisionLayers(l *collision.Layers) {
 	s.mustLayersUnshared("SetCollisionLayers", 0, l)
 	s.space0.layers = l
@@ -67,6 +68,7 @@ func (s *Server) SetCollisionLayers(l *collision.Layers) {
 // ColliderProvider3D registration. A nil helper disables automatic registration
 // without panicking. Call before spawning or restoring collidable 3D entities.
 // Panics when l, or the backend it is bound to, already serves another space.
+// The bound backend has the same partitioning requirements as SetCollision3DBackend.
 func (s *Server) SetCollisionLayers3D(l *collision3d.Layers) {
 	s.mustLayers3DUnshared("SetCollisionLayers3D", 0, l)
 	s.space0.layers3D = l
@@ -80,7 +82,8 @@ func (s *Server) SetCollisionLayers3D(l *collision3d.Layers) {
 // enforced). Panics when b already serves another space, as its backend or
 // bound to its layer helper; installing it again in this space is allowed, and
 // a space that cleared it with nil releases it. A typed nil (such as a nil
-// backend pointer) is treated as nil.
+// backend pointer) is treated as nil. Server.SetCollisionBackend describes
+// partitioning requirements and failures during Run.
 func (sp *Space) SetCollisionBackend(b CollisionBackend) {
 	if nilService(b) {
 		b = nil
@@ -117,7 +120,8 @@ func (sp *Space) CollisionBackend3D() CollisionBackend3D {
 // same per-space update and merged OnContact3D semantics as
 // SetCollisionBackend. Call before Run or on the tick goroutine (not
 // enforced). Panics when b already serves another space, as its backend or
-// bound to its layer helper. A typed nil is treated as nil.
+// bound to its layer helper. A typed nil is treated as nil. See
+// Server.SetCollision3DBackend for partitioning requirements.
 func (sp *Space) SetCollision3DBackend(b CollisionBackend3D) {
 	if nilService(b) {
 		b = nil
@@ -136,6 +140,7 @@ func (sp *Space) SetCollision3DBackend(b CollisionBackend3D) {
 // collidable entities in the space, before Run or on the tick goroutine (not
 // enforced). Panics when l already serves another space, or when the backend
 // l is bound to serves another space (as its backend or bound to its helper).
+// The bound backend has the same partitioning requirements as SetCollisionBackend.
 func (sp *Space) SetCollisionLayers(l *collision.Layers) {
 	if l == nil && sp.srv.runtime(sp.id) == nil {
 		return
@@ -146,7 +151,8 @@ func (sp *Space) SetCollisionLayers(l *collision.Layers) {
 
 // SetCollisionLayers3D stores this space's 3D named-layer helper for
 // ColliderProvider3D registration, like SetCollisionLayers. Panics when l, or
-// the backend it is bound to, already serves another space.
+// the backend it is bound to, already serves another space. The bound backend
+// has the same partitioning requirements as SetCollision3DBackend.
 func (sp *Space) SetCollisionLayers3D(l *collision3d.Layers) {
 	if l == nil && sp.srv.runtime(sp.id) == nil {
 		return

@@ -27,6 +27,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Partitioned games now report the Worker and missing transfer capability when an old collision or physics adapter would lose bodies during handoff. Update the adapter module alongside the Engine. Single-Worker games can keep existing adapters.
+
 - The admin `/stats` endpoint works on partitioned servers. Golem Deploy can read authoritative entity counts, replication activity and task counters across Workers.
 
 - The Go client defers entity cleanup when a disconnect overlaps an inbound update. Concurrent Chipmunk worlds now serialize body allocation to protect the underlying library's ID counter.

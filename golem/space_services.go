@@ -19,7 +19,8 @@ import (
 // SetPhysicsWorld installs this space's tick-owned physics world before Run
 // (lifecycle-checked: it fails once Run has started). The server closes it on
 // shutdown. A world serves one space only: installing one that already serves
-// another space returns an error.
+// another space returns an error. Partitioned Workers require body transfer
+// support as described by Server.SetPhysicsWorld.
 func (sp *Space) SetPhysicsWorld(world p.World) error {
 	return sp.srv.setPhysicsWorld(sp.id, world)
 }

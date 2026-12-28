@@ -15,6 +15,8 @@ alwaysApply: false
 
 Measure contended execution-slot waits and incoming handoff processing outside the main tick timer. TakeHandoffStats drains one tick-owned interval. Count latency at the source on successful completion, including queueing and retries. Preserve cumulative Worker.Stats when draining an interval.
 
+Validate installed adapters before simulation, including backends reached through layer helpers. Physics setup returns errors directly. Collision setters have no error return, so Run reports invalid startup configuration and a late incompatible installation panics before replacing the running backend. Do not require backends in empty regions or apply transfer requirements to ordinary games.
+
 Linux Worker placement is opt-in and process-wide. The single and partitioned loops share the same setup. Respect the inherited CPU mask and SMT siblings. Set up every locked thread before starting any tick, keep background work off the reserved cores, and restore affinity on fallback and shutdown. Test changes with the isolated affinity subprocess and the race detector.
 
 Keep one Server lifecycle, Gateway, immutable Voronoi Partitioner and one independent tick per Worker. Use XY or XZ and break distance ties by site index. A Worker's field of interest includes every region within the configured distance, even at a corner. A game's terrain extent is independent of that margin.
