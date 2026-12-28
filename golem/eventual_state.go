@@ -106,33 +106,94 @@ func (c *eventualStateTickCache) reset() {
 
 type eventualStateSendScratch struct {
 	retiredReplicas []int64
-	outstanding     map[int64]uint64
+	outstanding     *outstandingMaskIndex
 	dirtyChanges    []eventualStateChange
 	pendingChanges  []eventualStateChange
 	streamChanges   []eventualStateChange
 	streamFrames    [][]byte
 }
 
+// One tick-owned index per Server. Use the low ID bits for locality, but
+// always compare the entire ID. Collisions spill to an exact, reusable map.
+type outstandingMaskIndex struct {
+	slots      [512]outstandingMaskSlot
+	removed    [2048]uint64
+	generation uint64
+	overflow   map[int64]uint64
+}
+
+type outstandingMaskSlot struct {
+	id         int64
+	mask       uint64
+	generation uint64
+}
+
+func (m *outstandingMaskIndex) slot(id int64) *outstandingMaskSlot {
+	return &m.slots[uint64(id)%uint64(len(m.slots))]
+}
+
+func (m *outstandingMaskIndex) mask(id int64) uint64 {
+	if m == nil {
+		return 0
+	}
+	slot := m.slot(id)
+	if slot.generation != m.generation {
+		return 0
+	}
+	if slot.id == id {
+		return slot.mask
+	}
+	return m.overflow[id]
+}
+
+// Each bucket retains an upper bound on the retirement tokens of all its
+// IDs. Pruning can leave this high, which only costs an extra exact lookup.
+func (m *outstandingMaskIndex) retire(id int64, token uint64) {
+	i := uint64(id) % uint64(len(m.removed))
+	m.removed[i] = max(m.removed[i], token)
+}
+
 // ACKs describe receipt, not the order in which the client applied revisions.
 // If two packets arrive in reverse order, both may be acknowledged even
 // though the earlier one was discarded. Include its fields in the newer
 // record. Build this index only when transmissions overlap, reusing one
-// scratch map across sessions and leaving the ordinary FIFO ACK path alone.
-func (s *Server) outstandingMasks(t *eventualStateTracker) map[int64]uint64 {
+// scratch index across sessions and leaving the ordinary FIFO ACK path alone.
+func (s *Server) outstandingMasks(t *eventualStateTracker) *outstandingMaskIndex {
 	if t.inFlightCount() == 0 {
 		return nil
 	}
 	masks := s.eventualScratch.outstanding
 	if masks == nil {
-		masks = make(map[int64]uint64)
+		masks = new(outstandingMaskIndex)
 		s.eventualScratch.outstanding = masks
-	} else {
-		clear(masks)
+		for id, token := range s.eventualRemoved {
+			masks.retire(id, token)
+		}
 	}
+	masks.generation++
+	if masks.generation == 0 {
+		clear(masks.slots[:])
+		masks.generation = 1
+	}
+	clear(masks.overflow)
 	for _, entry := range t.inFlight[t.inFlightHead:] {
-		for _, ch := range t.inFlightBuf[entry.start : entry.start+entry.count] {
-			if len(s.eventualRemoved) == 0 || entry.token > s.eventualRemoved[ch.id] {
-				masks[ch.id] |= ch.mask
+		changes := t.inFlightBuf[entry.start : entry.start+entry.count]
+		for i := range changes {
+			ch := &changes[i]
+			removed := masks.removed[uint64(ch.id)%uint64(len(masks.removed))]
+			if entry.token <= removed && len(s.eventualRemoved) != 0 && entry.token <= s.eventualRemoved[ch.id] {
+				continue
+			}
+			slot := masks.slot(ch.id)
+			if slot.generation != masks.generation {
+				slot.id, slot.mask, slot.generation = ch.id, ch.mask, masks.generation
+			} else if slot.id == ch.id {
+				slot.mask |= ch.mask
+			} else {
+				if masks.overflow == nil {
+					masks.overflow = make(map[int64]uint64)
+				}
+				masks.overflow[ch.id] |= ch.mask
 			}
 		}
 	}
@@ -747,6 +808,9 @@ func (s *Server) clearEventualEntities(entityIDs []int64) {
 	}
 	for _, id := range entityIDs {
 		s.eventualRemoved[id] = watermark
+		if masks := s.eventualScratch.outstanding; masks != nil {
+			masks.retire(id, watermark)
+		}
 	}
 	if len(s.eventualDirtyTrackers) > 0 {
 		for _, t := range s.eventualDirtyTrackers {
@@ -1015,7 +1079,7 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		}
 		original := ch.mask
 		if !ch.full {
-			ch.mask |= outstanding[ch.id]
+			ch.mask |= outstanding.mask(ch.id)
 		}
 		ch.stream = t.needsStream(ch.id, ch.mask)
 		if prepared != nil && !ch.stream && original == ch.mask {

@@ -38,6 +38,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- WebTransport reuses a lookup table across clients to reduce the cost of checking unacknowledged fields when several datagrams are in flight.
+
 - A moving trailer across a Worker boundary no longer resends unchanged border entities to existing viewers. Full replica updates with a shared view can use concurrent WebSocket submission.
 
 - Network writers drain separate session queues. During a Worker tick, local stream events can share a writer wake with that tick’s state updates. Event ordering is unchanged.

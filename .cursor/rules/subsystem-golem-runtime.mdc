@@ -12,6 +12,8 @@ alwaysApply: false
 
 When datagrams overlap, include the unacknowledged fields of the current lifetime and projection in each newer record. Preserve only the original mask on its tracking token. Both the shared slab path and the general encoder must fall back to an authorized refresh if the available replica cannot cover that union.
 
+Reuse the tick-owned outstanding mask index across sessions. Match complete entity IDs, including overflow entries. A retirement bucket can skip a lookup only when its upper bound proves the token is newer than every removal in that bucket. Update the bound whenever an exact retirement fence is recorded.
+
 Use the local Tick for simulation and the listener's atomic WireTick for replicated deadlines across Workers. One Server logger samples the combined ReplicationStats and shared backlog once per interval. Aggregate the latest complete counts from each Worker and the minimum completed tick without synchronizing simulation. Join the logger during shutdown.
 
 `ServerConfigFromEnv` reads `GOLEM_WORKER_CPUS` (auto, off or a CPU ID per Worker). `DedicatedWorkerCores` or an explicit `WorkerCPUs` list opts into process-wide placement during simulation. Keep the default path free of affinity work. See the partitioning rule for thread lifetime.

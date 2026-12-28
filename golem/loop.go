@@ -3264,7 +3264,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 
 		isWT := entry.Transport == golemnet.TransportWebTransport
 		var tracker *eventualStateTracker
-		var outstanding map[int64]uint64
+		var outstanding *outstandingMaskIndex
 		if isWT {
 			tracker = s.eventualTracker(sid)
 		}
@@ -3294,7 +3294,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 				flags := sh.AuthLenFlags
 				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 ||
-					outstanding[sh.ID]&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) {
+					outstanding.mask(sh.ID)&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) {
 					needGeneral = true
 					break
 				}
@@ -3520,7 +3520,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 			flags := sh.AuthLenFlags
-			if flags&registry.SlotCompactFallback == 0 && outstanding[sh.ID]&^sh.Mask == 0 && !tracker.needsStream(sh.ID, sh.Mask) {
+			if flags&registry.SlotCompactFallback == 0 && outstanding.mask(sh.ID)&^sh.Mask == 0 && !tracker.needsStream(sh.ID, sh.Mask) {
 				var sf golemnet.SlabFrame
 				var ch eventualStateChange
 				if flags&registry.SlotCompactHasOwnerDiff == 0 {
@@ -3560,7 +3560,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			}
 			original := ch.mask
 			if !ch.full {
-				ch.mask |= outstanding[ch.id]
+				ch.mask |= outstanding.mask(ch.id)
 			}
 			ch.stream = tracker.needsStream(ch.id, ch.mask)
 			frame, live, err := s.eventualCache.frame(s, ch)
