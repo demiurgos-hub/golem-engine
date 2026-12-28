@@ -8,6 +8,7 @@ import (
 	"github.com/demiurgos-hub/golem-engine/golem/collision3d"
 	"github.com/demiurgos-hub/golem-engine/golem/nav/surface"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
+	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
 func acceptGroup(t *testing.T, w *Worker) {
@@ -90,6 +91,52 @@ func TestAuthorityGroupPhysicsGuard(t *testing.T) {
 	}
 	if err := s.TeleportPhysics(1, p.Identity()); !errors.Is(err, ErrAuthorityGroup) {
 		t.Fatalf("group member moved through lower-level API: %v", err)
+	}
+}
+
+func TestAuthorityGroupReplacementAndReversal(t *testing.T) {
+	ordinary := NewServer(ServerConfig{}).Worker()
+	groupPeople(t, ordinary, 1, 2)
+	if err := ordinary.SetAuthorityGroup(1, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := ordinary.reg.ReplaceWithoutHooks([]registry.RestoreEntry{{Entity: person(1, 0)}, {Entity: person(2, 1)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ordinary.SetAuthorityGroup(2, 1); err != nil {
+		t.Fatalf("restored IDs inherited old links: %v", err)
+	}
+
+	workers := testWorkers(t)
+	a, b := workers[0], workers[2]
+	groupPeople(t, a, 1, 2)
+	if err := a.SetAuthorityGroup(2, 1); err != nil {
+		t.Fatal(err)
+	}
+	var back <-chan error
+	b.OnArrival(func(e Entity, _ WorkerID) {
+		if e.EntityID() == 2 {
+			back = b.Teleport(2, TeleportTarget{Position: p.Vec3{X: -94}})
+		}
+	})
+	for range 10 {
+		result := a.Teleport(2, TeleportTarget{Position: p.Vec3{X: 100}})
+		acceptGroup(t, b)
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+		acceptGroup(t, a)
+		if err := <-back; err != nil {
+			t.Fatal(err)
+		}
+		if a.Len() != 2 || b.Len() != 0 || len(a.outgoing) != 0 || len(b.outgoing) != 0 {
+			t.Fatal("incomplete reversal")
+		}
+	}
+	driveWorker(t, b)
+	driveWorker(t, a)
+	if lead, ok := a.AuthorityGroup(1); !ok || lead != 2 {
+		t.Fatal("reversal lost lead")
 	}
 }
 
@@ -409,6 +456,10 @@ func TestAuthorityGroupTopologyAndRollback(t *testing.T) {
 	acceptGroup(t, dst)
 	if !errors.Is(<-pending, p.ErrBusy) || events != "abBA" || len(src.outgoing) != 0 || src.Len() != 5 || dst.Len() != 0 {
 		t.Fatal("failed rollback", events)
+	}
+	src.DeleteEntity(4)
+	if lead, ok := src.AuthorityGroup(1); !ok || lead != 3 {
+		t.Fatal("losing a passenger changed the jointed assembly's lead")
 	}
 	if err := src.RemoveAuthorityGroup(3); err != nil {
 		t.Fatal(err)

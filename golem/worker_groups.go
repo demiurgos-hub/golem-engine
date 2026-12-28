@@ -24,6 +24,11 @@ func (w *Worker) localAuthority(id int64) (authority, error) {
 	}
 	if w.partition == nil {
 		inc, _ := w.reg.Incarnation(id)
+		// Hook-free registry replacement starts new lifetimes for all
+		// restored entities, including those keeping their numeric IDs.
+		if g := w.groups[id]; g != nil && g.lifetimes[id] != inc {
+			w.clearGroup(g)
+		}
 		return authority{worker: w, generation: inc, lifetime: inc}, nil
 	}
 	a := w.gateway.authority(id)
@@ -148,7 +153,11 @@ func (w *Worker) removeGroupMember(id int64) {
 	delete(w.groups, id)
 	delete(g.lifetimes, id)
 	if len(g.lifetimes) == 1 {
-		w.clearGroup(g)
+		// Losing the last explicit passenger must not replace the game’s
+		// chosen lead while a jointed assembly still exists.
+		if component, err := w.resolveGroup(g.lead, nil); err == nil && !component.grouped() {
+			w.clearGroup(g)
+		}
 	}
 }
 

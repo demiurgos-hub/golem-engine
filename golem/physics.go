@@ -433,10 +433,6 @@ func (s *Server) TeleportPhysicsWithPolicy(id int64, anchor p.Pose, policy Physi
 			return ErrAuthorityGroup
 		}
 	}
-	return ps.teleportBody(id, a, anchor, policy)
-}
-
-func (ps *physicsService) teleportBody(id int64, a *physicsAttachment, anchor p.Pose, policy PhysicsPlacementPolicy) error {
 	pose := anchor.Compose(a.localAnchor.Inverse())
 	if err := ps.world.Synchronize(); err != nil {
 		return err
@@ -444,6 +440,10 @@ func (ps *physicsService) teleportBody(id int64, a *physicsAttachment, anchor p.
 	if err := ps.validatePlacement(a.body, pose, policy); err != nil {
 		return err
 	}
+	return ps.commitTeleportBody(id, a, pose)
+}
+
+func (ps *physicsService) commitTeleportBody(id int64, a *physicsAttachment, pose p.Pose) error {
 	if err := ps.world.SetPose(a.body, pose); err != nil {
 		return err
 	}

@@ -97,12 +97,10 @@ func (dst *Worker) adopt(h *handoff) (err error) {
 	tx.moveFootprint()
 	if src != dst {
 		tx.moveEntities()
-	} else {
-		tx.applyPoses()
-	}
-	if src != dst {
 		tx.publishReplicas()
 		h.release()
+	} else {
+		tx.applyPoses()
 	}
 	var callbacks []func()
 	if deferred != nil {
@@ -231,7 +229,10 @@ func prepareTransferNavigation(tx *workerTransfer) (transferStage, error) {
 		if n := src.navigation; n != nil && n.agents[id] != nil {
 			agent := n.agents[id]
 			cfg := agent.config
-			if dst.navigation == nil || !dst.NavigationReady().Ready || dst.navigation.profileUnavailable(cfg.Profile) {
+			if cfg.StagedPhysics && dst.physics != nil && !src.space0.physicsAttached(id) {
+				return transferStage{}, p.ErrUnsupported
+			}
+			if (len(checks) == 0 && !dst.NavigationReady().Ready) || dst.navigation.profileUnavailable(cfg.Profile) {
 				return transferStage{}, p.ErrBusy
 			}
 			revision := dst.navigation.backend.CurrentRevision(cfg.Profile)

@@ -168,11 +168,12 @@ func prepareFallbackPhysics(tx *workerTransfer) (transferStage, error) {
 			if err := ps.world.Synchronize(); err != nil {
 				return transferStage{}, err
 			}
-			if err := ps.validatePlacement(a.body, m.to.Compose(a.localAnchor.Inverse()), tx.placement); err != nil {
+			pose := m.to.Compose(a.localAnchor.Inverse())
+			if err := ps.validatePlacement(a.body, pose, tx.placement); err != nil {
 				return transferStage{}, err
 			}
 			return transferStage{commit: func() {
-				if err := ps.teleportBody(m.id, a, m.to, tx.placement); err != nil {
+				if err := ps.commitTeleportBody(m.id, a, pose); err != nil {
 					src.fault = err
 				}
 			}}, nil
