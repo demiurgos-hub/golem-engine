@@ -100,10 +100,12 @@ func (r *replica) classify(s *sample) replicaReason {
 	case r.dirty || s.baseSequence != 0 && prev.Sequence != s.baseSequence:
 		return replicaCoalesced
 	case prev.Type != s.Type || prev.Sequence != s.baseSequence || prev.Revision != s.base ||
-		prev.publicRevision != s.publicBase || s.Revision <= s.base:
+		prev.publicRevision != s.publicBase:
 		return replicaBaseline
 	case s.mask == 0 || len(s.delta) == 0 || s.publicMask != 0 && len(s.publicDelta) == 0:
 		return replicaUnsupported
+	case s.Revision <= s.base:
+		return replicaBaseline
 	default:
 		return replicaDelta
 	}
@@ -265,17 +267,23 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 	if s.Revision == prev.Revision {
 		s.publicRevision = prev.publicRevision
 	}
-	d, ok := e.(registry.ReplicationDeltaEntity)
+	fields, ok := e.(interface{ LastFlushMask() uint64 })
 	if !ok || s.Revision <= prev.Revision {
 		return nil
 	}
-	s.mask = d.LastFlushMask()
+	s.mask = fields.LastFlushMask()
 	if s.mask == 0 {
 		return nil
 	}
 	s.publicMask = s.mask & s.publicFields
 	if s.publicMask == 0 {
 		s.publicRevision = prev.publicRevision
+	}
+	d, ok := e.(registry.ReplicationDeltaEntity)
+	if !ok {
+		// A custom reporter may describe private changes without offering
+		// mask-based re-encoding. Its owner still needs the full state.
+		return nil
 	}
 	var err error
 	if s.delta, err = w.replicaDelta(d, s.mask); err != nil {
@@ -566,9 +574,13 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 		r.incremental = r.reason == replicaDelta
 		// Several private-only publications may have collapsed to one full
 		// owner refresh. A skipped public change still needs public recovery.
+		privateOnly := s.publicRevision < s.Revision && prev.publicRevision == s.publicRevision
+		if s.Revision == 0 && prev.Revision == 0 {
+			// A legacy reporter may provide no revision or field information.
+			privateOnly = slices.Equal(prev.State, s.State)
+		}
 		r.suppressPublic = prev.Generation == s.Generation && prev.owner == s.owner &&
-			s.publicRevision < s.Revision && prev.publicRevision == s.publicRevision &&
-			(!r.dirty || r.suppressPublic)
+			privateOnly && (!r.dirty || r.suppressPublic)
 		r.dirty = r.dirty || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
 		r.sample = s
 		if r.dirty {

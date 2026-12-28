@@ -8,6 +8,7 @@ import (
 
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
+	"github.com/demiurgos-hub/golem-engine/golem/registry"
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
 
@@ -217,6 +218,75 @@ func TestReplicaDatagramDelivery(t *testing.T) {
 			got := src.TakeReplicaStats()
 			if got.Merged != 2 || got.Samples != before.Updates || src.Stats() != before || got.CompactRecords+got.FullRecords != 0 {
 				t.Fatalf("queue counters %+v, cumulative %+v", got, before)
+			}
+		})
+	}
+}
+
+// Expose different subsets of the optional replication interfaces.
+type legacyReplicaSource struct {
+	Entity
+	registry.OwnerScopedEntity
+}
+
+// TestReplicaFallbackViews verifies redaction even if a custom entity can
+// supply only a public snapshot or cannot re-encode an arbitrary mask.
+func TestReplicaFallbackViews(t *testing.T) {
+	for _, kind := range []string{"legacy", "compactOnly", "noCompact"} {
+		t.Run(kind, func(t *testing.T) {
+			root, err := NewPartitionedServer(ServerConfig{Addr: freeUDPAddr(t), DevSelfSignedCert: true, CellSize: 8}, threeRegions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			startReplicationListener(t, root)
+			dst, src := root.Workers()[0], root.Workers()[1]
+			_, stream, sid := partitionPeer(t, dst)
+			e := sampledActor()
+			e.x = -49
+			legacy := legacyReplicaSource{e, e}
+			var source Entity = legacy
+			switch kind {
+			case "compactOnly":
+				source = struct {
+					legacyReplicaSource
+					registry.StateRevisioner
+					registry.CompactReplicationDeltaEntity
+				}{legacy, e, e}
+			case "noCompact":
+				source = struct {
+					legacyReplicaSource
+					registry.StateRevisioner
+					registry.ReplicationDeltaEntity
+				}{legacy, e, e}
+			}
+			if err := src.CreateEntity(source, 91); err != nil {
+				t.Fatal(err)
+			}
+			if err := dst.AssignFOI(sid, e.id, 10, 0); err != nil {
+				t.Fatal(err)
+			}
+			step := func() { driveWorker(t, src); driveWorker(t, dst) }
+			step()
+			_ = mustReadReliableFrame(t, stream)
+			dst.TakeReplicaStats()
+			e.flushMask = hiddenField
+			e.revision++
+			e.full = []byte("changed secret")
+			step()
+			if got := dst.TakeReplicaStats(); got != (ReplicaStats{}) {
+				t.Fatalf("private activity sent: %+v", got)
+			}
+			e.flushMask = visibleField | hiddenField
+			e.revision++
+			e.full = []byte("changed public and private")
+			e.publicFull = []byte("changed public")
+			step()
+			want := WrapEntityUpdate(e.publicFull)
+			if got := mustReadReliableFrame(t, stream); !bytes.Equal(got, want) {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+			if got := dst.TakeReplicaStats(); got != (ReplicaStats{Unsupported: 1, FullRecords: 1, FullBytes: uint64(len(want))}) {
+				t.Fatal(got)
 			}
 		})
 	}
