@@ -125,11 +125,12 @@ func splitTransport(t *testing.T, kind c.TransportKind) (*golem.Server, c.Connec
 // session outside both fields of interest receives only the parent markers.
 func TestGeneratedClientsAtSplit(t *testing.T) {
 	for _, kind := range []c.TransportKind{c.TransportWebSocket, c.TransportWebTransport} {
-		t.Run(string(kind), func(t *testing.T) { exerciseClients(t, kind) })
+		t.Run(string(kind), func(t *testing.T) { exerciseClients(t, kind, false) })
+		t.Run(string(kind)+"/grant-at-arrival", func(t *testing.T) { exerciseClients(t, kind, true) })
 	}
 }
 
-func exerciseClients(t *testing.T, kind c.TransportKind) {
+func exerciseClients(t *testing.T, kind c.TransportKind, grantAtArrival bool) {
 	s, opts, lane := splitTransport(t, kind)
 	workers := s.Workers()
 	left, right := workers[0], workers[1]
@@ -167,6 +168,12 @@ func exerciseClients(t *testing.T, kind c.TransportKind) {
 		})
 		w.OnArrival(func(e golem.Entity, _ golem.WorkerID) {
 			if e.EntityID() == leaderID {
+				if grantAtArrival && w == left {
+					owner, owned := w.Owner(leaderID)
+					if !owned || !w.SetOwner(followerID, owner) {
+						t.Error("ownership change on arrival failed")
+					}
+				}
 				notify(w, followerID, "arrive")
 			}
 		})
@@ -243,6 +250,9 @@ func exerciseClients(t *testing.T, kind c.TransportKind) {
 		expectWalk(walk{sidA, leaderID, move.to.ID()})
 		first.expect(t, ctx, "depart", "arrive", "walk")
 		second.expect(t, ctx, "depart", "arrive", "walk")
+		if grantAtArrival && move.to == left {
+			break
+		}
 		first.follower(t, ctx, move.x+1, steps, 0)
 		second.follower(t, ctx, move.x+1, steps, 88)
 		check(t, client.SendWalkOrdered(b, followerID, 1))
@@ -251,13 +261,29 @@ func exerciseClients(t *testing.T, kind c.TransportKind) {
 		first.follower(t, ctx, move.x+1, steps, 0)
 		second.follower(t, ctx, move.x+1, steps, 88)
 	}
-	onWorker(t, ctx, left, func() {
-		if !left.SetOwner(followerID, sidA) {
-			t.Error("ownership change failed")
+	if !grantAtArrival {
+		onWorker(t, ctx, left, func() {
+			if !left.SetOwner(followerID, sidA) {
+				t.Error("ownership change failed")
+			}
+		})
+	}
+	// A previously queued view may precede the grant or revocation. Require
+	// both refreshes before issuing another command that could mask a lost one.
+	for _, viewer := range []struct {
+		observer *splitObserver
+		secret   uint32
+	}{{first, 88}, {second, 0}} {
+		for {
+			v := receive(t, ctx, viewer.observer.views)
+			if v.removed || v.steps != steps || v.x != -1 || (v.secret != 0 && v.secret != 88) {
+				t.Fatalf("unexpected follower state at ownership change: %+v", v)
+			}
+			if v.secret == viewer.secret {
+				break
+			}
 		}
-	})
-	first.follower(t, ctx, -1, steps, 88)
-	second.follower(t, ctx, -1, steps, 0)
+	}
 	check(t, client.SendWalkOrdered(b, followerID, 1))
 	check(t, client.SendWalkOrdered(b, neighbourID, 1))
 	expectWalk(walk{sidB, neighbourID, right.ID()})
