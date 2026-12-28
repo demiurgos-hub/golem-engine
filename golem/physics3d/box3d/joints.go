@@ -6,12 +6,19 @@ import (
 	"math"
 )
 
+// EnableWorkerHingePivots opts a partitioned Worker's world into reporting a
+// stationary gameplay pivot for a local anchor authored at a static hinge.
+// Call at setup. Ordinary worlds always compose the pose and local anchor.
+func (w *World) EnableWorkerHingePivots() {
+	w.workerHingePivots = true
+}
+
 // A hinge authored at the gameplay anchor has one fixed world pivot. Do not
 // turn the solver's positional compliance into gameplay movement. Keep the
 // actual body pose, COM and all other local anchors solver-owned.
 func (w *World) gameplayAnchor(h p.BodyHandle, v *body, pose p.Pose) p.Pose {
 	anchor := pose.Compose(v.desc.Anchor)
-	if len(v.joints) == 0 || v.desc.Mode == p.Static || !v.desc.Enabled {
+	if !w.workerHingePivots || len(v.joints) == 0 || v.desc.Mode == p.Static || !v.desc.Enabled {
 		return anchor
 	}
 	var pivot p.Vec3

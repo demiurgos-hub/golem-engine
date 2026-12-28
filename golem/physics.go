@@ -164,6 +164,11 @@ func (s *Server) setPhysicsWorld(space SpaceID, world p.World) error {
 	if owner, shared := s.serviceOwner(space, world, physicsWorldOf); shared {
 		return fmt.Errorf("golem: physics world already serves space %d", owner)
 	}
+	if s.Partitioned() {
+		if fixtures, ok := world.(interface{ EnableWorkerHingePivots() }); ok {
+			fixtures.EnableWorkerHingePivots()
+		}
+	}
 	rt := s.ensureRuntime(space)
 	rt.physics = &physicsService{server: s, space: rt, world: world, agents: make(map[int64]*physicsAttachment), bodies: make(map[p.BodyHandle]int64)}
 	if space == 0 {

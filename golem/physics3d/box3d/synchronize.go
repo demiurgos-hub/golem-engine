@@ -48,6 +48,22 @@ func (w *World) isolated(v *body) bool {
 
 func dynamicMode(mode p.MotionMode) bool { return mode == p.FreeDynamic || mode == p.DrivenCharacter }
 
+func (w *World) synchronizeBody(h p.BodyHandle, v *body) {
+	state := w.bodyState(h, v)
+	// A topology or activation edit cannot move an entity between accepted
+	// frames. Keep the last published pivot until the next solve, but expose
+	// any actual pose edit to the server's pose-authority check.
+	if w.workerHingePivots && (v.projectedPivot || len(v.joints) != 0) {
+		if state.Pose == v.committed.Pose {
+			state.Anchor = v.committed.Anchor
+		} else {
+			state.Anchor = state.Pose.Compose(v.desc.Anchor)
+			v.projectedPivot = false
+		}
+	}
+	v.committed = state
+}
+
 func (w *World) synchronizeBodies() {
 	// A joint or dynamic-body mutation may wake other members of an island.
 	// Refresh all movable/owned bodies, including sleeping bodies, at the
@@ -55,7 +71,7 @@ func (w *World) synchronizeBodies() {
 	if w.dirtyAll {
 		for h := range w.activeBodies {
 			v := w.bodyForHandle(h)
-			v.committed = w.bodyState(h, v)
+			w.synchronizeBody(h, v)
 		}
 	}
 	for h, change := range w.dirtyBodies {
@@ -72,7 +88,7 @@ func (w *World) synchronizeBodies() {
 			v.committed.CenterOfMass = pp(v.id.GetWorldCenter())
 			continue
 		}
-		v.committed = w.bodyState(h, v)
+		w.synchronizeBody(h, v)
 	}
 	w.dirtyAll = false
 	// Initial construction may mark the entire world. Do not retain that sparse

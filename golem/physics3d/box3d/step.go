@@ -235,9 +235,11 @@ func (w *World) Accept(id uint64) error {
 	}
 	r := w.pending
 	for _, state := range r.Bodies {
-		w.bodyForHandle(state.Handle).committed = state
-		w.bodyForHandle(state.Handle).forces = nil
-		w.bodyForHandle(state.Handle).torque = p.Vec3{}
+		v := w.bodyForHandle(state.Handle)
+		v.committed = state
+		v.projectedPivot = w.workerHingePivots && len(v.joints) != 0 && state.Anchor.Position != state.Pose.Transform(v.desc.Anchor.Position)
+		v.forces = nil
+		v.torque = p.Vec3{}
 	}
 	w.revision = r.Revision
 	w.stats.AcceptedFrames++

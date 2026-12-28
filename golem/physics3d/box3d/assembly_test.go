@@ -11,6 +11,7 @@ import (
 
 func TestAssemblyStaticPivotReplica(t *testing.T) {
 	src, dst := motionWorld(t), motionWorld(t)
+	src.EnableWorkerHingePivots()
 	fixed, err := src.CreateBody(p.DefaultBody(p.Static))
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +92,99 @@ func TestAssemblyStaticPivotReplica(t *testing.T) {
 	}
 	if component, anchored, err := src.JointComponent(door); component != nil || anchored || err != nil {
 		t.Fatal(component, anchored, err)
+	}
+}
+
+func TestStaticHingeAnchorAcrossSynchronization(t *testing.T) {
+	for _, worker := range []bool{false, true} {
+		for _, change := range []string{"break", "disable", "pose"} {
+			name := "ordinary"
+			if worker {
+				name = "partitioned"
+			}
+			t.Run(name+"/"+change, func(t *testing.T) {
+				w := motionWorld(t)
+				if worker {
+					w.EnableWorkerHingePivots()
+				}
+				must := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				base := p.DefaultBody(p.Static)
+				base.ID = "wall"
+				fixed, err := w.CreateBody(base)
+				must(err)
+				d := p.DefaultBody(p.FreeDynamic)
+				d.ID, d.Pose.Position.X, d.Anchor.Position.X = "door", 1, -1
+				h, err := w.CreateBody(d)
+				must(err)
+				shape, err := w.CreateShape(p.ShapeDesc{ID: "slab", Kind: p.Box, HalfExtents: p.Vec3{X: 1, Y: .2, Z: .1}})
+				must(err)
+				collider := p.DefaultCollider(h, shape)
+				collider.ID = "surface"
+				_, err = w.CreateCollider(collider)
+				must(err)
+				j, err := w.CreateJoint(p.JointDesc{ID: "hinge", Kind: p.Hinge, A: fixed, B: h,
+					FrameA: p.Identity(), FrameB: d.Anchor, Drive: true, Speed: 2, MaxTorque: 50})
+				must(err)
+				step(t, w, 1)
+				before, err := w.Body(h)
+				must(err)
+				solved := before.Pose.Compose(d.Anchor)
+				if solved.Position == (p.Vec3{}) {
+					t.Fatal("fixture requires solver drift")
+				}
+				if worker {
+					if before.Anchor.Position != (p.Vec3{}) {
+						t.Fatal("pivot moved", before.Anchor)
+					}
+				} else {
+					if before.Anchor != solved {
+						t.Fatal("incorrect local anchor", before.Anchor, solved)
+					}
+					checkpoint, err := w.CaptureCheckpoint("swing", "door")
+					must(err)
+					restore, err := w.PrepareRestore(checkpoint)
+					must(err)
+					defer restore.Discard()
+					restored, ok := restore.FindBody("door")
+					if !ok || restored.Anchor != solved {
+						t.Fatal("restored hinge anchor", restored.Anchor, solved)
+					}
+				}
+				switch change {
+				case "break":
+					must(w.DestroyJoint(j))
+				case "disable":
+					must(w.SetEnabled(h, false))
+				case "pose":
+					moved := before.Pose
+					moved.Position.X++
+					must(w.SetPose(h, moved))
+				}
+				must(w.Synchronize())
+				after, err := w.Body(h)
+				must(err)
+				if change == "pose" {
+					if after.Anchor == before.Anchor || after.Anchor != after.Pose.Compose(d.Anchor) {
+						t.Fatal("pivot hid a direct pose edit", after)
+					}
+					return
+				}
+				if after.Anchor != before.Anchor {
+					t.Fatal("synchronization moved a bound anchor", before.Anchor, after.Anchor)
+				}
+				step(t, w, 2)
+				after, err = w.Body(h)
+				must(err)
+				if after.Anchor != after.Pose.Compose(d.Anchor) {
+					t.Fatal("stale pivot after hinge change", after)
+				}
+			})
+		}
 	}
 }
 

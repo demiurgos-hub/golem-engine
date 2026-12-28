@@ -32,6 +32,8 @@ type body struct {
 	frozen    bool
 	support   p.CharacterSupport
 	fallSpeed float32
+	// A projected anchor survives topology edits until the next accepted frame.
+	projectedPivot bool
 	// reach bounds every enabled collider from the body origin; reachKnown is
 	// cleared whenever a collider is added, removed, reshaped or toggled.
 	reach      float32
@@ -84,6 +86,8 @@ type World struct {
 	materials       map[uint64]p.Material
 	materialKeys    map[p.Material]uint64
 	nextMaterial    uint64
+
+	workerHingePivots bool
 }
 
 // New creates an isolated physics world with validated simulation settings.
