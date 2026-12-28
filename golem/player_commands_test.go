@@ -272,6 +272,101 @@ func TestPlayerCommandsRejectStaleGrantsAndLifetimes(t *testing.T) {
 	}
 }
 
+func TestPlayerCommandsBoardThenDrive(t *testing.T) {
+	for _, mode := range []string{"immediate", "queued", "other session", "unordered", "failed", "replaced", "reacquired", "regranted in board", "moved"} {
+		t.Run(mode, func(t *testing.T) {
+			ws := testWorkers(t)
+			a, b, c := ws[0], ws[1], ws[2]
+			r := playerCommandSession(t, a, 17)
+			playerCommandSession(t, a, 18)
+			if err := c.CreateEntity(person(1, 100), 17); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.CreateEntity(person(2, -100)); err != nil {
+				t.Fatal(err)
+			}
+			var driven []string
+			var failures int
+			for _, w := range ws {
+				w.SetPlayerCommandRouter(func(sid int64, target Entity, v any) error {
+					switch command := v.(string); command {
+					case "board":
+						if mode != "moved" && !w.SetOwner(2, sid) {
+							t.Fatal("board failed")
+						}
+						if mode == "failed" {
+							return ErrPlayerCommandHandler
+						}
+						if mode == "regranted in board" {
+							w.SetOwner(2, 0)
+							w.SetOwner(2, sid)
+						}
+					case "grant":
+						w.SetOwner(2, 17)
+					case "revoke":
+						w.SetOwner(2, 18)
+						w.SetOwner(2, 17)
+					case "drive", "stop":
+						if sid != 17 || target == nil || target.EntityID() != 2 || w != a {
+							t.Fatal("wrong driver, vehicle or authority")
+						}
+						driven = append(driven, command)
+					}
+					return nil
+				}, func(_ *Session, _ PlayerCommandLane, err error) {
+					if !errors.Is(err, ErrPlayerCommandHandler) {
+						t.Error(err)
+					}
+					failures++
+				})
+			}
+			send := func(sid, target int64, value string, lane PlayerCommandLane) {
+				t.Helper()
+				if err := a.RoutePlayerCommand(sid, target, value, lane); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode != "immediate" {
+				send(17, 1, "pet", PlayerCommandStream)
+			}
+			send(17, 0, "board", PlayerCommandStream)
+			if mode == "reacquired" {
+				send(17, 0, "revoke", PlayerCommandOrdered)
+			}
+			send(17, 2, "drive", PlayerCommandOrdered)
+			send(17, 2, "stop", PlayerCommandStream)
+			switch mode {
+			case "other session":
+				send(18, 0, "grant", PlayerCommandStream)
+			case "unordered":
+				send(17, 0, "grant", PlayerCommandUnordered)
+			case "replaced":
+				a.DeleteEntity(2)
+				if err := a.CreateEntity(person(2, -100)); err != nil {
+					t.Fatal(err)
+				}
+			case "moved":
+				moveMessageEntity(t, a, b, 2, 0)
+				b.SetOwner(2, 17)
+			}
+			c.drainRequests()
+			a.drainRoutes()
+			b.drainRequests()
+			a.drainRoutes()
+			var want []string
+			if mode == "immediate" || mode == "queued" {
+				want = []string{"drive", "stop"}
+			}
+			if !slices.Equal(driven, want) || (failures != 0) != (mode == "failed") {
+				t.Fatal(driven, failures)
+			}
+			if r.commands.inFlight != 0 || r.commands.sessions != 0 || r.commands.ungranted != 0 || b.TakeCommandQueueStats().PeakPending != 0 {
+				t.Fatal("unfinished commands or forwarded before authorization")
+			}
+		})
+	}
+}
+
 func TestPlayerCommandsBackpressureAndMissingRouter(t *testing.T) {
 	ws := testWorkers(t)
 	a, b, c := ws[0], ws[1], ws[2]

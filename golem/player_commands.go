@@ -45,15 +45,31 @@ type playerControl struct {
 	grant atomic.Pointer[playerGrant]
 }
 
-type playerGrant struct{ sessionID int64 }
+type playerGrant struct {
+	sessionID int64
+	revision  uint64
+}
+
+func (g *playerGrant) authorizes(id int64) bool {
+	return g != nil && g.sessionID == id
+}
+
+func (g *playerGrant) nextRevision() uint64 {
+	if g == nil {
+		return 1
+	}
+	return g.revision + 1
+}
 
 // Called under interestMu at publication and by SetOwner.
 func (c *playerControl) set(id int64) {
-	if id == 0 {
-		c.grant.Store(nil)
-	} else if old := c.grant.Load(); old == nil || old.sessionID != id {
-		c.grant.Store(&playerGrant{id})
+	old := c.grant.Load()
+	if (old == nil && id == 0) || old.authorizes(id) {
+		return
 	}
+	// Count releases too. A waiting input may consume only the very
+	// next grant, even if a single handler revokes and regrants control.
+	c.grant.Store(&playerGrant{id, old.nextRevision()})
 }
 
 const playerCommandCapacity = 256
@@ -69,11 +85,13 @@ type playerInput struct {
 // remote orders, then fence local execution on the whole run. Unordered
 // inputs bypass the fence but also have to finish before OnDisconnect.
 type playerSequence struct {
-	pending  []playerInput
-	inFlight int
-	ordered  int
-	sent     uint64
-	last     workerMessageKey
+	pending   []playerInput
+	sessions  int // pending ordered session commands
+	ungranted int // pending local inputs awaiting a grant from one of them
+	inFlight  int
+	ordered   int
+	sent      uint64
+	last      workerMessageKey
 }
 
 func (q *playerSequence) blocked(w *Worker, cmd playerInput, a authority) bool {
@@ -174,6 +192,8 @@ func (m *workerMessaging) sequencePlayers() {
 // current tick in a partitioned game. Generated bindings pass the authenticated
 // sender, a positive target ID (zero only for session commands), and transfer
 // ownership of the decoded payload. Unauthorized or obsolete inputs are ignored.
+// An earlier queued session command may grant control of a local target.
+// Every forwarded command requires a current grant before it leaves this Worker.
 // A nil result does not imply execution. Ordered inputs can wait on another
 // Worker, and failures after admission go to the session's error hook.
 func (s *Server) RoutePlayerCommand(senderID, entityID int64, command any, lane PlayerCommandLane) error {
@@ -185,6 +205,7 @@ func (s *Server) RoutePlayerCommand(senderID, entityID int64, command any, lane 
 	if r == nil || senderID <= 0 {
 		return nil
 	}
+	q := &r.commands
 	cmd := playerInput{lane: lane, value: command}
 	var a authority
 	if entityID != 0 {
@@ -193,15 +214,19 @@ func (s *Server) RoutePlayerCommand(senderID, entityID int64, command any, lane 
 			return nil
 		}
 		cmd.grant = a.control.grant.Load()
-		if cmd.grant == nil || cmd.grant.sessionID != senderID {
+		if !cmd.grant.authorizes(senderID) && (lane == PlayerCommandUnordered || a.worker != w || q.sessions == 0) {
 			return nil
 		}
 		cmd.key = workerMessageKey{entityID, a.lifetime}
 	}
-	q := &r.commands
 	if lane != PlayerCommandUnordered && (len(q.pending) != 0 || q.blocked(w, cmd, a)) {
 		if q.inFlight+len(q.pending) >= playerCommandCapacity {
 			return fmt.Errorf("%w: player command backlog for session %d", ErrWorkerBusy, senderID)
+		}
+		if entityID == 0 {
+			q.sessions++
+		} else if !cmd.grant.authorizes(senderID) {
+			q.ungranted++
 		}
 		q.pending = append(q.pending, cmd)
 		return nil
@@ -210,8 +235,11 @@ func (s *Server) RoutePlayerCommand(senderID, entityID int64, command any, lane 
 }
 
 func (w *Worker) startPlayerCommand(r *sessionRoute, cmd playerInput, a authority) error {
-	if cmd.grant == nil {
+	if cmd.key.id == 0 {
 		return w.dispatchPlayerCommand(r.session.ID, nil, cmd.value)
+	}
+	if !cmd.grant.authorizes(r.session.ID) {
+		return nil
 	}
 	if a.worker == w {
 		return cmd.execute(w, a)
@@ -241,6 +269,38 @@ func (w *Worker) startPlayerCommand(r *sessionRoute, cmd playerInput, a authorit
 		q.ordered++
 		q.sent = completion.seq
 		q.last = cmd.key
+	}
+	return nil
+}
+
+// Only a transition observed across this session's own ordered callback
+// can grant a waiting input. Pin both the lifetime and the original control
+// state before dispatch. Never refresh an input that already had a grant.
+func (w *Worker) runGrantingCommand(r *sessionRoute, cmd playerInput) error {
+	type candidate struct {
+		index   int
+		control *playerControl
+	}
+	q, sid := &r.commands, r.session.ID
+	var waiting []candidate
+	for i, input := range q.pending {
+		if input.key.id == 0 || input.grant.authorizes(sid) {
+			continue
+		}
+		a := w.messageAuthority(input.key.id)
+		if a.worker == w && a.lifetime == input.key.lifetime && a.control.grant.Load() == input.grant {
+			waiting = append(waiting, candidate{i, a.control})
+		}
+	}
+	if err := w.dispatchPlayerCommand(sid, nil, cmd.value); err != nil {
+		return err
+	}
+	for _, c := range waiting {
+		input := &q.pending[c.index]
+		if grant := c.control.grant.Load(); grant.authorizes(sid) && grant.revision == input.grant.nextRevision() {
+			input.grant = grant
+			q.ungranted--
+		}
 	}
 	return nil
 }
@@ -281,7 +341,7 @@ func (w *Worker) resumePlayerCommands(r *sessionRoute, finished playerCompletion
 	for len(q.pending) != 0 {
 		cmd := q.pending[0]
 		var a authority
-		if cmd.grant != nil {
+		if cmd.key.id != 0 {
 			a = w.messageAuthority(cmd.key.id)
 		}
 		if q.blocked(w, cmd, a) {
@@ -289,7 +349,19 @@ func (w *Worker) resumePlayerCommands(r *sessionRoute, finished playerCompletion
 		}
 		q.pending[0] = playerInput{}
 		q.pending = q.pending[1:]
-		if err := w.startPlayerCommand(r, cmd, a); err != nil {
+		var err error
+		if cmd.key.id == 0 {
+			q.sessions--
+		} else if !cmd.grant.authorizes(r.session.ID) {
+			q.ungranted--
+			continue
+		}
+		if cmd.key.id == 0 && q.ungranted != 0 {
+			err = w.runGrantingCommand(r, cmd)
+		} else {
+			err = w.startPlayerCommand(r, cmd, a)
+		}
+		if err != nil {
 			w.reportPlayerError(r.session, cmd.lane, err)
 		}
 	}
