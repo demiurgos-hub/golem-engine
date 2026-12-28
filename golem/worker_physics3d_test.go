@@ -275,6 +275,21 @@ func TestWorkerPhysicsHelperPlacement(t *testing.T) {
 	check([]float32{.025, .025, .025}, true)
 }
 
+func TestWorkerPhysicsAssemblyTeleportActivation(t *testing.T) {
+	for _, attached := range []bool{false, true} {
+		for _, mode := range []p.MotionMode{p.FreeDynamic, p.Kinematic, p.Static} {
+			for _, enabled := range []bool{false, true} {
+				record := p.CheckpointBody{Description: p.DefaultBody(mode)}
+				record.Description.Awake, record.Description.Enabled = false, enabled
+				transformAssemblyBody(&record, p.Identity(), p.Identity(), attached)
+				if record.Description.Awake != (enabled && mode != p.Static) {
+					t.Fatal("wrong activation after teleport", attached, record)
+				}
+			}
+		}
+	}
+}
+
 func TestWorkerPhysicsAssemblyTimedIntent(t *testing.T) {
 	tx, src, dst := workerAssemblyFixture(t)
 	goal := tx.members[0].from

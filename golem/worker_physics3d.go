@@ -229,6 +229,11 @@ func matchesAssembly(a p.Assembly, h p.AssemblyHandles) bool {
 
 func transformAssemblyBody(b *p.CheckpointBody, delta, anchor p.Pose, attached bool) {
 	d := &b.Description
+	// A teleport can remove support. Ordinary handoffs keep the captured
+	// sleep state of every member, including jointed helpers.
+	if d.Enabled && d.Mode != p.Static {
+		d.Awake = true
+	}
 	if attached {
 		d.Pose = anchor.Compose(d.Anchor.Inverse())
 	} else {

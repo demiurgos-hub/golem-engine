@@ -450,6 +450,7 @@ func (s *Server) SetPhysicsControllerVelocity(id int64, velocity p.Vec3) error {
 // transform. It synchronizes query visibility and entity bindings together.
 // Explicit groups and partitioned jointed bodies require Worker.Teleport on
 // the lead. Ordinary servers may still reset ungrouped jointed parts directly.
+// Box3D wakes enabled movable bodies after successful placement.
 // The complete solid volume must pass zero-penetration placement admission.
 // Call before a frame, never from accepted-frame callbacks; queue a Server.Post
 // callback there instead. The next navigation pass revalidates actual support.
@@ -488,7 +489,13 @@ func (s *Server) TeleportPhysicsWithPolicy(id int64, anchor p.Pose, policy Physi
 }
 
 func (ps *physicsService) commitTeleportBody(id int64, a *physicsAttachment, pose p.Pose) error {
-	if err := ps.world.SetPose(a.body, pose); err != nil {
+	set := ps.world.SetPose
+	if world, ok := ps.world.(interface {
+		TeleportBody(p.BodyHandle, p.Pose) error
+	}); ok {
+		set = world.TeleportBody
+	}
+	if err := set(a.body, pose); err != nil {
 		return err
 	}
 	if err := ps.world.Synchronize(); err != nil {

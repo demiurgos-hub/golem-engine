@@ -309,6 +309,16 @@ func (w *World) DestroyBody(h p.BodyHandle, reason p.CleanupReason) error {
 
 // SetPose stages an explicit pose change. Call Synchronize before queries.
 func (w *World) SetPose(h p.BodyHandle, pose p.Pose) error {
+	return w.setPose(h, pose, false)
+}
+
+// TeleportBody stages an admitted teleport and wakes an enabled movable body
+// so it can settle against its new surroundings. Synchronize before queries.
+func (w *World) TeleportBody(h p.BodyHandle, pose p.Pose) error {
+	return w.setPose(h, pose, true)
+}
+
+func (w *World) setPose(h p.BodyHandle, pose p.Pose, teleport bool) error {
 	if err := w.guard(); err != nil {
 		return err
 	}
@@ -328,7 +338,12 @@ func (w *World) SetPose(h p.BodyHandle, pose p.Pose) error {
 		}
 	}
 	v.id.SetTransform(bp(pose.Position), bq(pose.Rotation))
-	w.changedPose(h, v)
+	if teleport && v.desc.Enabled && v.desc.Mode != p.Static {
+		v.id.SetAwake(true)
+		w.changedBody(h)
+	} else {
+		w.changedPose(h, v)
+	}
 	return nil
 }
 

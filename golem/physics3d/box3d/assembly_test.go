@@ -188,6 +188,37 @@ func TestStaticHingeAnchorAcrossSynchronization(t *testing.T) {
 	}
 }
 
+func TestTeleportBodyWakesSleepingCrate(t *testing.T) {
+	w := recoveryWorld(t, p.Vec3{Y: -10})
+	add(t, w, p.Static, p.Vec3{Y: -.5}, p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: 4, Y: .5, Z: 4}})
+	body, _ := add(t, w, p.FreeDynamic, p.Vec3{Y: .5}, p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: .5, Y: .5, Z: .5}})
+	for tick := uint64(1); tick <= 60; tick++ {
+		step(t, w, tick)
+	}
+	before, err := w.Body(body)
+	if err != nil || before.Awake {
+		t.Fatal("crate did not sleep", before, err)
+	}
+	if err := w.TeleportBody(body, p.Pose{}); !errors.Is(err, p.ErrInvalid) {
+		t.Fatal("accepted invalid teleport", err)
+	}
+	if state, err := w.Body(body); err != nil || state != before {
+		t.Fatal("rejected teleport changed crate", state, err)
+	}
+	target := p.Identity()
+	target.Position.Y = 20
+	if err := w.TeleportBody(body, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Synchronize(); err != nil {
+		t.Fatal(err)
+	}
+	step(t, w, 61)
+	if after, err := w.Body(body); err != nil || !after.Awake || after.Pose.Position.Y >= 20 {
+		t.Fatal("teleported crate is suspended", after, err)
+	}
+}
+
 func TestAssemblyCycleImportRollbackAndSharedShapes(t *testing.T) {
 	src, dst := motionWorld(t), motionWorld(t)
 	shape, err := src.CreateShape(p.ShapeDesc{Kind: p.Sphere, Radius: .15})
