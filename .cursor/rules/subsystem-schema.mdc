@@ -1,10 +1,12 @@
 ---
-description: schema — YAML loading, resolved wire/catalog metadata, separate portable content inputs, opt-in physics bindings, protocol layouts and naming helpers.
+description: schema — server-only Worker command declarations, YAML loading, resolved wire/catalog metadata, separate portable content inputs, opt-in physics bindings, protocol layouts and naming helpers.
 globs: schema/**/*.go
 alwaysApply: false
 ---
 
 # `schema`
+
+Resolve the optional worker_command_schema directory separately from player commands. Its default is schemas/worker_commands/. Validate destinations, optional entity types, fields, reply fields and generated names. Reject misplaced Worker commands in command_schema. Keep the resolved data out of protocol tags, Inspector and fingerprints.
 
 `content:` in `golem.yaml` opts into a separate portable definition schema and bundle, with explicit finalized `imports` listed in dependency order. `LoadContent` delegates strict schema/default/reference validation to the independent `golem/content` package, verifies entity-bound definition kinds name existing replicated entity types, and produces normalized schema and finalized bundle bytes for generation. It never searches for dependencies or adds content types to protocol/world descriptors. Keep existing world catalog coercion and wire fingerprints unchanged. The schema package may depend on independent `golem/content`, but not on `golem.Server`, Unity, navigation or physics backends.
 

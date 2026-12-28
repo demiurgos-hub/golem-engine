@@ -1,5 +1,5 @@
 ---
-description: codegen — wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, Go append encoders and generated Worker runtime bindings.
+description: codegen — server-only Worker commands, wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, Go append encoders and generated Worker runtime bindings.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -10,6 +10,8 @@ alwaysApply: false
 ---
 
 # `codegen`
+
+Generate WorkerCommandRouter only for go-server projects that declare Worker commands. Reserve its Go identifiers alongside content and public declarations. Use concrete server-only payload types and destination-local handlers. Clone mutable request and reply fields recursively, including nested bytes. Check typed entity providers without calling getters on the sender. Invoke the getter only on the receiving tick.
 
 Emit `NewWorkerRuntime(*golem.Worker)` in the Go server shared template. Bind the scoped Server to keep existing receiver and command checks working on a new authority. Preserve the generated entity API and wire bytes. Exercise both dimensions in `examples/partition`.
 
