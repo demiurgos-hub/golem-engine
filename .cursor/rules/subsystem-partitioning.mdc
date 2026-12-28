@@ -1,5 +1,5 @@
 ---
-description: Single-process partitioning with independent Worker ticks, optional CPU affinity, authority and avatar session handoff, direct teleportation and physical replicas.
+description: Single-process partitioning with independent Worker ticks, optional CPU affinity, shared audiences, message routing, authority and avatar session handoff, direct teleportation and physical replicas.
 globs:
   - golem/partition*.go
   - golem/worker*.go
@@ -12,6 +12,10 @@ alwaysApply: false
 ---
 
 # Single-process partitioning
+
+Worker broadcasts use the local session list. Parent broadcasts are global. SessionsKnowing on either scope reads the shared lifetime-aware index. Move each avatar's original known IDs and exit revision floors until a destination commits a visibility diff, including consecutive transfers before a tick. Withdrawal never retires an audience.
+
+Internal messages drain after session input and before navigation. Keep inboxes lazy, bounded and ordered by target lifetime. A transfer takes the queued prefix with takeMovedMessages after authority publication under both gates, before the next drain. Keep the original reservation until consumption. Handler selection belongs to the destination and gameplay callbacks run outside inbox locks. Ordinary servers use Worker zero and registry incarnations.
 
 Measure contended execution-slot waits and incoming handoff processing outside the main tick timer. TakeHandoffStats drains one tick-owned interval. Count latency at the source on successful completion, including queueing and retries. Preserve cumulative Worker.Stats when draining an interval.
 

@@ -8,6 +8,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Use `golem.SendRequest(srv.Worker(), ...)` on an ordinary server. Requests run on the owning tick, follow handoffs in order and expire if the entity is deleted. `WorkerMessagingStats()` reports delivery and queue activity.
+
 - Call `Worker.TakeHandoffStats()` on the tick to measure transfer latency, incoming batch processing and execution-slot waits over each reporting interval. The main tick timer still excludes handoff processing and slot waits.
 
 - On Linux, set `ServerConfig.DedicatedWorkerCores` to give each simulation Worker a separate physical core within the game process. Use `WorkerCPUs` for explicit placement or `GOLEM_WORKER_CPUS` with `ServerConfigFromEnv`. Unsupported layouts log a warning and use normal scheduling.
@@ -26,6 +28,9 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 - Partitioned servers skip publication work for entities outside peer visibility and batch stream writer wakeups until the Worker finishes replication. When a player changes Workers, both stream and datagram replication refresh only that player's view.
 
 ### Fixed
+
+- `SessionsKnowing` and generated field-of-interest events now include players on every Worker that knows the entity. Visibility survives rapid handoffs until the receiving Worker reconciles the session. Remove manual unions of Worker audiences.
+- Worker broadcasts, including raw datagrams and world-data pushes, reach only assigned sessions. Use the parent Server for a game-wide broadcast.
 
 - Partitioned games now report the Worker and missing transfer capability when an old collision or physics adapter would lose bodies during handoff. Update the adapter module alongside the Engine. Single-Worker games can keep existing adapters.
 
