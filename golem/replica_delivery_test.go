@@ -7,6 +7,7 @@ import (
 	"time"
 
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
+	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
 
@@ -218,5 +219,91 @@ func TestReplicaDatagramDelivery(t *testing.T) {
 				t.Fatalf("queue counters %+v, cumulative %+v", got, before)
 			}
 		})
+	}
+}
+
+// TestReplicaAuthorityRoundTrip checks feedback spanning replica → local →
+// replica on the same connection, without moving the observing session.
+func TestReplicaAuthorityRoundTrip(t *testing.T) {
+	root, err := NewPartitionedServer(ServerConfig{Addr: freeUDPAddr(t), DevSelfSignedCert: true, CellSize: 8}, threeRegions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	startReplicationListener(t, root)
+	dst, src := root.Workers()[0], root.Workers()[1]
+	peer, stream, sid := partitionPeer(t, dst)
+	e := person(7, -49)
+	if err := src.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.AssignFOI(sid, 7, 10, 0); err != nil {
+		t.Fatal(err)
+	}
+	full := func() {
+		t.Helper()
+		want, _ := e.FullUpdate()
+		if got := mustReadReliableFrame(t, stream); !bytes.Equal(got, WrapEntityUpdate(want)) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+	packet := func() netwire.Packet {
+		t.Helper()
+		pkt, err := netwire.DecodePacket(receiveReplicationDatagram(t, peer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pkt
+	}
+	lost := func(pkt netwire.Packet) {
+		dst.enqueueEventualStateFeedback(root.gateway.route(sid).session, []golemnet.EventualStateDelivery{{Token: pkt.StateToken}})
+	}
+	driveWorker(t, src)
+	driveWorker(t, dst)
+	full()
+	first := dst.replicas[7].sample.Generation
+	e.bump()
+	driveWorker(t, src)
+	driveWorker(t, dst)
+	remote := packet()
+	jump := src.Teleport(7, TeleportTarget{Position: p.Vec3{X: -51}})
+	driveWorker(t, dst)
+	if err := <-jump; err != nil {
+		t.Fatal(err)
+	}
+	full()
+	lost(remote)
+	e.bump()
+	driveWorker(t, dst)
+	local := packet()
+	dst.TakeReplicaStats()
+	jump = dst.Teleport(7, TeleportTarget{Position: p.Vec3{X: -49}})
+	driveWorker(t, src)
+	if err := <-jump; err != nil {
+		t.Fatal(err)
+	}
+	lost(local)
+	driveWorker(t, dst)
+	full()
+	if got := dst.TakeReplicaStats(); got.FullRecords != 1 || got.Authority != 1 || got.LostRecords+got.CompactRecords != 0 {
+		t.Fatalf("previous authority contaminated replica recovery: %+v", got)
+	}
+	if dst.replicas[7].sample.Generation <= first || !dst.sessionKnowsEntity(sid, 7) {
+		t.Fatal("lost authority transition or known membership")
+	}
+	e.bump()
+	driveWorker(t, src)
+	driveWorker(t, dst)
+	current := packet()
+	lost(remote)
+	lost(local)
+	driveWorker(t, dst)
+	if dst.eventualTrackers[sid].inFlightCount() != 1 || dst.ReplicationStats().DatagramBatchedFrames != 0 {
+		t.Fatal("obsolete loss revived old delivery")
+	}
+	lost(current)
+	driveWorker(t, dst)
+	retry := packet()
+	if retry.StateToken <= current.StateToken || !bytes.Equal(retry.Payload, current.Payload) {
+		t.Fatal("current loss was not retried")
 	}
 }

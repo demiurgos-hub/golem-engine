@@ -552,8 +552,9 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 			r = nil
 		}
 	}
-	metadataChanged := r == nil || r.sample.owner != s.owner || r.sample.group != s.group
-	if r == nil {
+	register := r == nil
+	metadataChanged := register || r.sample.owner != s.owner || r.sample.group != s.group
+	if register {
 		r = &replica{sample: s, reason: replicaAuthority}
 		if err := w.reg.AddWithoutSpawn(r); err != nil {
 			return err
@@ -580,6 +581,17 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 	r.revoked = revoked
 	if metadataChanged {
 		w.interestMu.Lock()
+		if register {
+			// A new projection can replace a local authority without an
+			// interest exit. Retire its feedback before drainMessages sees
+			// the new replica. The retained slot gets a full refresh.
+			delete(w.ownershipRefresh, id)
+			if len(w.eventualTrackers) != 0 {
+				if _, retained := w.interest.LookupSlot(id); retained {
+					w.clearEventualEntities([]int64{id})
+				}
+			}
+		}
 		w.reg.SetOwner(id, s.owner)
 		w.visibility.SetEntityGroup(id, s.group)
 		w.interestMu.Unlock()
