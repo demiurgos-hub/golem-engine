@@ -3,11 +3,11 @@ module github.com/demiurgos-hub/golem-engine/examples/partition
 go 1.27.1
 
 require (
-	github.com/demiurgos-hub/golem-engine v0.4.1
+	github.com/demiurgos-hub/golem-engine v0.4.2-0.20261228152133-3b7700fe3088
 	github.com/demiurgos-hub/golem-engine/golem/collision v0.4.1
-	github.com/demiurgos-hub/golem-engine/golem/collision/cp v0.4.1
+	github.com/demiurgos-hub/golem-engine/golem/collision/cp v0.4.2-0.20261228152133-3b7700fe3088
 	github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.1
-	github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d v0.1.1
+	github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d v0.1.2-0.20261228152133-3b7700fe3088
 )
 
 require (
@@ -25,4 +25,7 @@ require (
 	golang.org/x/net v0.60.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
+	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+
+tool github.com/demiurgos-hub/golem-engine/cmd/golem-bake
