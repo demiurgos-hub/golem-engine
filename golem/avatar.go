@@ -230,18 +230,6 @@ func (s *Server) clearAvatarByEntity(entityID int64) {
 	}
 }
 
-// takeAvatarBySession removes and returns the avatar entity ID for sessionID.
-func (s *Server) takeAvatarBySession(sessionID int64) (entityID int64, ok bool) {
-	s.avatarMu.Lock()
-	defer s.avatarMu.Unlock()
-	entityID, ok = s.sessionAvatar[sessionID]
-	if !ok || entityID == avatarSpawnPending {
-		return 0, false
-	}
-	s.unlinkAvatarLocked(sessionID, entityID)
-	return entityID, true
-}
-
 // unlinkAvatarLocked removes only matching live indexes. Caller holds avatarMu;
 // pending reservations are owned by reserve/releaseAvatarReservation.
 func (s *Server) unlinkAvatarLocked(sessionID, entityID int64) {

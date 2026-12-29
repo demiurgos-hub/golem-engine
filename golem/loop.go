@@ -1632,12 +1632,7 @@ func (s *Server) removeFOI(sessionID int64, keepOrphans bool) {
 		panic("golem: RemoveFOI called but interest management is not enabled (CellSize <= 0)")
 	}
 	s.interestMu.Lock()
-	known := s.interest.RemoveFOI(sessionID)
-	if s.Partitioned() {
-		previous := s.worker.restoreKnown[sessionID]
-		delete(s.worker.restoreKnown, sessionID)
-		s.worker.removeAudience(sessionID, known, previous)
-	}
+	known := s.detachViewLocked(sessionID)
 	pending := s.switchPendingLocked(sessionID)
 	if keepOrphans && len(known) > 0 {
 		s.keepFOIOrphansLocked(sessionID, known)
@@ -1646,6 +1641,18 @@ func (s *Server) removeFOI(sessionID int64, keepOrphans bool) {
 	if pending {
 		s.holdSessionEvents(sessionID)
 	}
+}
+
+// Caller holds interestMu. Each caller chooses when the client should
+// forget the detached view and whether to hold events for a space change.
+func (s *Server) detachViewLocked(sessionID int64) map[int64]struct{} {
+	known := s.interest.RemoveFOI(sessionID)
+	if s.Partitioned() {
+		previous := s.worker.restoreKnown[sessionID]
+		delete(s.worker.restoreKnown, sessionID)
+		s.worker.removeAudience(sessionID, known, previous)
+	}
+	return known
 }
 
 // keepFOIOrphansLocked remembers the entities a session knew when its FOI was
@@ -1658,7 +1665,9 @@ func (s *Server) keepFOIOrphansLocked(sessionID int64, known map[int64]struct{})
 		s.foiOrphanKnown[sessionID] = orphans
 	}
 	for id := range known {
-		orphans[id] = 0
+		if _, recorded := orphans[id]; !recorded {
+			orphans[id] = 0
+		}
 	}
 }
 

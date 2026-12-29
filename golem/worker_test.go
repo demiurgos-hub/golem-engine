@@ -448,8 +448,9 @@ func TestPartitionRefreshOnlyIncomingSession(t *testing.T) {
 }
 
 func TestPartitionDatagramArrival(t *testing.T) {
-	for _, callback := range []bool{false, true} {
-		t.Run(fmt.Sprintf("callback=%t", callback), func(t *testing.T) {
+	for _, mode := range []string{"compact", "callback", "removed"} {
+		t.Run(mode, func(t *testing.T) {
+			callback := mode == "callback"
 			cfg := ServerConfig{Addr: freeUDPAddr(t), DevSelfSignedCert: true, CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram}
 			srv, err := NewPartitionedServer(cfg, threeRegions())
 			if err != nil {
@@ -508,6 +509,12 @@ func TestPartitionDatagramArrival(t *testing.T) {
 				_ = mustReadReliableFrame(t, stream)
 				if got := mustReadReliableFrame(t, stream); !slices.Equal(got, defaultRefreshMarker) {
 					t.Fatal("missing pre-transfer receipt")
+				}
+			}
+			if mode == "removed" {
+				src.RemoveFOI(sid)
+				if err := src.AssignFOI(sid, avatar.id, 10, 0); err != nil {
+					t.Fatal(err)
 				}
 			}
 			generation := dst.compactTickGen

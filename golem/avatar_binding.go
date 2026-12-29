@@ -127,12 +127,7 @@ func (s *Server) retireAvatarViewLocked(sid int64) {
 	if s.interest == nil {
 		return
 	}
-	known := s.interest.RemoveFOI(sid)
-	if s.Partitioned() {
-		prior := s.worker.restoreKnown[sid]
-		s.worker.removeAudience(sid, known, prior)
-		delete(s.worker.restoreKnown, sid)
-	}
+	known := s.detachViewLocked(sid)
 	if len(known) > 0 {
 		s.keepFOIOrphansLocked(sid, known)
 	}

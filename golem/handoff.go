@@ -343,14 +343,23 @@ func (w *Worker) transferSession(src *Worker, sid int64) {
 	src.visibility.RemoveSession(sid)
 	revisions := src.foiOrphanKnown[sid]
 	delete(src.foiOrphanKnown, sid)
+	// A removed view can outlive its FOI. Resolve it here while the old
+	// registry still knows the entity or its first pending deletion.
+	for id, rev := range revisions {
+		if rev == 0 {
+			revisions[id] = src.reg.ExitRevision(id)
+		}
+	}
 	if revisions == nil && has {
-		revisions = make(map[int64]uint64)
+		revisions = make(map[int64]uint64, len(known))
 	}
 	if inTransit {
 		known = previous
 	} else {
 		for eid := range known {
-			revisions[eid] = src.reg.ExitRevision(eid)
+			if _, recorded := revisions[eid]; !recorded {
+				revisions[eid] = src.reg.ExitRevision(eid)
+			}
 		}
 	}
 	src.interestMu.Unlock()
@@ -447,6 +456,7 @@ func (s *Server) reconcileArrivalsLocked() map[int64]map[int64]uint64 {
 		a.AppendSessionExited(sid, extra)
 		revisions[sid] = rev
 		delete(s.foiOrphanKnown, sid)
+		delete(s.exitAvatarView, sid)
 	}
 	return revisions
 }
