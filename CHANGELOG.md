@@ -31,7 +31,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 - Use `golem.SendRequest(srv.Worker(), ...)` on an ordinary server. Requests run on the owning tick, follow handoffs in order and expire if the entity is deleted. `WorkerMessagingStats()` reports delivery and queue activity.
 - Use `Worker.TakeCommandQueueStats()` to measure peak inbox depth and capacity rejections over a reporting interval, including messages moved by handoffs.
 
-- Call `Worker.TakeHandoffStats()` on the tick to measure transfer latency, incoming batch processing and execution-slot waits over each reporting interval. The main tick timer still excludes handoff processing and slot waits.
+- Call `Worker.TakeHandoffStats()` on the tick to measure transfer latency, incoming batch processing and execution-slot waits over each reporting interval. The main tick timer excludes between-tick handoff processing and slot waits. It includes callback teleports and session moves processed on the tick.
 
 - On Linux, set `ServerConfig.DedicatedWorkerCores` to give each simulation Worker a separate physical core within the game process. Use `WorkerCPUs` for explicit placement or `GOLEM_WORKER_CPUS` with `ServerConfigFromEnv`. Unsupported layouts log a warning and use normal scheduling.
 
@@ -57,6 +57,12 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 - Partitioned servers skip publication work for entities outside peer visibility and batch stream writer wakeups until the Worker finishes replication. When a player changes Workers, both stream and datagram replication refresh only that player's view.
 
 ### Fixed
+
+- A busy region could indefinitely delay login moves and callback teleports. After repeated contention, the destination adjusts its tick timing by at most one eighth of a period per tick, keeping the simulation step fixed.
+- Sessions moving between regions now clear previously removed views reliably, including private avatar state after takeover or unbinding.
+- On servers with snapshot hooks, synchronous captures that overlap another capture or its write submission now return an error matching `ErrSnapshotNotReady`. Retry on a later tick. This prevents an older queued save from replacing a newer direct save.
+- Reusing an entity ID on the same Worker across its snapshot tick no longer rejects a valid save. Ambiguous reuse across Workers still fails.
+- `LoadSnapshot` reserves recognized entity IDs before spawning so helper entities receive fresh IDs. On partitioned servers, groups created by `OnSpawn` keep their members and take precedence over conflicting saved links.
 
 - Standalone navigation builds use the same tile-border projection correction as the development build. Equally near surfaces within the baked climb height resolve to the highest support. Larger separations still require a floor hint.
 

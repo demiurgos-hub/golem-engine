@@ -27,6 +27,8 @@ type sessionMoves struct {
 // MoveSession requests relocation of an unbound session from its current
 // Worker tick. An admission error schedules no callback. A successful admission
 // holds further input until done returns. Shutdown discards outstanding moves.
+// Repeated contention can shift the destination's next tick by up to one
+// eighth of a period. The simulation timestep stays fixed.
 func (w *Worker) MoveSession(sessionID int64, to WorkerID, done SessionMoveCallback) error {
 	if w.partition == nil || to < 0 || int(to) >= len(w.gateway.workers) {
 		return ErrWorkerUnavailable

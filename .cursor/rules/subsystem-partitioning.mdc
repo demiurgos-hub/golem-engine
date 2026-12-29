@@ -1,5 +1,5 @@
 ---
-description: Single-process partitioning with independent Worker ticks, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion.
+description: Single-process partitioning with independent Worker ticks, bounded timing adjustments for contended transfers, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion.
 globs:
   - golem/partition*.go
   - golem/snapshot*.go
@@ -21,6 +21,8 @@ alwaysApply: false
 An existing avatar binding retains its entity on disconnect. Transfer the disconnect policy with both avatar indexes. Takeover must compare the old session, change ownership once and retire the old view even without a replacement FOI. Keep both connections alive until the game chooses otherwise.
 
 Use `MoveSession` for known sites and `MoveSessionToEntity` for a particular entity lifetime. A move pauses the remaining route batch, command sequence and decoded packet tail. Advance the route epoch on reassignment and keep the admission reservation, feedback and visibility intact. Resume only after the tick callback. A stale target or closing connection returns to the source for cleanup.
+
+After consecutive failed attempts to acquire a progressing source's slot, adjust only the destination's next real tick. Keep the simulation step fixed. Bound the adjustment to one eighth of a period per tick and the total offset to half a period. Use absolute deadlines and coalesce overdue ticks. Stalled sources, stale targets and split snapshot cuts must not drive adjustments. Check the real loops with `TestWorkerContendedCallbacks` and measure tick work separately from spacing and callback latency.
 
 Only `TeleportOnTick` offers wait for a real destination tick. Release the source gate before delivering successful completion and keep failed offers reserved until the source tick. Never let a replacement ID receive an old callback. Worker progress advances after all end hooks return.
 
@@ -46,7 +48,7 @@ An outlying member extends its Worker's coverage by the Worker FOI around its ow
 
 Carry immutable surroundings outside the target border at group handoff before the first destination simulation. Tell the original publisher about each inherited subscription so an immediate reversal cannot strand a replica. Ignore exits from publications predating that footprint. A rejected single avatar also needs extended coverage until it can return or complete the transfer.
 
-Worker broadcasts use the local session list. Parent broadcasts are global. SessionsKnowing on either scope reads the shared lifetime-aware index. Move each avatar's original known IDs and exit revision floors until a destination commits a visibility diff, including consecutive transfers before a tick. Withdrawal never retires an audience.
+Worker broadcasts use the local session list. Parent broadcasts are global. SessionsKnowing on either scope reads the shared lifetime-aware index. Resolve missing exit revisions on the source before moving any session. Preserve positive deletion revisions. Move the original known IDs and exit revision floors until a destination commits a visibility diff, including consecutive transfers before a tick. Withdrawal never retires an audience.
 
 World pushes also include assignments awaiting their first Worker drain. Commit audience exits with the visibility decision. Publish new viewers after reliable queue acceptance, including partial delivery failures, and recheck lifetime and visibility during publication. Retain the old audience through OnRemove until a new claim or the end of the callback.
 
@@ -54,7 +56,7 @@ Internal messages drain after session input and before navigation. Keep inboxes 
 
 Reserve reply capacity on the originating Worker before exposing a command. Poll cancellation and deadlines on ticks. Move callback responsibility with the source lifetime even when a group member moves before completion. A stale source returns to the sender with ErrWorkerSourceStale and a nil entity. Shutdown releases reservations without running gameplay callbacks. Test real generated callers as well as runtime scheduling.
 
-Measure contended execution-slot waits and incoming handoff processing outside the main tick timer. TakeHandoffStats drains one tick-owned interval. Count latency at the source on successful completion, including queueing and retries. Preserve cumulative Worker.Stats when draining an interval.
+Measure execution-slot waits and between-tick handoffs outside the main tick timer. Include transfers and callbacks that execute during the tick in its wall time. TakeHandoffStats drains one tick-owned interval. Count latency at the source on successful completion, including queueing and retries. Preserve cumulative Worker.Stats when draining an interval.
 
 TakeCommandQueueStats measures inbox pressure under the existing inbox lock. Include transferred prefixes in the destination peak, keep reservations at their original Worker, and begin the next interval at the current depth. Sampling an idle Worker must preserve lazy allocation.
 

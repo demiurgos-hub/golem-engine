@@ -14,7 +14,7 @@ import (
 
 func TestWorkerContendedCallbacks(t *testing.T) {
 	for _, n := range []int{2, 8} {
-		for _, direction := range []string{"forward", "reverse", "both", "stalled"} {
+		for _, direction := range []string{"forward", "reverse", "both", "stalled", "teleport-only", "session-only"} {
 			t.Run(fmt.Sprintf("%d/%s", n, direction), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) { runContendedCallbacks(t, n, direction) })
 			})
@@ -106,9 +106,14 @@ func runContendedCallbacks(t *testing.T, n int, direction string) {
 			t.Fatal(err)
 		}
 		if source {
-			total += 3
-			bindTestRoute(w, id+1)
-			bindTestRoute(w, id+2)
+			if direction != "teleport-only" {
+				total += 2
+				bindTestRoute(w, id+1)
+				bindTestRoute(w, id+2)
+			}
+			if direction != "session-only" {
+				total++
+			}
 		}
 		var last time.Duration
 		w.OnTickStart(func(tick uint64) {
@@ -135,19 +140,23 @@ func runContendedCallbacks(t *testing.T, n int, direction string) {
 					}
 					calls <- fmt.Sprint(i, kind)
 				}
-				targetID := int64(dst.id)*10 + 1
-				// A stationary login target is independent of the two travelling leads.
-				if err := w.MoveSession(id+1, dst.id, func(d *Worker, _ *Session, err error) { finish(d, "move", err) }); err != nil {
-					t.Error(err)
+				if direction != "teleport-only" {
+					targetID := int64(dst.id)*10 + 1
+					// A stationary login target is independent of the two travelling leads.
+					if err := w.MoveSession(id+1, dst.id, func(d *Worker, _ *Session, err error) { finish(d, "move", err) }); err != nil {
+						t.Error(err)
+					}
+					if err := w.MoveSessionToEntity(id+2, targetID, func(d *Worker, _ *Session, err error) { finish(d, "login", err) }); err != nil {
+						t.Error(err)
+					}
 				}
-				if err := w.MoveSessionToEntity(id+2, targetID, func(d *Worker, _ *Session, err error) { finish(d, "login", err) }); err != nil {
-					t.Error(err)
-				}
-				if err := w.CreateEntity(person(id+3, x)); err != nil {
-					t.Error(err)
-				}
-				if err := w.TeleportOnTick(id+3, TeleportTarget{Position: p.Vec3{X: float32(dst.id * 100)}}, func(d *Worker, _ Entity, err error) { finish(d, "jump", err) }); err != nil {
-					t.Error(err)
+				if direction != "session-only" {
+					if err := w.CreateEntity(person(id+3, x)); err != nil {
+						t.Error(err)
+					}
+					if err := w.TeleportOnTick(id+3, TeleportTarget{Position: p.Vec3{X: float32(dst.id * 100)}}, func(d *Worker, _ Entity, err error) { finish(d, "jump", err) }); err != nil {
+						t.Error(err)
+					}
 				}
 			}
 			if direction == "stalled" && w.Tick() == 2 {

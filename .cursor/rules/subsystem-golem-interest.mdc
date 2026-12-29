@@ -1,15 +1,17 @@
 ---
-description: golem/interest — dense grid slots, per-space fields of interest, cross-Worker audience publication and inverse membership and reusable diff storage and Worker handoff membership, including conservative grid queries for peer visibility.
+description: golem/interest — dense grid slots, per-space fields of interest, cross-Worker audiences, inverse membership, reusable diff storage, Worker handoffs and exit revisions, including conservative grid queries for peer visibility.
 globs:
   - golem/interest/**/*.go
   - golem/handoff.go
+  - golem/avatar_binding.go
+  - golem/worker_session_view_test.go
   - golem/partition_audience.go
 alwaysApply: false
 ---
 
 # `golem/interest`
 
-During a Worker handoff export known IDs with RemoveFOI, then RestoreKnown only after the destination grid update, preserving hysteresis and inverse membership. Keep missing prior IDs for exit reconciliation. Grid slots are local to the receiving Manager.
+During a Worker handoff export known IDs with RemoveFOI, then RestoreKnown only after the destination grid update, preserving hysteresis and inverse membership. Keep missing prior IDs for exit reconciliation. Grid slots are local to the receiving Manager. Resolve zero orphan revisions from the source registry before transfer. Preserve the first deletion across ID reuse and repeated moves. Consume forced avatar exits in both arrival paths so later ordinary FOI removal freezes the new view.
 
 **Spatial interest management:** a `Grid` (spatial hash with configurable cell size, Insert/Remove/Move/Query) and a `Manager` that tracks per-session fields of interest. `FOI` describes a circular area anchored to an entity with a radius and hysteresis margin. `Diff` holds per-session enter/stay/exit entity ID lists computed each tick plus `Space`, the session's space for that tick.
 

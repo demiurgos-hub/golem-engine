@@ -8,7 +8,7 @@ alwaysApply: false
 
 # `golem` (runtime)
 
-Use `BindAvatar` for existing entities and `SpawnAvatar` for automatic disconnect deletion. Release only matching grants. Use the existing ownership refresh and revision machinery for takeover. Retire a displaced session's known view through reliable exits. Keep ordinary `RemoveFOI` freeze semantics separate. Drain teleport completions before gameplay and login relocations before session input. Sample successful progress after end hooks. See the partitioning and snapshot rules for lifecycle and callback contracts.
+Use `BindAvatar` for existing entities and `SpawnAvatar` for automatic disconnect deletion. Release only matching grants. Use the existing ownership refresh and revision machinery for takeover. Retire a displaced session's known view through reliable exits. Keep ordinary `RemoveFOI` freeze semantics separate. Share only locked view detachment. Carry unresolved exit revisions through relocation after consulting the source registry. Drain teleport completions before gameplay and login relocations before session input. Sample successful progress after end hooks. See the partitioning and snapshot rules for lifecycle and callback contracts.
 
 **WebTransport refreshes:** `eventual_refresh.go` holds updates for an already-known entity on the reliable stream after a refresh. Send one ordered receipt marker at a time per session, repeating the current space and transition in a single frame. Acknowledge only the batch preceding that marker. Resume compact delivery when it covers all affected fields streamed since the marker. Real space transitions supersede refreshes. Preserve ordinary client callbacks and datagram event epochs.
 

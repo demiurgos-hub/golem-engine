@@ -10,7 +10,8 @@ type HandoffStats struct {
 	Latency, MaxLatency time.Duration
 
 	// Processing covers nonempty incoming batches, including failed attempts.
-	// It runs between ticks on the destination Worker.
+	// Ordinary offers run between ticks. Callback teleports are processed
+	// inside the destination tick, including successful completion.
 	Batches                   uint64
 	Processing, MaxProcessing time.Duration
 
