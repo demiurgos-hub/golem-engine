@@ -14,9 +14,28 @@ import (
 
 func TestWorkerContendedCallbacks(t *testing.T) {
 	for _, n := range []int{2, 8} {
-		for _, direction := range []string{"forward", "reverse", "both", "stalled", "teleport-only", "session-only"} {
-			t.Run(fmt.Sprintf("%d/%s", n, direction), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) { runContendedCallbacks(t, n, direction) })
+		busy := 14 * time.Millisecond
+		if n == 8 {
+			busy = 4 * time.Millisecond
+		}
+		for _, tc := range []struct {
+			mode     string
+			from, to int
+		}{
+			{"forward", 0, 1}, {"reverse", n - 1, 0}, {"both", 0, n - 1},
+			{"stalled", 0, 1}, {"teleport-only", 0, 1}, {"session-only", 0, 1},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", n, tc.mode), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { runContendedCallbacks(t, n, tc.from, tc.to, tc.mode, busy) })
+			})
+		}
+	}
+	// Each pair starts half a period apart. The two destinations must
+	// escape contention even when their site IDs have the same parity.
+	for _, pair := range [][2]int{{0, 2}, {1, 3}} {
+		for _, busy := range []time.Duration{15 * time.Millisecond, 18 * time.Millisecond} {
+			t.Run(fmt.Sprintf("reciprocal/%d-%d/%s", pair[0], pair[1], busy), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { runContendedCallbacks(t, 4, pair[0], pair[1], "both", busy) })
 			})
 		}
 	}
@@ -189,18 +208,16 @@ func runScheduledWorkers(t *testing.T, ws []*Worker, duration time.Duration) {
 	}
 }
 
-func runContendedCallbacks(t *testing.T, n int, direction string) {
+func runContendedCallbacks(t *testing.T, n, from, to int, direction string, busy time.Duration) {
 	const period = 20 * time.Millisecond
 	ws := scheduledWorkers(t, n)
 	start := time.Now()
 	total := 0
 	calls := make(chan string, 12)
 	for i, w := range ws {
-		// The last site starts just before site zero on the next period.
-		source := i == 0 && direction != "reverse" || i == n-1 && (direction == "reverse" || direction == "both")
-		dst := ws[(i+1)%n]
-		if direction == "both" && i == 0 {
-			dst = ws[n-1]
+		source, dst := i == from, ws[to]
+		if direction == "both" && i == to {
+			source, dst = true, ws[from]
 		}
 		id := int64(10*i + 1)
 		x := float64(i * 100)
@@ -264,10 +281,6 @@ func runContendedCallbacks(t *testing.T, n int, direction string) {
 			if direction == "stalled" && w.Tick() == 2 {
 				time.Sleep(50 * period)
 				return
-			}
-			busy := 14 * time.Millisecond
-			if n == 8 {
-				busy = 4 * time.Millisecond
 			}
 			time.Sleep(busy)
 		})

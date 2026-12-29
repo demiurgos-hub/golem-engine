@@ -10,6 +10,7 @@ import (
 type workerSchedule struct {
 	misses       []slotMiss
 	adjust       bool
+	peer         WorkerID
 	offset, step time.Duration
 	sweep        uint64
 }
@@ -30,6 +31,10 @@ func (w *Worker) missedSlot(src *Worker) {
 	progress := src.progress.tick.Load()
 	s.misses[src.id] = slotMiss{w.tick, progress}
 	if prev.local != 0 && prev.local+1 == w.tick && progress > prev.peer {
+		// Choose independently of the order of offers in the session map.
+		if !s.adjust || src.id < s.peer {
+			s.peer = src.id
+		}
 		s.adjust = true
 	}
 }
@@ -44,13 +49,16 @@ func (s *workerSchedule) advance(id WorkerID, interval time.Duration) time.Durat
 	s.adjust = false
 	limit := interval / 2
 	if s.step == 0 || s.offset == limit || s.offset == -limit {
-		// Different strides keep reciprocal moves from remaining in lockstep.
-		// Bit reversal visits midpoints of successively smaller gaps.
-		// Sample strides between 1/16 and 1/8 of a period.
+		// Reciprocal destinations start in opposite directions. Give the
+		// lower site the faster stride so they also separate when an earlier
+		// transfer or a reversal left both sweeping in the same direction.
 		fraction := time.Duration(bits.Reverse16(uint16(id) + uint16(s.sweep)))
-		s.step = interval/8 - (interval/16)*fraction/(1<<16)
+		s.step = interval/8 - (interval/64)*fraction/(1<<16)
+		if id > s.peer {
+			s.step -= interval / 32
+		}
 		s.sweep++
-		if s.offset == limit || (s.offset == 0 && id%2 == 0) {
+		if s.offset == limit || (s.offset == 0 && id < s.peer) {
 			s.step = -s.step
 		}
 	}
