@@ -233,6 +233,14 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 		// Only the two participants rendezvous. A busy peer never blocks a
 		// simulation goroutine, including when both peers cross simultaneously.
 		if !src.gate.TryLock() {
+			if onTick && w.gateway.authority(h.id).lifetime == h.tickResult.lifetime {
+				// This is a scheduling hint only. The authoritative cut
+				// check below still runs under both gates.
+				c := w.gateway.snapshots.active.Load()
+				if c == nil || (c.progress[w.id].Load() == snapshotFrozen) == (c.progress[src.id].Load() == snapshotFrozen) {
+					w.missedSlot(src)
+				}
+			}
 			w.counters.retries.Add(1)
 			continue
 		}

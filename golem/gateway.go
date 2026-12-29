@@ -250,6 +250,7 @@ func (g *Gateway) close() {
 		w.teleportCount = 0
 	}
 	g.moves.pending = nil
+	g.moves.active.Store(false)
 	g.routes.Clear()
 }
 

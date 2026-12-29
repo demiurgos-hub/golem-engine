@@ -115,6 +115,9 @@ func (w *Worker) drainSessionMoves() {
 	for _, m := range batch {
 		src, r := m.source, m.route
 		if src != w && !src.gate.TryLock() {
+			if m.destinationNow() == w {
+				w.missedSlot(src)
+			}
 			continue
 		}
 		completed, err := w.trySessionMove(m)

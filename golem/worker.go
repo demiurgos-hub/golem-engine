@@ -60,6 +60,7 @@ type workerSimulation struct {
 type Worker struct {
 	*Server
 	progress        workerProgress
+	schedule        workerSchedule
 	snapshotPrepare func(SnapshotInfo) (bool, error)
 	snapshotCapture func(*SnapshotCapture) error
 	scratch         []Entity
@@ -357,7 +358,8 @@ func (w *Worker) run(ctx context.Context) error {
 	// Spread initial ticks across one period to avoid simultaneous network
 	// bursts. Keep accepting handoffs during startup, even at low tick rates.
 	phase := min(interval, 50*time.Millisecond) * time.Duration(w.id) / time.Duration(len(w.gateway.workers))
-	ticker := time.NewTicker(interval + phase)
+	deadline := time.Now().Add(interval + phase)
+	ticker := time.NewTimer(time.Until(deadline))
 	defer ticker.Stop()
 	retry := time.NewTicker(max(time.Nanosecond, interval/3))
 	defer retry.Stop()
@@ -382,14 +384,20 @@ func (w *Worker) run(ctx context.Context) error {
 			w.acceptPending()
 			w.gate.Unlock()
 		case <-ticker.C:
-			if phase != 0 {
-				ticker.Reset(interval)
-				phase = 0
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// Coalesce missed periods like time.Ticker. A long step leaves
+			// at most one tick due immediately, never a backlog to replay.
+			if lag := time.Since(deadline); lag >= interval {
+				deadline = deadline.Add(lag / interval * interval)
 			}
 			w.lockExecutionSlot()
 			w.acceptPending()
 			err := w.step(interval.Seconds(), interval)
 			w.gate.Unlock()
+			deadline = deadline.Add(w.schedule.advance(w.id, interval))
+			ticker.Reset(time.Until(deadline))
 			if err != nil {
 				return err
 			}
