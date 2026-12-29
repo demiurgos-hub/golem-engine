@@ -2,15 +2,75 @@ package golem
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 )
+
+func TestPartitionContentSnapshot(t *testing.T) {
+	ws := testWorkers(t)
+	s := ws[0].gateway.root
+	for i := range 2 {
+		if err := ws[0].CreateEntity(&meshEntity{walkingEntity: person(int64(i+1), -91)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ws[0].SetAuthorityGroup(1, 2); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	ws[0].OnTickStart(func(tick uint64) {
+		if tick == 1 {
+			close(started)
+		}
+	})
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	path := filepath.Join(t.TempDir(), "manifest")
+	hash := strings.Repeat("a", 64)
+	if err := <-s.SaveContentSnapshot("fp", hash, path); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	dst := testWorkers(t)
+	target := dst[0].gateway.root
+	if err := target.LoadContentSnapshot(path, "fp", strings.Repeat("b", 64), restoreMeshEntity); err == nil {
+		t.Fatal("wrong content pin")
+	}
+	if err := target.LoadContentSnapshot(path, "fp", hash, restoreMeshEntity); err != nil {
+		t.Fatal(err)
+	}
+	if lead, ok := dst[0].AuthorityGroup(2); !ok || lead != 1 {
+		t.Fatal(lead, ok)
+	}
+	if e, ok := dst[0].Get(1); !ok || e.(*meshEntity).spawned != 0 {
+		t.Fatal("spawned")
+	}
+	dst[2].space0.physics = &physicsService{}
+	if err := <-target.SaveContentSnapshot("fp", hash, path); err == nil {
+		t.Fatal("ignored Worker physics")
+	}
+	if err := target.LoadContentSnapshot(path, "fp", hash, restoreMeshEntity); err == nil || !strings.Contains(err.Error(), "physics") {
+		t.Fatal(err)
+	}
+}
 
 func TestContentSnapshotPinsAndFreezesState(t *testing.T) {
 	s := NewServer(ServerConfig{})

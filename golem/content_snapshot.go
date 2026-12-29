@@ -25,14 +25,16 @@ type contentSnapshotManifest struct {
 
 // SaveContentSnapshot captures entity-only state synchronously, then writes an
 // immutable snapshot and a content-pinned manifest asynchronously, manifest last.
-// Call at startup or on the tick owner; before Run, a concurrent Run waits for
+// On a partitioned parent, live saves queue a capture on each Worker. Never
+// wait on the result from a Worker tick. On ordinary servers call at startup
+// or on the tick owner. Before Run, a concurrent Run waits for
 // the capture before its first tick. The channel yields exactly one error.
 // Save calls sharing a manifest path must be serialized by the host. Old data
 // files remain available; this helper never deletes previous checkpoint evidence.
 // Physics-configured hosts must use paired physics recovery and pin their content
 // identity in their enclosing host manifest instead of taking entity-only saves.
 func (s *Server) SaveContentSnapshot(fingerprint, contentHash, manifestPath string) <-chan error {
-	if s.Partitioned() {
+	if s.Partitioned() && s.worker != nil {
 		return partitionSaveError()
 	}
 
@@ -41,14 +43,45 @@ func (s *Server) SaveContentSnapshot(fingerprint, contentHash, manifestPath stri
 	if !validContentHash(contentHash) || fingerprint == "" || manifestPath == "" {
 		return fail(errors.New("golem: content snapshot requires fingerprint, SHA-256 content hash and manifest path"))
 	}
-	if s.anyPhysics() {
-		return fail(errors.New("golem: content snapshot is entity-only; use paired physics checkpoints"))
-	}
-	if s.enterPreRunCapture() {
-		defer s.preRunCaptureMu.RUnlock()
-	}
-	if err := s.entitySetupAllowed(); err != nil {
-		return fail(err)
+	if s.Partitioned() {
+		for _, w := range s.gateway.workers {
+			if w.anyPhysics() {
+				return fail(fmt.Errorf("golem: content snapshot is entity-only, Worker %d has physics", w.id))
+			}
+		}
+		s.lifeMu.Lock()
+		switch s.life {
+		case lifecycleRunning:
+			result := make(chan capturedSnapshot, 1)
+			s.enqueueSnapshotLocked(snapshotRequest{fingerprint: fingerprint, captured: result})
+			s.lifeMu.Unlock()
+			go func() {
+				r := <-result
+				if r.err == nil {
+					r.err = writeContentSnapshot(manifestPath, fingerprint, contentHash, r.data)
+				}
+				done <- r.err
+				close(done)
+			}()
+			return done
+		case lifecycleCreated, lifecycleStopped:
+			s.preRunCaptureMu.RLock()
+			defer s.preRunCaptureMu.RUnlock()
+			s.lifeMu.Unlock()
+		default:
+			s.lifeMu.Unlock()
+			return fail(ErrServerNotRunning)
+		}
+	} else {
+		if s.anyPhysics() {
+			return fail(errors.New("golem: content snapshot is entity-only; use paired physics checkpoints"))
+		}
+		if s.enterPreRunCapture() {
+			defer s.preRunCaptureMu.RUnlock()
+		}
+		if err := s.entitySetupAllowed(); err != nil {
+			return fail(err)
+		}
 	}
 	data, err := s.captureSnapshot(fingerprint)
 	if err != nil {
@@ -125,17 +158,21 @@ func writeContentSnapshot(path, fingerprint, contentHash string, data []byte) er
 // decoding once and strictly restoring all entities without ordinary spawn hooks.
 // The restore callback must validate each saved definition ID and factory binding;
 // a matching bundle hash alone cannot establish that those references are valid.
-// It is startup-only and entity-only, like LoadSnapshotStrict.
+// It is startup-only and entity-only, like LoadSnapshotStrict. On a partitioned
+// parent all Workers must be free of physics and are restored together.
 func (s *Server) LoadContentSnapshot(manifestPath, fingerprint, contentHash string, restore func(snapshot.Record) (Entity, error)) error {
 	if s.Partitioned() {
-		return ErrPartitioned
-	}
-
-	s.lifeMu.Lock()
-	created := s.life == lifecycleCreated
-	s.lifeMu.Unlock()
-	if !created || s.anyPhysics() {
-		return errors.New("golem: LoadContentSnapshot requires entity-only startup before Run")
+		if err := s.beginPartitionRestore(true); err != nil {
+			return err
+		}
+		defer s.endPartitionRestore()
+	} else {
+		s.lifeMu.Lock()
+		created := s.life == lifecycleCreated
+		s.lifeMu.Unlock()
+		if !created || s.anyPhysics() {
+			return errors.New("golem: LoadContentSnapshot requires entity-only startup before Run")
+		}
 	}
 	if restore == nil || !validContentHash(contentHash) {
 		return errors.New("golem: content restore requires callback and SHA-256 content hash")
@@ -180,6 +217,9 @@ func (s *Server) LoadContentSnapshot(manifestPath, fingerprint, contentHash stri
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != manifest.SnapshotHash {
 		return errors.New("golem: content snapshot data hash mismatch")
+	}
+	if s.Partitioned() {
+		return s.restorePartition(data, fingerprint, restore, true)
 	}
 	records, err := snapshot.Decode(data, fingerprint)
 	if err != nil {

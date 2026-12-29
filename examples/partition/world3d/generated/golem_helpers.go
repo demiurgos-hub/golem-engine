@@ -35,10 +35,15 @@ func NewWorkerRuntime(w *golem.Worker) *Runtime {
 	return NewRuntime(w.Server)
 }
 
-// NewRuntime attaches generated serializers and helpers to srv.
+// NewRuntime attaches generated serializers and helpers to srv. A partitioned
+// parent gets only hosting and snapshot helpers. Configure gameplay separately
+// on each Worker using NewWorkerRuntime.
 func NewRuntime(srv *golem.Server) *Runtime {
-	srv.SetRemovalAppender(appendEntityRemoved)
 	rt := &Runtime{Server: srv}
+	if srv.Partitioned() && srv.Worker() == nil {
+		return rt
+	}
+	srv.SetRemovalAppender(appendEntityRemoved)
 	rt.Commands = NewCommandRouter(srv)
 	return rt
 }
@@ -47,13 +52,15 @@ func NewRuntime(srv *golem.Server) *Runtime {
 // fingerprint. Serialization runs on the caller; only the file write is
 // asynchronous. Call it on the tick goroutine (a tick callback or Server.Post)
 // or before Run for a capture taken from a single tick; from other goroutines
-// use SaveSnapshotOnTick.
+// use SaveSnapshotOnTick. On a partitioned parent use this only before Run
+// or after Run returns.
 func (r *Runtime) SaveSnapshot(path string) <-chan error {
 	return r.Server.SaveSnapshot(SchemaFingerprint, path)
 }
 
 // SaveSnapshotOnTick writes a schema-checked entity snapshot captured on the
 // tick goroutine at the end of the next tick (golem.Server.SaveSnapshotOnTick).
+// On a partitioned parent each Worker contributes its own tick.
 // Safe from any goroutine; before Run it captures immediately, and once the
 // server stops it yields golem.ErrServerNotRunning.
 func (r *Runtime) SaveSnapshotOnTick(path string) <-chan error {
@@ -64,7 +71,8 @@ func (r *Runtime) SaveSnapshotOnTick(path string) <-chan error {
 // would write, captured on the caller (golem.Server.CaptureSnapshot). Call it
 // in a tick callback or Server.Post, so other state read in the same callback
 // comes from the same tick, before Run, or once Run has returned. Write the
-// bytes later with snapshot.WriteAsync.
+// bytes later with snapshot.WriteAsync. On a partitioned parent use this
+// before Run or after Run returns, and CaptureSnapshotOnTick during Run.
 func (r *Runtime) CaptureSnapshot() ([]byte, error) {
 	return r.Server.CaptureSnapshot(SchemaFingerprint)
 }
