@@ -2,10 +2,11 @@ package golem
 
 import (
 	"errors"
-	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 )
 
 func blockWorld(t *testing.T, n int) *Server {

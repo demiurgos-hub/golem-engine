@@ -68,7 +68,8 @@ func (w *Worker) refreshSnapshotHooks() {
 // Games should check it under their exchange admission lock, recording both
 // parties before unlocking, and report ready only after both have settled.
 func (w *Worker) Snapshotting() bool {
-	return w.gateway.snapshots.active.Load() != nil
+	p := &w.gateway.snapshots
+	return w.gateway.root.snapshotRequestsQueued.Load() || p.active.Load() != nil || p.direct.Load() != 0
 }
 
 // ErrSnapshotNotReady means a synchronous save would require another tick.
@@ -124,9 +125,6 @@ func (c *partitionCapture) freeze(w *Worker) (workerSnapshot, error) {
 		records, err := snapshot.Freeze(w.reg.AppendIncarnated(nil), w.snapshotRecords)
 		return workerSnapshot{records: records}, err
 	}
-	if fn := w.gateway.snapshots.testHookFreeze; fn != nil {
-		return fn(w)
-	}
 	return w.freezeSnapshot()
 }
 
@@ -139,7 +137,20 @@ func (s *Server) combineCapture(c *partitionCapture, fp string) ([]byte, error) 
 
 func (s *Server) captureSynchronous(id uint64, fp string) ([]byte, error) {
 	p := &s.gateway.snapshots
-	if !p.hooked && !s.Partitioned() {
+	if !p.hooked {
+		p.direct.Add(1)
+		defer p.direct.Add(-1)
+		if s.Partitioned() {
+			parts := make([]workerSnapshot, len(s.gateway.workers))
+			for i, w := range s.gateway.workers {
+				part, err := w.freezeSnapshot()
+				if err != nil {
+					return nil, err
+				}
+				parts[i] = part
+			}
+			return combineSnapshots(parts, nil, fp)
+		}
 		if s.snapshotRecords != nil {
 			return s.snapshotRecords.Capture(s.reg.AppendIncarnated(nil), fp)
 		}

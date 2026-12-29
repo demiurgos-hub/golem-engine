@@ -119,3 +119,38 @@ func TestTeleportOnTickDeletionAndLocal(t *testing.T) {
 		}
 	}
 }
+
+func TestTeleportCallbackImmediateReversal(t *testing.T) {
+	ws := testWorkers(t)
+	a, b := ws[0], ws[2]
+	groupPeople(t, a, 1, 2)
+	if err := a.SetAuthorityGroup(1, 2); err != nil {
+		t.Fatal(err)
+	}
+	var events string
+	b.OnArrival(func(e Entity, _ WorkerID) {
+		if e.EntityID() == 1 {
+			if err := b.TeleportOnTick(1, TeleportTarget{Position: p.Vec3{X: -94}}, func(w *Worker, e Entity, err error) {
+				if err != nil || w != a || e == nil {
+					t.Fatal(err)
+				}
+				events += "back"
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if err := a.TeleportOnTick(1, TeleportTarget{Position: p.Vec3{X: 100}}, func(w *Worker, e Entity, err error) {
+		if err != nil || w != b || e == nil {
+			t.Fatal(err)
+		}
+		events += "there"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	driveWorker(t, b)
+	driveWorker(t, a)
+	if events != "thereback" {
+		t.Fatal(events)
+	}
+}

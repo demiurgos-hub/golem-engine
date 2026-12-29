@@ -15,13 +15,15 @@ import (
 // The pointer is the generation. A fresh slice keeps late results from an
 // aborted capture isolated from the next one.
 type partitionSnapshots struct {
-	hooked  bool // configured before Run
-	busy    bool // lifeMu, includes off-tick assembly and ordered write submission
+	hooked  bool         // configured before Run
+	direct  atomic.Int32 // synchronous captures without game hooks
+	busy    bool         // lifeMu, includes off-tick assembly and ordered write submission
 	active  atomic.Pointer[partitionCapture]
 	stop    chan struct{}
 	writers sync.WaitGroup
 	// Optional timing wrapper used by the live capture benchmark.
-	testHookFreeze func(*Worker) (workerSnapshot, error)
+	testHookPhase   func(*Worker, time.Duration, bool)
+	testHookRelease func(time.Duration)
 }
 
 type partitionCapture struct {
@@ -74,8 +76,8 @@ func (s *Server) enqueueSnapshotLocked(req snapshotRequest) {
 		req.id = captureSequence.Add(1)
 	}
 	s.snapshotRequests = append(s.snapshotRequests, req)
+	s.snapshotRequestsQueued.Store(true)
 	if !s.Partitioned() && !s.gateway.snapshots.hooked {
-		s.snapshotRequestsQueued.Store(true)
 		return
 	}
 	if !s.gateway.snapshots.busy && s.gateway.snapshots.active.Load() == nil {
@@ -105,6 +107,10 @@ func (s *Server) startPartitionCaptureLocked() {
 	}
 	c := s.newCapture(id)
 	p.busy = true
+	var started time.Time
+	if p.testHookRelease != nil {
+		started = time.Now()
+	}
 	ctx := pending[0].ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -113,10 +119,14 @@ func (s *Server) startPartitionCaptureLocked() {
 	if ctx.Err() == nil {
 		p.active.Store(c)
 	}
+	s.snapshotRequestsQueued.Store(len(s.snapshotRequests) > 0)
 	timeout := s.captureTimeout()
 	p.writers.Go(func() {
 		err := c.wait(ctx, p.stop, timeout)
 		p.active.CompareAndSwap(c, nil)
+		if p.testHookRelease != nil {
+			p.testHookRelease(time.Since(started))
+		}
 		for _, req := range pending {
 			var data []byte
 			captureErr := err
@@ -173,6 +183,10 @@ func (w *Worker) capturePendingSnapshot() {
 	c := w.gateway.snapshots.active.Load()
 	if c == nil || c.parts[w.id].captured || c.ctx != nil && c.ctx.Err() != nil {
 		return
+	}
+	if observe := w.gateway.snapshots.testHookPhase; observe != nil {
+		start := time.Now()
+		defer func() { observe(w, time.Since(start), c.parts[w.id].captured) }()
 	}
 	err := c.prepare(w)
 	if err == nil && (c.preparing.Load() != 0 || w.gateway.snapshots.active.Load() != c || c.ctx != nil && c.ctx.Err() != nil) {

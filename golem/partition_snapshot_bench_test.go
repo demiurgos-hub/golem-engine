@@ -2,6 +2,7 @@ package golem
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -20,12 +21,34 @@ import (
 func BenchmarkPartitionSnapshot(b *testing.B) {
 	for _, n := range []int{1, 2, 4, 8} {
 		for _, reuse := range []bool{false, true} {
-			b.Run(fmt.Sprintf("workers=%d/reuse=%t", n, reuse), func(b *testing.B) { benchmarkPartitionSnapshot(b, n, reuse) })
+			b.Run(fmt.Sprintf("workers=%d/reuse=%t", n, reuse), func(b *testing.B) { benchmarkPartitionSnapshot(b, n, reuse, "plain") })
 		}
 	}
 }
 
-func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool) {
+// BenchmarkSnapshotGame compares empty game hooks, one tick of deferred
+// preparation with a 4 KiB copy per Worker, and ongoing acknowledged trades
+// with that same payload embedded under each game-owned inventory key.
+func BenchmarkSnapshotGame(b *testing.B) {
+	for _, mode := range []string{"empty", "prepare", "exchange"} {
+		for _, n := range []int{1, 2, 4, 8} {
+			for _, reuse := range []bool{false, true} {
+				b.Run(fmt.Sprintf("%s/workers=%d/reuse=%t", mode, n, reuse), func(b *testing.B) { benchmarkPartitionSnapshot(b, n, reuse, mode) })
+			}
+		}
+	}
+}
+
+func reportDurations(b *testing.B, name string, values []time.Duration) {
+	if len(values) == 0 {
+		return
+	}
+	slices.Sort(values)
+	b.ReportMetric(float64(values[(len(values)-1)/2]+values[len(values)/2])/2e6, name+"-median-ms")
+	b.ReportMetric(float64(values[(len(values)*99+99)/100-1])/1e6, name+"-p99-ms")
+}
+
+func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool, mode string) {
 	const population = 16384
 	const hz = 50
 	cfg := PartitionConfig{Bounds: Bounds{Point{-50, -50}, Point{float64(n * 100), 50}}, WorkerFOI: 5}
@@ -38,11 +61,21 @@ func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool) {
 	}
 	ws := s.Workers()
 	type sample struct {
-		ticks, captures []time.Duration
-		first, last     time.Time
+		ticks, captures, withCapture, prepares []time.Duration
+		captured                               bool
+		warm                                   bool
+		first, last                            time.Time
 	}
 	samples := make([]sample, n)
 	var measuring atomic.Bool
+	game := newExchangeGame(n)
+	staged := make([][]byte, n)
+	var pauses, saves, handoffs []time.Duration
+	s.gateway.snapshots.testHookRelease = func(d time.Duration) {
+		if measuring.Load() {
+			pauses = append(pauses, d)
+		}
+	}
 	for i, w := range ws {
 		w.SetRemovalSerializer(func(int64, uint64) ([]byte, error) { return []byte("gone"), nil })
 		entities := make([]*generatedBenchEntity, population/n)
@@ -55,16 +88,48 @@ func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool) {
 			}
 			entities[j] = e
 		}
+		switch mode {
+		case "empty":
+			w.OnSnapshotPrepare(func(SnapshotInfo) (bool, error) { return true, nil })
+			w.OnSnapshotCapture(func(*SnapshotCapture) error { return nil })
+		case "prepare", "exchange":
+			var last uint64
+			data := make([]byte, 4096)
+			key := fmt.Sprintf("inventory-%d", i)
+			w.OnSnapshotPrepare(func(info SnapshotInfo) (bool, error) {
+				if mode == "exchange" {
+					return game.ready(info)
+				}
+				ready := last == info.ID
+				last = info.ID
+				return ready, nil
+			})
+			w.OnSnapshotCapture(func(c *SnapshotCapture) error {
+				binary.LittleEndian.PutUint64(data, uint64(game.bags[i]))
+				if mode == "exchange" {
+					return c.PutBlock(key, data)
+				}
+				staged[i] = slices.Clone(data)
+				return nil
+			})
+		}
 		w.OnTick(func(_ float64, w *Worker) {
+			if mode == "exchange" {
+				game.step(w)
+			}
 			for j := range 160 / n {
 				entities[(int(w.Tick())*160/n+j)%len(entities)].change()
 			}
 		})
 		w.OnTickEnd(func(_ uint64, wall time.Duration) {
-			if !measuring.Load() {
+			m := &samples[i]
+			if !m.warm || (!measuring.Load() && !m.captured) {
 				return
 			}
-			m := &samples[i]
+			if m.captured {
+				m.withCapture = append(m.withCapture, wall)
+				m.captured = false
+			}
 			m.ticks = append(m.ticks, wall)
 			m.last = time.Now()
 			if m.first.IsZero() {
@@ -80,14 +145,18 @@ func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool) {
 	if err := ws[0].SetAuthorityGroup(population+1, population+2); err != nil {
 		b.Fatal(err)
 	}
-	s.gateway.snapshots.testHookFreeze = func(w *Worker) (workerSnapshot, error) {
-		start := time.Now()
-		part, err := w.freezeSnapshot()
-		if measuring.Load() {
-			m := &samples[w.ID()]
-			m.captures = append(m.captures, time.Since(start))
+	s.gateway.snapshots.testHookPhase = func(w *Worker, d time.Duration, captured bool) {
+		m := &samples[w.ID()]
+		if !m.warm {
+			m.warm = captured
+			return
 		}
-		return part, err
+		if captured {
+			m.captures = append(m.captures, d)
+			m.captured = true
+		} else {
+			m.prepares = append(m.prepares, d)
+		}
 	}
 	ctx, cancel := context.WithCancel(b.Context())
 	done := make(chan error, 1)
@@ -141,6 +210,13 @@ func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
+		if mode == "exchange" {
+			select {
+			case <-game.started:
+			case <-time.After(time.Second):
+				b.Fatal("no exchanges")
+			}
+		}
 		src, dst := ws[i%n], ws[(i+1)%n]
 		var transfer chan (<-chan error)
 		if n > 1 {
@@ -155,24 +231,35 @@ func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool) {
 		if err := <-s.SaveSnapshotOnTick("fp", path); err != nil {
 			b.Fatal(err)
 		}
-		saveTime += time.Since(start)
+		saves = append(saves, time.Since(start))
+		saveTime += saves[i]
 		if n > 1 {
 			peakQueue = max(peakQueue, dst.Stats().Pending)
 			if err := <-<-transfer; err != nil {
 				b.Fatal(err)
 			}
-			handoff += src.Stats().LastHandoff
+			handoffs = append(handoffs, src.Stats().LastHandoff)
+			handoff += handoffs[i]
 		}
 	}
 	b.StopTimer()
 	measuring.Store(false)
 	stop()
-	var ticks, captures []time.Duration
+	var ticks, captures, withCapture, prepares []time.Duration
+	slowest := make([]time.Duration, b.N)
 	var elapsed time.Duration
 	var periods, overruns int
 	for i, w := range ws {
 		m := samples[i]
 		retries += w.Stats().Retries
+		if len(m.captures) != b.N || len(m.withCapture) != b.N {
+			b.Fatalf("Worker %d has %d captures and %d capture ticks", i, len(m.captures), len(m.withCapture))
+		}
+		for j, d := range m.captures {
+			slowest[j] = max(slowest[j], d)
+		}
+		withCapture = append(withCapture, m.withCapture...)
+		prepares = append(prepares, m.prepares...)
 		ticks = append(ticks, m.ticks...)
 		captures = append(captures, m.captures...)
 		if len(m.ticks) > 1 {
@@ -188,10 +275,17 @@ func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool) {
 	if len(captures) != n*b.N || len(ticks) == 0 {
 		b.Fatalf("captures=%d, ticks=%d", len(captures), len(ticks))
 	}
-	slices.Sort(ticks)
-	slices.Sort(captures)
-	b.ReportMetric(float64(ticks[(len(ticks)*99+99)/100-1].Nanoseconds())/1e6, "tick-p99-ms")
-	b.ReportMetric(float64(captures[(len(captures)*99+99)/100-1].Nanoseconds())/1e6, "freeze-p99-ms")
+	if len(pauses) != b.N {
+		b.Fatalf("missing suspension samples: %d", len(pauses))
+	}
+	reportDurations(b, "capture", captures)
+	reportDurations(b, "slowest", slowest)
+	reportDurations(b, "capture-tick", withCapture)
+	reportDurations(b, "prepare", prepares)
+	reportDurations(b, "tick", ticks)
+	reportDurations(b, "suspension", pauses)
+	reportDurations(b, "save", saves)
+	reportDurations(b, "handoff", handoffs)
 	b.ReportMetric(float64(overruns), "overruns")
 	b.ReportMetric(float64(len(ticks)), "ticks")
 	if elapsed > 0 {
@@ -203,5 +297,97 @@ func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool) {
 		b.ReportMetric(handoff.Seconds()*1e3/float64(b.N), "handoff-ms")
 		b.ReportMetric(float64(peakQueue), "max-pending-at-save")
 		b.ReportMetric(float64(retries), "retries")
+	}
+}
+
+// BenchmarkWorkerContinuations measures admission to tick delivery including
+// scheduling and contention, with two offset 50 Hz Workers and an idle peer.
+func BenchmarkWorkerContinuations(b *testing.B) {
+	for _, kind := range []string{"relocate", "teleport"} {
+		b.Run(kind, func(b *testing.B) {
+			s, err := NewPartitionedServer(ServerConfig{TickRate: 50, CellSize: 8}, threeRegions())
+			if err != nil {
+				b.Fatal(err)
+			}
+			ws := s.Workers()
+			for _, w := range ws {
+				w.SetRemovalSerializer(func(int64, uint64) ([]byte, error) { return []byte("gone"), nil })
+			}
+			if kind == "teleport" {
+				if err := ws[0].CreateEntity(person(1, -100)); err != nil {
+					b.Fatal(err)
+				}
+			} else {
+				bindTestRoute(ws[0], 17)
+			}
+			ctx, cancel := context.WithCancel(b.Context())
+			done := make(chan error, 1)
+			ready := make(chan struct{})
+			ws[0].OnTickStart(func(t uint64) {
+				if t == 2 {
+					close(ready)
+				}
+			})
+			go func() { done <- s.Run(ctx) }()
+			defer func() { cancel(); <-done }()
+			<-ready
+			results := make(chan time.Duration, 1)
+			samples := make([]time.Duration, 0, b.N)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				a, dst := ws[i%2], ws[(i+1)%2]
+				if err := a.Post(func(*Server) {
+					started := time.Now()
+					finish := func(w *Worker, err error) {
+						if err != nil || w != dst {
+							b.Error("completion", err)
+						}
+						results <- time.Since(started)
+					}
+					var err error
+					if kind == "teleport" {
+						err = a.TeleportOnTick(1, TeleportTarget{Position: p.Vec3{X: float32(int(dst.ID())*100 - 100)}}, func(w *Worker, e Entity, err error) { finish(w, err) })
+					} else {
+						err = a.MoveSession(17, dst.ID(), func(w *Worker, s *Session, err error) { finish(w, err) })
+					}
+					if err != nil {
+						finish(a, err)
+					}
+				}); err != nil {
+					b.Fatal(err)
+				}
+				select {
+				case d := <-results:
+					samples = append(samples, d)
+				case <-time.After(2 * time.Second):
+					b.Fatal("no completion")
+				}
+			}
+			b.StopTimer()
+			reportDurations(b, "latency", samples)
+		})
+	}
+}
+
+// BenchmarkIdleMeshTick checks the allocation cost of a quiet Worker.
+func BenchmarkIdleMeshTick(b *testing.B) {
+	s, err := NewPartitionedServer(ServerConfig{CellSize: 8}, threeRegions())
+	if err != nil {
+		b.Fatal(err)
+	}
+	w := s.Workers()[0]
+	step := func() {
+		if err := w.step(.02, 20*time.Millisecond); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for range 20 {
+		step()
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		step()
 	}
 }

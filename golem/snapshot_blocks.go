@@ -3,9 +3,10 @@ package golem
 import (
 	"errors"
 	"fmt"
-	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 	"os"
 	"slices"
+
+	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 )
 
 // PutBlock copies a named game value during the local capture hook. Names

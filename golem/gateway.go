@@ -241,6 +241,11 @@ func (g *Gateway) close() {
 			}
 		}
 		clear(w.outgoing)
+		clear(w.pending)
+		for len(w.transfers) > 0 {
+			<-w.transfers
+		}
+		w.counters.waiting.Store(0)
 		w.teleports = nil
 		w.teleportCount = 0
 	}

@@ -437,6 +437,11 @@ func (s *Server) finalizeLifecycle() {
 	if s.gateway != nil && s.gateway.root == s {
 		s.gateway.snapshots.writers.Wait()
 	}
+	if !s.Partitioned() && s.worker != nil {
+		clear(s.worker.outgoing)
+		s.worker.teleports = nil
+		s.worker.teleportCount = 0
+	}
 	s.discardWorkerMessages()
 	if s.runCancel != nil {
 		s.runCancel()

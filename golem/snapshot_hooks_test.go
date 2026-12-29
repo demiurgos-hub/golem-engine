@@ -3,10 +3,12 @@ package golem
 import (
 	"context"
 	"errors"
-	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 )
 
 func TestSnapshotHooks(t *testing.T) {
@@ -113,5 +115,69 @@ func TestSnapshotHooks(t *testing.T) {
 		cancel()
 		<-done
 		check(s.CaptureSnapshotWithID("fp"))
+	}
+}
+
+func TestSnapshotStalledHookRecovery(t *testing.T) {
+	s, err := NewPartitionedServer(ServerConfig{TickRate: 200, CellSize: 8, SnapshotCaptureTimeout: 120 * time.Millisecond}, threeRegions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := s.Workers()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	release := make(chan struct{})
+	entered := make(chan uint64, 1)
+	cleaned := make(chan uint64, 1)
+	var stalled atomic.Bool
+	ws[2].OnSnapshotCapture(func(c *SnapshotCapture) error {
+		if !stalled.CompareAndSwap(false, true) {
+			return nil
+		}
+		c.Defer(func() { cleaned <- c.ID })
+		entered <- c.ID
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return c.PutBlock("late", []byte("discard"))
+	})
+	ready := make(chan struct{})
+	ws[0].OnTickStart(func(t uint64) {
+		if t == 1 {
+			close(ready)
+		}
+	})
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	before := ws[0].TickStats().Tick
+	id, _, err := s.CaptureSnapshotOnTickWithID(ctx, "fp")
+	if !errors.Is(err, context.DeadlineExceeded) || ws[1].Snapshotting() || ws[0].TickStats().Tick <= before+2 {
+		t.Fatal(id, err)
+	}
+	select {
+	case got := <-entered:
+		if got != id {
+			t.Fatal(got)
+		}
+	default:
+		t.Fatal("never entered")
+	}
+	another := s.SaveSnapshotOnTick("fp", filepath.Join(t.TempDir(), "next"))
+	close(release)
+	if err := <-another; err != nil {
+		t.Fatal(err)
+	}
+	if got := <-cleaned; got != id {
+		t.Fatal(got)
+	}
+	_, data, err := s.CaptureSnapshotOnTickWithID(ctx, "fp")
+	if err != nil || data[4] != 1 {
+		t.Fatal("late callback leaked into next generation", err)
 	}
 }

@@ -1,8 +1,9 @@
 package golem
 
 import (
-	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 	"testing"
+
+	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
 func bindTestRoute(w *Worker, sid int64) *sessionRoute {

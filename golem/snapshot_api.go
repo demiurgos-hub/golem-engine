@@ -3,6 +3,7 @@ package golem
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 )
@@ -33,10 +34,11 @@ var writeSnapshotAsync = snapshot.WriteAsync
 // consumer's generated code (e.g. synced.SchemaFingerprint). It is embedded in
 // the file header and validated on Load to detect schema changes between saves.
 // Each entity's space is recorded; the file keeps snapshot format version 1
-// while every entity is in space 0 and there are no saved group links.
+// while every entity is in space 0 and there are no saved links or game blocks.
 // Partitioned parents capture before Run or after it returns. Use
 // SaveSnapshotOnTick during Run. Scoped Workers return ErrPartitioned.
-// Only entity state is saved, even when a
+// Registered capture hooks may add game blocks and may fail preparation.
+// Only entities and those blocks are saved, even when a
 // space has physics: bodies, bindings and navigation are not (paired physics
 // checkpoints save those; SaveContentSnapshot and LoadSnapshotStrict reject
 // servers with physics).
@@ -108,10 +110,10 @@ type capturedSnapshot struct {
 
 // SaveSnapshotOnTick is SaveSnapshot taken on the tick goroutine, so every
 // record's space and state come from one tick even when called from another
-// goroutine. While the server is running, the request is queued and captured
-// at the end of the next tick, after that tick's replication flush and before
-// OnTickEnd callbacks; requests queued together are captured in arrival order
-// at that same point. Before Run it captures immediately on the caller, like
+// goroutine. While running, requests are processed in arrival order after
+// replication and before OnTickEnd. Game preparation may span several ticks.
+// Hooked requests each have their own capture ID. Before Run the capture
+// runs immediately on the caller, like
 // SaveSnapshot, and a concurrent Run waits for that capture before its first
 // tick. Requests made once shutdown has begun, and requests still
 // pending when Run returns, receive ErrServerNotRunning, so the channel never
@@ -290,6 +292,14 @@ func (s *Server) captureOnTick(ctx context.Context, fingerprint string, isolated
 				p := &s.gateway.snapshots
 				if c := p.active.Load(); c != nil && c.id == req.id {
 					p.active.CompareAndSwap(c, nil)
+				} else {
+					for i, queued := range s.snapshotRequests {
+						if queued.captured == req.captured {
+							s.snapshotRequests = slices.Delete(s.snapshotRequests, i, i+1)
+							s.snapshotRequestsQueued.Store(len(s.snapshotRequests) > 0)
+							break
+						}
+					}
 				}
 				s.lifeMu.Unlock()
 			}
@@ -328,6 +338,7 @@ func forwardSnapshotResult(result <-chan error, done chan<- error) {
 // recreated with CreateEntityIn and attach no bodies or navigation.
 // A partitioned parent restores at startup using current regions and the
 // saved lead's placement for each explicit group. Workers cannot load directly.
+// Game blocks require an OnSnapshotRestore handler registered before loading.
 func (s *Server) LoadSnapshot(path, fingerprint string, restore func(snapshot.Record) (Entity, error)) error {
 	if s.Partitioned() {
 		return s.loadPartitionSnapshot(path, fingerprint, restore, false)

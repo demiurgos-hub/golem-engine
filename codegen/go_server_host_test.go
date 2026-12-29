@@ -156,6 +156,7 @@ import (
 
 	"github.com/demiurgos-hub/golem-engine/golem"
 	"github.com/demiurgos-hub/golem-engine/golem/host"
+	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 	"hostconsumer/basic2d/generated"
 )
 
@@ -278,6 +279,16 @@ func TestPartitionedHostSnapshots(t *testing.T) {
 			t.Fatal("gameplay bound to parent")
 		}
 		ws := srv.Workers()
+		var restoredGame bool
+		srv.OnSnapshotRestore(func(blocks snapshot.Blocks) (func(), error) {
+			if string(blocks["clock"]) != "saved" {
+				return nil, errors.New("missing clock")
+			}
+			return func() { restoredGame = true }, nil
+		})
+		ws[0].OnSnapshotCapture(func(c *golem.SnapshotCapture) error {
+			return c.PutBlock("clock", []byte("saved"))
+		})
 		for _, w := range ws {
 			if generated.NewWorkerRuntime(w).Commands == nil {
 				t.Fatal("missing local router")
@@ -288,7 +299,7 @@ func TestPartitionedHostSnapshots(t *testing.T) {
 		done := make(chan error, 1)
 		go func() {
 			done <- rt.Host(ctx, generated.HostOptions{AfterRestore: func(restored bool) error {
-				if restored != (pass == 1) {
+				if restored != (pass == 1) || restoredGame != restored {
 					return errors.New("wrong startup state")
 				}
 				if !restored {
@@ -320,6 +331,9 @@ func TestPartitionedHostSnapshots(t *testing.T) {
 				t.Fatal(ctx.Err())
 			case <-time.After(10 * time.Millisecond):
 			}
+		}
+		if id, data, err := rt.CaptureSnapshotOnTickWithID(ctx); err != nil || id == 0 || len(data) == 0 {
+			t.Fatal("live capture", id, err)
 		}
 		if status, _ := getJSON(t, http.MethodPost, "http://"+addr+"/snapshot"); status != 200 {
 			t.Fatal(status)

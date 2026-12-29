@@ -2,8 +2,9 @@ package golem
 
 import (
 	"errors"
-	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 	"testing"
+
+	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
 func TestSessionMoveTails(t *testing.T) {
@@ -119,5 +120,26 @@ func TestSessionMoveLifetime(t *testing.T) {
 	driveWorker(t, a)
 	if calls != 3 || a.gateway.route(7) != nil || a.gateway.moves.active.Load() {
 		t.Fatal("disconnect leaked")
+	}
+}
+
+func TestSessionMoveSameWorker(t *testing.T) {
+	w := testWorkers(t)[0]
+	r := bindTestRoute(w, 5)
+	calls := 0
+	if err := w.MoveSession(5, w.ID(), func(dst *Worker, s *Session, err error) {
+		calls++
+		if dst != w || err != nil || s != r.session {
+			t.Fatal(err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || w.MoveSession(5, 1, func(*Worker, *Session, error) {}) != ErrWorkerBusy {
+		t.Fatal("duplicate move admitted")
+	}
+	driveWorker(t, w)
+	if calls != 1 {
+		t.Fatal(calls)
 	}
 }

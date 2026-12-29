@@ -415,12 +415,6 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		return w.fault
 	}
 	s.tick++
-	if len(w.teleports) > 0 {
-		w.drainTeleports()
-	}
-	if len(w.pending) > 0 {
-		w.acceptHandoffs(true)
-	}
 	if w.partition == nil {
 		s.beginServerTick()
 	} else {
@@ -434,6 +428,12 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		if err := w.receiveReplicas(); err != nil {
 			return err
 		}
+	}
+	if len(w.teleports) > 0 {
+		w.drainTeleports()
+	}
+	if len(w.pending) > 0 {
+		w.acceptHandoffs(true)
 	}
 	for _, fn := range s.onTickStart {
 		fn(s.tick)

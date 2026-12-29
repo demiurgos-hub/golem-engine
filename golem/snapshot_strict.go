@@ -22,6 +22,7 @@ import (
 // accepting clients or starting Run. Physics-configured servers must instead use
 // paired physics checkpoints. On a partitioned parent this commits all
 // Worker registries together and re-establishes the saved explicit links.
+// OnSnapshotRestore validates game blocks before publication and commits last.
 func (s *Server) LoadSnapshotStrict(path, fingerprint string, restore func(snapshot.Record) (Entity, error)) error {
 	if s.Partitioned() {
 		return s.loadPartitionSnapshot(path, fingerprint, restore, true)

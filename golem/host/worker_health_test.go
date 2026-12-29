@@ -2,13 +2,15 @@ package host
 
 import (
 	"context"
-	"github.com/demiurgos-hub/golem-engine/golem"
 	"testing"
 	"time"
+
+	"github.com/demiurgos-hub/golem-engine/golem"
 )
 
 func TestWorkerStallReadiness(t *testing.T) {
-	for _, first := range []bool{false, true} {
+	for _, phase := range []string{"startup", "simulation", "end"} {
+		first := phase == "startup"
 		srv, err := golem.NewPartitionedServer(golem.ServerConfig{TickRate: 150, CellSize: 5}, golem.PartitionConfig{Bounds: golem.Bounds{Min: golem.Point{X: -20, Y: -10}, Max: golem.Point{X: 20, Y: 10}}, Sites: []golem.Point{{X: -5}, {X: 5}}, WorkerFOI: 5})
 		if err != nil {
 			t.Fatal(err)
@@ -29,6 +31,12 @@ func TestWorkerStallReadiness(t *testing.T) {
 		if first {
 			ws[1].OnTickStart(func(tick uint64) {
 				if tick == 1 {
+					stall()
+				}
+			})
+		} else if phase == "simulation" {
+			ws[1].OnTick(func(_ float64, w *golem.Worker) {
+				if w.Tick() == 2 {
 					stall()
 				}
 			})

@@ -23,7 +23,7 @@ type contentSnapshotManifest struct {
 	SnapshotHash      string `json:"snapshot_hash"`
 }
 
-// SaveContentSnapshot captures entity-only state synchronously, then writes an
+// SaveContentSnapshot captures persistent entities and optional game blocks, then writes an
 // immutable snapshot and a content-pinned manifest asynchronously, manifest last.
 // On a partitioned parent, live saves queue a capture on each Worker. Never
 // wait on the result from a Worker tick. On ordinary servers call at startup
@@ -160,6 +160,7 @@ func writeContentSnapshot(path, fingerprint, contentHash string, data []byte) er
 // a matching bundle hash alone cannot establish that those references are valid.
 // It is startup-only and entity-only, like LoadSnapshotStrict. On a partitioned
 // parent all Workers must be free of physics and are restored together.
+// Game blocks use OnSnapshotRestore after content and data verification.
 func (s *Server) LoadContentSnapshot(manifestPath, fingerprint, contentHash string, restore func(snapshot.Record) (Entity, error)) error {
 	if s.Partitioned() {
 		if err := s.beginPartitionRestore(true); err != nil {

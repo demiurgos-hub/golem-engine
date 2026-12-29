@@ -423,9 +423,8 @@ type Server struct {
 	messagesStopped atomic.Bool // root lifeMu publishes stopping to independent Worker inboxes
 	postQueue       chan func(*Server)
 	completionQueue chan taskCompletion
-	// snapshotRequests holds SaveSnapshotOnTick requests accepted while
-	// running; guarded by lifeMu, drained by drainSnapshotRequests after each
-	// tick's replication and failed by finalizeLifecycle.
+	// snapshotRequests holds queued captures under lifeMu. The ordinary loop
+	// drains plain requests directly. Mesh and hooked captures have a coordinator.
 	// snapshotRequestsQueued is set under lifeMu after an append and cleared
 	// whenever the list is taken or failed, so a tick without requests does
 	// not take lifeMu.
@@ -2215,8 +2214,8 @@ func (s *Server) dispatchSessionEvent(m pendingMsg) {
 			s.onDisconnect(m.sess)
 		}
 		// Avatar remains readable during onDisconnect; clean up after.
-		// Reaps any avatar still bound to the session, including a
-		// replacement spawned inside the user callback.
+		// Reap spawned avatars and release retained bindings, including
+		// any replacement made by the disconnect hook.
 		s.cleanupAvatarOnDisconnect(m.sess.ID)
 		s.cleanupVisibilityOnDisconnect(m.sess.ID)
 	case msgUpgradeAbandoned:
