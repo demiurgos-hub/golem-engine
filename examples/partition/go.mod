@@ -3,7 +3,7 @@ module github.com/demiurgos-hub/golem-engine/examples/partition
 go 1.27.1
 
 require (
-	github.com/demiurgos-hub/golem-engine v0.4.2-0.20261229115723-ac7c889f899d
+	github.com/demiurgos-hub/golem-engine v0.4.2-0.20261229210822-640a68a7ec32
 	github.com/demiurgos-hub/golem-engine/golem/collision v0.4.2-0.20261228204540-aa48237ab0d1
 	github.com/demiurgos-hub/golem-engine/golem/collision/cp v0.4.2-0.20261228204651-d90b041637ed
 	github.com/demiurgos-hub/golem-engine/golem/collision/resolv v0.4.2-0.20261228204651-d90b041637ed
