@@ -28,15 +28,20 @@ type TeleportTarget struct {
 }
 
 type handoff struct {
-	id        int64
-	source    *Worker
-	component authorityComponent
-	target    *TeleportTarget
-	result    chan error
-	start     time.Time
+	id         int64
+	source     *Worker
+	component  authorityComponent
+	target     *TeleportTarget
+	result     chan error
+	tickResult *teleportResult
+	start      time.Time
 }
 
 func (h *handoff) complete(err error) {
+	if h.tickResult != nil {
+		h.queueTeleportResult(err)
+		return
+	}
 	if h.result != nil {
 		h.result <- err
 		close(h.result)
@@ -98,7 +103,20 @@ func (w *Worker) requestTeleport(h *handoff) error {
 			return p.ErrUnsupported
 		}
 	}
+	if h.tickResult != nil {
+		h.tickResult.lifetime = w.messageAuthority(h.id).lifetime
+	}
 	if dest == w.id {
+		if h.tickResult != nil {
+			if w.outgoing == nil {
+				w.outgoing = make(map[int64]*handoff)
+			}
+			for _, m := range h.component.members {
+				w.outgoing[m.id] = h
+			}
+			h.queueTeleportResult(nil)
+			return nil
+		}
 		h.complete(w.adopt(h))
 		return nil
 	}
@@ -182,7 +200,9 @@ func (h *handoff) release() {
 	}
 }
 
-func (w *Worker) acceptPending() {
+func (w *Worker) acceptPending() { w.acceptHandoffs(false) }
+
+func (w *Worker) acceptHandoffs(onTick bool) {
 	if len(w.pending) == 0 {
 		return
 	}
@@ -193,9 +213,14 @@ func (w *Worker) acceptPending() {
 		w.handoffStats.Processing += elapsed
 		w.handoffStats.MaxProcessing = max(w.handoffStats.MaxProcessing, elapsed)
 	}()
-	batch := make([]*handoff, 0, len(w.pending))
+	var batch []*handoff
 	for h := range w.pending {
-		batch = append(batch, h)
+		if (h.tickResult != nil) == onTick {
+			if batch == nil {
+				batch = make([]*handoff, 0, len(w.pending))
+			}
+			batch = append(batch, h)
+		}
 	}
 	slices.SortFunc(batch, func(a, b *handoff) int {
 		if a.source.id != b.source.id {
@@ -222,7 +247,11 @@ func (w *Worker) acceptPending() {
 		w.counters.waiting.Store(int64(len(w.pending)))
 		if src.outgoing[h.id] == h {
 			err := w.adopt(h)
-			h.release()
+			// A rejected callback retains its source reservation until the
+			// source can run the callback on its own tick.
+			if h.tickResult == nil || err == nil {
+				h.release()
+			}
 			if err != nil {
 				h.reject(w.id, err)
 				// A rejected ordinary crossing can leave even a lone avatar
@@ -242,6 +271,16 @@ func (w *Worker) acceptPending() {
 				src.handoffStats.MaxLatency = max(src.handoffStats.MaxLatency, time.Duration(elapsed))
 				src.counters.latency.Store(elapsed)
 				src.counters.longest.Store(max(elapsed, src.counters.longest.Load()))
+			}
+			if h.tickResult != nil && err == nil {
+				if e := w.teleportEntity(h); e != nil {
+					src.teleportCount--
+					src.gate.Unlock()
+					h.tickResult.done(w, e, nil)
+					continue
+				}
+				// Arrival hooks can delete the lead before adoption returns.
+				err = ErrAuthority
 			}
 			h.complete(err)
 		}

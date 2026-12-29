@@ -236,8 +236,13 @@ func (g *Gateway) close() {
 			r.finished = playerCompletions{}
 		}
 		for _, h := range w.outgoing {
-			h.complete(ErrServerNotRunning)
+			if h.tickResult == nil {
+				h.complete(ErrServerNotRunning)
+			}
 		}
+		clear(w.outgoing)
+		w.teleports = nil
+		w.teleportCount = 0
 	}
 	g.moves.pending = nil
 	g.routes.Clear()

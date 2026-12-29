@@ -81,6 +81,8 @@ type Worker struct {
 	published      map[int64]*publication
 	transfers      chan *handoff
 	pending        map[*handoff]bool
+	teleports      []*handoff
+	teleportCount  int
 	outgoing       map[int64]*handoff
 	notifying      *workerTransfer
 	groups         map[int64]*authorityGroup
@@ -413,6 +415,12 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		return w.fault
 	}
 	s.tick++
+	if len(w.teleports) > 0 {
+		w.drainTeleports()
+	}
+	if len(w.pending) > 0 {
+		w.acceptHandoffs(true)
+	}
 	if w.partition == nil {
 		s.beginServerTick()
 	} else {
