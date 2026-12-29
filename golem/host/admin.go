@@ -70,6 +70,9 @@ type AdminOptions struct {
 	// running after the timeout response, and later requests get 409 until it
 	// returns.
 	SnapshotTimeout time.Duration
+	// WorkerStallTimeout makes readiness fail when a Worker stops completing
+	// ticks. Zero defaults to ten seconds on meshes and disables it otherwise.
+	WorkerStallTimeout time.Duration
 	// Profiling enables GET /profile/{kind}, behind the same token as every
 	// other endpoint. It is off by default; a capture costs what the same
 	// net/http/pprof request would, and nothing while none runs. Captures
@@ -119,6 +122,9 @@ type adminConfig struct {
 }
 
 func newAdminConfig(opts AdminOptions) (*adminConfig, error) {
+	if opts.WorkerStallTimeout < 0 {
+		return nil, fmt.Errorf("golem/host: negative WorkerStallTimeout")
+	}
 	cfg := &adminConfig{opts: opts}
 	if opts.Token != "" {
 		if len(opts.Token) < MinAdminTokenLength {
@@ -221,15 +227,50 @@ func (a *adminServer) waitSnapshotIdle() {
 	a.snapshotSem <- struct{}{}
 }
 
-// notReadyReason returns "", "starting" or "stopping".
-func (a *adminServer) notReadyReason() string {
+func (a *adminServer) stallTimeout() time.Duration {
+	timeout := a.cfg.opts.WorkerStallTimeout
+	if timeout == 0 && a.server.Partitioned() {
+		return 10 * time.Second
+	}
+	return timeout
+}
+
+type adminWorkerHealth struct {
+	ID      golem.WorkerID `json:"id"`
+	Tick    uint64         `json:"tick"`
+	Last    string         `json:"last_tick_completed,omitempty"`
+	AgeMs   float64        `json:"age_ms"`
+	Stalled bool           `json:"stalled"`
+}
+
+func (a *adminServer) workerHealth(stalledOnly bool) []adminWorkerHealth {
+	var result []adminWorkerHealth
+	for _, h := range a.server.WorkerHealth(a.stallTimeout()) {
+		if stalledOnly && !h.Stalled {
+			continue
+		}
+		v := adminWorkerHealth{ID: h.ID, Tick: h.Tick, AgeMs: durationMs(h.Elapsed), Stalled: h.Stalled}
+		if h.Tick != 0 {
+			v.Last = h.LastTickCompleted.UTC().Format(time.RFC3339Nano)
+		}
+		result = append(result, v)
+	}
+	return result
+}
+
+func (a *adminServer) readiness() (string, []adminWorkerHealth) {
 	if a.ctx.Err() != nil {
-		return "stopping"
+		return "stopping", nil
 	}
 	if !a.ready.Load() {
-		return "starting"
+		return "starting", nil
 	}
-	return ""
+	if a.stallTimeout() > 0 {
+		if stalled := a.workerHealth(true); len(stalled) > 0 {
+			return "worker_stalled", stalled
+		}
+	}
+	return "", nil
 }
 
 func (a *adminServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -299,13 +340,14 @@ func (a *adminServer) authorized(r *http.Request) bool {
 }
 
 type adminReadyResponse struct {
-	Ready  bool   `json:"ready"`
-	Reason string `json:"reason,omitempty"`
+	Stalled []adminWorkerHealth `json:"stalled_workers,omitempty"`
+	Ready   bool                `json:"ready"`
+	Reason  string              `json:"reason,omitempty"`
 }
 
 func (a *adminServer) handleReady(w http.ResponseWriter) {
-	if reason := a.notReadyReason(); reason != "" {
-		writeAdminJSON(w, http.StatusServiceUnavailable, adminReadyResponse{Reason: reason})
+	if reason, stalled := a.readiness(); reason != "" {
+		writeAdminJSON(w, http.StatusServiceUnavailable, adminReadyResponse{Reason: reason, Stalled: stalled})
 		return
 	}
 	writeAdminJSON(w, http.StatusOK, adminReadyResponse{Ready: true})
@@ -453,6 +495,7 @@ type adminTaskStats struct {
 }
 
 type adminStatsResponse struct {
+	Workers       []adminWorkerHealth   `json:"workers"`
 	UptimeSeconds float64               `json:"uptime_seconds"`
 	Sessions      int                   `json:"sessions"`
 	Entities      int                   `json:"entities"`
@@ -463,7 +506,7 @@ type adminStatsResponse struct {
 
 func (a *adminServer) handleStats(w http.ResponseWriter) {
 	tick := a.server.TickStats()
-	stats := adminStatsResponse{
+	stats := adminStatsResponse{Workers: a.workerHealth(false),
 		UptimeSeconds: time.Since(a.started).Seconds(),
 		Sessions:      a.server.SessionCount(),
 		Replication:   adminReplicationStats(a.server.ReplicationStats()),
@@ -520,7 +563,7 @@ func (a *adminServer) handleSnapshot(w http.ResponseWriter) {
 		writeAdminError(w, http.StatusNotImplemented, "not_implemented", "snapshot is not configured")
 		return
 	}
-	if reason := a.notReadyReason(); reason != "" {
+	if reason, _ := a.readiness(); reason != "" {
 		writeAdminNotReady(w, reason)
 		return
 	}

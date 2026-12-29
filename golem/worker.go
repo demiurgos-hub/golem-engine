@@ -59,6 +59,7 @@ type workerSimulation struct {
 // this Worker. Use the parent Server for Run, endpoint and lifecycle operations.
 type Worker struct {
 	*Server
+	progress        workerProgress
 	snapshotPrepare func(SnapshotInfo) (bool, error)
 	snapshotCapture func(*SnapshotCapture) error
 	scratch         []Entity
@@ -273,6 +274,9 @@ type workerThreads struct {
 }
 
 func (s *Server) runSimulations(ctx context.Context) error {
+	for _, w := range s.gateway.workers {
+		w.progress.started.Store(time.Since(healthOrigin).Nanoseconds())
+	}
 	var threads *workerThreads
 	if s.config.DedicatedWorkerCores || len(s.config.WorkerCPUs) != 0 {
 		var err error
@@ -483,6 +487,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	for _, fn := range s.onTickEnd {
 		fn(s.tick, wall)
 	}
+	w.progress.record(s.tick)
 	return nil
 }
 
