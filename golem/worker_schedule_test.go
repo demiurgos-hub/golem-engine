@@ -61,6 +61,21 @@ func TestWorkerNarrowTransferWindows(t *testing.T) {
 	}
 }
 
+func TestWorkerRetryPreservesRemainingTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const period = 20 * time.Millisecond
+		for _, left := range []time.Duration{600 * time.Microsecond, 0, -400 * time.Microsecond} {
+			// A timer wake can be late even when the work fits in a tick.
+			deadline := time.Now().Add(left - period)
+			s := workerSchedule{peer: 1, adjust: true}
+			advance := period - s.advance(0, period, deadline)
+			if advance < 0 || advance > 7*max(0, left)/8 || left > 0 && advance == 0 {
+				t.Errorf("advanced by %v with %v remaining", advance, left)
+			}
+		}
+	})
+}
+
 func TestPendingCallbacksShutdown(t *testing.T) {
 	ws := testWorkers(t)
 	a, b := ws[0], ws[2]

@@ -80,8 +80,9 @@ func (s *workerSchedule) advance(id WorkerID, interval time.Duration, deadline t
 	if step < 0 {
 		// Moving a busy destination's deadline into the past can consume
 		// its own idle window on every retry. Scale the stride to use at
-		// most 7/8 of the time left. Overdue ticks still coalesce in run.
-		if left := interval - time.Since(deadline); left > 0 && left < interval/7 {
+		// most 7/8 of the time left. An overdue tick has no time to
+		// spare, even if the work itself took less than one period.
+		if left := max(0, interval-time.Since(deadline)); left <= interval/7 {
 			step = step * (7 * left) / interval
 		}
 	}
