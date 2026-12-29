@@ -37,7 +37,9 @@ var writeSnapshotAsync = snapshot.WriteAsync
 // while every entity is in space 0 and there are no saved links or game blocks.
 // Partitioned parents capture before Run or after it returns. Use
 // SaveSnapshotOnTick during Run. Scoped Workers return ErrPartitioned.
-// Registered capture hooks may add game blocks and may fail preparation.
+// Registered capture hooks may add game blocks. With hooks, a synchronous
+// capture that overlaps another capture or its write submission returns an
+// error wrapping ErrSnapshotNotReady. Retry on a later tick.
 // Only entities and those blocks are saved, even when a
 // space has physics: bodies, bindings and navigation are not (paired physics
 // checkpoints save those; SaveContentSnapshot and LoadSnapshotStrict reject
@@ -75,11 +77,17 @@ func (s *Server) enterPreRunCapture() bool {
 
 // saveSnapshot is SaveSnapshot without the pre-Run capture gate.
 func (s *Server) saveSnapshot(fingerprint, path string) <-chan error {
+	if s.gateway.snapshots.hooked {
+		var result <-chan error
+		_, err := s.captureHooked(captureSequence.Add(1), fingerprint, func(data []byte) { result = writeSnapshotAsync(path, data) })
+		if err != nil {
+			return snapshotError(err)
+		}
+		return result
+	}
 	data, err := s.captureSnapshot(fingerprint)
 	if err != nil {
-		errc := make(chan error, 1)
-		errc <- err
-		return errc
+		return snapshotError(err)
 	}
 	return writeSnapshotAsync(path, data)
 }

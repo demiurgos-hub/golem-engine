@@ -72,7 +72,8 @@ func (w *Worker) Snapshotting() bool {
 	return w.gateway.root.snapshotRequestsQueued.Load() || p.active.Load() != nil || p.direct.Load() != 0
 }
 
-// ErrSnapshotNotReady means a synchronous save would require another tick.
+// ErrSnapshotNotReady means a synchronous capture needs another tick or
+// an earlier hooked capture has not finished submitting its result.
 var ErrSnapshotNotReady = errors.New("golem: snapshot preparation requires another tick")
 
 func (s *Server) newCapture(id uint64) *partitionCapture {
@@ -156,37 +157,52 @@ func (s *Server) captureSynchronous(id uint64, fp string) ([]byte, error) {
 		}
 		return snapshot.CaptureSpaced(s.reg.AppendSpaced(nil), fp)
 	}
+	return s.captureHooked(id, fp, nil)
+}
+
+// Keep admission reserved through write submission. Only preparation and
+// freezing gate gameplay. Neither hooks nor the writer run under lifeMu.
+func (s *Server) captureHooked(id uint64, fp string, submit func([]byte)) ([]byte, error) {
+	p := &s.gateway.snapshots
 	c := s.newCapture(id)
 	s.lifeMu.Lock()
-	started := p.active.CompareAndSwap(nil, c)
-	s.lifeMu.Unlock()
-	if !started {
-		return nil, fmt.Errorf("snapshot %d: capture in progress", id)
+	if p.busy || len(s.snapshotRequests) > 0 || p.active.Load() != nil {
+		s.lifeMu.Unlock()
+		return nil, fmt.Errorf("snapshot %d: capture in progress: %w", id, ErrSnapshotNotReady)
 	}
-	defer func() {
-		s.lifeMu.Lock()
-		defer s.lifeMu.Unlock()
-		p.active.CompareAndSwap(c, nil)
-		if !p.busy && len(s.snapshotRequests) > 0 && s.life == lifecycleRunning {
-			s.startPartitionCaptureLocked()
-		}
-	}()
+	p.busy = true
+	p.active.Store(c)
+	s.lifeMu.Unlock()
+	defer s.finishSnapshotSubmission()
+	if err := s.freezeSynchronous(c); err != nil {
+		return nil, err
+	}
+	data, err := s.combineCapture(c, fp)
+	if err == nil && submit != nil {
+		submit(data)
+	}
+	return data, err
+}
+
+func (s *Server) freezeSynchronous(c *partitionCapture) error {
+	defer s.gateway.snapshots.active.Store(nil)
+	id := c.id
 	for _, w := range s.gateway.workers {
 		if err := c.prepare(w); err != nil {
-			return nil, fmt.Errorf("snapshot %d: %w", id, err)
+			return fmt.Errorf("snapshot %d: %w", id, err)
 		}
 	}
 	if c.preparing.Load() != 0 {
-		return nil, c.failure(ErrSnapshotNotReady)
+		return c.failure(ErrSnapshotNotReady)
 	}
 	for _, w := range s.gateway.workers {
 		part, err := c.freeze(w)
 		if err != nil {
-			return nil, fmt.Errorf("snapshot %d Worker %d: %w", id, w.id, err)
+			return fmt.Errorf("snapshot %d Worker %d: %w", id, w.id, err)
 		}
 		c.parts[w.id] = part
 	}
-	return s.combineCapture(c, fp)
+	return nil
 }
 
 func (c *partitionCapture) failure(err error) error {

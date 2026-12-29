@@ -38,7 +38,7 @@ type partitionCapture struct {
 	ready      chan error
 	// A delete followed by ID reuse on opposite sides of the cut can
 	// produce two lifetimes, or no record at all. Track both directions.
-	deleted  sync.Map // ID -> whether the deleting Worker had captured
+	deleted  sync.Map // ID -> snapshotDeletion
 	conflict atomic.Int64
 }
 
@@ -48,8 +48,19 @@ type workerSnapshot struct {
 	links    []snapshot.AuthorityLink
 }
 
+type snapshotDeletion struct {
+	worker   WorkerID
+	captured bool
+}
+
 func (c *partitionCapture) checkReuse(w *Worker, id int64) {
-	if prior, ok := c.deleted.Load(id); ok && prior.(bool) != c.parts[w.id].captured {
+	prior, ok := c.deleted.Load(id)
+	if !ok {
+		return
+	}
+	d := prior.(snapshotDeletion)
+	// One Worker's cut can legitimately fall between deletion and recreation.
+	if d.worker != w.id && d.captured != c.parts[w.id].captured {
 		c.conflict.CompareAndSwap(0, id)
 	}
 }
@@ -142,13 +153,18 @@ func (s *Server) startPartitionCaptureLocked() {
 				forwardSnapshotResult(writeSnapshotAsync(req.path, data), req.done)
 			}
 		}
-		s.lifeMu.Lock()
-		defer s.lifeMu.Unlock()
-		p.busy = false
-		if s.life == lifecycleRunning && len(s.snapshotRequests) > 0 && p.active.Load() == nil {
-			s.startPartitionCaptureLocked()
-		}
+		s.finishSnapshotSubmission()
 	})
+}
+
+func (s *Server) finishSnapshotSubmission() {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	p := &s.gateway.snapshots
+	p.busy = false
+	if s.life == lifecycleRunning && len(s.snapshotRequests) > 0 {
+		s.startPartitionCaptureLocked()
+	}
 }
 
 func (c *partitionCapture) wait(ctx context.Context, stop <-chan struct{}, timeout time.Duration) error {
