@@ -2,6 +2,24 @@ package registry
 
 import "testing"
 
+func TestCommitProvisionalBatches(t *testing.T) {
+	a, b := NewRegistry(), NewRegistry()
+	for _, r := range []*Registry{a, b} {
+		if err := r.AddProvisional(&lifecycleTestEntity{id: 7}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := ProvisionalBatch{a, []int64{7}}
+	for _, bad := range []ProvisionalBatch{first, {b, []int64{7, 8}}, {b, []int64{7, 7}}, {}} {
+		if err := CommitProvisionalBatches([]ProvisionalBatch{first, bad}); err == nil || a.Len()+b.Len() != 0 {
+			t.Fatal(err)
+		}
+	}
+	if err := CommitProvisionalBatches([]ProvisionalBatch{first, {b, []int64{7}}}); err != nil || a.Len() != 1 || b.Len() != 1 {
+		t.Fatal(err)
+	}
+}
+
 func TestProvisionalVisibilityAndLifecycle(t *testing.T) {
 	r := NewRegistry()
 	spawned, removed, ticked := 0, 0, 0

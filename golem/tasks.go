@@ -124,6 +124,7 @@ const (
 	lifecycleRunning
 	lifecycleStopping
 	lifecycleStopped
+	lifecycleRestoring // partitioned parent only, returns to created before Run
 )
 
 const (

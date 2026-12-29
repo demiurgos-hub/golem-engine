@@ -526,6 +526,18 @@ func (g *Gateway) authority(id int64) authority {
 }
 
 func (w *Worker) claim(id int64) error {
+	if err := w.reserveAuthority(id); err != nil {
+		return err
+	}
+	g := w.gateway
+	if c := g.snapshots.active.Load(); c != nil {
+		c.checkReuse(w, id)
+	}
+	g.advanceEntityCounter(id)
+	return nil
+}
+
+func (w *Worker) reserveAuthority(id int64) error {
 	if id <= 0 {
 		return fmt.Errorf("golem: invalid entity ID %d", id)
 	}
@@ -539,10 +551,10 @@ func (w *Worker) claim(id int64) error {
 	}); exists {
 		return fmt.Errorf("golem: duplicate entity ID %d", id)
 	}
-	if c := g.snapshots.active.Load(); c != nil {
-		c.checkReuse(w, id)
-	}
+	return nil
+}
+
+func (g *Gateway) advanceEntityCounter(id int64) {
 	for n := atomic.LoadInt64(&g.root.idCounter); id > n && !atomic.CompareAndSwapInt64(&g.root.idCounter, n, id); n = atomic.LoadInt64(&g.root.idCounter) {
 	}
-	return nil
 }

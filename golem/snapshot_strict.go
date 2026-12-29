@@ -20,10 +20,11 @@ import (
 // path. Server binding and schema colliders are installed after all records pass
 // preflight. Hosts rebuild other transient dependencies after success and before
 // accepting clients or starting Run. Physics-configured servers must instead use
-// paired physics checkpoints. The legacy LoadSnapshot contract is unchanged.
+// paired physics checkpoints. On a partitioned parent this commits all
+// Worker registries together and re-establishes the saved explicit links.
 func (s *Server) LoadSnapshotStrict(path, fingerprint string, restore func(snapshot.Record) (Entity, error)) error {
 	if s.Partitioned() {
-		return ErrPartitioned
+		return s.loadPartitionSnapshot(path, fingerprint, restore, true)
 	}
 
 	s.lifeMu.Lock()

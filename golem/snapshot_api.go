@@ -290,11 +290,12 @@ func forwardSnapshotResult(result <-chan error, done chan<- error) {
 // different schema binary layout — the caller should delete the snapshot and
 // rebuild state from scratch. It does not check for physics: entities are
 // recreated with CreateEntityIn and attach no bodies or navigation.
+// A partitioned parent restores at startup using current regions and the
+// saved lead's placement for each explicit group. Workers cannot load directly.
 func (s *Server) LoadSnapshot(path, fingerprint string, restore func(snapshot.Record) (Entity, error)) error {
 	if s.Partitioned() {
-		return ErrPartitioned
+		return s.loadPartitionSnapshot(path, fingerprint, restore, false)
 	}
-
 	records, err := snapshot.Load(path, fingerprint)
 	if err != nil {
 		return err
