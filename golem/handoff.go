@@ -204,6 +204,11 @@ func (h *handoff) release() {
 
 func (w *Worker) acceptPending() { w.acceptHandoffs(false) }
 
+func (w *Worker) removePendingHandoff(h *handoff) {
+	delete(w.pending, h)
+	w.counters.waiting.Store(int64(len(w.pending)))
+}
+
 func (w *Worker) acceptHandoffs(onTick bool) {
 	if len(w.pending) == 0 {
 		return
@@ -220,8 +225,7 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 		// The source can cancel while every destination tick overlaps it.
 		// Dropping the queue entry needs no access to its reservations.
 		if h.canceled.Load() {
-			delete(w.pending, h)
-			w.counters.waiting.Store(int64(len(w.pending)))
+			w.removePendingHandoff(h)
 			continue
 		}
 		if (h.tickResult != nil) == onTick {
@@ -242,6 +246,12 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 		// Only the two participants rendezvous. A busy peer never blocks a
 		// simulation goroutine, including when both peers cross simultaneously.
 		if !src.gate.TryLock() {
+			// A previous landing callback may have overlapped the deletion
+			// of a follower. The lead's lifetime alone cannot detect that.
+			if h.canceled.Load() {
+				w.removePendingHandoff(h)
+				continue
+			}
 			if onTick && w.gateway.authority(h.id).lifetime == h.tickResult.lifetime {
 				// This is a scheduling hint only. The authoritative cut
 				// check below still runs under both gates.
@@ -257,16 +267,15 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 		}
 		// Both gates are held. Crossing the capture boundary would omit or
 		// duplicate the entire group. Leave the offer and its reservations intact.
-		if c := w.gateway.snapshots.active.Load(); c != nil && c.parts[w.id].captured != c.parts[src.id].captured {
-			if onTick && src.outgoing[h.id] == h {
+		if c := w.gateway.snapshots.active.Load(); c != nil && src.outgoing[h.id] == h && c.parts[w.id].captured != c.parts[src.id].captured {
+			if onTick {
 				w.deferredSlot(src)
 			}
 			src.gate.Unlock()
 			w.counters.retries.Add(1)
 			continue
 		}
-		delete(w.pending, h)
-		w.counters.waiting.Store(int64(len(w.pending)))
+		w.removePendingHandoff(h)
 		if src.outgoing[h.id] == h {
 			err := w.adopt(h)
 			// A rejected callback retains its source reservation until the

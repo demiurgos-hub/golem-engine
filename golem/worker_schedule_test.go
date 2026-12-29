@@ -190,6 +190,68 @@ func TestCanceledGroupOfferWhileSourceBusy(t *testing.T) {
 	}
 }
 
+func TestCanceledGroupDuringHandoffBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ws := scheduledWorkers(t, 4)
+		first, src, dst := ws[0], ws[1], ws[3]
+		if err := first.CreateEntity(person(1, 0)); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []int64{2, 3} {
+			if err := src.CreateEntity(person(id, 100)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := src.SetAuthorityGroup(2, 3); err != nil {
+			t.Fatal(err)
+		}
+		target := TeleportTarget{Position: p.Vec3{X: 300}}
+		var landed, canceled int
+		src.OnTick(func(float64, *Worker) {
+			switch src.Tick() {
+			case 2:
+				if err := src.TeleportOnTick(2, target, func(w *Worker, e Entity, err error) {
+					if w != src || e == nil || e.EntityID() != 2 || !errors.Is(err, ErrAuthority) {
+						t.Errorf("group result on %d: %v, %v", w.ID(), e, err)
+					}
+					canceled++
+				}); err != nil {
+					t.Error(err)
+				}
+			case 3:
+				// Delete the follower 1 ms into the first landing callback.
+				time.Sleep(11 * time.Millisecond)
+				src.DeleteEntity(3)
+				time.Sleep(3 * time.Millisecond)
+				return
+			}
+			time.Sleep(14 * time.Millisecond)
+		})
+		first.OnTick(func(float64, *Worker) {
+			if first.Tick() != 3 {
+				return
+			}
+			if err := first.TeleportOnTick(1, target, func(w *Worker, e Entity, err error) {
+				if w != dst || err != nil {
+					t.Errorf("first landing on %d: %v", w.ID(), err)
+				}
+				if len(w.pending) != 1 {
+					t.Error("group missing from the batch")
+				}
+				time.Sleep(2 * time.Millisecond)
+				landed++
+			}); err != nil {
+				t.Error(err)
+			}
+		})
+		runScheduledWorkers(t, ws, 200*time.Millisecond)
+		stats := dst.Stats()
+		if landed != 1 || canceled != 1 || stats.Pending != 0 || stats.Retries != 1 || dst.schedule.offset != 0 {
+			t.Fatalf("landed=%d canceled=%d destination=%+v offset=%v", landed, canceled, stats, dst.schedule.offset)
+		}
+	})
+}
+
 func TestTeleportDuringAlternatingSnapshots(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ws := scheduledWorkers(t, 2)

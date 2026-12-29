@@ -59,7 +59,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 ### Fixed
 
 - Busy regions could indefinitely delay login moves and callback teleports, including simultaneous transfers in opposite directions. After repeated contention, the destinations adjust their tick timing independently by at most one eighth of a period per tick, keeping the simulation step fixed.
-- Deleting a lead or a group member during a teleport now frees the destination queue entry even when the source stays busy. Canceled teleports can no longer block later arrivals.
+- Deleting a lead or a group member during a teleport now frees the destination queue entry even when the source stays busy. The destination skips canceled arrivals before scheduling a retry, including when a group member disappears during an earlier landing callback.
 - Frequent snapshots no longer prevent a pending `TeleportOnTick` from finding a free source tick. Transfers still wait when only one region has captured the current snapshot.
 - Sessions moving between regions now clear previously removed views reliably, including private avatar state after takeover or unbinding.
 - On servers with snapshot hooks, synchronous captures that overlap another capture or its write submission now return an error matching `ErrSnapshotNotReady`. Retry on a later tick. This prevents an older queued save from replacing a newer direct save.
