@@ -278,7 +278,13 @@ func (w *Worker) moveSession(src *Worker, id int64) {
 		w.retainedAvatar[sid] = true
 	}
 	w.avatarMu.Unlock()
+	w.transferSession(src, sid)
+}
+
+func (w *Worker) transferSession(src *Worker, sid int64) {
 	src.interestMu.Lock()
+	retire := src.exitAvatarView[sid]
+	delete(src.exitAvatarView, sid)
 	foi, has := src.interest.SessionFOI(sid)
 	known := src.interest.RemoveFOI(sid)
 	// A second move can precede the destination's first grid pass. In
@@ -302,6 +308,9 @@ func (w *Worker) moveSession(src *Worker, id int64) {
 	}
 	src.interestMu.Unlock()
 	w.interestMu.Lock()
+	if retire {
+		w.exitAvatarView[sid] = true
+	}
 	for _, group := range groups {
 		w.visibility.JoinGroup(sid, group)
 	}

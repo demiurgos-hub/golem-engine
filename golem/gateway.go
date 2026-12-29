@@ -19,25 +19,29 @@ type Gateway struct {
 	workers        []*Worker
 	audiences      *audienceIndex // partitioned servers only
 	snapshots      partitionSnapshots
+	moves          sessionMoves
 	routes         sync.Map // session ID -> *sessionRoute
 	owners         sync.Map // entity ID -> authority, briefly *authorityChange during handoff
 	version, token atomic.Uint64
 }
 
 type sessionRoute struct {
-	owner    *Worker
-	epoch    uint64
-	listed   bool
-	mu       sync.Mutex
-	session  *Session
-	queued   []pendingMsg
-	spare    []pendingMsg
-	feedback []net.EventualStateDelivery
-	resync   map[int64]struct{}
-	closed   bool
-	commands playerSequence    // owned by the session's Worker
-	finished playerCompletions // protected by mu, posted by destination Workers
-	doneSeq  atomic.Uint64     // last completed remote order, including expired inputs
+	owner       *Worker
+	epoch       uint64
+	listed      bool
+	mu          sync.Mutex
+	session     *Session
+	queued      []pendingMsg
+	spare       []pendingMsg
+	feedback    []net.EventualStateDelivery
+	resync      map[int64]struct{}
+	closed      bool
+	move        *sessionMove // only the current Worker touches these continuations
+	packetTail  []playerInput
+	failureTail []playerFailure
+	commands    playerSequence    // owned by the session's Worker
+	finished    playerCompletions // protected by mu, posted by destination Workers
+	doneSeq     atomic.Uint64     // last completed remote order, including expired inputs
 
 	refreshAck bool // protected by mu, an ordered stream receipt awaiting the tick
 }
@@ -225,6 +229,9 @@ func (g *Gateway) close() {
 		w.admitting = nil
 		w.sessionMu.Unlock()
 		for _, r := range w.localSessions {
+			r.move = nil
+			r.packetTail = nil
+			r.failureTail = nil
 			r.commands = playerSequence{}
 			r.finished = playerCompletions{}
 		}
@@ -232,6 +239,7 @@ func (g *Gateway) close() {
 			h.complete(ErrServerNotRunning)
 		}
 	}
+	g.moves.pending = nil
 	g.routes.Clear()
 }
 
@@ -248,6 +256,11 @@ func (w *Worker) drainRoutes() {
 			r.mu.Unlock()
 			continue
 		}
+		if r.move != nil {
+			r.listed = false
+			r.mu.Unlock()
+			continue
+		}
 		id := r.session.ID
 		batch, feedback, resync, closed := r.queued, r.feedback, r.resync, r.closed
 		refreshAck := r.refreshAck
@@ -259,15 +272,30 @@ func (w *Worker) drainRoutes() {
 		r.resync = nil
 		r.listed = false
 		r.mu.Unlock()
-		if finished.count != 0 {
+		if finished.count != 0 || len(r.failureTail) != 0 || len(r.commands.pending) != 0 {
 			w.resumePlayerCommands(r, finished)
 		}
-		for _, m := range batch {
+		for r.move == nil && len(r.packetTail) > 0 {
+			cmd := r.packetTail[0]
+			r.packetTail[0] = playerInput{}
+			r.packetTail = r.packetTail[1:]
+			if err := w.RoutePlayerCommand(id, cmd.key.id, cmd.value, cmd.lane); err != nil {
+				w.reportPlayerError(r.session, cmd.lane, err)
+			}
+		}
+		for i, m := range batch {
+			if r.move != nil {
+				// The rest of this already admitted batch precedes later ingress.
+				r.mu.Lock()
+				r.queued = append(slices.Clone(batch[i:]), r.queued...)
+				r.mu.Unlock()
+				break
+			}
 			w.dispatchSessionEvent(m)
 		}
 		clear(batch)
 		r.spare = batch[:0]
-		if closed {
+		if closed && r.move == nil {
 			// A completion will wake the current owner, even after a handoff.
 			if r.commands.inFlight != 0 {
 				continue

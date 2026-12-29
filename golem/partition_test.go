@@ -180,8 +180,14 @@ func TestPartitionCrossings(t *testing.T) {
 }
 
 func TestPartitionRealClients(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		testPartitionRealClients(t, existing)
+	}
+}
+
+func testPartitionRealClients(t *testing.T, existing bool) {
 	for _, wt := range []bool{false, true} {
-		t.Run(fmt.Sprintf("webtransport=%t", wt), func(t *testing.T) {
+		t.Run(fmt.Sprintf("webtransport=%t/existing=%t", wt, existing), func(t *testing.T) {
 			cfg := ServerConfig{TickRate: 50, CellSize: 5, DevSelfSignedCert: true, SendServerTicks: true}
 			opts := client.ConnectOptions{}
 			if wt {
@@ -203,7 +209,11 @@ func TestPartitionRealClients(t *testing.T) {
 				cfg.StateUpdateLane = StateUpdateLaneStream
 				opts = client.ConnectOptions{Transport: client.TransportWebSocket, URL: "ws://" + cfg.Addr + "/ws"}
 			}
-			srv, err := NewPartitionedServer(cfg, threeRegions())
+			layout := threeRegions()
+			if existing {
+				layout.Connect = func(*Session) WorkerID { return 1 }
+			}
+			srv, err := NewPartitionedServer(cfg, layout)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -229,6 +239,25 @@ func TestPartitionRealClients(t *testing.T) {
 			workers[2].SetEntityVisibilityGroup(3, "team")
 			if err := workers[2].CreateEntity(person(3, 101)); err != nil {
 				t.Fatal(err)
+			}
+			if existing {
+				if err := workers[0].CreateEntity(avatar); err != nil {
+					t.Fatal(err)
+				}
+				workers[1].OnConnect(func(s *Session) {
+					workers[1].JoinVisibilityGroup(s.ID, "team")
+					if err := workers[1].MoveSessionToEntity(s.ID, 1, func(w *Worker, s *Session, err error) {
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						if err := w.BindAvatar(s.ID, 1, AvatarOptions{FOIRadius: 10, FOIMargin: 1}); err != nil {
+							t.Error(err)
+						}
+					}); err != nil {
+						t.Error(err)
+					}
+				})
 			}
 			workers[0].OnConnect(func(s *Session) {
 				workers[0].JoinVisibilityGroup(s.ID, "team")

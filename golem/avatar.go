@@ -40,6 +40,11 @@ func (s *Server) SpawnAvatar(sess *Session, e Entity, opts AvatarOptions) error 
 		return fmt.Errorf("golem: SpawnAvatar FOIRadius must be >= 0")
 	}
 
+	if s.Partitioned() {
+		if r := s.worker.localSessions[sess.ID]; r != nil && r.move != nil {
+			return ErrWorkerBusy
+		}
+	}
 	if err := s.reserveAvatarSlot(sess.ID); err != nil {
 		return err
 	}

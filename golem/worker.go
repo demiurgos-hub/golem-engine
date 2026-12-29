@@ -431,6 +431,9 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	}
 
 	s.drainAsyncCallbacks()
+	if w.partition != nil {
+		w.drainSessionMoves()
+	}
 	s.drainMessages()
 	w.drainRequests()
 	s.prepareNavigation()

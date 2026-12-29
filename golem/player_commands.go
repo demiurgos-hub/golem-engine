@@ -216,6 +216,16 @@ func (s *Server) RoutePlayerCommand(senderID, entityID int64, command any, lane 
 	}
 	q := &r.commands
 	cmd := playerInput{lane: lane, value: command}
+	// A generated stream packet can contain more commands after the login
+	// handler starts a move. Decode once, authorize on the new session tick.
+	if r.move != nil {
+		if len(r.packetTail) >= playerCommandCapacity {
+			return ErrWorkerBusy
+		}
+		cmd.key.id = entityID
+		r.packetTail = append(r.packetTail, cmd)
+		return nil
+	}
 	var a authority
 	if entityID != 0 {
 		// The tick holds the local execution slot. Deletion or handoff
@@ -358,13 +368,21 @@ func (w *Worker) resumePlayerCommands(r *sessionRoute, finished playerCompletion
 	q := &r.commands
 	q.inFlight -= finished.count
 	q.ordered -= finished.ordered
-	for _, failure := range finished.failures {
+	if len(r.failureTail) > 0 {
+		finished.failures = append(r.failureTail, finished.failures...)
+		r.failureTail = nil
+	}
+	for i, failure := range finished.failures {
+		if r.move != nil {
+			r.failureTail = finished.failures[i:]
+			break
+		}
 		w.reportPlayerError(r.session, failure.lane, failure.err)
 		if failure.seq != 0 {
 			r.doneSeq.Store(failure.seq)
 		}
 	}
-	for len(q.pending) != 0 {
+	for r.move == nil && len(q.pending) != 0 {
 		cmd := q.pending[0]
 		var a authority
 		if cmd.key.id != 0 {

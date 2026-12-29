@@ -33,7 +33,7 @@ func (s *Server) activeLocalSession(sid int64) bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.owner == s.worker && !r.closed && !r.session.IsClosing()
+	return r.owner == s.worker && r.move == nil && !r.closed && !r.session.IsClosing()
 }
 
 func (s *Server) changeAvatar(old, sid, id int64, opts AvatarOptions) error {
