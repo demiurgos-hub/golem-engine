@@ -1,10 +1,11 @@
 ---
-description: golem/snapshot — entity snapshots (v1 space zero, v2 entity spaces, v3 authority links), coordinated partitioned capture and repartitioning, strict startup entity restoration, versioned portable/paired physics checkpoints (single- and multi-space), stable reconstruction and timed-intent recovery boundaries and single-Worker physics recovery requirements.
+description: golem/snapshot — entity snapshots (v1 space zero, v2 entity spaces, v3 authority links), coordinated partitioned capture and repartitioning, strict startup entity restoration, versioned portable/paired physics checkpoints (single- and multi-space), stable reconstruction and timed-intent recovery boundaries and single-Worker physics recovery requirements, game preparation hooks, capture IDs and named blocks.
 globs:
   - golem/snapshot/**/*.go
   - golem/snapshot*.go
   - golem/partition_snapshot*.go
   - golem/partition_restore*.go
+  - golem/partition_exchange_test.go
   - examples/partition/snapshot_test.go
   - golem/content_snapshot*.go
   - golem/physics_checkpoint*.go
@@ -17,11 +18,17 @@ alwaysApply: false
 
 # `golem/snapshot`
 
+Games register `OnSnapshotPrepare` and `OnSnapshotCapture` on each Worker before starting. Check `Snapshotting()` while holding the game's exchange admission lock. Track the exchange before releasing that lock, through the final acknowledgement or rollback on both sides. A ready vote is final for one generation. Keep ticks running while draining. See `TestPartitionExchangeConservation`. Golem never commits application transactions.
+
+Queue hooked saves separately in order. Never coalesce a cancellable ID request. Preparation and capture share the wall-clock timeout, independent of Worker progress. Release the capture before writing, discard late contributions and run local cleanup on every exit. Synchronous preparation gets one attempt. An error from `CaptureSnapshotOnTickWithID` invalidates staged data for that ID. A cancelled legacy waiter leaves the capture queued.
+
+Format 4 stores spaced records, a possibly empty authority-link section and a nonempty sequence of named blocks sorted by UTF-8 bytes. Enforce 1,024 unique names, 255 bytes per name and 64 MiB total payload before copying. Use `DecodeAll` to preserve metadata. Record-only readers reject game blocks. Read legacy saves with an empty collection. Stage `OnSnapshotRestore` before entity publication, reject unhandled game blocks and commit only after successful restoration, including content and generated hosting.
+
 Partitioned games use the parent Server for entity and content snapshots. Scoped Workers reject these calls with `ErrPartitioned`. Paired physics checkpoints and `SnapshotAll` remain unavailable across Workers. Use synchronous parent capture before Run or after it returns, and the OnTick methods during Run. Never wait for a live capture from a Worker tick.
 
 Each Worker freezes only published authoritative records after replication, using its local incarnation cache when enabled. `snapshot.Freeze` owns its bytes before that Worker advances. Keep the generation pointer stable across the two-gate handoff check. Retry offers between captured and uncaptured Workers. Reject conflicting ID reuse across that boundary. Collect contributions in site order and submit writes in request order off the simulation threads. Fail unfinished requests on shutdown before joining task pools.
 
-`EncodePartition` emits version 1 without links. Version 3 keeps the space-zero record layout and appends a varint link count followed by (lead ID, member ID) varint pairs. Validate counts, identities, disjoint groups and references. Only links whose two endpoints were saved survive. `DecodePartition` accepts space-zero records from all three versions. Ordinary `Decode` and `Load` reject grouped files. `ReadFingerprint` handles every version.
+`EncodePartition` emits version 1 without links. Version 3 keeps the space-zero record layout and appends a varint link count followed by (lead ID, member ID) varint pairs. Validate counts, identities, disjoint groups and references. Only links whose two endpoints were saved survive. `DecodePartition` accepts space-zero records from versions 1 to 3. Use `DecodeAll` for version 4. Ordinary `Decode` and `Load` reject grouped files. `ReadFingerprint` handles every version.
 
 Restore on the parent during idle startup. Resolve XY or XZ against the current partition and place followers with their lead. Rebuild authority lifetimes, explicit links and outlying visibility coverage. Legacy spawn hooks can delete or replace an ID, so reconcile only original lifetimes. Strict and content restoration validate all Workers before publication, commit provisional batches together and roll back claims and colliders on failure. Check for physics on every Worker. The ordinary-server rules below still apply to single-Worker servers.
 

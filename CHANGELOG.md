@@ -8,6 +8,13 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Use `Worker.OnSnapshotPrepare` and `Worker.OnSnapshotCapture` to save game data on the same local ticks as persistent entities. Check `Snapshotting()` under the game's exchange admission lock, drain both sides of outstanding transactions, and stage external records by capture ID. `CaptureSnapshotWithID` and `CaptureSnapshotOnTickWithID` return that ID with the bytes. Regenerate Go server bindings for the matching runtime helpers.
+- Add named binary game data with `SnapshotCapture.PutBlock` and register `Server.OnSnapshotRestore` before loading. Saves with blocks use format 4 and require a block-aware reader. Files without blocks retain their earlier formats. Hooked live captures have a ten-second preparation and capture deadline by default, configurable with `ServerConfig.SnapshotCaptureTimeout`.
+- Use `BindAvatar` to attach a session to a live character that stays in the world on disconnect. `UnbindAvatar` keeps the character. `TakeOverAvatar` transfers control from an expected session and removes its view while leaving the connection open. `SpawnAvatar` retains its automatic deletion policy.
+- Route an unbound session after login with `Worker.MoveSession` or follow an existing character with `MoveSessionToEntity`. The destination callback runs before queued input resumes, without another connect event.
+- Use `Worker.TeleportOnTick` to apply the result of a group teleport on the destination tick after success or the source tick after rejection. A rejected submission returns an error immediately.
+- Monitor progress through `Worker.LastTickCompleted` and `Server.WorkerHealth`. Admin `/stats` reports each Worker. Partitioned `/ready` and `POST /snapshot` return HTTP 503 after ten seconds without tick completion. Set `AdminOptions.WorkerStallTimeout` to change this threshold or opt in on ordinary servers.
+
 - Use `Server.WireTick()` or `Worker.WireTick()` for client-facing timestamps that survive a region change. They return zero until the first server tick stamp is published and when tick transmission is disabled. Continue using `Tick()` for local simulation time.
 - Call `Worker.TakeReplicaStats()` on the tick for interval counts of compact records, reliable fallbacks, loss recovery and traffic between Workers.
 
@@ -50,6 +57,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 - Partitioned servers skip publication work for entities outside peer visibility and batch stream writer wakeups until the Worker finishes replication. When a player changes Workers, both stream and datagram replication refresh only that player's view.
 
 ### Fixed
+
+- Standalone navigation builds use the same tile-border projection correction as the development build. Equally near surfaces within the baked climb height resolve to the highest support. Larger separations still require a floor hint.
 
 - WebTransport clients no longer miss a reliable ownership or recovery update when a newer datagram arrives first. The server keeps updates for the affected entities on the stream until the client acknowledges the refresh.
 - WebTransport updates now repeat outstanding fields when newer packets could overtake them. Slow connections can use more bandwidth for retries and ordered refreshes. Existing clients acknowledge each refresh batch automatically.

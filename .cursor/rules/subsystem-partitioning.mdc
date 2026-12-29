@@ -1,11 +1,13 @@
 ---
-description: Single-process partitioning with independent Worker ticks, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas.
+description: Single-process partitioning with independent Worker ticks, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion.
 globs:
   - golem/partition*.go
   - golem/snapshot*.go
   - golem/content_snapshot*.go
   - golem/worker*.go
   - golem/gateway.go
+  - golem/avatar*.go
+  - golem/player_commands*.go
   - golem/replica*.go
   - golem/eventual_*.go
   - golem/owner_replication.go
@@ -15,6 +17,12 @@ alwaysApply: false
 ---
 
 # Single-process partitioning
+
+An existing avatar binding retains its entity on disconnect. Transfer the disconnect policy with both avatar indexes. Takeover must compare the old session, change ownership once and retire the old view even without a replacement FOI. Keep both connections alive until the game chooses otherwise.
+
+Use `MoveSession` for known sites and `MoveSessionToEntity` for a particular entity lifetime. A move pauses the remaining route batch, command sequence and decoded packet tail. Advance the route epoch on reassignment and keep the admission reservation, feedback and visibility intact. Resume only after the tick callback. A stale target or closing connection returns to the source for cleanup.
+
+Only `TeleportOnTick` offers wait for a real destination tick. Release the source gate before delivering successful completion and keep failed offers reserved until the source tick. Never let a replacement ID receive an old callback. Worker progress advances after all end hooks return.
 
 For a parent snapshot, compare the two Workers' capture flags in the same generation while both execution slots are held. If only one has captured, keep the offer pending with its reservation and completion intact. Keep ticking independently. Track deletions and conflicting ID reuse until capture completes. Restore by current layout, with explicit groups on their lead's site and fresh authority and audience lifetimes. See `subsystem-golem-snapshot.mdc`.
 

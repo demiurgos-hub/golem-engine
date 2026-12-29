@@ -1,5 +1,5 @@
 ---
-description: content — independent immutable gameplay definitions, strict versioned schemas, typed references, pinned imports, semantic content identity and partitioned content snapshots.
+description: content — independent immutable gameplay definitions, strict versioned schemas, typed references, pinned imports, semantic content identity and partitioned content snapshots, staged game blocks.
 globs:
   - golem/content/**/*.go
   - golem/content_snapshot*.go
@@ -10,6 +10,8 @@ alwaysApply: false
 ---
 
 # Gameplay content
+
+Validate manifest identity and the data digest before staging any game blocks. Publish game state only after the complete strict entity restore succeeds.
 
 `golem/content` is an independent root-module package using only the standard library. It must not import the server, registry, Unity, physics or navigation packages. Tooling may consume its portable schema contract. Content definitions are distinct from replicated entity schemas, mutable instances and Unity presentation. Existing world catalogs and wire fingerprints retain their contracts.
 

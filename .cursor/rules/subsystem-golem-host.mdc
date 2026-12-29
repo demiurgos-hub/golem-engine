@@ -1,12 +1,15 @@
 ---
-description: golem/host — optional process, sidecar HTTP, browser SPA, admin listener, combined replication statistics, deploy-contract (RunGame) hosting helpers and partitioned parent snapshots.
+description: golem/host — optional process, sidecar HTTP, browser SPA, admin listener, combined replication statistics, deploy-contract (RunGame) hosting helpers and partitioned parent snapshots, Worker stall detection and game blocks.
 globs:
   - golem/host/**/*.go
+  - golem/worker_health.go
   - codegen/go_server_host_test.go
 alwaysApply: false
 ---
 
 # `golem/host`
+
+Keep `WaitReady` transport-scoped. The admin readiness and snapshot gates use `WorkerHealth` without waiting for a tick. `WorkerStallTimeout` defaults to ten seconds on meshes. List stalled sites in `stalled_workers` and all sites in `/stats`. Preserve `/live` and recover automatically after a successful tick. Run the game's block commit before `AfterRestore`.
 
 Use the partitioned parent for RunGame, restore, periodic saves, admin snapshots and final saves. Reject scoped Workers and enabled Inspector configuration before restore. Sum Worker counts for startup and shutdown logging. Live custom saves use parent CaptureSnapshotOnTick outside the Worker loops. Each Worker contributes a local tick. Endpoint and listener ownership stays on the parent Server.
 

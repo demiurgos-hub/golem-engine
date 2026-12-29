@@ -1,5 +1,5 @@
 ---
-description: codegen — server-only Worker commands, wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, Go append encoders and generated Worker gameplay and parent snapshot bindings.
+description: codegen — server-only Worker commands, wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, Go append encoders and generated Worker gameplay and parent snapshot bindings, capture ID helpers and session continuations.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -10,6 +10,8 @@ alwaysApply: false
 ---
 
 # `codegen`
+
+The generated Go runtime delegates both capture-ID methods to its Server with the baked schema fingerprint. Keep decoded player payloads owned across login relocation, including the rest of the same stream packet. Recheck the generated host consumer with blocks and a changed layout.
 
 The first generated player router on a Worker handles direct dispatch until an explicit lane binding selects a router. Constructing another helper must not replace active gameplay handlers. A bound stream reports each failed input. Direct DispatchPacket returns the first routing error. Leave default diagnostic throttling on the session.
 

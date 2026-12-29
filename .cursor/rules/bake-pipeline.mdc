@@ -1,5 +1,5 @@
 ---
-description: bake pipeline — server-only Worker commands and shared schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders and Worker-aware Go server runtimes and parent snapshot bindings.
+description: bake pipeline — server-only Worker commands and shared schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders and Worker-aware Go server runtimes and parent snapshot bindings, Go game snapshot helpers.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -25,6 +25,8 @@ alwaysApply: false
 ---
 
 # `bake` pipeline
+
+Expose capture IDs only in the Go server runtime. Named game data belongs to snapshot callbacks. Keep schema, fingerprints, wire encoders and client output unchanged. Verify the generated parent host and both partition consumer bakes.
 
 Resolve Worker commands separately and pass them only to the Go server shared template. With otherwise identical schemas, adding a Worker command must change only the server helper output. Check all client artifacts, protocol definitions, Inspector descriptors and fingerprints for byte equality. Exercise a generated client against the server to verify isolation.
 
