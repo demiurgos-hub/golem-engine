@@ -52,10 +52,11 @@ func (w *Worker) missedSlot(src *Worker) {
 	}
 }
 
-// Sweep a full period about the nominal phase, changing the sampling grid
-// on each reversal so even a short idle window can eventually be sampled.
+// Sweep a full period about the nominal phase. Use each stride in both
+// directions: otherwise the high bit of the reversed counter always picks
+// the same half of the stride range for each direction, leaving gaps.
 // Keep a successful phase and never accumulate drift against the wire clock.
-func (s *workerSchedule) advance(id WorkerID, interval time.Duration) time.Duration {
+func (s *workerSchedule) advance(id WorkerID, interval time.Duration, deadline time.Time) time.Duration {
 	if !s.adjust {
 		return interval
 	}
@@ -65,8 +66,8 @@ func (s *workerSchedule) advance(id WorkerID, interval time.Duration) time.Durat
 		// Reciprocal destinations start in opposite directions. Give the
 		// lower site the faster stride so they also separate when an earlier
 		// transfer or a reversal left both sweeping in the same direction.
-		fraction := time.Duration(bits.Reverse16(uint16(id) + uint16(s.sweep)))
-		s.step = interval/8 - (interval/64)*fraction/(1<<16)
+		fraction := time.Duration(bits.Reverse16(uint16(id) + uint16(s.sweep/2)))
+		s.step = interval/8 - (interval/32)*fraction/(1<<16)
 		if id > s.peer {
 			s.step -= interval / 32
 		}
@@ -75,7 +76,16 @@ func (s *workerSchedule) advance(id WorkerID, interval time.Duration) time.Durat
 			s.step = -s.step
 		}
 	}
-	delta := min(limit, max(-limit, s.offset+s.step)) - s.offset
+	step := s.step
+	if step < 0 {
+		// Moving a busy destination's deadline into the past can consume
+		// its own idle window on every retry. Scale the stride to use at
+		// most 7/8 of the time left. Overdue ticks still coalesce in run.
+		if left := interval - time.Since(deadline); left > 0 && left < interval/7 {
+			step = step * (7 * left) / interval
+		}
+	}
+	delta := min(limit, max(-limit, s.offset+step)) - s.offset
 	s.offset += delta
 	return interval + delta
 }

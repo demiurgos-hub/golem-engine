@@ -24,6 +24,8 @@ Use `MoveSession` for known sites and `MoveSessionToEntity` for a particular ent
 
 After consecutive failed attempts to acquire a progressing source's slot, adjust only the destination's next real tick. Use the relative site order to separate reciprocal retries, even for sites of the same parity. Choose the lowest qualifying source deterministically when several contend. Keep the simulation step fixed. Bound the adjustment to one eighth of a period per tick and the total offset to half a period. Use absolute deadlines and coalesce overdue ticks. Stalled sources, stale targets and split snapshot cuts must not drive adjustments. Check the real loops with `TestWorkerContendedCallbacks` and measure tick work separately from spacing and callback latency.
 
+Try each stride in both directions. When advancing a deadline, preserve at least one eighth of the remaining idle time so the destination can also serve as a source. Check one-way and reciprocal moves with `TestWorkerNarrowTransferWindows`, including 19.4 ms of work per 20 ms period.
+
 Only `TeleportOnTick` offers wait for a real destination tick. Release the source gate before delivering successful completion and keep failed offers reserved until the source tick. Never let a replacement ID receive an old callback. Worker progress advances after all end hooks return.
 
 Deleting any reserved member cancels the entire offer. The source owns completion. Allow the destination to discard canceled queue entries without taking the source slot, including between ticks. Recheck cancellation before recording a busy retry because a follower can disappear while an earlier callback runs.

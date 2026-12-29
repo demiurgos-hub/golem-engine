@@ -396,7 +396,7 @@ func (w *Worker) run(ctx context.Context) error {
 			w.acceptPending()
 			err := w.step(interval.Seconds(), interval)
 			w.gate.Unlock()
-			deadline = deadline.Add(w.schedule.advance(w.id, interval))
+			deadline = deadline.Add(w.schedule.advance(w.id, interval, deadline))
 			ticker.Reset(time.Until(deadline))
 			if err != nil {
 				return err

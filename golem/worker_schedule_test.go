@@ -26,7 +26,7 @@ func TestWorkerContendedCallbacks(t *testing.T) {
 			{"stalled", 0, 1}, {"teleport-only", 0, 1}, {"session-only", 0, 1},
 		} {
 			t.Run(fmt.Sprintf("%d/%s", n, tc.mode), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) { runContendedCallbacks(t, n, tc.from, tc.to, tc.mode, busy) })
+				synctest.Test(t, func(t *testing.T) { runContendedCallbacks(t, n, tc.from, tc.to, tc.mode, busy, 40) })
 			})
 		}
 	}
@@ -35,9 +35,29 @@ func TestWorkerContendedCallbacks(t *testing.T) {
 	for _, pair := range [][2]int{{0, 2}, {1, 3}} {
 		for _, busy := range []time.Duration{15 * time.Millisecond, 18 * time.Millisecond} {
 			t.Run(fmt.Sprintf("reciprocal/%d-%d/%s", pair[0], pair[1], busy), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) { runContendedCallbacks(t, 4, pair[0], pair[1], "both", busy) })
+				synctest.Test(t, func(t *testing.T) { runContendedCallbacks(t, 4, pair[0], pair[1], "both", busy, 40) })
 			})
 		}
+	}
+}
+
+func TestWorkerNarrowTransferWindows(t *testing.T) {
+	for _, tc := range []struct {
+		sites, from, to int
+		mode            string
+		busy            time.Duration
+	}{
+		{4, 1, 0, "reverse", 19400 * time.Microsecond},
+		{8, 3, 0, "reverse", 19 * time.Millisecond},
+		{8, 0, 1, "both", 18400 * time.Microsecond},
+		{4, 0, 3, "both", 19400 * time.Microsecond},
+		{4, 1, 2, "both", 19400 * time.Microsecond},
+	} {
+		t.Run(fmt.Sprintf("%d/%d-%d/%s/%v", tc.sites, tc.from, tc.to, tc.mode, tc.busy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				runContendedCallbacks(t, tc.sites, tc.from, tc.to, tc.mode, tc.busy, 150)
+			})
+		})
 	}
 }
 
@@ -367,7 +387,7 @@ func runScheduledWorkers(t *testing.T, ws []*Worker, duration time.Duration) {
 	}
 }
 
-func runContendedCallbacks(t *testing.T, n, from, to int, direction string, busy time.Duration) {
+func runContendedCallbacks(t *testing.T, n, from, to int, direction string, busy time.Duration, ticks int) {
 	const period = 20 * time.Millisecond
 	ws := scheduledWorkers(t, n)
 	start := time.Now()
@@ -444,11 +464,11 @@ func runContendedCallbacks(t *testing.T, n, from, to int, direction string, busy
 			time.Sleep(busy)
 		})
 	}
-	runScheduledWorkers(t, ws, 40*period)
+	runScheduledWorkers(t, ws, time.Duration(ticks)*period)
 	if direction == "stalled" {
 		total = 0
 	}
-	if ws[1].progress.tick.Load() < 37 {
+	if ws[1].progress.tick.Load() < uint64(ticks-3) {
 		t.Errorf("healthy worker stopped")
 	}
 	close(calls)
