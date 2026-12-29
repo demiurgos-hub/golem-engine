@@ -10,8 +10,8 @@ github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.1 h1:OEjRR+rPYdGLCOLx
 github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.1/go.mod h1:Vnnl1SF/NuxFkGLc+xk2CejQxgTdR+25N8IUCeXNaUY=
 github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d v0.1.1 h1:Fk9NGPNhYi6hoGZx8X6K8oPrjk37wL4Lc9KdaxL06DA=
 github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d v0.1.1/go.mod h1:ThafS/oDASH1FTaqpZ6dMZbhwMS0Y95k+V0TK5VBddc=
-github.com/demiurgos-hub/navmesh-go v0.1.1 h1:58BjmG86nSj6P60woiCrxEynPvQDaKU668v07P+Wjlw=
-github.com/demiurgos-hub/navmesh-go v0.1.1/go.mod h1:AEAHRZLsr8qwXzT2Nof1Z5CeEnEQZzAsEdvSIO7COKc=
+github.com/demiurgos-hub/navmesh-go v0.1.2-0.20261225110718-d2b7db80c898 h1:8g8y8A7o8Zlw294vHfjySwL1mXgPT5bHoNYB2ymT7zw=
+github.com/demiurgos-hub/navmesh-go v0.1.2-0.20261225110718-d2b7db80c898/go.mod h1:AEAHRZLsr8qwXzT2Nof1Z5CeEnEQZzAsEdvSIO7COKc=
 github.com/go-logr/logr v1.4.3 h1:CjnDlHq8ikf6E492q6eKboGOC0T8CDaOvkHCIg8idEI=
 github.com/go-logr/logr v1.4.3/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=
 github.com/go-task/slim-sprig/v3 v3.0.0 h1:sUs3vkvUymDpBKi3qH1YSqBQk9+9D/8M2mN1vB6EwHI=

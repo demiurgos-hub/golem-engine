@@ -8,7 +8,7 @@ require (
 	github.com/demiurgos-hub/golem-engine/golem/nav/navmesh v0.1.1
 	github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.1
 	github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d v0.1.1
-	github.com/demiurgos-hub/navmesh-go v0.1.1
+	github.com/demiurgos-hub/navmesh-go v0.1.2-0.20261225110718-d2b7db80c898
 )
 
 require (
