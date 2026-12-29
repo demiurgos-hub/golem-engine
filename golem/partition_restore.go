@@ -3,7 +3,7 @@ package golem
 import (
 	"errors"
 	"fmt"
-	"os"
+	"maps"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
@@ -14,9 +14,9 @@ func (s *Server) loadPartitionSnapshot(path, fingerprint string, restore func(sn
 		return err
 	}
 	defer s.endPartitionRestore()
-	data, err := os.ReadFile(path)
+	data, err := readSnapshotFile(path)
 	if err != nil {
-		return fmt.Errorf("snapshot: reading file: %w", err)
+		return err
 	}
 	return s.restorePartition(data, fingerprint, restore, strict)
 }
@@ -140,6 +140,15 @@ func (g *Gateway) restoreLinks(entries map[int64]*restoredEntity, links []snapsh
 		if lead == nil || member == nil || g.authority(lead.id).lifetime != lead.claim.lifetime || g.authority(member.id).lifetime != member.claim.lifetime {
 			continue
 		}
+		if !strict {
+			w := lead.worker
+			if prior := w.groups[lead.id]; prior != nil && prior.lead != lead.id {
+				continue
+			}
+			if prior := w.groups[member.id]; prior != nil && prior.lead != lead.id {
+				continue
+			}
+		}
 		group := groups[lead.id]
 		if group == nil {
 			group = &authorityGroup{lead: lead.id, lifetimes: map[int64]uint64{lead.id: lead.claim.lifetime}}
@@ -154,6 +163,9 @@ func (g *Gateway) restoreLinks(entries map[int64]*restoredEntity, links []snapsh
 		if strict {
 			w.installGroup(group)
 		} else {
+			if current := w.groups[group.lead]; current != nil {
+				maps.Copy(group.lifetimes, current.lifetimes)
+			}
 			members := make([]int64, 0, len(group.lifetimes)-1)
 			for id := range group.lifetimes {
 				if id != group.lead {
@@ -164,14 +176,19 @@ func (g *Gateway) restoreLinks(entries map[int64]*restoredEntity, links []snapsh
 				return fmt.Errorf("snapshot: restoring group %d: %w", group.lead, err)
 			}
 		}
-		for id := range group.lifetimes {
-			q := entityPoint(entries[id].entity)
+	}
+	// Spawn hooks can create outlying members absent from the file.
+	for _, w := range g.workers {
+		for id := range w.groups {
+			e, ok := w.Get(id)
+			if !ok {
+				continue
+			}
+			q := entityPoint(e)
 			if site, ok := g.partition.Locate(q); ok && site != w.id {
 				w.footprint.include(id, q)
 			}
 		}
-	}
-	for _, w := range g.workers {
 		w.publishFootprint()
 	}
 	return nil

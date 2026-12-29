@@ -3,7 +3,6 @@ package golem
 import (
 	"errors"
 	"fmt"
-	"sync/atomic"
 
 	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 )
@@ -43,11 +42,22 @@ func (s *Server) LoadSnapshotStrict(path, fingerprint string, restore func(snaps
 	if err := s.entitySetupAllowed(); err != nil {
 		return err
 	}
-	records, commit, err := s.readSnapshot(path, fingerprint)
+	data, err := readSnapshotFile(path)
+	if err != nil {
+		return err
+	}
+	return s.restoreStrictBytes(data, fingerprint, restore, false)
+}
+
+func (s *Server) restoreStrictBytes(data []byte, fingerprint string, restore func(snapshot.Record) (Entity, error), content bool) error {
+	records, _, commit, err := s.decodeSnapshot(data, fingerprint)
 	if err != nil {
 		return err
 	}
 	if err := s.restoreSnapshotRecordsStrict(records, restore); err != nil {
+		if content {
+			return fmt.Errorf("content snapshot: %w", err)
+		}
 		return err
 	}
 	commit()
@@ -110,11 +120,6 @@ func (s *Server) restoreSnapshotRecordsStrict(records []snapshot.Record, restore
 		return err
 	}
 	committed = true
-	for {
-		current := atomic.LoadInt64(&s.idCounter)
-		if current >= maxID || atomic.CompareAndSwapInt64(&s.idCounter, current, maxID) {
-			break
-		}
-	}
+	s.gateway.advanceEntityCounter(maxID)
 	return nil
 }

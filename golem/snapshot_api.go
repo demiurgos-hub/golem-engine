@@ -346,33 +346,46 @@ func forwardSnapshotResult(result <-chan error, done chan<- error) {
 // recreated with CreateEntityIn and attach no bodies or navigation.
 // A partitioned parent restores at startup using current regions and the
 // saved lead's placement for each explicit group. Workers cannot load directly.
+// Recognized entities are decoded before creation so OnSpawn can allocate IDs
+// safely. Explicit groups established by OnSpawn take precedence over conflicting
+// saved links. Compatible links are merged for surviving original entities.
 // Game blocks require an OnSnapshotRestore handler registered before loading.
 func (s *Server) LoadSnapshot(path, fingerprint string, restore func(snapshot.Record) (Entity, error)) error {
 	if s.Partitioned() {
 		return s.loadPartitionSnapshot(path, fingerprint, restore, false)
 	}
-	records, commit, err := s.readSnapshot(path, fingerprint)
+	data, err := readSnapshotFile(path)
+	if err != nil {
+		return err
+	}
+	records, _, commit, err := s.decodeSnapshot(data, fingerprint)
 	if err != nil {
 		return err
 	}
 
 	var maxID int64
-	for _, rec := range records {
+	entities := make([]Entity, len(records))
+	for i, rec := range records {
 		entity, err := restore(rec)
 		if err != nil {
 			// Unknown type — entity was removed from the schema; skip it.
 			continue
 		}
+		if nilSetupEntity(entity) {
+			return fmt.Errorf("snapshot: restore returned nil for entity %d (%s)", rec.EntityID, rec.TypeName)
+		}
+		entities[i] = entity
+		maxID = max(maxID, rec.EntityID)
+	}
+	s.gateway.advanceEntityCounter(maxID)
+	for i, entity := range entities {
+		if entity == nil {
+			continue
+		}
+		rec := records[i]
 		if err := s.CreateEntityIn(rec.Space, entity); err != nil {
 			return fmt.Errorf("snapshot: restoring entity %d (%s): %w", rec.EntityID, rec.TypeName, err)
 		}
-		if rec.EntityID > maxID {
-			maxID = rec.EntityID
-		}
-	}
-
-	if maxID > 0 {
-		s.SetEntityIDCounter(maxID)
 	}
 	commit()
 	return nil

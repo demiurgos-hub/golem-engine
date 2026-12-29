@@ -77,11 +77,10 @@ func (s *Server) decodeSnapshot(data []byte, fp string) ([]snapshot.Record, []sn
 	return records, links, commit, nil
 }
 
-func (s *Server) readSnapshot(path, fp string) ([]snapshot.Record, func(), error) {
+func readSnapshotFile(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("snapshot: reading file: %w", err)
+		return nil, fmt.Errorf("snapshot: reading file: %w", err)
 	}
-	records, _, commit, err := s.decodeSnapshot(data, fp)
-	return records, commit, err
+	return data, nil
 }
