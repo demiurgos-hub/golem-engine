@@ -420,6 +420,10 @@ func (s *Server) markLifecycleStopping() {
 	if s.life == lifecycleRunning {
 		s.life = lifecycleStopping
 		s.messagesStopped.Store(true)
+		if s.Partitioned() && s.worker == nil {
+			close(s.gateway.snapshots.stop)
+			s.failSnapshotRequestsLocked()
+		}
 	}
 	s.lifeMu.Unlock()
 }

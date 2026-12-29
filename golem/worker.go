@@ -190,6 +190,7 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 	s := newRuntime(cfg)
 	g := &Gateway{root: s, partition: p, audiences: new(audienceIndex)}
 	s.gateway = g
+	g.snapshots.stop = make(chan struct{})
 	for id := range p.regions {
 		local := newRuntime(s.config)
 		local.gateway = g
@@ -303,6 +304,9 @@ func (s *Server) runSimulations(ctx context.Context) error {
 		defer local.finalizeLifecycle()
 	}
 	defer g.shutdown()
+	// Resolve waiting captures before a Worker pool can join a task waiting on one.
+	defer g.snapshots.writers.Wait()
+	defer s.markLifecycleStopping()
 	results := make(chan error, len(g.workers))
 	for i, w := range g.workers {
 		run := func() { results <- w.run(ctx) }
@@ -329,6 +333,7 @@ func (s *Server) runSimulations(ctx context.Context) error {
 				heartbeat = sec
 			}
 		case err := <-results:
+			s.markLifecycleStopping()
 			if first == nil || errors.Is(first, context.Canceled) {
 				first = err
 			}
@@ -462,7 +467,11 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 			return err
 		}
 	}
-	s.drainSnapshotRequests()
+	if w.partition != nil {
+		w.capturePendingSnapshot()
+	} else {
+		s.drainSnapshotRequests()
+	}
 
 	wall := time.Since(start)
 	s.tickStats.record(s.tick, wall, interval, s.config.TickRate)
@@ -529,6 +538,9 @@ func (w *Worker) claim(id int64) error {
 		worker: w, generation: v, lifetime: v, revoked: new(authorityFence), control: new(playerControl),
 	}); exists {
 		return fmt.Errorf("golem: duplicate entity ID %d", id)
+	}
+	if c := g.snapshots.active.Load(); c != nil {
+		c.checkReuse(w, id)
 	}
 	for n := atomic.LoadInt64(&g.root.idCounter); id > n && !atomic.CompareAndSwapInt64(&g.root.idCounter, n, id); n = atomic.LoadInt64(&g.root.idCounter) {
 	}

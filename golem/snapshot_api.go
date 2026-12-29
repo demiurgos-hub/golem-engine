@@ -33,7 +33,10 @@ var writeSnapshotAsync = snapshot.WriteAsync
 // consumer's generated code (e.g. synced.SchemaFingerprint). It is embedded in
 // the file header and validated on Load to detect schema changes between saves.
 // Each entity's space is recorded; the file keeps snapshot format version 1
-// while every entity is in space 0. Only entity state is saved, even when a
+// while every entity is in space 0 and there are no saved group links.
+// Partitioned parents capture before Run or after it returns. Use
+// SaveSnapshotOnTick during Run. Scoped Workers return ErrPartitioned.
+// Only entity state is saved, even when a
 // space has physics: bodies, bindings and navigation are not (paired physics
 // checkpoints save those; SaveContentSnapshot and LoadSnapshotStrict reject
 // servers with physics).
@@ -42,9 +45,12 @@ var writeSnapshotAsync = snapshot.WriteAsync
 // first tick.
 func (s *Server) SaveSnapshot(fingerprint, path string) <-chan error {
 	if s.Partitioned() {
-		return partitionSaveError()
+		if err := s.enterPartitionCapture(); err != nil {
+			return snapshotError(err)
+		}
+		defer s.preRunCaptureMu.RUnlock()
+		return s.saveSnapshot(fingerprint, path)
 	}
-
 	if s.enterPreRunCapture() {
 		defer s.preRunCaptureMu.RUnlock()
 	}
@@ -81,6 +87,9 @@ func (s *Server) saveSnapshot(fingerprint, path string) <-chan error {
 // ServerConfig.ReuseSnapshotRecords it goes through the server's record
 // cache.
 func (s *Server) captureSnapshot(fingerprint string) ([]byte, error) {
+	if s.Partitioned() {
+		return s.capturePartition(fingerprint)
+	}
 	if s.snapshotRecords != nil {
 		return s.snapshotRecords.Capture(s.reg.AppendIncarnated(nil), fingerprint)
 	}
@@ -111,9 +120,11 @@ type capturedSnapshot struct {
 // tick. Requests made once shutdown has begun, and requests still
 // pending when Run returns, receive ErrServerNotRunning, so the channel never
 // stays empty. The returned channel receives exactly one value: nil on
-// success or a non-nil error; only the file write runs in the background.
+// success or a non-nil error. On a partitioned parent each Worker freezes its
+// own authoritative records after replication, without waiting for its peers.
+// The parent combines them off-tick. Never wait for the result on a Worker tick.
 func (s *Server) SaveSnapshotOnTick(fingerprint, path string) <-chan error {
-	if s.Partitioned() {
+	if s.Partitioned() && s.worker != nil {
 		return partitionSaveError()
 	}
 
@@ -123,8 +134,7 @@ func (s *Server) SaveSnapshotOnTick(fingerprint, path string) <-chan error {
 	switch life {
 	case lifecycleRunning:
 		done = make(chan error, 1)
-		s.snapshotRequests = append(s.snapshotRequests, snapshotRequest{fingerprint: fingerprint, path: path, done: done})
-		s.snapshotRequestsQueued.Store(true)
+		s.enqueueSnapshotLocked(snapshotRequest{fingerprint: fingerprint, path: path, done: done})
 	case lifecycleCreated:
 		// Hold Run's first tick until the capture below finishes.
 		s.preRunCaptureMu.RLock()
@@ -179,7 +189,7 @@ func (s *Server) failSnapshotRequestsLocked() {
 
 // CaptureSnapshot captures on the caller the entity snapshot SaveSnapshot
 // would write and returns its bytes instead of writing them: a file with
-// these bytes loads through LoadSnapshot and snapshot.Load like one written by
+// these bytes loads through LoadSnapshot like one written by
 // SaveSnapshot. The bytes are owned by the caller; write them later with
 // snapshot.WriteAsync, for example once state kept outside the snapshot has
 // been stored elsewhere.
@@ -192,7 +202,9 @@ func (s *Server) failSnapshotRequestsLocked() {
 // other entity snapshot capture. Before Run, a concurrent Run waits for this
 // capture to finish before its first tick.
 //
-// The goroutine rule is not checked. Called from another goroutine while
+// On partitioned parents use this only before Run or after Run returns.
+// During Run use CaptureSnapshotOnTick from outside the Worker loops.
+// On ordinary servers the goroutine rule is not checked. Called from another goroutine while
 // ticks run, it can return a snapshot that mixes ticks, for example an
 // entity's state from one tick with its space from the one before. During
 // shutdown, Running reports false as soon as shutdown begins, while a tick
@@ -201,9 +213,12 @@ func (s *Server) failSnapshotRequestsLocked() {
 // before capturing here, or use CaptureSnapshotOnTick while the server runs.
 func (s *Server) CaptureSnapshot(fingerprint string) ([]byte, error) {
 	if s.Partitioned() {
-		return nil, ErrPartitioned
+		if err := s.enterPartitionCapture(); err != nil {
+			return nil, err
+		}
+		defer s.preRunCaptureMu.RUnlock()
+		return s.capturePartition(fingerprint)
 	}
-
 	if s.enterPreRunCapture() {
 		defer s.preRunCaptureMu.RUnlock()
 	}
@@ -222,9 +237,10 @@ func (s *Server) CaptureSnapshot(fingerprint string) ([]byte, error) {
 // has returned.
 //
 // When ctx ends before the capture it returns ctx.Err(); a queued capture
-// still runs on the tick and its bytes are dropped.
+// still runs on the tick and its bytes are dropped. On a partitioned parent
+// each Worker contributes its own local tick as in SaveSnapshotOnTick.
 func (s *Server) CaptureSnapshotOnTick(ctx context.Context, fingerprint string) ([]byte, error) {
-	if s.Partitioned() {
+	if s.Partitioned() && s.worker != nil {
 		return nil, ErrPartitioned
 	}
 
@@ -235,8 +251,7 @@ func (s *Server) CaptureSnapshotOnTick(ctx context.Context, fingerprint string) 
 	switch s.life {
 	case lifecycleRunning:
 		captured := make(chan capturedSnapshot, 1)
-		s.snapshotRequests = append(s.snapshotRequests, snapshotRequest{fingerprint: fingerprint, captured: captured})
-		s.snapshotRequestsQueued.Store(true)
+		s.enqueueSnapshotLocked(snapshotRequest{fingerprint: fingerprint, captured: captured})
 		s.lifeMu.Unlock()
 		select {
 		case r := <-captured:
@@ -306,9 +321,11 @@ func (s *Server) LoadSnapshot(path, fingerprint string, restore func(snapshot.Re
 	return nil
 }
 
-func partitionSaveError() <-chan error {
+func partitionSaveError() <-chan error { return snapshotError(ErrPartitioned) }
+
+func snapshotError(err error) <-chan error {
 	ch := make(chan error, 1)
-	ch <- ErrPartitioned
+	ch <- err
 	close(ch)
 	return ch
 }

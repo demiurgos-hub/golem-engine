@@ -211,6 +211,13 @@ func (w *Worker) acceptPending() {
 			w.counters.retries.Add(1)
 			continue
 		}
+		// Both gates are held. Crossing the capture boundary would omit or
+		// duplicate the entire group. Leave the offer and its reservations intact.
+		if c := w.gateway.snapshots.active.Load(); c != nil && c.parts[w.id].captured != c.parts[src.id].captured {
+			src.gate.Unlock()
+			w.counters.retries.Add(1)
+			continue
+		}
 		delete(w.pending, h)
 		w.counters.waiting.Store(int64(len(w.pending)))
 		if src.outgoing[h.id] == h {

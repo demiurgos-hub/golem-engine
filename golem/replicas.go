@@ -491,6 +491,9 @@ func (w *Worker) publishEntity(e Entity) error {
 }
 
 func (w *Worker) forget(id int64) {
+	if c := w.gateway.snapshots.active.Load(); c != nil {
+		c.deleted.Store(id, c.parts[w.id].captured)
+	}
 	if a, ok := w.gateway.owners.LoadAndDelete(id); ok {
 		a.(authority).revoked.revoke()
 	}
