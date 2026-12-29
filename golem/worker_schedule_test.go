@@ -190,6 +190,103 @@ func TestCanceledGroupOfferWhileSourceBusy(t *testing.T) {
 	}
 }
 
+func TestTeleportDuringAlternatingSnapshots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ws := scheduledWorkers(t, 2)
+		a, b := ws[0], ws[1]
+		if err := a.CreateEntity(&meshEntity{walkingEntity: person(1, 0)}); err != nil {
+			t.Fatal(err)
+		}
+		var captures []<-chan capturedSnapshot
+		var landed int
+		a.OnTick(func(float64, *Worker) {
+			if a.Tick() == 2 {
+				err := a.TeleportOnTick(1, TeleportTarget{Position: p.Vec3{X: 100}}, func(w *Worker, e Entity, err error) {
+					if w != b || err != nil {
+						t.Errorf("landing on %d: %v", w.ID(), err)
+						return
+					}
+					e.(*meshEntity).private--
+					landed++
+				})
+				if err != nil {
+					t.Error(err)
+				}
+			}
+			// Request after the destination tick, before the source freezes.
+			// Alternate a busy source with a split snapshot on the next tick.
+			time.Sleep(12 * time.Millisecond)
+			if a.Tick()%2 == 0 && a.Tick() <= 40 {
+				captures = append(captures, queueMeshCapture(a.gateway.root))
+			}
+			time.Sleep(2 * time.Millisecond)
+		})
+		runScheduledWorkers(t, ws, 43*20*time.Millisecond)
+		if len(captures) != 20 || landed != 1 || b.Stats().Pending != 0 {
+			t.Fatalf("captures=%d landed=%d destination=%+v", len(captures), landed, b.Stats())
+		}
+		var arrived bool
+		for i, ch := range captures {
+			result := <-ch
+			records, err := snapshot.Decode(result.data, "fp")
+			if result.err != nil || err != nil || len(records) != 1 || records[0].EntityID != 1 {
+				t.Fatal(i, records, result.err, err)
+			}
+			state := string(records[0].StateData)
+			if state == "100 776" {
+				arrived = true
+			} else if arrived || state != "0 777" {
+				t.Fatalf("save %d inconsistent position and fare %q", i, state)
+			}
+		}
+		if !arrived {
+			t.Fatal("teleport did not commit while captures continued")
+		}
+	})
+}
+
+func TestSnapshotDeferralPreservesSlotMiss(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("busy=%t", busy), func(t *testing.T) {
+			ws := scheduledWorkers(t, 2)
+			a, b := ws[0], ws[1]
+			if err := a.CreateEntity(person(1, 0)); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.TeleportOnTick(1, TeleportTarget{Position: p.Vec3{X: 100}}, func(*Worker, Entity, error) {
+				t.Error("crossed a partial snapshot")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			a.gate.Lock()
+			driveWorker(t, b)
+			a.gate.Unlock()
+			for range 2 {
+				ch := queueMeshCapture(a.gateway.root)
+				driveWorker(t, a)
+				if busy {
+					a.gate.Lock()
+				}
+				driveWorker(t, b)
+				if busy {
+					a.gate.Unlock()
+				}
+				if result := <-ch; result.err != nil || b.schedule.adjust {
+					t.Fatal("split capture drove scheduling", result.err)
+				}
+				a.gateway.snapshots.writers.Wait()
+			}
+			driveWorker(t, a)
+			a.gate.Lock()
+			driveWorker(t, b)
+			a.gate.Unlock()
+			if !b.schedule.adjust {
+				t.Fatal("lost preceding eligible miss")
+			}
+		})
+	}
+}
+
 func runScheduledWorkers(t *testing.T, ws []*Worker, duration time.Duration) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())

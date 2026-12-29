@@ -28,7 +28,7 @@ Only `TeleportOnTick` offers wait for a real destination tick. Release the sourc
 
 Deleting any reserved member cancels the entire offer. The source owns completion. Allow the destination to discard canceled queue entries without taking the source slot, including between ticks.
 
-For a parent snapshot, compare the two Workers' capture flags in the same generation while both execution slots are held. If only one has captured, keep the offer pending with its reservation and completion intact. Keep ticking independently. Track deletions and conflicting ID reuse until capture completes. Restore by current layout, with explicit groups on their lead's site and fresh authority and audience lifetimes. See `subsystem-golem-snapshot.mdc`.
+For a parent snapshot, compare the two Workers' capture flags in the same generation while both execution slots are held. If only one has captured, keep the offer pending with its reservation and completion intact. Preserve the previous eligible busy attempt across consecutive snapshot deferrals without counting a deferral as a miss. Keep ticking independently. Track deletions and conflicting ID reuse until capture completes. Restore by current layout, with explicit groups on their lead's site and fresh authority and audience lifetimes. See `subsystem-golem-snapshot.mdc`.
 
 Move pending stream refreshes with the session tracker. Route ordered receipts through the Gateway to the current session Worker. Batch invalidations of retired replica feedback before loss processing and keep feedback for unrelated entities.
 

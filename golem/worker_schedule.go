@@ -17,6 +17,19 @@ type workerSchedule struct {
 
 type slotMiss struct {
 	local, peer uint64
+	through     uint64 // last consecutive attempt, including snapshot deferrals
+}
+
+// A split capture neither causes a timing shift nor breaks a run of busy
+// attempts. Keep local separate so a session move can still sample this tick.
+func (w *Worker) deferredSlot(src *Worker) {
+	if w.schedule.misses == nil {
+		return
+	}
+	prev := &w.schedule.misses[src.id]
+	if prev.local != 0 && prev.through+1 == w.tick {
+		prev.through = w.tick
+	}
 }
 
 func (w *Worker) missedSlot(src *Worker) {
@@ -29,8 +42,8 @@ func (w *Worker) missedSlot(src *Worker) {
 		return
 	}
 	progress := src.progress.tick.Load()
-	s.misses[src.id] = slotMiss{w.tick, progress}
-	if prev.local != 0 && prev.local+1 == w.tick && progress > prev.peer {
+	s.misses[src.id] = slotMiss{local: w.tick, peer: progress, through: w.tick}
+	if prev.local != 0 && prev.through+1 >= w.tick && progress > prev.peer {
 		// Choose independently of the order of offers in the session map.
 		if !s.adjust || src.id < s.peer {
 			s.peer = src.id

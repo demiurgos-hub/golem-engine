@@ -248,6 +248,8 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 				c := w.gateway.snapshots.active.Load()
 				if c == nil || (c.progress[w.id].Load() == snapshotFrozen) == (c.progress[src.id].Load() == snapshotFrozen) {
 					w.missedSlot(src)
+				} else {
+					w.deferredSlot(src)
 				}
 			}
 			w.counters.retries.Add(1)
@@ -256,6 +258,9 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 		// Both gates are held. Crossing the capture boundary would omit or
 		// duplicate the entire group. Leave the offer and its reservations intact.
 		if c := w.gateway.snapshots.active.Load(); c != nil && c.parts[w.id].captured != c.parts[src.id].captured {
+			if onTick && src.outgoing[h.id] == h {
+				w.deferredSlot(src)
+			}
 			src.gate.Unlock()
 			w.counters.retries.Add(1)
 			continue
