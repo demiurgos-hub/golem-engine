@@ -16,6 +16,8 @@ type partitionSnapshots struct {
 	active  atomic.Pointer[partitionCapture]
 	stop    chan struct{}
 	writers sync.WaitGroup
+	// Optional timing wrapper used by the live capture benchmark.
+	testHookFreeze func(*Worker) (workerSnapshot, error)
 }
 
 type partitionCapture struct {
@@ -122,7 +124,11 @@ func (w *Worker) capturePendingSnapshot() {
 	if c == nil || c.parts[w.id].captured {
 		return
 	}
-	part, err := w.freezeSnapshot()
+	freeze := w.gateway.snapshots.testHookFreeze
+	if freeze == nil {
+		freeze = (*Worker).freezeSnapshot
+	}
+	part, err := freeze(w)
 	part.captured = true
 	c.parts[w.id] = part
 	// Exactly one send per Worker, even on failure. No Worker waits for a peer.

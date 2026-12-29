@@ -109,6 +109,107 @@ func TestPartitionSnapshotHandoff(t *testing.T) {
 	}
 }
 
+func TestPartitionSnapshotSimultaneousCrossings(t *testing.T) {
+	ws := testWorkers(t)
+	a, b := ws[0], ws[1]
+	groupPeople(t, a, 1)
+	if err := b.CreateEntity(person(2, 0)); err != nil {
+		t.Fatal(err)
+	}
+	// Two offers in flight in opposite directions, with the first
+	// destination already captured. Both must stay live and reserved.
+	result := queueMeshCapture(a.gateway.root)
+	a.capturePendingSnapshot()
+	forward := a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 1}})
+	back := b.Teleport(2, TeleportTarget{Position: p.Vec3{X: -100}})
+	acceptGroup(t, b)
+	acceptGroup(t, a)
+	if len(a.pending) != 1 || len(b.pending) != 1 {
+		t.Fatal("crossed the capture boundary")
+	}
+	b.capturePendingSnapshot()
+	a.acceptPending()
+	b.acceptPending()
+	if err := <-forward; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-back; err != nil {
+		t.Fatal(err)
+	}
+	ws[2].capturePendingSnapshot()
+	got := <-result
+	records, _, err := snapshot.DecodePartition(got.data, "fp")
+	if got.err != nil || err != nil || len(records) != 2 || records[0].EntityID != 1 || records[1].EntityID != 2 {
+		t.Fatal(err, got.err, records)
+	}
+}
+
+func TestPartitionSnapshotWorkerFailure(t *testing.T) {
+	s, err := NewPartitionedServer(ServerConfig{CellSize: 8, TickRate: 120}, threeRegions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := s.Workers()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stalled, release := make(chan struct{}), make(chan struct{})
+	ws[2].OnTickStart(func(tick uint64) {
+		if tick == 1 {
+			close(stalled)
+			select {
+			case <-ctx.Done():
+			case <-release:
+			}
+		}
+	})
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	select {
+	case <-stalled:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	path := filepath.Join(t.TempDir(), "world")
+	first := s.SaveSnapshotOnTick("fp", path)
+	second := s.SaveSnapshotOnTick("fp", path)
+	waiting := make(chan struct{})
+	finished := make(chan error, 1)
+	err = ws[1].SubmitTask(ctx, func(context.Context) error {
+		close(waiting)
+		finished <- <-second
+		return nil
+	}, func(*Server, error) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	failure := errors.New("Worker failed")
+	if err := ws[0].Post(func(*Server) { ws[0].fault = failure }); err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range []<-chan error{first, finished} {
+		select {
+		case err := <-ch:
+			if !errors.Is(err, ErrServerNotRunning) {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("snapshot stranded on Worker failure")
+		}
+	}
+	close(release)
+	if err := <-done; !errors.Is(err, failure) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("partial snapshot written")
+	}
+}
+
 func TestPartitionSnapshotConflictingLifetime(t *testing.T) {
 	for _, oldCaptured := range []bool{true, false} {
 		ws := testWorkers(t)
@@ -201,6 +302,104 @@ func TestPartitionSnapshotSelection(t *testing.T) {
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "old" {
 		t.Fatal(data, err)
+	}
+}
+
+func TestPartitionSnapshotWriteOrdering(t *testing.T) {
+	s, err := NewPartitionedServer(ServerConfig{CellSize: 8, TickRate: 100}, threeRegions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := s.Workers()
+	groupPeople(t, ws[0], 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	ws[0].OnTickStart(func(tick uint64) {
+		if tick == 1 {
+			close(started)
+		}
+	})
+	old := writeSnapshotAsync
+	defer func() { writeSnapshotAsync = old }()
+	blocked := make(chan error, 1)
+	submissions := make(chan []byte, 3)
+	writeSnapshotAsync = func(path string, data []byte) <-chan error {
+		submissions <- data
+		return blocked
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	results := []<-chan error{s.SaveSnapshotOnTick("one", "path"), s.SaveSnapshotOnTick("two", "path"), s.SaveSnapshotOnTick("three", "path")}
+	for _, fp := range []string{"one", "two", "three"} {
+		select {
+		case data := <-submissions:
+			if records, err := snapshot.Decode(data, fp); err != nil || len(records) != 1 {
+				t.Fatal(records, err)
+			}
+		case <-ctx.Done():
+			t.Fatal("write blocked later captures")
+		}
+	}
+	// The first write is still outstanding. Every Worker must keep stepping.
+	tick := s.TickStats().Tick
+	for s.TickStats().Tick < tick+3 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("write blocked a Worker")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	close(blocked)
+	for _, result := range results {
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPartitionSnapshotWriteFailureAndRetry(t *testing.T) {
+	s, err := NewPartitionedServer(ServerConfig{CellSize: 8, TickRate: 100}, threeRegions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := s.Workers()
+	groupPeople(t, ws[0], 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	started := make(chan struct{})
+	ws[0].OnTickStart(func(tick uint64) {
+		if tick == 1 {
+			close(started)
+		}
+	})
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	dir := t.TempDir()
+	if err := <-s.SaveSnapshotOnTick("fp", filepath.Join(dir, "missing", "file")); err == nil {
+		t.Fatal("lost write error")
+	}
+	path := filepath.Join(dir, "world")
+	first, last := s.SaveSnapshotOnTick("one", path), s.SaveSnapshotOnTick("two", path)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-last; err != nil {
+		t.Fatal(err)
+	}
+	if records, err := snapshot.Load(path, "two"); err != nil || len(records) != 1 {
+		t.Fatal(records, err)
 	}
 }
 
