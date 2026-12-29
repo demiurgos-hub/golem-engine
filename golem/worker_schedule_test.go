@@ -369,6 +369,102 @@ func TestSnapshotDeferralPreservesSlotMiss(t *testing.T) {
 	}
 }
 
+func TestBusySourcesDuringAlternatingSnapshots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ws := scheduledWorkers(t, 4)
+		dst := ws[3]
+		if err := dst.CreateEntity(&meshEntity{walkingEntity: person(4, 300)}); err != nil {
+			t.Fatal(err)
+		}
+		var captures []<-chan capturedSnapshot
+		results := make(chan int64, 18)
+		for i, src := range ws[:3] {
+			id := int64(i + 1)
+			if err := src.CreateEntity(&meshEntity{walkingEntity: person(id, float64(i*100))}); err != nil {
+				t.Fatal(err)
+			}
+			bindTestRoute(src, id+10)
+			bindTestRoute(src, id+20)
+			complete := func(w *Worker, got, want int64, err error) {
+				if w != dst || got != want || err != nil {
+					t.Errorf("transfer %d arrived as %d on %d: %v", want, got, w.ID(), err)
+				}
+				results <- want
+			}
+			src.OnTick(func(float64, *Worker) {
+				if src.Tick() == 2 {
+					if err := src.MoveSession(id+10, dst.ID(), func(w *Worker, s *Session, err error) {
+						complete(w, s.ID, id+10, err)
+					}); err != nil {
+						t.Error(err)
+					}
+					if err := src.MoveSessionToEntity(id+20, 4, func(w *Worker, s *Session, err error) {
+						complete(w, s.ID, id+20, err)
+					}); err != nil {
+						t.Error(err)
+					}
+					if err := src.TeleportOnTick(id, TeleportTarget{Position: p.Vec3{X: 300}}, func(w *Worker, e Entity, err error) {
+						if e == nil {
+							t.Errorf("missing entity %d: %v", id, err)
+							return
+						}
+						e.(*meshEntity).private--
+						complete(w, e.EntityID(), id, err)
+					}); err != nil {
+						t.Error(err)
+					}
+				}
+				time.Sleep(16 * time.Millisecond)
+				if i == 0 && src.Tick()%2 == 0 && src.Tick() <= 80 {
+					captures = append(captures, queueMeshCapture(src.gateway.root))
+				}
+				time.Sleep(2 * time.Millisecond)
+			})
+		}
+		dst.OnTick(func(float64, *Worker) {
+			// Tick 3 defers all teleports for the save. Session moves from
+			// those same busy sources remain eligible for a timing shift.
+			if dst.Tick() == 3 && (!dst.schedule.adjust || dst.schedule.peer != 0) {
+				t.Error("session contention did not select the lowest busy source")
+			}
+		})
+		runScheduledWorkers(t, ws, 83*20*time.Millisecond)
+		close(results)
+		seen := map[int64]bool{}
+		for id := range results {
+			if seen[id] {
+				t.Errorf("duplicate completion for %d", id)
+			}
+			seen[id] = true
+		}
+		if len(seen) != 9 || dst.Stats().Pending != 0 || len(captures) != 40 {
+			t.Fatalf("completed=%v pending=%d saves=%d", seen, dst.Stats().Pending, len(captures))
+		}
+		arrived := map[int64]bool{}
+		for i, ch := range captures {
+			result := <-ch
+			records, err := snapshot.Decode(result.data, "fp")
+			if result.err != nil || err != nil || len(records) != 4 {
+				t.Fatal(i, records, result.err, err)
+			}
+			for _, r := range records {
+				if r.EntityID == 4 {
+					continue
+				}
+				state := string(r.StateData)
+				if state == "300 776" {
+					arrived[r.EntityID] = true
+				} else if arrived[r.EntityID] || state != fmt.Sprintf("%d 777", (r.EntityID-1)*100) {
+					t.Fatalf("save %d entity %d inconsistent position and fare %q", i, r.EntityID, state)
+				}
+			}
+		}
+		if !arrived[1] || !arrived[2] || !arrived[3] {
+			t.Fatalf("saved arrivals: %v", arrived)
+		}
+	})
+}
+
 func runScheduledWorkers(t *testing.T, ws []*Worker, duration time.Duration) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
