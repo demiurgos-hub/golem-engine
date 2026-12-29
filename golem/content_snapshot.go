@@ -221,13 +221,14 @@ func (s *Server) LoadContentSnapshot(manifestPath, fingerprint, contentHash stri
 	if s.Partitioned() {
 		return s.restorePartition(data, fingerprint, restore, true)
 	}
-	records, err := snapshot.Decode(data, fingerprint)
+	records, _, commit, err := s.decodeSnapshot(data, fingerprint)
 	if err != nil {
 		return err
 	}
 	if err = s.restoreSnapshotRecordsStrict(records, restore); err != nil {
 		return fmt.Errorf("content snapshot: %w", err)
 	}
+	commit()
 	return nil
 }
 

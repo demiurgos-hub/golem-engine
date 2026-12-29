@@ -283,6 +283,16 @@ func (s *Server) captureOnTick(ctx context.Context, fingerprint string, isolated
 		case r := <-req.captured:
 			return req.id, r.data, r.err
 		case <-ctx.Done():
+			if isolated {
+				// Don't leave a timed-out generation visible to the next game action.
+				// The coordinator still owns cleanup and ordered submission.
+				s.lifeMu.Lock()
+				p := &s.gateway.snapshots
+				if c := p.active.Load(); c != nil && c.id == req.id {
+					p.active.CompareAndSwap(c, nil)
+				}
+				s.lifeMu.Unlock()
+			}
 			return req.id, nil, ctx.Err()
 		}
 	case lifecycleCreated:
@@ -322,7 +332,7 @@ func (s *Server) LoadSnapshot(path, fingerprint string, restore func(snapshot.Re
 	if s.Partitioned() {
 		return s.loadPartitionSnapshot(path, fingerprint, restore, false)
 	}
-	records, err := snapshot.Load(path, fingerprint)
+	records, commit, err := s.readSnapshot(path, fingerprint)
 	if err != nil {
 		return err
 	}
@@ -345,6 +355,7 @@ func (s *Server) LoadSnapshot(path, fingerprint string, restore func(snapshot.Re
 	if maxID > 0 {
 		s.SetEntityIDCounter(maxID)
 	}
+	commit()
 	return nil
 }
 

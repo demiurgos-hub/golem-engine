@@ -21,7 +21,9 @@ type SnapshotInfo struct {
 // SnapshotCapture is valid only during the Worker's capture callback.
 type SnapshotCapture struct {
 	SnapshotInfo
-	cleanup []func()
+	cleanup    []func()
+	generation *partitionCapture
+	err        error
 }
 
 // Defer registers cleanup after this Worker's serialization, including failures.
@@ -107,9 +109,14 @@ func (c *partitionCapture) prepare(w *Worker) error {
 
 func (c *partitionCapture) freeze(w *Worker) (workerSnapshot, error) {
 	if w.snapshotCapture != nil {
-		hook := &SnapshotCapture{SnapshotInfo: SnapshotInfo{c.id, w.tick}}
+		hook := &SnapshotCapture{generation: c, SnapshotInfo: SnapshotInfo{c.id, w.tick}}
 		defer hook.finish()
-		if err := w.snapshotCapture(hook); err != nil {
+		err := w.snapshotCapture(hook)
+		hook.generation = nil
+		if err == nil {
+			err = hook.err
+		}
+		if err != nil {
 			return workerSnapshot{}, fmt.Errorf("Worker %d capture: %w", w.id, err)
 		}
 	}
@@ -125,9 +132,9 @@ func (c *partitionCapture) freeze(w *Worker) (workerSnapshot, error) {
 
 func (s *Server) combineCapture(c *partitionCapture, fp string) ([]byte, error) {
 	if !s.Partitioned() {
-		return snapshot.EncodeRecords(c.parts[0].records, fp), nil
+		return snapshot.EncodeWithBlocks(c.parts[0].records, nil, c.blocks, fp, false)
 	}
-	return combineSnapshots(c.parts, fp)
+	return combineSnapshots(c.parts, c.blocks, fp)
 }
 
 func (s *Server) captureSynchronous(id uint64, fp string) ([]byte, error) {

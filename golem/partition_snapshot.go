@@ -25,11 +25,15 @@ type partitionSnapshots struct {
 }
 
 type partitionCapture struct {
-	id        uint64
-	preparing atomic.Int32
-	progress  []atomic.Uint32
-	parts     []workerSnapshot
-	ready     chan error
+	id         uint64
+	ctx        context.Context
+	preparing  atomic.Int32
+	progress   []atomic.Uint32
+	blockMu    sync.Mutex
+	blocks     snapshot.Blocks
+	blockBytes int
+	parts      []workerSnapshot
+	ready      chan error
 	// A delete followed by ID reuse on opposite sides of the cut can
 	// produce two lifetimes, or no record at all. Track both directions.
 	deleted  sync.Map // ID -> whether the deleting Worker had captured
@@ -105,6 +109,7 @@ func (s *Server) startPartitionCaptureLocked() {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	c.ctx = ctx
 	if ctx.Err() == nil {
 		p.active.Store(c)
 	}
@@ -166,11 +171,11 @@ func (c *partitionCapture) wait(ctx context.Context, stop <-chan struct{}, timeo
 
 func (w *Worker) capturePendingSnapshot() {
 	c := w.gateway.snapshots.active.Load()
-	if c == nil || c.parts[w.id].captured {
+	if c == nil || c.parts[w.id].captured || c.ctx != nil && c.ctx.Err() != nil {
 		return
 	}
 	err := c.prepare(w)
-	if err == nil && (c.preparing.Load() != 0 || w.gateway.snapshots.active.Load() != c) {
+	if err == nil && (c.preparing.Load() != 0 || w.gateway.snapshots.active.Load() != c || c.ctx != nil && c.ctx.Err() != nil) {
 		return
 	}
 	var part workerSnapshot
@@ -220,7 +225,7 @@ func (w *Worker) freezeSnapshot() (workerSnapshot, error) {
 	return part, nil
 }
 
-func combineSnapshots(parts []workerSnapshot, fingerprint string) ([]byte, error) {
+func combineSnapshots(parts []workerSnapshot, blocks snapshot.Blocks, fingerprint string) ([]byte, error) {
 	var n int
 	for _, part := range parts {
 		n += len(part.records)
@@ -231,5 +236,5 @@ func combineSnapshots(parts []workerSnapshot, fingerprint string) ([]byte, error
 		records = append(records, part.records...)
 		links = append(links, part.links...)
 	}
-	return snapshot.EncodePartition(records, links, fingerprint)
+	return snapshot.EncodeWithBlocks(records, links, blocks, fingerprint, true)
 }

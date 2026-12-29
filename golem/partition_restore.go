@@ -67,7 +67,7 @@ func (s *Server) restorePartition(data []byte, fingerprint string, restore func(
 	if restore == nil {
 		return errors.New("snapshot: missing restore callback")
 	}
-	records, links, err := snapshot.DecodePartition(data, fingerprint)
+	records, links, commit, err := s.decodeSnapshot(data, fingerprint)
 	if err != nil {
 		return err
 	}
@@ -126,7 +126,11 @@ func (s *Server) restorePartition(data []byte, fingerprint string, restore func(
 			}
 		}
 	}
-	return g.restoreLinks(byID, links, strict)
+	if err := g.restoreLinks(byID, links, strict); err != nil {
+		return err
+	}
+	commit()
+	return nil
 }
 
 func (g *Gateway) restoreLinks(entries map[int64]*restoredEntity, links []snapshot.AuthorityLink, strict bool) error {

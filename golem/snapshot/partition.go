@@ -59,12 +59,12 @@ func EncodePartition(records []Record, links []AuthorityLink, fingerprint string
 	return encodeFile(records, links, fingerprint, time.Now().UnixNano(), version), nil
 }
 
-// DecodePartition validates space-zero snapshots of all supported versions.
+// DecodePartition validates space-zero snapshots without game blocks.
 // Keep data unchanged until restoration completes. Decode and Load reject
 // version 3 so callers cannot silently discard authority links.
 func DecodePartition(data []byte, fingerprint string) ([]Record, []AuthorityLink, error) {
 	var links []AuthorityLink
-	records, err := decode(data, fingerprint, &links)
+	records, err := decode(data, fingerprint, &links, nil)
 	if err == nil {
 		err = validatePartition(records, links)
 	}

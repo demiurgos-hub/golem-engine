@@ -42,11 +42,15 @@ func (s *Server) LoadSnapshotStrict(path, fingerprint string, restore func(snaps
 	if err := s.entitySetupAllowed(); err != nil {
 		return err
 	}
-	records, err := snapshot.Load(path, fingerprint)
+	records, commit, err := s.readSnapshot(path, fingerprint)
 	if err != nil {
 		return err
 	}
-	return s.restoreSnapshotRecordsStrict(records, restore)
+	if err := s.restoreSnapshotRecordsStrict(records, restore); err != nil {
+		return err
+	}
+	commit()
+	return nil
 }
 
 func (s *Server) restoreSnapshotRecordsStrict(records []snapshot.Record, restore func(snapshot.Record) (Entity, error)) (err error) {

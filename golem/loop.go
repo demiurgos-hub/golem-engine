@@ -429,6 +429,7 @@ type Server struct {
 	// snapshotRequestsQueued is set under lifeMu after an append and cleared
 	// whenever the list is taken or failed, so a tick without requests does
 	// not take lifeMu.
+	snapshotRestore        func(snapshot.Blocks) (func(), error)
 	snapshotRequests       []snapshotRequest
 	snapshotRequestsQueued atomic.Bool
 	// snapshotRecords is the record cache of entity snapshot captures; nil
