@@ -442,6 +442,14 @@ func (l *Listener) HasWebSocketSessions() bool {
 	return l.wsSessions.Load() > 0
 }
 
+// SessionActive reports whether a registered connection is still open for gameplay.
+func (l *Listener) SessionActive(id int64) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	s := l.sessions[id]
+	return s != nil && !s.IsClosing()
+}
+
 // SessionTransport returns the transport used by a connected session.
 func (l *Listener) SessionTransport(sessionID int64) (Transport, bool) {
 	l.mu.RLock()

@@ -359,9 +359,11 @@ type Server struct {
 
 	// Avatar indexes (session ↔ entity). Protected by avatarMu; never hold
 	// avatarMu while calling registry hooks or interest AssignFOI/RemoveFOI.
-	avatarMu      sync.Mutex
-	sessionAvatar map[int64]int64 // sessionID → entityID (or avatarSpawnPending)
-	avatarSession map[int64]int64 // entityID → sessionID
+	avatarMu       sync.Mutex
+	sessionAvatar  map[int64]int64 // sessionID → entityID (or avatarSpawnPending)
+	avatarSession  map[int64]int64 // entityID → sessionID
+	retainedAvatar map[int64]bool  // session ID, retain on disconnect
+	exitAvatarView map[int64]bool  // interestMu, send exits even without another FOI
 
 	// announceMu orders space-dependent sends with space transitions: a
 	// transition holds it for writing while it queues its frames and clears
@@ -497,6 +499,8 @@ func newRuntime(cfg ServerConfig) *Server {
 		asyncPreferCompletion: true,
 		sessionAvatar:         make(map[int64]int64),
 		avatarSession:         make(map[int64]int64),
+		retainedAvatar:        make(map[int64]bool),
+		exitAvatarView:        make(map[int64]bool),
 		visibility:            visibility.NewManager(),
 		broadcastKnown:        make(map[int64]map[int64]struct{}),
 		sessionSpaceExplicit:  make(map[int64]SpaceID),
@@ -789,6 +793,10 @@ func (s *Server) SetOwner(entityID, sessionID int64) bool {
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 
+	return s.setOwnerLocked(entityID, sessionID)
+}
+
+func (s *Server) setOwnerLocked(entityID, sessionID int64) bool {
 	var control *playerControl
 	if s.Partitioned() {
 		a := s.gateway.authority(entityID)
@@ -2962,6 +2970,13 @@ func (s *Server) runInterestTick() error {
 	}
 
 	computed := s.interest.ComputeDiffsFiltered(allow)
+	// A displaced player must forget the old view even in a lobby with no FOI.
+	for sid := range s.exitAvatarView {
+		if computed[sid] == nil {
+			computed[sid] = &interest.Diff{Space: s.fallbackSessionSpaceLocked(sid)}
+		}
+		delete(s.exitAvatarView, sid)
+	}
 	if s.Partitioned() {
 		for sid := range s.worker.restoreKnown {
 			if d := computed[sid]; d != nil {

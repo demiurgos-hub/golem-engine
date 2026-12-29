@@ -150,6 +150,7 @@ func (s *Server) clearSessionSpaceLocked(sessionID int64) {
 	delete(s.spaceAckPending, sessionID)
 	delete(s.spaceAnnouncing, sessionID)
 	delete(s.foiOrphanKnown, sessionID)
+	delete(s.exitAvatarView, sessionID)
 }
 
 // releaseSpaceGate ends stream-only delta and event delivery for a session

@@ -263,6 +263,7 @@ func (w *Worker) AdmitTransfer(fn func(int64, Point) error) { w.admission = fn }
 func (w *Worker) moveSession(src *Worker, id int64) {
 	src.avatarMu.Lock()
 	sid, ok := src.avatarSession[id]
+	retained := src.retainedAvatar[sid]
 	if ok {
 		src.unlinkAvatarLocked(sid, id)
 	}
@@ -273,6 +274,9 @@ func (w *Worker) moveSession(src *Worker, id int64) {
 	w.avatarMu.Lock()
 	w.sessionAvatar[sid] = id
 	w.avatarSession[id] = sid
+	if retained {
+		w.retainedAvatar[sid] = true
+	}
 	w.avatarMu.Unlock()
 	src.interestMu.Lock()
 	foi, has := src.interest.SessionFOI(sid)

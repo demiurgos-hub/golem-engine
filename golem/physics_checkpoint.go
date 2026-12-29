@@ -940,11 +940,13 @@ func (s *Server) RestorePhysicsCheckpoint(c PhysicsCheckpoint, options PhysicsRe
 	s.closedSessions = make(map[int64]struct{})
 	// Preparations made for the replaced world report ok=false on the next
 	// drain; their sessions' lanes are refreshed then.
+	clear(s.exitAvatarView)
 	s.failSpacePreparesLocked()
 	s.interestMu.Unlock()
 	s.avatarMu.Lock()
 	s.sessionAvatar = map[int64]int64{}
 	s.avatarSession = map[int64]int64{}
+	clear(s.retainedAvatar)
 	s.avatarMu.Unlock()
 	s.eventualTrackers = nil
 	s.eventualDirtyTrackers = nil
