@@ -421,7 +421,7 @@ func (s *Server) markLifecycleStopping() {
 	if s.life == lifecycleRunning {
 		s.life = lifecycleStopping
 		s.messagesStopped.Store(true)
-		if s.Partitioned() && s.worker == nil {
+		if s.gateway != nil && s.gateway.root == s && s.gateway.snapshots.stop != nil {
 			close(s.gateway.snapshots.stop)
 			s.failSnapshotRequestsLocked()
 		}
@@ -434,6 +434,9 @@ func (s *Server) markLifecycleStopping() {
 // and panic paths via defer.
 func (s *Server) finalizeLifecycle() {
 	s.markLifecycleStopping()
+	if s.gateway != nil && s.gateway.root == s {
+		s.gateway.snapshots.writers.Wait()
+	}
 	s.discardWorkerMessages()
 	if s.runCancel != nil {
 		s.runCancel()

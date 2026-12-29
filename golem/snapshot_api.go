@@ -87,18 +87,14 @@ func (s *Server) saveSnapshot(fingerprint, path string) <-chan error {
 // ServerConfig.ReuseSnapshotRecords it goes through the server's record
 // cache.
 func (s *Server) captureSnapshot(fingerprint string) ([]byte, error) {
-	if s.Partitioned() {
-		return s.capturePartition(fingerprint)
-	}
-	if s.snapshotRecords != nil {
-		return s.snapshotRecords.Capture(s.reg.AppendIncarnated(nil), fingerprint)
-	}
-	return snapshot.CaptureSpaced(s.reg.AppendSpaced(nil), fingerprint)
+	return s.captureSynchronous(captureSequence.Add(1), fingerprint)
 }
 
 // snapshotRequest is one pending SaveSnapshotOnTick call (done set) or
 // CaptureSnapshotOnTick call (captured set).
 type snapshotRequest struct {
+	id                uint64
+	ctx               context.Context // only captures whose cancellation aborts the generation
 	fingerprint, path string
 	done              chan error
 	captured          chan capturedSnapshot
@@ -165,7 +161,15 @@ func (s *Server) drainSnapshotRequests() {
 	s.lifeMu.Unlock()
 	for _, req := range pending {
 		if req.captured != nil {
-			data, err := s.captureSnapshot(req.fingerprint)
+			if req.ctx != nil && req.ctx.Err() != nil {
+				req.captured <- capturedSnapshot{err: req.ctx.Err()}
+				continue
+			}
+			id := req.id
+			if id == 0 {
+				id = captureSequence.Add(1)
+			}
+			data, err := s.captureSynchronous(id, req.fingerprint)
 			req.captured <- capturedSnapshot{data, err}
 			continue
 		}
@@ -212,17 +216,24 @@ func (s *Server) failSnapshotRequestsLocked() {
 // itself); a caller outside the tick goroutine must wait for Run to return
 // before capturing here, or use CaptureSnapshotOnTick while the server runs.
 func (s *Server) CaptureSnapshot(fingerprint string) ([]byte, error) {
+	_, data, err := s.CaptureSnapshotWithID(fingerprint)
+	return data, err
+}
+
+// CaptureSnapshotWithID captures synchronously like CaptureSnapshot and also
+// returns the process-local ID shared by the game's snapshot hooks.
+func (s *Server) CaptureSnapshotWithID(fingerprint string) (uint64, []byte, error) {
 	if s.Partitioned() {
 		if err := s.enterPartitionCapture(); err != nil {
-			return nil, err
+			return 0, nil, err
 		}
 		defer s.preRunCaptureMu.RUnlock()
-		return s.capturePartition(fingerprint)
-	}
-	if s.enterPreRunCapture() {
+	} else if s.enterPreRunCapture() {
 		defer s.preRunCaptureMu.RUnlock()
 	}
-	return s.captureSnapshot(fingerprint)
+	id := captureSequence.Add(1)
+	data, err := s.captureSynchronous(id, fingerprint)
+	return id, data, err
 }
 
 // CaptureSnapshotOnTick is CaptureSnapshot taken on the tick goroutine for a
@@ -240,35 +251,50 @@ func (s *Server) CaptureSnapshot(fingerprint string) ([]byte, error) {
 // still runs on the tick and its bytes are dropped. On a partitioned parent
 // each Worker contributes its own local tick as in SaveSnapshotOnTick.
 func (s *Server) CaptureSnapshotOnTick(ctx context.Context, fingerprint string) ([]byte, error) {
-	if s.Partitioned() && s.worker != nil {
-		return nil, ErrPartitioned
-	}
+	_, data, err := s.captureOnTick(ctx, fingerprint, false)
+	return data, err
+}
 
+// CaptureSnapshotOnTickWithID returns a separate capture with its hook ID.
+// Cancellation aborts this request, including preparation. Never block a tick
+// on this method. A nonzero ID on error identifies staging to discard.
+func (s *Server) CaptureSnapshotOnTickWithID(ctx context.Context, fingerprint string) (uint64, []byte, error) {
+	return s.captureOnTick(ctx, fingerprint, true)
+}
+
+func (s *Server) captureOnTick(ctx context.Context, fingerprint string, isolated bool) (uint64, []byte, error) {
+	if s.Partitioned() && s.worker != nil {
+		return 0, nil, ErrPartitioned
+	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	s.lifeMu.Lock()
 	switch s.life {
 	case lifecycleRunning:
-		captured := make(chan capturedSnapshot, 1)
-		s.enqueueSnapshotLocked(snapshotRequest{fingerprint: fingerprint, captured: captured})
+		req := snapshotRequest{fingerprint: fingerprint, captured: make(chan capturedSnapshot, 1)}
+		if isolated {
+			req.ctx = ctx
+			req.id = captureSequence.Add(1)
+		}
+		s.enqueueSnapshotLocked(req)
 		s.lifeMu.Unlock()
 		select {
-		case r := <-captured:
-			return r.data, r.err
+		case r := <-req.captured:
+			return req.id, r.data, r.err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return req.id, nil, ctx.Err()
 		}
 	case lifecycleCreated:
-		// Hold Run's first tick until the capture below finishes; never
-		// capture under lifeMu, since FullUpdate is entity code.
 		s.preRunCaptureMu.RLock()
 		s.lifeMu.Unlock()
 		defer s.preRunCaptureMu.RUnlock()
-		return s.captureSnapshot(fingerprint)
+		id := captureSequence.Add(1)
+		data, err := s.captureSynchronous(id, fingerprint)
+		return id, data, err
 	default:
 		s.lifeMu.Unlock()
-		return nil, ErrServerNotRunning
+		return 0, nil, ErrServerNotRunning
 	}
 }
 

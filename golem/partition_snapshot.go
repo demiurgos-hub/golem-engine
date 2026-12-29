@@ -1,10 +1,12 @@
 package golem
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
@@ -13,6 +15,8 @@ import (
 // The pointer is the generation. A fresh slice keeps late results from an
 // aborted capture isolated from the next one.
 type partitionSnapshots struct {
+	hooked  bool // configured before Run
+	busy    bool // lifeMu, includes off-tick assembly and ordered write submission
 	active  atomic.Pointer[partitionCapture]
 	stop    chan struct{}
 	writers sync.WaitGroup
@@ -21,8 +25,11 @@ type partitionSnapshots struct {
 }
 
 type partitionCapture struct {
-	parts []workerSnapshot
-	ready chan error
+	id        uint64
+	preparing atomic.Int32
+	progress  []atomic.Uint32
+	parts     []workerSnapshot
+	ready     chan error
 	// A delete followed by ID reuse on opposite sides of the cut can
 	// produce two lifetimes, or no record at all. Track both directions.
 	deleted  sync.Map // ID -> whether the deleting Worker had captured
@@ -59,30 +66,57 @@ func (s *Server) enterPartitionCapture() error {
 // Called with lifeMu held. Only one generation may capture or submit its
 // writes at a time. Requests arriving during a capture go into the next batch.
 func (s *Server) enqueueSnapshotLocked(req snapshotRequest) {
+	if req.id == 0 && s.gateway.snapshots.hooked {
+		req.id = captureSequence.Add(1)
+	}
 	s.snapshotRequests = append(s.snapshotRequests, req)
-	if !s.Partitioned() {
+	if !s.Partitioned() && !s.gateway.snapshots.hooked {
 		s.snapshotRequestsQueued.Store(true)
 		return
 	}
-	if s.gateway.snapshots.active.Load() == nil {
+	if !s.gateway.snapshots.busy && s.gateway.snapshots.active.Load() == nil {
 		s.startPartitionCaptureLocked()
 	}
 }
 
 func (s *Server) startPartitionCaptureLocked() {
-	n := len(s.gateway.workers)
-	c := &partitionCapture{parts: make([]workerSnapshot, n), ready: make(chan error, n)}
-	pending := s.snapshotRequests
-	s.snapshotRequests = nil
 	p := &s.gateway.snapshots
-	p.active.Store(c)
+	pending := s.snapshotRequests
+	n := 1
+	// Never share a cancellable generation, or invoke one game's hooks for
+	// another request. Ordinary, hook-free mesh saves can still share a freeze.
+	if !p.hooked && pending[0].ctx == nil {
+		for n < len(pending) && pending[n].ctx == nil {
+			n++
+		}
+	}
+	s.snapshotRequests = pending[n:]
+	if len(s.snapshotRequests) == 0 {
+		s.snapshotRequests = nil
+	}
+	pending = pending[:n:n]
+	id := pending[0].id
+	if id == 0 {
+		id = captureSequence.Add(1)
+	}
+	c := s.newCapture(id)
+	p.busy = true
+	ctx := pending[0].ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() == nil {
+		p.active.Store(c)
+	}
+	timeout := s.captureTimeout()
 	p.writers.Go(func() {
-		err := c.wait(p.stop)
+		err := c.wait(ctx, p.stop, timeout)
+		p.active.CompareAndSwap(c, nil)
 		for _, req := range pending {
 			var data []byte
 			captureErr := err
 			if captureErr == nil {
-				data, captureErr = combineSnapshots(c.parts, req.fingerprint)
+				data, captureErr = s.combineCapture(c, req.fingerprint)
 			}
 			switch {
 			case req.captured != nil:
@@ -95,21 +129,32 @@ func (s *Server) startPartitionCaptureLocked() {
 		}
 		s.lifeMu.Lock()
 		defer s.lifeMu.Unlock()
-		p.active.Store(nil)
-		if s.life == lifecycleRunning && len(s.snapshotRequests) > 0 {
+		p.busy = false
+		if s.life == lifecycleRunning && len(s.snapshotRequests) > 0 && p.active.Load() == nil {
 			s.startPartitionCaptureLocked()
 		}
 	})
 }
 
-func (c *partitionCapture) wait(stop <-chan struct{}) error {
+func (c *partitionCapture) wait(ctx context.Context, stop <-chan struct{}, timeout time.Duration) error {
+	var deadline <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		deadline = timer.C
+	}
+
 	for range c.parts {
 		select {
 		case <-stop:
-			return ErrServerNotRunning
+			return c.failure(ErrServerNotRunning)
+		case <-ctx.Done():
+			return c.failure(ctx.Err())
+		case <-deadline:
+			return c.failure(context.DeadlineExceeded)
 		case err := <-c.ready:
 			if err != nil {
-				return err
+				return c.failure(err)
 			}
 		}
 	}
@@ -124,11 +169,17 @@ func (w *Worker) capturePendingSnapshot() {
 	if c == nil || c.parts[w.id].captured {
 		return
 	}
-	freeze := w.gateway.snapshots.testHookFreeze
-	if freeze == nil {
-		freeze = (*Worker).freezeSnapshot
+	err := c.prepare(w)
+	if err == nil && (c.preparing.Load() != 0 || w.gateway.snapshots.active.Load() != c) {
+		return
 	}
-	part, err := freeze(w)
+	var part workerSnapshot
+	if err == nil {
+		part, err = c.freeze(w)
+	}
+	if err == nil {
+		c.progress[w.id].Store(snapshotFrozen)
+	}
 	part.captured = true
 	c.parts[w.id] = part
 	// Exactly one send per Worker, even on failure. No Worker waits for a peer.
@@ -167,19 +218,6 @@ func (w *Worker) freezeSnapshot() (workerSnapshot, error) {
 		}
 	}
 	return part, nil
-}
-
-// capturePartition is the synchronous, quiescent path before or after Run.
-func (s *Server) capturePartition(fingerprint string) ([]byte, error) {
-	parts := make([]workerSnapshot, len(s.gateway.workers))
-	for i, w := range s.gateway.workers {
-		part, err := w.freezeSnapshot()
-		if err != nil {
-			return nil, err
-		}
-		parts[i] = part
-	}
-	return combineSnapshots(parts, fingerprint)
 }
 
 func combineSnapshots(parts []workerSnapshot, fingerprint string) ([]byte, error) {

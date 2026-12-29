@@ -59,12 +59,14 @@ type workerSimulation struct {
 // this Worker. Use the parent Server for Run, endpoint and lifecycle operations.
 type Worker struct {
 	*Server
-	scratch    []Entity
-	replicaBuf []byte
-	id         WorkerID
-	partition  *Partitioner
-	reach      interest.Reach
-	footprint  footprintState
+	snapshotPrepare func(SnapshotInfo) (bool, error)
+	snapshotCapture func(*SnapshotCapture) error
+	scratch         []Entity
+	replicaBuf      []byte
+	id              WorkerID
+	partition       *Partitioner
+	reach           interest.Reach
+	footprint       footprintState
 	// Transfers claim both execution slots between frames. Never wait on a peer.
 	gate           sync.Mutex
 	sessionMu      sync.RWMutex // admission and tick-owned session membership
@@ -467,7 +469,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 			return err
 		}
 	}
-	if w.partition != nil {
+	if w.partition != nil || w.gateway.snapshots.hooked {
 		w.capturePendingSnapshot()
 	} else {
 		s.drainSnapshotRequests()

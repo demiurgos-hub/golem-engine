@@ -41,6 +41,11 @@ func Freeze(entities []registry.IncarnatedEntity, cache *RecordCache) ([]Record,
 	return records, nil
 }
 
+// EncodeRecords encodes frozen entity records with their original spaces.
+func EncodeRecords(records []Record, fingerprint string) []byte {
+	return encode(records, fingerprint, time.Now().UnixNano())
+}
+
 // EncodePartition combines frozen space-zero records and explicit links into
 // one snapshot. Without links the result remains compatible with version 1.
 func EncodePartition(records []Record, links []AuthorityLink, fingerprint string) ([]byte, error) {

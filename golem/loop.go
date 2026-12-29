@@ -200,6 +200,10 @@ type ServerConfig struct {
 	// without it. It costs one copy of every reused state in memory. Off by
 	// default.
 	ReuseSnapshotRecords bool
+
+	// SnapshotCaptureTimeout bounds live preparation and capture with game
+	// hooks, independent of Worker progress. Zero selects ten seconds.
+	SnapshotCaptureTimeout time.Duration
 }
 
 // TickFunc is the signature for the user's per-tick game logic callback.
@@ -520,6 +524,7 @@ func NewServer(cfg ServerConfig) *Server {
 	s := newRuntime(cfg)
 	s.worker = &Worker{Server: s}
 	s.gateway = &Gateway{root: s, workers: []*Worker{s.worker}}
+	s.gateway.snapshots.stop = make(chan struct{})
 	s.gateway.attach(nil)
 	return s
 }
