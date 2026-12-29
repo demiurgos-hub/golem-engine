@@ -305,6 +305,17 @@ func (r *Runtime) CaptureSnapshotOnTick(ctx context.Context) ([]byte, error) {
 	return r.Server.CaptureSnapshotOnTick(ctx, SchemaFingerprint)
 }
 
+// CaptureSnapshotWithID returns the capture ID, owned snapshot bytes and any error.
+func (r *Runtime) CaptureSnapshotWithID() (uint64, []byte, error) {
+	return r.Server.CaptureSnapshotWithID(SchemaFingerprint)
+}
+
+// CaptureSnapshotOnTickWithID requests a cancellable capture with its own hook ID.
+// Call from outside the simulation tick.
+func (r *Runtime) CaptureSnapshotOnTickWithID(ctx context.Context) (uint64, []byte, error) {
+	return r.Server.CaptureSnapshotOnTickWithID(ctx, SchemaFingerprint)
+}
+
 // LoadSnapshot restores a schema-checked entity snapshot using the generated restore function.
 func (r *Runtime) LoadSnapshot(path string) error {
 	return r.Server.LoadSnapshot(path, SchemaFingerprint, RestoreEntity)
