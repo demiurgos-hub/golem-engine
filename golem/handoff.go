@@ -7,6 +7,7 @@ import (
 	"log"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
@@ -35,6 +36,7 @@ type handoff struct {
 	result     chan error
 	tickResult *teleportResult
 	start      time.Time
+	canceled   atomic.Bool // source deleted a member and owns completion
 }
 
 func (h *handoff) complete(err error) {
@@ -215,6 +217,13 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 	}()
 	var batch []*handoff
 	for h := range w.pending {
+		// The source can cancel while every destination tick overlaps it.
+		// Dropping the queue entry needs no access to its reservations.
+		if h.canceled.Load() {
+			delete(w.pending, h)
+			w.counters.waiting.Store(int64(len(w.pending)))
+			continue
+		}
 		if (h.tickResult != nil) == onTick {
 			if batch == nil {
 				batch = make([]*handoff, 0, len(w.pending))

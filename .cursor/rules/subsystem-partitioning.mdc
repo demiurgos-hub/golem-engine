@@ -26,6 +26,8 @@ After consecutive failed attempts to acquire a progressing source's slot, adjust
 
 Only `TeleportOnTick` offers wait for a real destination tick. Release the source gate before delivering successful completion and keep failed offers reserved until the source tick. Never let a replacement ID receive an old callback. Worker progress advances after all end hooks return.
 
+Deleting any reserved member cancels the entire offer. The source owns completion. Allow the destination to discard canceled queue entries without taking the source slot, including between ticks.
+
 For a parent snapshot, compare the two Workers' capture flags in the same generation while both execution slots are held. If only one has captured, keep the offer pending with its reservation and completion intact. Keep ticking independently. Track deletions and conflicting ID reuse until capture completes. Restore by current layout, with explicit groups on their lead's site and fresh authority and audience lifetimes. See `subsystem-golem-snapshot.mdc`.
 
 Move pending stream refreshes with the session tracker. Route ordered receipts through the Gateway to the current session Worker. Batch invalidations of retired replica feedback before loss processing and keep feedback for unrelated entities.

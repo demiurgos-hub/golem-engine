@@ -504,6 +504,7 @@ func (w *Worker) forget(id int64) {
 		w.publishFootprint()
 	}
 	if h := w.outgoing[id]; h != nil {
+		h.canceled.Store(true)
 		h.release()
 		h.complete(ErrAuthority)
 	}

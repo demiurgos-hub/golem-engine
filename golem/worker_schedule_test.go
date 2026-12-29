@@ -76,8 +76,8 @@ func TestTeleportInvalidOrdinaryTarget(t *testing.T) {
 	driveWorker(t, w)
 }
 
-func runContendedCallbacks(t *testing.T, n int, direction string) {
-	const period = 20 * time.Millisecond
+func scheduledWorkers(t *testing.T, n int) []*Worker {
+	t.Helper()
 	cfg := PartitionConfig{Bounds: Bounds{Point{-50, -50}, Point{float64(n * 100), 50}}, WorkerFOI: 5}
 	for i := range n {
 		cfg.Sites = append(cfg.Sites, Point{X: float64(i * 100)})
@@ -86,14 +86,116 @@ func runContendedCallbacks(t *testing.T, n int, direction string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ws := s.Workers()
+	for _, w := range s.Workers() {
+		w.SetRemovalSerializer(func(int64, uint64) ([]byte, error) { return []byte("gone"), nil })
+	}
+	return s.Workers()
+}
+
+func TestCanceledTeleportsReleaseDestination(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ws := scheduledWorkers(t, 2)
+		a, b := ws[0], ws[1]
+		target := TeleportTarget{Position: p.Vec3{X: 100}}
+		count := cap(b.transfers)
+		var failed, landed int
+		a.OnTick(func(float64, *Worker) {
+			// Every destination tick overlaps the source. Fill the queue with
+			// canceled offers, then send a new lifetime of the first ID.
+			defer time.Sleep(14 * time.Millisecond)
+			switch a.Tick() {
+			case 2:
+				for i := range count {
+					id := int64(i + 1)
+					if err := a.CreateEntity(person(id, 0)); err != nil {
+						t.Error(err)
+					}
+					if err := a.TeleportOnTick(id, target, func(w *Worker, e Entity, err error) {
+						if w != a || e != nil || !errors.Is(err, ErrAuthority) {
+							t.Errorf("canceled teleport %d on %d: %v, %v", id, w.ID(), e, err)
+						}
+						failed++
+					}); err != nil {
+						t.Error(err)
+					}
+					a.DeleteEntity(id)
+				}
+				if err := a.CreateEntity(person(1, 0)); err != nil {
+					t.Error(err)
+				}
+			case 5:
+				if err := a.TeleportOnTick(1, target, func(w *Worker, e Entity, err error) {
+					if w != b || e == nil || err != nil {
+						t.Errorf("replacement on %d: %v, %v", w.ID(), e, err)
+					}
+					landed++
+				}); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+		runScheduledWorkers(t, ws, time.Second)
+		if failed != count || landed != 1 || b.Stats().Pending != 0 || len(a.outgoing) != 0 || a.teleportCount != 0 {
+			t.Fatalf("canceled=%d landed=%d pending=%d outgoing=%d reserved=%d", failed, landed, b.Stats().Pending, len(a.outgoing), a.teleportCount)
+		}
+	})
+}
+
+func TestCanceledGroupOfferWhileSourceBusy(t *testing.T) {
+	ws := testWorkers(t)
+	a, b := ws[0], ws[2]
+	groupPeople(t, a, 1, 2)
+	if err := a.SetAuthorityGroup(1, 2); err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	if err := a.TeleportOnTick(1, TeleportTarget{Position: p.Vec3{X: 100}}, func(w *Worker, e Entity, err error) {
+		if w != a || e == nil || e.EntityID() != 1 || !errors.Is(err, ErrAuthority) {
+			t.Fatal("canceled group", e, err)
+		}
+		calls++
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acceptGroup(t, b)
+	a.gate.Lock()
+	a.DeleteEntity(2)
+	b.acceptPending()
+	a.gate.Unlock()
+	if len(b.pending) != 0 || calls != 0 || b.Stats().Pending != 0 {
+		t.Fatal("destination retained canceled group or completed it off tick")
+	}
+	driveWorker(t, a)
+	if calls != 1 || a.teleportCount != 0 || len(a.outgoing) != 0 {
+		t.Fatal("source did not settle canceled group")
+	}
+}
+
+func runScheduledWorkers(t *testing.T, ws []*Worker, duration time.Duration) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	results := make(chan error, len(ws))
+	for _, w := range ws {
+		go func() { results <- w.run(ctx) }()
+	}
+	time.Sleep(duration)
+	synctest.Wait()
+	cancel()
+	for range ws {
+		if err := <-results; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func runContendedCallbacks(t *testing.T, n int, direction string) {
+	const period = 20 * time.Millisecond
+	ws := scheduledWorkers(t, n)
 	start := time.Now()
 	total := 0
 	calls := make(chan string, 12)
 	for i, w := range ws {
-		w.SetRemovalSerializer(func(int64, uint64) ([]byte, error) { return []byte("gone"), nil })
 		// The last site starts just before site zero on the next period.
 		source := i == 0 && direction != "reverse" || i == n-1 && (direction == "reverse" || direction == "both")
 		dst := ws[(i+1)%n]
@@ -160,7 +262,7 @@ func runContendedCallbacks(t *testing.T, n int, direction string) {
 				}
 			}
 			if direction == "stalled" && w.Tick() == 2 {
-				<-ctx.Done()
+				time.Sleep(50 * period)
 				return
 			}
 			busy := 14 * time.Millisecond
@@ -170,23 +272,12 @@ func runContendedCallbacks(t *testing.T, n int, direction string) {
 			time.Sleep(busy)
 		})
 	}
-	results := make(chan error, n)
-	for _, w := range ws {
-		go func() { results <- w.run(ctx) }()
-	}
-	time.Sleep(40 * period)
-	synctest.Wait()
+	runScheduledWorkers(t, ws, 40*period)
 	if direction == "stalled" {
 		total = 0
 	}
 	if ws[1].progress.tick.Load() < 37 {
 		t.Errorf("healthy worker stopped")
-	}
-	cancel()
-	for range ws {
-		if err := <-results; !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
-		}
 	}
 	close(calls)
 	seen := map[string]bool{}
