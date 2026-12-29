@@ -1,5 +1,5 @@
 ---
-description: codegen — server-only Worker commands, wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, Go append encoders and generated Worker runtime bindings.
+description: codegen — server-only Worker commands, wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, Go append encoders and generated Worker gameplay and parent snapshot bindings.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -16,6 +16,8 @@ The first generated player router on a Worker handles direct dispatch until an e
 Generated player commands keep the ordinary OwnedEntity lookup. On partitioned servers decode on the current session Worker and dispatch on the current authoritative Worker through its own receiver and callbacks. Keep the decoded payload owned until completion. Report delayed routing failures through the originating lane on the session's current Worker. Keep this router independent of WorkerCommandRouter and never forward a client payload as an internal command type.
 
 Generate WorkerCommandRouter only for go-server projects that declare Worker commands. Reserve its Go identifiers alongside content and public declarations. Use concrete server-only payload types and destination-local handlers. Clone mutable request and reply fields recursively, including nested bytes. Check typed entity providers without calling getters on the sender. Invoke the getter only on the receiving tick.
+
+On a partitioned parent, generated `NewRuntime` returns only the Server binding for host and snapshot methods. Skip local encoders, command routers and events. Test the generated host against a restart with different sites.
 
 Emit `NewWorkerRuntime(*golem.Worker)` in the Go server shared template. Bind the scoped Server to keep existing receiver and command checks working on a new authority. Preserve the generated entity API and wire bytes. Exercise both dimensions in `examples/partition`.
 

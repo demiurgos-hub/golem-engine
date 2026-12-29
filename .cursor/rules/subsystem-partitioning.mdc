@@ -1,7 +1,9 @@
 ---
-description: Single-process partitioning with independent Worker ticks, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas.
+description: Single-process partitioning with independent Worker ticks, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas.
 globs:
   - golem/partition*.go
+  - golem/snapshot*.go
+  - golem/content_snapshot*.go
   - golem/worker*.go
   - golem/gateway.go
   - golem/replica*.go
@@ -13,6 +15,8 @@ alwaysApply: false
 ---
 
 # Single-process partitioning
+
+For a parent snapshot, compare the two Workers' capture flags in the same generation while both execution slots are held. If only one has captured, keep the offer pending with its reservation and completion intact. Keep ticking independently. Track deletions and conflicting ID reuse until capture completes. Restore by current layout, with explicit groups on their lead's site and fresh authority and audience lifetimes. See `subsystem-golem-snapshot.mdc`.
 
 Move pending stream refreshes with the session tracker. Route ordered receipts through the Gateway to the current session Worker. Batch invalidations of retired replica feedback before loss processing and keep feedback for unrelated entities.
 

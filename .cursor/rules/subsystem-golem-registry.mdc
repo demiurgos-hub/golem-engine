@@ -1,13 +1,16 @@
 ---
-description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and direct replication encoding and hook-free Worker withdrawal with structural history retirement.
+description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup and atomic multi-registry restore publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and direct replication encoding and hook-free Worker withdrawal with structural history retirement.
 globs:
   - golem/registry/**/*.go
+  - golem/partition_restore*.go
   - golem/handoff.go
   - golem/replicas.go
 alwaysApply: false
 ---
 
 # `golem/registry`
+
+`CommitProvisionalBatches` validates every distinct registry's batch before publishing any. Serialize multi-registry lock acquisition and keep all registry locks until publication completes. The runtime owns Worker placement, claims, final group membership and rollback of staged state.
 
 Worker withdrawal retires all pending spawn references for the entity and structural history through its last addition. Lagging readers reconcile from live state. Never leave a mutable migrated instance reachable from a previous Worker's incremental grid updates.
 

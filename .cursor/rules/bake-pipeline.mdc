@@ -1,5 +1,5 @@
 ---
-description: bake pipeline — server-only Worker commands and shared schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders and Worker-aware Go server runtimes.
+description: bake pipeline — server-only Worker commands and shared schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders and Worker-aware Go server runtimes and parent snapshot bindings.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -27,6 +27,8 @@ alwaysApply: false
 # `bake` pipeline
 
 Resolve Worker commands separately and pass them only to the Go server shared template. With otherwise identical schemas, adding a Worker command must change only the server helper output. Check all client artifacts, protocol definitions, Inspector descriptors and fingerprints for byte equality. Exercise a generated client against the server to verify isolation.
+
+Use `NewRuntime(parent)` for generated snapshot and host helpers. Keep all gameplay bindings on Workers. Changes to save file versions or regional placement must preserve schema fingerprints and client wire output.
 
 The generated `NewWorkerRuntime` binds the same encoders, router and event broadcaster to a Worker-scoped Server. The ordinary `NewRuntime` and entity `BindServer` signatures remain compatible. Bake and check the independent 2D and 3D consumers under `examples/partition/` with the local tool. Region settings stay out of schemas and wire fingerprints.
 

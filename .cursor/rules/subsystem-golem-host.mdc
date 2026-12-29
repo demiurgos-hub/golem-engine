@@ -1,12 +1,14 @@
 ---
-description: golem/host — optional process, sidecar HTTP, browser SPA, admin listener, combined replication statistics, deploy-contract (RunGame) hosting helpers and partitioned host restrictions.
-globs: golem/host/**/*.go
+description: golem/host — optional process, sidecar HTTP, browser SPA, admin listener, combined replication statistics, deploy-contract (RunGame) hosting helpers and partitioned parent snapshots.
+globs:
+  - golem/host/**/*.go
+  - codegen/go_server_host_test.go
 alwaysApply: false
 ---
 
 # `golem/host`
 
-Reject partitioned snapshots and Inspector configuration before invoking restore or starting autosave. Endpoint and listener ownership stays on the parent Server.
+Use the partitioned parent for RunGame, restore, periodic saves, admin snapshots and final saves. Reject scoped Workers and enabled Inspector configuration before restore. Sum Worker counts for startup and shutdown logging. Live custom saves use parent CaptureSnapshotOnTick outside the Worker loops. Each Worker contributes a local tick. Endpoint and listener ownership stays on the parent Server.
 
 Admin `/stats` reads session and tick summaries and `ReplicationStats()` from the parent. The parent aggregates counts and reports the minimum completed replication tick. Sum entity counts and task counters from Worker views, excluding replicas. Do not call local-only methods such as `Len` on a partitioned parent.
 
