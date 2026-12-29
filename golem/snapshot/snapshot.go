@@ -48,6 +48,8 @@ const (
 	fileFormatVersion uint32 = 1
 	// spacedFileFormatVersion adds a per-record space after the entity ID.
 	spacedFileFormatVersion uint32 = 2
+	// groupedFileFormatVersion appends explicit (lead, member) links to space-zero records.
+	groupedFileFormatVersion uint32 = 3
 )
 
 // Save collects the persistent entities from the provided slice, serializes
@@ -361,14 +363,17 @@ func (c *RecordCache) Capture(entities []registry.IncarnatedEntity, fingerprint 
 	// Drop the scratch's references to entities and state buffers until the
 	// next capture.
 	defer func() { clear(c.slots); clear(c.meta) }()
-	at := func(i int) (registry.Entity, registry.SpaceID, uint64) {
-		return entities[i].Entity, entities[i].Space, entities[i].Incarnation
-	}
-	records, err := captureRecords(len(entities), at, c)
+	records, err := captureIncarnated(entities, c)
 	if err != nil {
 		return nil, err
 	}
 	return encode(records, fingerprint, time.Now().UnixNano()), nil
+}
+
+func captureIncarnated(entities []registry.IncarnatedEntity, c *RecordCache) ([]Record, error) {
+	return captureRecords(len(entities), func(i int) (registry.Entity, registry.SpaceID, uint64) {
+		return entities[i].Entity, entities[i].Space, entities[i].Incarnation
+	}, c)
 }
 
 // prepare returns cleared scratch for n entities. Caller holds c.mu.
@@ -548,11 +553,18 @@ func encode(records []Record, fingerprint string, timestamp int64) []byte {
 			break
 		}
 	}
+	return encodeFile(records, nil, fingerprint, timestamp, version)
+}
+
+func encodeFile(records []Record, links []AuthorityLink, fingerprint string, timestamp int64, version uint32) []byte {
 	// Usually one allocation: the payload plus an allowance for each record's
 	// varints (ID, space and two lengths); append grows it if that falls short.
 	size := len(magic) + 3*binary.MaxVarintLen64 + len(fingerprint)
 	for i := range records {
 		size += 16 + len(records[i].TypeName) + len(records[i].StateData)
+	}
+	if len(links) > 0 {
+		size += binary.MaxVarintLen32 + len(links)*2*binary.MaxVarintLen64
 	}
 	w := (&pb.Writer{}).Grow(size)
 	w.Raw(magic[:])
@@ -567,6 +579,13 @@ func encode(records []Record, fingerprint string, timestamp int64) []byte {
 		}
 		w.String(rec.TypeName)
 		w.Bytes(rec.StateData)
+	}
+	if version == groupedFileFormatVersion {
+		w.Uint32(uint32(len(links)))
+		for _, link := range links {
+			w.Int64(link.Lead)
+			w.Int64(link.Member)
+		}
 	}
 	return w.Finish()
 }
@@ -587,6 +606,10 @@ func Load(path, expectedFingerprint string) ([]Record, error) {
 // Returned records may borrow data; retain the bytes unchanged until
 // restoration completes.
 func Decode(data []byte, expectedFingerprint string) ([]Record, error) {
+	return decode(data, expectedFingerprint, nil)
+}
+
+func decode(data []byte, expectedFingerprint string, links *[]AuthorityLink) ([]Record, error) {
 	r, spaced, storedFingerprint, err := decodeHeader(data)
 	if err != nil {
 		return nil, err
@@ -625,6 +648,22 @@ func Decode(data []byte, expectedFingerprint string) ([]Record, error) {
 		}
 		records = append(records, rec)
 	}
+	if r.grouped {
+		if links == nil {
+			return nil, fmt.Errorf("snapshot: authority groups require partitioned restoration")
+		}
+		n := r.number()
+		if r.err != nil || n == 0 || n >= count || n > uint64(len(r.data)/2) {
+			return nil, fmt.Errorf("snapshot: invalid authority link count")
+		}
+		*links = make([]AuthorityLink, n)
+		for i := range *links {
+			(*links)[i] = AuthorityLink{Lead: int64(r.number()), Member: int64(r.number())}
+			if r.err != nil {
+				return nil, fmt.Errorf("snapshot: authority link %d: %w", i, r.err)
+			}
+		}
+	}
 	if len(r.data) != 0 {
 		return nil, fmt.Errorf("snapshot: trailing data")
 	}
@@ -659,8 +698,9 @@ func decodeHeader(data []byte) (*snapshotReader, bool, string, error) {
 	if r.err != nil {
 		return nil, false, "", r.err
 	}
-	if version != uint64(fileFormatVersion) && version != uint64(spacedFileFormatVersion) {
-		return nil, false, "", fmt.Errorf("snapshot: unsupported format version %d (expected %d or %d)", version, fileFormatVersion, spacedFileFormatVersion)
+	r.grouped = version == uint64(groupedFileFormatVersion)
+	if !r.grouped && version != uint64(fileFormatVersion) && version != uint64(spacedFileFormatVersion) {
+		return nil, false, "", fmt.Errorf("snapshot: unsupported format version %d (expected 1, 2 or 3)", version)
 	}
 
 	_ = r.number() // timestamp (informational; not validated)
@@ -673,8 +713,9 @@ func decodeHeader(data []byte) (*snapshotReader, bool, string, error) {
 }
 
 type snapshotReader struct {
-	data []byte
-	err  error
+	grouped bool
+	data    []byte
+	err     error
 }
 
 func (r *snapshotReader) number() uint64 {
