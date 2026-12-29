@@ -77,3 +77,42 @@ func TestWorkerStallReadiness(t *testing.T) {
 		<-done
 	}
 }
+
+func TestOrdinaryWorkerStallReadiness(t *testing.T) {
+	srv := golem.NewServer(golem.ServerConfig{TickRate: 150})
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	blocked, resume := make(chan struct{}), make(chan struct{})
+	srv.OnTickEnd(func(tick uint64, _ time.Duration) {
+		if tick == 2 {
+			close(blocked)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+			}
+		}
+	})
+	admin, _ := newTestAdmin(t, AdminOptions{WorkerStallTimeout: 80 * time.Millisecond, Snapshot: func(context.Context) error { t.Error("snapshot during stall"); return nil }}, srv)
+	admin.ready.Store(true)
+	plain, _ := newTestAdmin(t, AdminOptions{}, srv)
+	plain.ready.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-blocked:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	waitFor(t, "ordinary stall", func() bool { return serveAdmin(t, admin, "GET", "/ready", "").body["reason"] == "worker_stalled" })
+	stats := serveAdmin(t, admin, "GET", "/stats", "")
+	workers := stats.body["workers"].([]any)
+	w := workers[0].(map[string]any)
+	if len(workers) != 1 || w["id"] != float64(0) || w["tick"] != float64(1) || w["stalled"] != true || w["age_ms"].(float64) < 80 {
+		t.Fatal(stats.raw)
+	}
+	if serveAdmin(t, plain, "GET", "/ready", "").status != 200 || serveAdmin(t, admin, "GET", "/live", "").status != 200 || serveAdmin(t, admin, "GET", "/ready", "").status != 503 || serveAdmin(t, admin, "POST", "/snapshot", "").status != 503 {
+		t.Fatal("wrong stall gates")
+	}
+	close(resume)
+	waitFor(t, "ordinary recovery", func() bool { return serveAdmin(t, admin, "GET", "/ready", "").status == 200 })
+}

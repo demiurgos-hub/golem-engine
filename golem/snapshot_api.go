@@ -172,7 +172,7 @@ func (s *Server) drainSnapshotRequests() {
 	for _, req := range pending {
 		if req.captured != nil {
 			if req.ctx != nil && req.ctx.Err() != nil {
-				req.captured <- capturedSnapshot{err: req.ctx.Err()}
+				req.fail(req.ctx.Err())
 				continue
 			}
 			id := req.id
@@ -187,15 +187,19 @@ func (s *Server) drainSnapshotRequests() {
 	}
 }
 
+func (req snapshotRequest) fail(err error) {
+	if req.captured != nil {
+		req.captured <- capturedSnapshot{err: err}
+	} else {
+		req.done <- err
+	}
+}
+
 // failSnapshotRequestsLocked answers every pending request with
 // ErrServerNotRunning. Caller holds lifeMu after the loop has stopped.
 func (s *Server) failSnapshotRequestsLocked() {
 	for _, req := range s.snapshotRequests {
-		if req.captured != nil {
-			req.captured <- capturedSnapshot{err: ErrServerNotRunning}
-			continue
-		}
-		req.done <- ErrServerNotRunning
+		req.fail(ErrServerNotRunning)
 	}
 	s.snapshotRequests = nil
 	s.snapshotRequestsQueued.Store(false)

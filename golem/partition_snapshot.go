@@ -145,10 +145,10 @@ func (s *Server) startPartitionCaptureLocked() {
 				data, captureErr = s.combineCapture(c, req.fingerprint)
 			}
 			switch {
-			case req.captured != nil:
-				req.captured <- capturedSnapshot{data, captureErr}
 			case captureErr != nil:
-				req.done <- captureErr
+				req.fail(captureErr)
+			case req.captured != nil:
+				req.captured <- capturedSnapshot{data: data}
 			default:
 				forwardSnapshotResult(writeSnapshotAsync(req.path, data), req.done)
 			}

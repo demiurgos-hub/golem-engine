@@ -143,12 +143,8 @@ func (s *Server) captureSynchronous(id uint64, fp string) ([]byte, error) {
 		defer p.direct.Add(-1)
 		if s.Partitioned() {
 			parts := make([]workerSnapshot, len(s.gateway.workers))
-			for i, w := range s.gateway.workers {
-				part, err := w.freezeSnapshot()
-				if err != nil {
-					return nil, err
-				}
-				parts[i] = part
+			if err := s.freezeWorkers(parts, (*Worker).freezeSnapshot); err != nil {
+				return nil, err
 			}
 			return combineSnapshots(parts, nil, fp)
 		}
@@ -195,12 +191,22 @@ func (s *Server) freezeSynchronous(c *partitionCapture) error {
 	if c.preparing.Load() != 0 {
 		return c.failure(ErrSnapshotNotReady)
 	}
-	for _, w := range s.gateway.workers {
+	return s.freezeWorkers(c.parts, func(w *Worker) (workerSnapshot, error) {
 		part, err := c.freeze(w)
 		if err != nil {
-			return fmt.Errorf("snapshot %d Worker %d: %w", id, w.id, err)
+			return workerSnapshot{}, fmt.Errorf("snapshot %d Worker %d: %w", id, w.id, err)
 		}
-		c.parts[w.id] = part
+		return part, nil
+	})
+}
+
+func (s *Server) freezeWorkers(parts []workerSnapshot, freeze func(*Worker) (workerSnapshot, error)) error {
+	for i, w := range s.gateway.workers {
+		part, err := freeze(w)
+		if err != nil {
+			return err
+		}
+		parts[i] = part
 	}
 	return nil
 }

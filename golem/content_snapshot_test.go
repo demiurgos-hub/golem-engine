@@ -198,3 +198,52 @@ func TestContentSnapshotPreservesPreviousGeneration(t *testing.T) {
 		t.Fatal("physics world accepted entity-only save")
 	}
 }
+
+func TestOrdinaryContentSnapshotLiveHooks(t *testing.T) {
+	s := NewServer(ServerConfig{TickRate: 100})
+	hash, path := strings.Repeat("a", 64), filepath.Join(t.TempDir(), "manifest")
+	e := &meshEntity{walkingEntity: person(1, 0)}
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	var prepared SnapshotInfo
+	s.Worker().OnSnapshotPrepare(func(info SnapshotInfo) (bool, error) { prepared = info; return info.Tick == 2, nil })
+	s.Worker().OnSnapshotCapture(func(c *SnapshotCapture) error {
+		if prepared != c.SnapshotInfo || c.Tick != 2 || !s.Worker().Snapshotting() {
+			t.Error("incoherent content hook")
+		}
+		return c.PutBlock("clock", []byte{byte(c.Tick)})
+	})
+	results := make(chan (<-chan error), 2)
+	s.OnTickStart(func(tick uint64) {
+		if tick <= 2 {
+			e.private = int(tick)
+			results <- s.SaveContentSnapshot("fp", hash, path)
+			e.private = 99
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.Run(ctx) }()
+	defer func() { cancel(); <-stopped }()
+	for _, want := range []error{ErrSnapshotNotReady, nil} {
+		select {
+		case ch := <-results:
+			if err := <-ch; !errors.Is(err, want) {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	dst := NewServer(ServerConfig{})
+	var clock []byte
+	dst.OnSnapshotRestore(func(blocks snapshot.Blocks) (func(), error) { return func() { clock = blocks["clock"] }, nil })
+	if err := dst.LoadContentSnapshot(path, "fp", hash, restoreMeshEntity); err != nil {
+		t.Fatal(err)
+	}
+	entity, ok := dst.Get(1)
+	if !ok || entity.(*meshEntity).private != 2 || !bytes.Equal(clock, []byte{2}) {
+		t.Fatal("wrong content state", entity, clock)
+	}
+}

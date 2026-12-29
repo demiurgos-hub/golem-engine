@@ -27,7 +27,8 @@ type contentSnapshotManifest struct {
 // immutable snapshot and a content-pinned manifest asynchronously, manifest last.
 // On a partitioned parent, live saves queue a capture on each Worker. Never
 // wait on the result from a Worker tick. On ordinary servers call at startup
-// or on the tick owner. Before Run, a concurrent Run waits for
+// or on the tick owner. Synchronous captures with hooks can return
+// ErrSnapshotNotReady, as for SaveSnapshot. Before Run, a concurrent Run waits for
 // the capture before its first tick. The channel yields exactly one error.
 // Save calls sharing a manifest path must be serialized by the host. Old data
 // files remain available; this helper never deletes previous checkpoint evidence.
@@ -107,40 +108,25 @@ func writeContentSnapshot(path, fingerprint, contentHash string, data []byte) er
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
-	} else {
-		temp, err := os.CreateTemp(dir, ".content-data-*")
-		if err != nil {
-			return err
-		}
-		tempPath := temp.Name()
-		defer os.Remove(tempPath)
-		if _, err = temp.Write(data); err != nil {
-			temp.Close()
-			return err
-		}
-		if err = temp.Sync(); err != nil {
-			temp.Close()
-			return err
-		}
-		if err = temp.Close(); err != nil {
-			return err
-		}
-		if err = os.Rename(tempPath, dataPath); err != nil {
-			return err
-		}
+	} else if err := replaceContentFile(dataPath, ".content-data-*", data); err != nil {
+		return err
 	}
 	manifest := contentSnapshotManifest{Version: 1, SchemaFingerprint: fingerprint, ContentHash: contentHash, Snapshot: name, SnapshotHash: hash}
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err
 	}
-	temp, err := os.CreateTemp(dir, ".content-manifest-*")
+	return replaceContentFile(path, ".content-manifest-*", encoded)
+}
+
+func replaceContentFile(path, pattern string, data []byte) error {
+	temp, err := os.CreateTemp(filepath.Dir(path), pattern)
 	if err != nil {
 		return err
 	}
 	tempPath := temp.Name()
 	defer os.Remove(tempPath)
-	if _, err = temp.Write(encoded); err != nil {
+	if _, err = temp.Write(data); err != nil {
 		temp.Close()
 		return err
 	}
