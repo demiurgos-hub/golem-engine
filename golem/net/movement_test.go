@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"testing"
-	"time"
 
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
@@ -21,7 +20,7 @@ func TestMovementSlabMixedSessions(t *testing.T) {
 			s.movement = timed
 			var w StreamWakes
 			owner := &countingReleaser{}
-			if err := w.SendMovementSlabPrevalidated(s, 99, slab, frames, owner, time.Now(), 1<<32+7); err != nil {
+			if err := w.SendMovementSlabPrevalidated(s, 99, slab, frames, owner, 1<<32+7); err != nil {
 				t.Fatal(err)
 			}
 			w.Flush()
@@ -62,7 +61,7 @@ func TestMovementPackedBoundary(t *testing.T) {
 		s := newSession(1, rel, dg, rel.Close)
 		s.movement = timed
 		var wakes StreamWakes
-		if err := wakes.SendMovementSlabPrevalidated(s, 99, slab, []SlabFrame{{Len: 583}, {Off: 583, Len: 583}}, nil, time.Now(), 6); err != nil {
+		if err := wakes.SendMovementSlabPrevalidated(s, 99, slab, []SlabFrame{{Len: 583}, {Off: 583, Len: 583}}, nil, 6); err != nil {
 			t.Fatal(err)
 		}
 		wakes.Flush()

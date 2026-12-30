@@ -1,10 +1,6 @@
 package net
 
-import (
-	"time"
-
-	"github.com/demiurgos-hub/golem-engine/internal/netwire"
-)
+import "github.com/demiurgos-hub/golem-engine/internal/netwire"
 
 // MovementSamples reports the immutable compact protocol selected at upgrade.
 func (s *Session) MovementSamples() bool { return s != nil && s.movement }
@@ -44,7 +40,7 @@ func FinishMovementBatch(data []byte, batch uint64) []byte {
 
 // SendMovementSlabPrevalidated queues one complete compact record per descriptor.
 // The writer projects shared records into the negotiated framing in its own scratch.
-func (b *StreamWakes) SendMovementSlabPrevalidated(s *Session, token uint64, slab []byte, frames []SlabFrame, owner Releaser, now time.Time, batch uint64) error {
+func (b *StreamWakes) SendMovementSlabPrevalidated(s *Session, token uint64, slab []byte, frames []SlabFrame, owner Releaser, batch uint64) error {
 	accepted, err := s.queueEventualSlab(token, slab, frames, owner, b, batch)
 	if !accepted && owner != nil {
 		owner.Release()

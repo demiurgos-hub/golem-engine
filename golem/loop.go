@@ -3245,7 +3245,6 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 	hasOwnership := len(ownershipPending) > 0
 	hasResyncs := len(resyncs) > 0
 	spawnGen := s.spawnGen
-	now := time.Now()
 
 	var wakes golemnet.StreamWakes
 	defer wakes.Flush()
@@ -3315,6 +3314,32 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		pendingBytes := 0
 		var compactReplicas replicaVolume
 
+		disconnected := false
+
+		flushDatagram := func() error {
+			if len(pendingChanges) == 0 {
+				return nil
+			}
+			token := s.nextEventualStateToken()
+			owner := takeSlabRef()
+			if err := wakes.SendMovementSlabPrevalidated(entry.Session, token, slab.buf, slabFrames[fStart:len(slabFrames)], owner, s.movementBatch); err != nil {
+				if isDisconnectedSessionSend(err) {
+					disconnected = true
+					return nil
+				}
+				return err
+			}
+			tracker.markSent(token, pendingChanges)
+			s.commitCompact(compactReplicas, 0)
+			compactReplicas = replicaVolume{}
+			total.datagramBatchedFrames += len(pendingChanges)
+			total.datagramWirePayloads++
+			pendingChanges = pendingChanges[:0]
+			fStart = len(slabFrames)
+			pendingBytes = 0
+			return nil
+		}
+
 		// Zero-copy pointer-free SlabFrame fast path for steady-state WebTransport
 		// sessions with only stayed compact deltas and no requeued loss state.
 		if isWT && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd &&
@@ -3326,8 +3351,8 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			if cap(slabFrames)-fStart < len(stayedSlots) {
 				slabFrames = slices.Grow(slabFrames, len(stayedSlots))
 			}
-			dstFrames := slabFrames[fStart : fStart+len(stayedSlots)]
-			nFrames := 0
+			// A full packet is still a steady-state session. Only leave this
+			// loop for records that need recipient-specific resolution.
 			needGeneral := false
 			for i, slot := range stayedSlots {
 				sh := &slotHot[slot]
@@ -3337,39 +3362,35 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				flags := sh.AuthLenFlags
 				fLen := int(flags & registry.SlotDeltaLenMask)
 				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 ||
-					outstanding.mask(sh.ID)&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) ||
-					pendingBytes+fLen > maxDatagramPayload {
+					outstanding.mask(sh.ID)&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) {
 					// Keep the unpublished prefix. This path has no visibility or
 					// ownership changes to reconcile before packing the suffix.
 					stayedSlots = stayedSlots[i:]
 					needGeneral = true
 					break
 				}
-				dstFrames[nFrames] = golemnet.SlabFrame{Off: sh.AuthOff, Len: uint32(fLen)}
-				nFrames++
+				if pendingBytes+fLen > maxDatagramPayload {
+					if err := flushDatagram(); err != nil {
+						return err
+					}
+					if disconnected {
+						break
+					}
+				}
+				slabFrames = append(slabFrames, golemnet.SlabFrame{Off: sh.AuthOff, Len: uint32(fLen)})
 				pendingChanges = append(pendingChanges, eventualStateChange{id: sh.ID, mask: sh.Mask})
 				pendingBytes += fLen
 				if flags&replicaSlot != 0 {
 					compactReplicas.add(fLen)
 				}
 			}
-			slabFrames = slabFrames[:fStart+nFrames]
+			if disconnected {
+				continue
+			}
 			if !needGeneral {
-				if nFrames == 0 {
-					continue
-				}
-				token := s.nextEventualStateToken()
-				owner := takeSlabRef()
-				if err := wakes.SendMovementSlabPrevalidated(entry.Session, token, slab.buf, slabFrames[fStart:len(slabFrames)], owner, now, s.movementBatch); err != nil {
-					if isDisconnectedSessionSend(err) {
-						continue
-					}
+				if err := flushDatagram(); err != nil {
 					return err
 				}
-				tracker.markSent(token, pendingChanges)
-				s.commitCompact(compactReplicas, 0)
-				total.datagramBatchedFrames += nFrames
-				total.datagramWirePayloads++
 				continue
 			}
 		}
@@ -3525,32 +3546,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		}
 		clear(fallbackStreamFrames)
 		fallbackStreamFrames = fallbackStreamFrames[:0]
-		disconnected := false
 		streamReplicas = replicaStreamBatch{}
-
-		flushDatagram := func() error {
-			if len(pendingChanges) == 0 {
-				return nil
-			}
-			token := s.nextEventualStateToken()
-			owner := takeSlabRef()
-			if err := wakes.SendMovementSlabPrevalidated(entry.Session, token, slab.buf, slabFrames[fStart:len(slabFrames)], owner, now, s.movementBatch); err != nil {
-				if isDisconnectedSessionSend(err) {
-					disconnected = true
-					return nil
-				}
-				return err
-			}
-			tracker.markSent(token, pendingChanges)
-			s.commitCompact(compactReplicas, 0)
-			compactReplicas = replicaVolume{}
-			total.datagramBatchedFrames += len(pendingChanges)
-			total.datagramWirePayloads++
-			pendingChanges = pendingChanges[:0]
-			fStart = len(slabFrames)
-			pendingBytes = 0
-			return nil
-		}
 
 		for _, slot := range stayedSlots {
 			sh := &slotHot[slot]

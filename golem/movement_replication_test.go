@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -230,5 +231,88 @@ func TestMovementUpgradeFallback(t *testing.T) {
 				t.Fatal(enabled, q)
 			}
 		}
+	}
+}
+
+func TestMovementAcrossPacketBoundaries(t *testing.T) {
+	s, _, _, _ := replicationTestPeerWith(t, ServerConfig{TickRate: 60, CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram, SendMovementSamples: true})
+	peer, _, sid := dialReplicationQuery(t, s, "?golem_movement=1")
+	var movers [7]*timedMover
+	for i := range movers {
+		e := &timedMover{parityDirect: &parityDirect{parityEntity: &parityEntity{padding: 570}}}
+		e.id = int64(i + 1)
+		if err := s.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		movers[i] = e
+	}
+	s.AssignFOI(sid, 1, 16, 2)
+	step := func(tick uint64) {
+		s.tick = tick
+		s.beginServerTick()
+		s.movementBatch = tick
+		if err := s.runInterestTick(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step(40)
+	for i, e := range movers {
+		e.tick = 41
+		mask := uint64(1)
+		if i == len(movers)-1 {
+			mask |= 4
+		} // public projection after several full packets
+		e.change(mask)
+	}
+	step(41)
+	read := func(tick uint32) (uint64, []byte) {
+		t.Helper()
+		p, err := netwire.DecodePacket(receiveReplicationDatagram(t, peer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames, low, ok := netwire.SplitMovementBatch(p.Payload)
+		if !ok || low != tick {
+			t.Fatal("batch", low, tick)
+		}
+		var ids []byte
+		for len(frames) > 0 {
+			rec, rest, age, ok := netwire.NextMovementRecord(frames, len(ids) == 0)
+			if !ok || len(rec) != 574 || rec[2] != 1 || uint32(age) != tick-40 {
+				t.Fatal("bad projection", len(rec), age)
+			}
+			ids = append(ids, rec[0])
+			frames = rest
+		}
+		return p.StateToken, ids
+	}
+	var lost []byte
+	var feedback []golemnet.EventualStateDelivery
+	seen := map[byte]bool{}
+	for i := range 4 {
+		token, ids := read(41)
+		if i == 1 {
+			lost = ids
+		}
+		feedback = append(feedback, golemnet.EventualStateDelivery{Token: token, Delivered: i != 1})
+		for _, id := range ids {
+			if seen[id] || id < 1 || id > 7 {
+				t.Fatal("unexpected id", id)
+			}
+			seen[id] = true
+		}
+	}
+	if len(seen) != 7 || len(lost) != 2 {
+		t.Fatal(seen, lost)
+	}
+	slices.Reverse(feedback)
+	s.enqueueEventualStateFeedback(&Session{ID: sid}, feedback)
+	s.applyEventualFeedbackInbox()
+	step(44)
+	_, retry := read(44)
+	slices.Sort(retry)
+	slices.Sort(lost)
+	if !slices.Equal(lost, retry) {
+		t.Fatal(lost, retry)
 	}
 }
