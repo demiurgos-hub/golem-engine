@@ -17,7 +17,13 @@ func (l *Listener) MovementBenchPeer(id int64, timed bool) *Session {
 // MovementBenchDrain assembles complete packets and returns their wire sizes.
 // Drain transport state in order to isolate replication from network latency.
 func (s *Session) MovementBenchDrain(ack func(uint64)) (int, int) {
-	var count, size int
+	count, size, _ := s.MovementBenchDrainAll(ack)
+	return count, size
+}
+
+// MovementBenchDrainAll also counts logical stream bytes, including heartbeats.
+func (s *Session) MovementBenchDrainAll(ack func(uint64)) (int, int, int) {
+	var count, size, stream int
 	for {
 		item, ok := s.eventualQ.pop()
 		if !ok {
@@ -37,11 +43,14 @@ func (s *Session) MovementBenchDrain(ack func(uint64)) (int, int) {
 		ack(item.token)
 	}
 	for {
-		_, owner, ok := s.streamQ.popForPump(&s.streamPump)
+		frames, owner, ok := s.streamQ.popForPump(&s.streamPump)
 		if !ok {
 			break
 		}
+		for _, frame := range frames {
+			stream += len(frame)
+		}
 		s.streamQ.finishPump(&s.streamPump, owner)
 	}
-	return count, size
+	return count, size, stream
 }

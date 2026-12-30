@@ -28,15 +28,17 @@ integrations:
   go-server: {out: server, package: server}
 """)
     timed = mode in ("timed", "mixed")
+    sampled = timed or mode.endswith("-sampled")
     (work / "entities").mkdir()
     (work / "entities/mover.yaml").write_text(
-        "entity: Mover\n" + ("movement_sample: [yaw]\n" if timed else "")
+        "entity: Mover\n" + ("movement_sample: [yaw]\n" if sampled else "")
         + "vars:\n" + "".join(f"  {field}: {{type: float, tag: {i}}}\n"
                               for i, field in enumerate(("a", "b", "c", "d", "yaw"), 1))
+        + "  padding: {type: bytes, tag: 6}\n"
     )
     run(work / "bake")
     (work / "server/generated_test.go").write_text((HERE / "generated_test.go").read_text())
-    flags = {"clock": mode != "off", "timed": timed, "mixed": mode == "mixed"}
+    flags = {"clock": not mode.startswith("off"), "timed": timed, "mixed": mode == "mixed"}
     config = "package server\n" + f'import "{MODULE}/golem"\n'
     config += "".join(f"const {k} = {str(v).lower()}\n" for k, v in flags.items())
     config += f"const header = {34 if timed else 30}\n"
@@ -47,8 +49,8 @@ integrations:
     for package, file in (("golem", "driver.go"), ("golem/net", "session.go")):
         source = (HERE / file).read_text()
         if not (root / "golem/net/movement.go").exists():
-            if timed:
-                raise ValueError("timed modes require movement support")
+            if sampled:
+                raise ValueError("sampled modes require movement support")
             source = "".join(line for line in source.splitlines(True)
                              if "s.movementBatch" not in line and "s.movement =" not in line)
         (work / file).write_text(source)
@@ -61,7 +63,7 @@ integrations:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("engine", type=Path)
-    parser.add_argument("mode", choices=("off", "clock", "timed", "mixed"))
+    parser.add_argument("mode", choices=("off", "off-sampled", "clock", "clock-sampled", "timed", "mixed"))
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:

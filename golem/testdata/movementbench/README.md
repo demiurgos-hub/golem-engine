@@ -10,76 +10,110 @@ go test ./golem-go-client -run '^$' -bench MovementPlayback -benchmem
 
 ## Generated movement qualification
 
-The generated fixture builds the engine's own `golem-bake`, generates a 3D mover, then compiles the consumer against that exact source tree. No engine checkout is edited. Use a clean archive of `develop` at the comparison revision for `$BASE`. Run these commands from the candidate module root on Linux with `GOWORK=off`.
+Run on Linux from the candidate module root with `GOWORK=off`. Point `BASE` to an unmodified archive of the reference engine. The generator builds each engine's own `golem-bake` and uses a Go overlay for the fixture. The modes below use the same four in-memory WebTransport peers and generated entity layout, with or without the optional sample tick.
 
 ```sh
-tool=golem/testdata/movementbench/generated.py
+export GOWORK=off
+dir=golem/testdata/movementbench
 out=$(mktemp -d)
-python3 "$tool" "$BASE" off "$out/base"
-for mode in off clock timed mixed; do
-    python3 "$tool" . "$mode" "$out/$mode"
+python3 "$dir/generated.py" "$BASE" off "$out/base"
+for mode in off off-sampled clock clock-sampled timed mixed; do
+    python3 "$dir/generated.py" . "$mode" "$out/$mode"
 done
-for mode in base off clock timed mixed; do
-    GOLEM_REPORT_LATENCY=1 taskset -c 2 "$out/$mode" -test.run '^$' \
-        -test.bench BenchmarkGenerated -test.benchtime=10000x -test.benchmem -test.cpu=1
-done
+focus='^BenchmarkGenerated$/^direct$/^60Hz$/^200$'
+python3 "$dir/compare.py" "$out" --bench "$focus" --reports 15000 > "$out/focus.csv"
+python3 "$dir/compare.py" "$out" > "$out/matrix.csv"
+python3 "$dir/compare.py" "$out" --reports 1000 --ack-ticks 4 --sparse --oversized > "$out/sparse.csv"
+python3 "$dir/compare.py" "$out" --bench "$focus" --rounds 14 --reports 30000 > "$out/extended.csv"
 ```
 
-All four observers see every entity. On a reporting step, the generated setters change XYZ and yaw. The four dormant scalars put yaw in bit 7. IDs and revisions start at 65,536, so the four-byte prefix and compact record total 32 bytes. Each report includes the cost of the interim quiet ticks at 20 Hz. Direct and embedded wrapper variants run separately. Off and clock-only schemas omit the movement declaration. Timed enables all four peers. Mixed enables two peers and reports every hundredth packet lost to the real tracker, with immediate positive feedback for the others. The measured packet counts include retries. The overlay supplies in-memory sessions and drains them synchronously. Separate tests exercise real WebTransport.
+- **Base** runs the reference. **Off** and **clock** omit the schema declaration. **Off-sampled** and **clock-sampled** declare `movement_sample: [yaw]` with movement transmission disabled. Clock modes publish reliable server ticks.
+- **Timed** enables movement on all four peers. **Mixed** enables it on two peers and reports every hundredth packet lost to the tracker across the four peers. Compare timed to clock-sampled to isolate enabling timing on an already opted-in type. Compare off-sampled to off for the cost of the schema declaration alone.
+- All peers see every mover. Each period includes setters, interest, encoding, packing, queueing, packet assembly and feedback. At 20 Hz the cost includes two additional quiet simulation steps. IDs and revisions start at 65,536. XYZ and yaw change together in the dense run. Four other scalar fields put yaw at bit 7. A compact record including the prefix is 32 bytes.
+- The second matrix delays tracker feedback by four 60 Hz simulation ticks (about 67 ms). The ring retires due tokens before replication, including on quiet steps. `--sparse` changes yaw every third report and a separate public scalar every fifth, staggered across movers. `--oversized` alternates 1,200 and 1,201 bytes on the last mover every twentieth report to force stream fallback. The three options can run independently. The driver reports index builds, packet loss and stream payload bytes including clock messages. It drains the transport synchronously, so the delay applies to replication tracking only.
+- Each binary runs on logical CPU 2 by default. Change it with `--cpu`. The script rotates the first mode each round. The benchmark measures process user plus system CPU with Linux `getrusage` and elapsed time over the same loop. Setup, warmup, process startup, sockets, QUIC and rendering are excluded. Use `GOLEM_REPORT_LATENCY=1` on an individual binary for a separate 10,000-period percentile pass.
 
-### CPU and allocations
+### Measured server cost
 
-Ubuntu 26.04, Linux 6.18.33.2 under WSL2, Intel Core Ultra 9 275HX, Go 1.26.12. The reference was `04867d64`. Each binary ran on logical CPU 2. At 200 direct movers reporting at 60 Hz we rotated the four modes through 12 rounds of 30,000 report periods each. Process CPU is the sum of child user and system time divided by the report count, including process startup and warmup. The benchmark includes setters, interest, encoding, packing, queueing, packet assembly and feedback. It excludes sockets, QUIC, real scheduling delays and rendering.
+Ubuntu 26.04 under WSL2, Linux 6.18.33.2 x86-64, Intel Core Ultra 9 275HX, Go 1.26.12. Reference `04867d64`, candidate runtime and generator `64235eab`. Values are medians. A report covers all four observers. The first table uses 200 direct movers at 60 Hz, dense updates and immediate feedback.
 
-| Mode | CPU µs/report, median | Range | Bytes allocated/report | Allocations/report |
-| --- | ---: | ---: | ---: | ---: |
-| Develop | 29.56 | 26.93–34.46 | 0 | 0 |
-| Disabled | 30.04 | 27.62–32.98 | 0 | 0 |
-| Clock only | 31.14 | 27.86–35.38 | 40 | 2 |
-| Timed | 30.02 | 27.34–34.78 | 40 | 2 |
+| Mode | CPU µs, 7 × 15k | CPU µs, 14 × 30k | Elapsed µs, 14 × 30k | CPU range µs, 14 × 30k | B/report | Allocations/report |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| base | 26.35 | 28.49 | 28.54 | 26.04–46.41 | 0 | 0 |
+| off | 27.76 | 27.43 | 27.45 | 26.42–44.56 | 0 | 0 |
+| off-sampled | 27.49 | 28.28 | 28.31 | 25.93–41.28 | 0 | 0 |
+| clock | 29.00 | 29.07 | 29.07 | 26.57–43.54 | 40 | 2 |
+| clock-sampled | 27.32 | 29.86 | 29.86 | 26.19–47.82 | 40 | 2 |
+| timed | 28.10 | 29.63 | 29.64 | 26.38–39.52 | 40 | 2 |
+| mixed | 36.72 | 38.87 | 38.91 | 35.71–66.10 | 42 | 2 |
 
-The timed median was 1.56% above develop and the disabled median was 1.63% above develop. Both differences fall within the run-to-run spread. **These results establish neither the sub-1% CPU target nor disabled-path equivalence.** Repeat the interleaved runs on an isolated native Linux host before making either claim.
+In the longer dense runs, timed CPU relative to base was +4.00%, off was -3.73% and off-sampled was -0.75%. Timed relative to clock-sampled was -0.78%. These are ratios of medians. The shorter focused timed comparison gave +6.66%. Measuring CPU and elapsed over the same loop largely resolves the discrepancy between those metrics within a trial. Run-to-run variation remains large. **Neither sub-1% CPU overhead nor disabled-path equivalence is established.** Repeat on isolated native Linux before making a capacity claim.
 
-The calibrated matrix below reports median **elapsed** microseconds per report from five rounds at 250 ms per case, rotating process order. These runs used the multi-packet steady-state path at `6b0f356`. The later guard against rescanning previously queued records affects only a switch from ordinary to exceptional records within one pass.
+### CPU across workloads
 
-| Encoder | Hz | Entities | Develop | Disabled | Clock only | Timed | Mixed with loss |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Direct | 20 | 50 | 12.98 | 12.99 | 13.05 | 14.37 | 14.15 |
-| Direct | 20 | 100 | 26.60 | 23.27 | 26.72 | 25.54 | 25.56 |
-| Direct | 20 | 200 | 52.77 | 45.26 | 44.48 | 48.13 | 46.45 |
-| Direct | 60 | 50 | 8.73 | 9.06 | 8.45 | 10.96 | 8.63 |
-| Direct | 60 | 100 | 15.64 | 14.68 | 17.12 | 18.21 | 18.44 |
-| Direct | 60 | 200 | 29.32 | 33.05 | 32.32 | 36.10 | 37.95 |
-| Wrapped | 20 | 50 | 40.13 | 37.18 | 35.73 | 43.70 | 38.48 |
-| Wrapped | 20 | 100 | 80.07 | 68.77 | 72.89 | 78.92 | 71.82 |
-| Wrapped | 20 | 200 | 156.63 | 140.32 | 123.45 | 146.87 | 133.96 |
-| Wrapped | 60 | 50 | 33.70 | 31.30 | 30.43 | 35.42 | 30.25 |
-| Wrapped | 60 | 100 | 68.79 | 64.24 | 63.04 | 67.61 | 61.18 |
-| Wrapped | 60 | 200 | 132.42 | 117.18 | 135.97 | 122.19 | 140.51 |
+The following matrices report median process CPU in µs per report for seven rounds. Short trials are particularly sensitive to scheduling and processor speed changes under WSL2. Use the longer runs above for the focused comparison. Mixed includes 1% synthetic loss and a different peer mix.
 
-For the final packing code, a separate per-report pass timed 10,000 periods at 200 direct movers and 60 Hz. Each mode ran once with `GOLEM_REPORT_LATENCY=1`. The table shows elapsed time in microseconds, including scheduling interruptions. High percentiles varied substantially in WSL2.
+#### Dense, immediate feedback, 2,000 reports per trial
 
-| Mode | p50 | p95 | p99 |
-| --- | ---: | ---: | ---: |
-| Develop | 24.47 | 60.19 | 67.66 |
-| Disabled | 24.51 | 60.82 | 74.41 |
-| Clock only | 24.73 | 64.49 | 104.91 |
-| Timed | 24.74 | 62.78 | 77.69 |
-| Mixed with loss | 27.23 | 75.95 | 157.21 |
+| Encoder | Hz | Movers | Base | Off | Off-sampled | Clock | Clock-sampled | Timed | Mixed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| direct | 20 | 50 | 12.16 | 20.50 | 12.72 | 11.59 | 12.54 | 13.70 | 14.74 |
+| direct | 20 | 100 | 21.02 | 34.61 | 26.84 | 22.21 | 21.25 | 26.97 | 24.36 |
+| direct | 20 | 200 | 40.71 | 64.59 | 51.68 | 41.29 | 42.98 | 59.90 | 43.55 |
+| direct | 60 | 50 | 7.17 | 9.27 | 7.90 | 7.89 | 7.75 | 9.36 | 8.65 |
+| direct | 60 | 100 | 19.73 | 15.08 | 14.02 | 15.21 | 13.85 | 19.13 | 16.57 |
+| direct | 60 | 200 | 29.78 | 42.83 | 26.86 | 27.75 | 27.41 | 38.03 | 45.36 |
+| wrapped | 20 | 50 | 34.39 | 47.08 | 39.09 | 35.50 | 31.68 | 41.35 | 40.81 |
+| wrapped | 20 | 100 | 70.98 | 73.68 | 65.75 | 64.76 | 63.50 | 69.13 | 80.53 |
+| wrapped | 20 | 200 | 144.54 | 160.69 | 157.95 | 134.77 | 119.49 | 162.05 | 147.91 |
+| wrapped | 60 | 50 | 31.51 | 43.38 | 28.36 | 28.28 | 28.61 | 36.38 | 28.67 |
+| wrapped | 60 | 100 | 55.03 | 82.27 | 53.36 | 54.15 | 56.53 | 70.01 | 68.43 |
+| wrapped | 60 | 200 | 107.44 | 151.06 | 130.33 | 132.68 | 119.88 | 148.94 | 153.33 |
 
-For lossless direct delivery the measured datagram rates match the table below. At 200 entities and 60 Hz the increase is 1,440 B/s per client (+0.36%). The four-byte trailer is the only added datagram data for this layout. A packet close to the limit can require an extra datagram or a reliable fallback. The mixed mode at 20 Hz can also send repairs between reporting ticks.
+#### Sparse with delayed ACKs and stream fallback, 1,000 reports per trial
 
-Clock publication now costs two allocations per simulation step. At 200 movers and 60 Hz the wrapped path measured 411 allocations per report in both clock-only and timed modes. Timed used 20,512 bytes versus 17,312 bytes for clock-only, an additional 16 bytes per mover for the larger temporary encoding. The direct path avoids that cost. On amd64 removing the unused queue timestamp saves 24 bytes, leaving the timed queue entry 16 bytes smaller than develop. Workers store one epoch and one atomic step tick each. There is no movement history per observer on the server.
+| Encoder | Hz | Movers | Base | Off | Off-sampled | Clock | Clock-sampled | Timed | Mixed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| direct | 20 | 50 | 20.22 | 19.49 | 21.73 | 24.47 | 21.88 | 21.50 | 21.84 |
+| direct | 20 | 100 | 35.10 | 36.09 | 36.58 | 35.02 | 43.24 | 36.86 | 39.22 |
+| direct | 20 | 200 | 66.20 | 68.84 | 68.10 | 69.07 | 90.35 | 91.91 | 77.52 |
+| direct | 60 | 50 | 20.22 | 19.56 | 19.59 | 22.84 | 29.29 | 22.41 | 22.79 |
+| direct | 60 | 100 | 43.20 | 39.68 | 36.20 | 37.98 | 46.31 | 49.55 | 43.33 |
+| direct | 60 | 200 | 77.08 | 74.01 | 79.83 | 87.22 | 89.77 | 77.81 | 89.31 |
+| wrapped | 20 | 50 | 36.63 | 33.37 | 36.66 | 38.07 | 36.78 | 36.08 | 36.10 |
+| wrapped | 20 | 100 | 70.85 | 67.88 | 65.70 | 65.58 | 67.51 | 71.40 | 72.09 |
+| wrapped | 20 | 200 | 131.63 | 135.86 | 132.83 | 153.60 | 139.77 | 162.15 | 140.07 |
+| wrapped | 60 | 50 | 36.71 | 30.01 | 46.40 | 31.99 | 31.41 | 30.41 | 31.89 |
+| wrapped | 60 | 100 | 59.71 | 58.90 | 60.31 | 79.72 | 80.02 | 68.64 | 62.27 |
+| wrapped | 60 | 200 | 117.89 | 122.13 | 125.98 | 134.81 | 156.70 | 123.69 | 141.03 |
 
-Parallel stream submission now honors the clock. In the 256-session, 100-entity fixture with four logical CPUs, medians across five 500 ms trials were 132.14 µs with the clock off and 144.70 µs with the clock on. This is a separate stream workload.
+### Wire cost and storage
 
-### Client measurements after correction
+Measured state datagram bytes per second per client, including the Golem packet header. Each cell compares base to timed. Off, off-sampled, clock and clock-sampled all matched base datagrams. The reliable stream and transport overhead are separate. Changing record size can change the packet count.
 
-- Go measured 90.29 ns per push and sample, median of five trials. A history occupies 1,752 bytes. The allocation tests cover raw pushes and callback application.
-- Standalone Mono 6.14 and .NET 8 Release measured 256.58 and 118.11 ns per `Apply` and sample respectively, medians of five one-million-iteration passes after warmup. Both recorded zero steady-state managed allocations in these loops.
+| Movers | Hz | Dense B/s | Sparse B/s |
+| ---: | ---: | ---: | ---: |
+| 50 | 20 | 33,200 → 33,360 | 32,560 → 32,720 |
+| 50 | 60 | 99,600 → 100,080 | 109,440 → 109,920 |
+| 100 | 20 | 65,800 → 66,040 | 65,160 → 65,400 |
+| 100 | 60 | 197,400 → 198,120 | 221,040 → 222,000 |
+| 200 | 20 | 131,600 → 132,080 | 130,960 → 131,440 |
+| 200 | 60 | 394,800 → 396,240 | 442,440 → 444,120 |
+
+- At 200 movers and 60 Hz the dense case packs 36 records per full datagram. Six packets per report add 1,440 B/s per client (+0.36%). The timed stream also averaged about 7 B/s per client for heartbeats.
+- The delayed sparse case built the outstanding-mask index four times per report at 60 Hz and twelve times at 20 Hz across four peers. With 200 movers at 60 Hz, overlapping fields raised the packet count to seven per report. Timed added 1,680 datagram B/s. The logical stream averaged 5,456 B/s on base, 5,873 on clock-sampled and 6,311 on timed per client. The oversized record and recovery contribute to those stream totals.
+- The generated mover grew from 120 to 128 bytes on amd64 when sampling was declared, even with timing off. The server stores no per-observer pose history. The delayed-feedback ring exists only in the benchmark.
+- At 200 movers and 60 Hz, direct dense clock-sampled and timed each allocated 40 bytes in two allocations per report. Direct sparse clock-sampled and timed measured 365 and 386 bytes respectively in four allocations each. Dense wrapped clock-sampled and timed each made 411 allocations, using 17,312 and 20,512 bytes respectively. The additional temporary storage was 16 bytes per mover.
+
+An earlier parallel stream control on this branch used 256 sessions, 100 entities and four logical CPUs. Across five 500 ms trials it measured 132.14 µs with the clock off and 144.70 µs with it on. That separate stream workload predates this recheck.
+
+### Playback cost
+
+- Go measured 80.89 ns per push and sample, median of five trials. A history occupies 1,752 bytes. The allocation tests cover raw pushes and callback application.
+- Standalone Mono 6.14 and .NET 8 Release measured 271.99 and 63.79 ns per `Apply` and sample respectively, medians of five one-million-iteration passes after warmup. Both recorded zero steady-state managed allocations in these loops.
 - Headless Chromium 147 applied and sampled 200 entities in 0.015 ms median, 0.040 ms p95 and 0.045 ms p99. Each observation averaged 20 iterations, with 500 observations after warmup. Browser heap growth cannot establish zero allocations.
 
-These client measurements exclude transport, decoding, callbacks and rendering. The generated Unity compact decoder reuses the bounded header reader. Reader and delta objects can still allocate. Unity Editor, IL2CPP, device performance and browser transport-worker timing require separate validation.
+These client measurements exclude transport, decoding, callbacks and rendering. Reader and delta objects can still allocate. Unity Editor, IL2CPP, device performance and browser transport-worker timing require separate validation.
 
 ## Initial synthetic measurements
 
