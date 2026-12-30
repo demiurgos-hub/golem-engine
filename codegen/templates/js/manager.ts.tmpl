@@ -313,12 +313,14 @@ export class EntityManager {
     } else {
 {{- if .MovementMask}}
       if (!this._notifyMovement(e!, sample, batch, 0n, true)) return;
-{{- end}}
       const epoch = this._clearEpoch;
       for (const fn of this._onUpdate) {
         fn(e!);
         if (this._clearEpoch !== epoch) return;
       }
+{{- else}}
+      for (const fn of this._onUpdate) fn(e!);
+{{- end}}
     }
   }
 
@@ -340,12 +342,14 @@ export class EntityManager {
         }
         if ((mask & {{.MovementMask}}n) && !this._notifyMovement(e, sample, batch, mask, sample === 0)) return;
       }
-{{- end}}
       const epoch = this._clearEpoch;
       for (const fn of this._onUpdate) {
         fn(e);
         if (this._clearEpoch !== epoch) return;
       }
+{{- else}}
+      for (const fn of this._onUpdate) fn(e);
+{{- end}}
     }
   }
 {{- end}}
