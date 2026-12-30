@@ -102,3 +102,26 @@ type TransferStage struct {
 	Rollback func() error
 	After    func()
 }
+
+// MigrationBackend exports Worker registrations and overlap evidence on
+// the source tick. Observe is called only during export, for every external
+// registration whose lifetime must match at installation.
+type MigrationBackend interface {
+	WorkerBackend
+	ExportMigration(members []TransferMember, observe func(int64)) (MigrationImage, Parking, error)
+}
+
+// MigrationImage contains independent records. Stage uses only destination
+// state and must never dereference a source handle used for remapping.
+type MigrationImage interface {
+	Stage(dst Backend, move Transfer) (TransferStage, error)
+}
+
+// Parking contains source-only operations. Suspend reserves the original
+// footprint. Exactly one of Resume and Retire follows a successful suspension.
+// A backend with no registrations returns a zero Parking and a nil image.
+type Parking struct {
+	Suspend func() error
+	Resume  func()
+	Retire  func()
+}
