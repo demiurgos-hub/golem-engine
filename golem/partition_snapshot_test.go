@@ -72,7 +72,7 @@ func TestPartitionSnapshotHandoff(t *testing.T) {
 					t.Fatalf("local=%v, stats=%+v", local, src.Stats())
 				}
 				if deferred {
-					if len(src.outgoing) != 2 || len(dst.pending) != 1 {
+					if len(src.outgoing) != 2 || int(dst.arrivals.reserved.Load()) != 1 {
 						t.Fatal("lost reservation")
 					}
 					select {
@@ -83,7 +83,7 @@ func TestPartitionSnapshotHandoff(t *testing.T) {
 				}
 				src.capturePendingSnapshot()
 				dst.capturePendingSnapshot()
-				dst.acceptPending()
+				acceptGroup(t, dst)
 				if done != nil {
 					if err := <-done; err != nil {
 						t.Fatal(err)
@@ -124,12 +124,12 @@ func TestPartitionSnapshotSimultaneousCrossings(t *testing.T) {
 	back := b.Teleport(2, TeleportTarget{Position: p.Vec3{X: -100}})
 	acceptGroup(t, b)
 	acceptGroup(t, a)
-	if len(a.pending) != 1 || len(b.pending) != 1 {
+	if int(a.arrivals.reserved.Load()) != 1 || int(b.arrivals.reserved.Load()) != 1 {
 		t.Fatal("crossed the capture boundary")
 	}
 	b.capturePendingSnapshot()
-	a.acceptPending()
-	b.acceptPending()
+	acceptGroup(t, a)
+	acceptGroup(t, b)
 	if err := <-forward; err != nil {
 		t.Fatal(err)
 	}

@@ -84,10 +84,7 @@ func TestWorkerRepliesSimultaneousMigration(t *testing.T) {
 			// Both offers are outstanding before either commits.
 			l := a.Teleport(left, TeleportTarget{Position: p.Vec3{X: -20}})
 			r := c.Teleport(right, TeleportTarget{Position: p.Vec3{X: 20}})
-			for range 2 {
-				b.pending[<-b.transfers] = true
-			}
-			b.acceptPending()
+			acceptGroup(t, b)
 			if err := <-l; err != nil {
 				t.Fatal(err)
 			}
@@ -260,6 +257,9 @@ func TestWorkerRepliesConcurrentMigration(t *testing.T) {
 		<-start
 		for i := range requests {
 			owner := a.messageAuthority(2).worker
+			if owner == nil {
+				owner = a
+			} // Suspension explicitly revokes local request authority.
 			err := RequestWorkerCommandFrom(t.Context(), owner, 2, WorkerTarget(c.id), testWorkerCommand{i}, func(w *Worker, e Entity, v tradeReply, err error) {
 				if err != nil || w != a || e == nil || e.EntityID() != 2 || v.Quantity != i {
 					t.Fatalf("misrouted reply %d on %d: %v, %v", i, w.id, v, err)

@@ -404,6 +404,7 @@ func TestReplicaAuthorityRoundTrip(t *testing.T) {
 	driveWorker(t, dst)
 	remote := packet()
 	jump := src.Teleport(7, TeleportTarget{Position: p.Vec3{X: -51}})
+	src.publishDepartures()
 	driveWorker(t, dst)
 	if err := <-jump; err != nil {
 		t.Fatal(err)
@@ -416,6 +417,7 @@ func TestReplicaAuthorityRoundTrip(t *testing.T) {
 	local := packet()
 	dst.TakeReplicaStats()
 	jump = dst.Teleport(7, TeleportTarget{Position: p.Vec3{X: -49}})
+	dst.publishDepartures()
 	driveWorker(t, src)
 	if err := <-jump; err != nil {
 		t.Fatal(err)

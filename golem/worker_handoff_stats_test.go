@@ -14,16 +14,12 @@ func TestHandoffStatsWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 5}})
-	offer := <-b.transfers
-	offer.start = time.Now().Add(-time.Minute)
-	b.pending[offer] = true
-	a.gate.Lock()
-	b.acceptPending()
-	a.gate.Unlock()
+	a.departures[0].entity.start = time.Now().Add(-time.Minute)
+	a.publishDepartures()
 	if stats := a.TakeHandoffStats(); stats != (HandoffStats{}) {
 		t.Fatalf("retry counted as completion: %+v", stats)
 	}
-	b.acceptPending()
+	acceptGroup(t, b)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +27,7 @@ func TestHandoffStatsWindow(t *testing.T) {
 	if src.Completed != 1 || src.MaxLatency != src.Latency || src.MaxLatency < time.Minute || src.Batches != 0 {
 		t.Fatalf("source: %+v", src)
 	}
-	if dst.Completed != 0 || dst.Batches != 2 || dst.Processing < dst.MaxProcessing || dst.MaxProcessing <= 0 {
+	if dst.Completed != 0 || dst.Batches != 1 || dst.Processing < dst.MaxProcessing || dst.MaxProcessing <= 0 {
 		t.Fatalf("destination: %+v", dst)
 	}
 	if a.TakeHandoffStats() != (HandoffStats{}) || b.TakeHandoffStats() != (HandoffStats{}) {

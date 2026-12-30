@@ -95,6 +95,7 @@ func TestSessionMoveLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := b.Teleport(1, TeleportTarget{Position: p.Vec3{X: 100}})
+	b.publishDepartures()
 	driveWorker(t, c)
 	driveWorker(t, a)
 	driveWorker(t, c)

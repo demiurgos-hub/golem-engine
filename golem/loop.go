@@ -678,6 +678,10 @@ func (s *Server) DeleteEntity(id int64) {
 	var lifetime uint64
 	if s.Partitioned() {
 		a := s.gateway.authority(id)
+		if a.transit != nil && a.transit.lane.source == s.worker.id {
+			s.worker.cancelMember(id, a)
+			return
+		}
 		if a.worker != s.worker {
 			return
 		}

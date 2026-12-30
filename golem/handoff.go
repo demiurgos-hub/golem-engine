@@ -29,6 +29,7 @@ type TeleportTarget struct {
 }
 
 type handoff struct {
+	migration  *migration
 	id         int64
 	source     *Worker
 	component  authorityComponent
@@ -137,6 +138,12 @@ func setTarget(e Entity, t TeleportTarget) {
 }
 
 func (w *Worker) offerCrossing(id int64, to WorkerID) {
+	if q, ok := w.blocked[id]; ok {
+		if e, live := w.Get(id); live && q == entityPoint(e) {
+			return
+		}
+		delete(w.blocked, id)
+	}
 	if group := w.groups[id]; group != nil && group.lead != id {
 		return
 	}
@@ -183,6 +190,24 @@ func (h *handoff) resolve() error {
 
 func (h *handoff) offer(to WorkerID) error {
 	src := h.source
+	if src.canSuspend(h) {
+		dst := src.gateway.workers[to]
+		if len(src.departures) >= maxTransfers || !dst.arrivals.reserve() {
+			return ErrWorkerBusy
+		}
+		kind := crossingMove
+		if h.target != nil {
+			kind = teleportMove
+		}
+		m := src.newMigration(dst, kind)
+		m.entity = h
+		h.migration = m
+		src.departures = append(src.departures, m)
+		for _, k := range h.component.members {
+			src.outgoing[k.id] = h
+		}
+		return nil
+	}
 	// The receiver cannot examine the source's reservations until it claims
 	// the source slot. One queue admission reserves the entire component.
 	select {

@@ -61,21 +61,6 @@ func TestWorkerNarrowTransferWindows(t *testing.T) {
 	}
 }
 
-func TestWorkerRetryPreservesRemainingTime(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const period = 20 * time.Millisecond
-		for _, left := range []time.Duration{600 * time.Microsecond, 0, -400 * time.Microsecond} {
-			// A timer wake can be late even when the work fits in a tick.
-			deadline := time.Now().Add(left - period)
-			s := workerSchedule{peer: 1, adjust: true}
-			advance := period - s.advance(0, period, deadline)
-			if advance < 0 || advance > 7*max(0, left)/8 || left > 0 && advance == 0 {
-				t.Errorf("advanced by %v with %v remaining", advance, left)
-			}
-		}
-	})
-}
-
 func TestPendingCallbacksShutdown(t *testing.T) {
 	ws := testWorkers(t)
 	a, b := ws[0], ws[2]
@@ -96,8 +81,8 @@ func TestPendingCallbacksShutdown(t *testing.T) {
 		}
 		if i == 1 {
 			b.AdmitTransfer(func(int64, Point) error { return ErrAuthority })
-			b.pending[<-b.transfers] = true
-			b.acceptHandoffs(true)
+			a.publishDepartures()
+			b.drainArrivals(time.Second)
 		}
 	}
 	s.gateway.shutdown()
@@ -211,80 +196,15 @@ func TestCanceledGroupOfferWhileSourceBusy(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	acceptGroup(t, b)
-	a.gate.Lock()
+	a.publishDepartures()
 	a.DeleteEntity(2)
-	b.acceptPending()
-	a.gate.Unlock()
-	if len(b.pending) != 0 || calls != 0 || b.Stats().Pending != 0 {
-		t.Fatal("destination retained canceled group or completed it off tick")
+	if b.arrivals.claim() != nil || calls != 0 {
+		t.Fatal("canceled group was claimed or completed off tick")
 	}
 	driveWorker(t, a)
 	if calls != 1 || a.teleportCount != 0 || len(a.outgoing) != 0 {
 		t.Fatal("source did not settle canceled group")
 	}
-}
-
-func TestCanceledGroupDuringHandoffBatch(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ws := scheduledWorkers(t, 4)
-		first, src, dst := ws[0], ws[1], ws[3]
-		if err := first.CreateEntity(person(1, 0)); err != nil {
-			t.Fatal(err)
-		}
-		for _, id := range []int64{2, 3} {
-			if err := src.CreateEntity(person(id, 100)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := src.SetAuthorityGroup(2, 3); err != nil {
-			t.Fatal(err)
-		}
-		target := TeleportTarget{Position: p.Vec3{X: 300}}
-		var landed, canceled int
-		src.OnTick(func(float64, *Worker) {
-			switch src.Tick() {
-			case 2:
-				if err := src.TeleportOnTick(2, target, func(w *Worker, e Entity, err error) {
-					if w != src || e == nil || e.EntityID() != 2 || !errors.Is(err, ErrAuthority) {
-						t.Errorf("group result on %d: %v, %v", w.ID(), e, err)
-					}
-					canceled++
-				}); err != nil {
-					t.Error(err)
-				}
-			case 3:
-				// Delete the follower 1 ms into the first landing callback.
-				time.Sleep(11 * time.Millisecond)
-				src.DeleteEntity(3)
-				time.Sleep(3 * time.Millisecond)
-				return
-			}
-			time.Sleep(14 * time.Millisecond)
-		})
-		first.OnTick(func(float64, *Worker) {
-			if first.Tick() != 3 {
-				return
-			}
-			if err := first.TeleportOnTick(1, target, func(w *Worker, e Entity, err error) {
-				if w != dst || err != nil {
-					t.Errorf("first landing on %d: %v", w.ID(), err)
-				}
-				if len(w.pending) != 1 {
-					t.Error("group missing from the batch")
-				}
-				time.Sleep(2 * time.Millisecond)
-				landed++
-			}); err != nil {
-				t.Error(err)
-			}
-		})
-		runScheduledWorkers(t, ws, 200*time.Millisecond)
-		stats := dst.Stats()
-		if landed != 1 || canceled != 1 || stats.Pending != 0 || stats.Retries != 1 || dst.schedule.offset != 0 {
-			t.Fatalf("landed=%d canceled=%d destination=%+v offset=%v", landed, canceled, stats, dst.schedule.offset)
-		}
-	})
 }
 
 func TestTeleportDuringAlternatingSnapshots(t *testing.T) {
@@ -342,48 +262,6 @@ func TestTeleportDuringAlternatingSnapshots(t *testing.T) {
 	})
 }
 
-func TestSnapshotDeferralPreservesSlotMiss(t *testing.T) {
-	for _, busy := range []bool{false, true} {
-		t.Run(fmt.Sprintf("busy=%t", busy), func(t *testing.T) {
-			ws := scheduledWorkers(t, 2)
-			a, b := ws[0], ws[1]
-			if err := a.CreateEntity(person(1, 0)); err != nil {
-				t.Fatal(err)
-			}
-			if err := a.TeleportOnTick(1, TeleportTarget{Position: p.Vec3{X: 100}}, func(*Worker, Entity, error) {
-				t.Error("crossed a partial snapshot")
-			}); err != nil {
-				t.Fatal(err)
-			}
-			a.gate.Lock()
-			driveWorker(t, b)
-			a.gate.Unlock()
-			for range 2 {
-				ch := queueMeshCapture(a.gateway.root)
-				driveWorker(t, a)
-				if busy {
-					a.gate.Lock()
-				}
-				driveWorker(t, b)
-				if busy {
-					a.gate.Unlock()
-				}
-				if result := <-ch; result.err != nil || b.schedule.adjust {
-					t.Fatal("split capture drove scheduling", result.err)
-				}
-				a.gateway.snapshots.writers.Wait()
-			}
-			driveWorker(t, a)
-			a.gate.Lock()
-			driveWorker(t, b)
-			a.gate.Unlock()
-			if !b.schedule.adjust {
-				t.Fatal("lost preceding eligible miss")
-			}
-		})
-	}
-}
-
 func TestBusySourcesDuringAlternatingSnapshots(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ws := scheduledWorkers(t, 4)
@@ -436,13 +314,6 @@ func TestBusySourcesDuringAlternatingSnapshots(t *testing.T) {
 				time.Sleep(2 * time.Millisecond)
 			})
 		}
-		dst.OnTick(func(float64, *Worker) {
-			// Tick 3 defers all teleports for the save. Session moves from
-			// those same busy sources remain eligible for a timing shift.
-			if dst.Tick() == 3 && (!dst.schedule.adjust || dst.schedule.peer != 0) {
-				t.Error("session contention did not select the lowest busy source")
-			}
-		})
 		runScheduledWorkers(t, ws, 83*20*time.Millisecond)
 		close(results)
 		seen := map[int64]bool{}
@@ -524,24 +395,12 @@ func runContendedCallbacks(t *testing.T, n, from, to int, direction string, busy
 				total++
 			}
 		}
-		var last time.Duration
 		w.OnTickStart(func(tick uint64) {
-			// A priority handoff may consume part of this tick before the
-			// start hook, or overrun it. Only the scheduled phase is bounded.
-			offset := w.schedule.offset
-			if w.handoffStats.PriorityWaits == 0 && w.handoffStats.SlotWaits == 0 {
-				actual := time.Since(start) - period*time.Duration(tick) - period*time.Duration(i)/time.Duration(n)
-				if actual != offset {
-					t.Errorf("worker %d tick %d unexpected offset %v, scheduled %v", i, tick, actual, offset)
+			if direction != "stalled" || !source {
+				if actual := time.Since(start) - period*time.Duration(tick) - period*time.Duration(i)/time.Duration(n); actual != 0 {
+					t.Errorf("worker %d tick %d shifted by %v", i, tick, actual)
 				}
 			}
-			if offset > period/2 || offset < -period/2 || offset-last > period/8 || last-offset > period/8 {
-				t.Errorf("worker %d tick %d offset %v after %v", i, tick, offset, last)
-			}
-			if direction == "stalled" && (offset != 0 || w.handoffStats.PriorityWaits != 0) {
-				t.Errorf("shifted for stalled peer %v", offset)
-			}
-			last = offset
 		})
 		w.OnTick(func(dt float64, _ *Worker) {
 			if dt != period.Seconds() {

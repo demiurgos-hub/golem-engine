@@ -71,13 +71,7 @@ func TestWorkerMessagesOrdinary(t *testing.T) {
 func moveMessageEntity(t *testing.T, src, dst *Worker, id int64, x float32) {
 	t.Helper()
 	done := src.Teleport(id, TeleportTarget{Position: p.Vec3{X: x}})
-	select {
-	case h := <-dst.transfers:
-		dst.pending[h] = true
-		dst.acceptPending()
-	default:
-		t.Fatal("missing transfer")
-	}
+	acceptGroup(t, dst)
 	select {
 	case err := <-done:
 		if err != nil {

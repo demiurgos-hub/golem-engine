@@ -93,7 +93,7 @@ func (h *handoff) plan(dst *Worker) (*workerTransfer, error) {
 		if !ok || (m.id == tx.lead && site != dst.id) {
 			return nil, fmt.Errorf("%w: invalid landing for entity %d", ErrAuthority, m.id)
 		}
-		if dst.admission != nil {
+		if (h.migration == nil || dst == h.source) && dst.admission != nil {
 			if err := dst.admission(m.id, point); err != nil {
 				return nil, err
 			}

@@ -14,13 +14,17 @@ import (
 
 func acceptGroup(t *testing.T, w *Worker) {
 	t.Helper()
-	select {
-	case h := <-w.transfers:
-		w.pending[h] = true
-	default:
-		t.Fatal("missing transfer offer")
+	for _, src := range w.gateway.workers {
+		src.publishDepartures()
+	}
+	for len(w.transfers) > 0 {
+		w.pending[<-w.transfers] = true
 	}
 	w.acceptPending()
+	w.drainArrivals(1000000000)
+	for _, src := range w.gateway.workers {
+		src.settleEntities(false)
+	}
 }
 
 func groupPeople(t *testing.T, w *Worker, ids ...int64) {
@@ -343,7 +347,7 @@ func TestAuthorityGroupSessionHandoff(t *testing.T) {
 	src.OnDeparture(func(e Entity, to WorkerID) { check(src, dst); events = append(events, -e.EntityID()) })
 	dst.OnArrival(func(e Entity, from WorkerID) { check(dst, src); events = append(events, e.EntityID()) })
 	result := src.Teleport(2, TeleportTarget{Position: p.Vec3{X: 100}})
-	if len(dst.transfers) != 1 || len(src.outgoing) != 2 {
+	if int(dst.arrivals.reserved.Load()) != 1 || len(src.outgoing) != 2 {
 		t.Fatal("not one reservation")
 	}
 	if !errors.Is(src.RemoveAuthorityGroup(2), ErrWorkerBusy) || !errors.Is(src.SetAuthorityGroup(2, 1), ErrWorkerBusy) {
@@ -383,7 +387,7 @@ func TestAuthorityGroupConcurrentCrossingsAndReuse(t *testing.T) {
 	if err := src.publish(); err != nil {
 		t.Fatal(err)
 	}
-	if len(right.transfers) != 1 || len(left.transfers) != 0 {
+	if int(right.arrivals.reserved.Load()) != 1 || int(left.arrivals.reserved.Load()) != 0 {
 		t.Fatal("members offered to competing destinations")
 	}
 	acceptGroup(t, right)
@@ -396,7 +400,7 @@ func TestAuthorityGroupConcurrentCrossingsAndReuse(t *testing.T) {
 	if err := right.publish(); err != nil {
 		t.Fatal(err)
 	}
-	if len(left.transfers) != 2 {
+	if int(left.arrivals.reserved.Load()) != 2 {
 		t.Fatal("detached members stayed bound")
 	}
 	acceptGroup(t, left)

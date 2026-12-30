@@ -52,6 +52,7 @@ func TestRetainedAvatarTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 100}})
+	a.publishDepartures()
 	next.closed = true
 	driveWorker(t, b)
 	if err := <-result; err != nil {

@@ -1,0 +1,461 @@
+package golem
+
+import (
+	"errors"
+	"slices"
+)
+
+// All data below changes hands at publish and again on return. The source
+// retains only its queue entry and service parking records until settlement.
+type transferPayload struct {
+	triggers, solids contactPairs
+	tx               *workerTransfer
+	records          []traveler
+	groups           []*authorityGroup
+	surroundings     []*sample
+}
+type traveler struct {
+	owner       int64
+	owned       bool
+	group       string
+	avatar      *sessionView
+	retained    bool
+	publication *publication
+}
+
+// Only the unconverted adapters still need synchronous service preparation.
+func (w *Worker) canSuspend(h *handoff) bool {
+	if h.component.physical || w.physics != nil || w.navigation != nil || w.backend2D() != nil || w.space0.collision3D != nil || w.space0.layers3D != nil {
+		return false
+	}
+	for _, k := range h.component.members {
+		e, _ := w.Get(k.id)
+		if _, ok := e.(ColliderProvider); ok {
+			return false
+		}
+		if _, ok := e.(ColliderProvider3D); ok {
+			return false
+		}
+		if w.paths[k.id] != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *Worker) publishDepartures() {
+	for _, m := range w.departures {
+		if m.status() != queued || m.entity.canceled.Load() || w.gateway.root.messagesStopped.Load() {
+			continue
+		}
+		dst := m.destination
+		if !reserveCount(&dst.arrivals.detached, maxDetached) {
+			continue
+		}
+		if !w.enroll(dst) {
+			dst.arrivals.detached.Add(-1)
+			continue
+		}
+		if err := w.suspend(m); err != nil {
+			w.settleIncident(dst)
+			dst.arrivals.detached.Add(-1)
+			m.resolve(err)
+			continue
+		}
+		dst.arrivals.publish(m)
+	}
+}
+
+func (w *Worker) suspend(m *migration) error {
+	h := m.entity
+	if err := w.checkSpaceMutable("suspend"); err != nil {
+		return err
+	}
+	if err := h.validate(w); err != nil {
+		return err
+	}
+	for _, key := range h.component.members {
+		if w.outgoing[key.id] != h {
+			return ErrAuthority
+		}
+	}
+	tx, err := h.plan(m.destination)
+	if err != nil {
+		return err
+	}
+	seeds, err := tx.captureSurroundings()
+	if err != nil {
+		return err
+	}
+	data := &transferPayload{tx: tx, records: make([]traveler, len(tx.members)), surroundings: seeds}
+	changes := make([]authorityChange, len(tx.members))
+	frozen := make([]*sample, len(tx.members))
+	for i, k := range tx.members {
+		old := w.gateway.authority(k.id)
+		c := w.nextAuthority(k.id, old, entityPoint(k.entity))
+		c.next.worker, c.next.transit = nil, m
+		changes[i] = c
+		s, err := w.capture(k.entity, c.next.generation, nil)
+		if err != nil {
+			return err
+		}
+		s.physical = nil
+		frozen[i] = s
+	}
+	w.transferring = true
+	w.notifying = tx
+	defer w.finishTransfer()
+	defer func() { w.notifying = nil }()
+	if w.depart != nil {
+		for _, k := range tx.members {
+			w.depart(k.entity, tx.dst.id)
+		}
+	}
+	m.data = data
+	if len(w.triggerPairs)+len(w.solidPairs) > 0 {
+		data.triggers = make(contactPairs)
+		data.solids = make(contactPairs)
+		tx.detachContacts(data.triggers, data.solids)
+	}
+	for i, k := range tx.members {
+		rec := &data.records[i]
+		rec.publication = w.published[k.id]
+		delete(w.published, k.id)
+		delete(w.footprint.pending, k.id)
+		if g := w.groups[k.id]; g != nil {
+			data.groups = append(data.groups, g)
+			w.clearGroup(g)
+		}
+		w.avatarMu.Lock()
+		sid, bound := w.avatarSession[k.id]
+		if bound {
+			rec.retained = w.retainedAvatar[sid]
+			w.unlinkAvatarLocked(sid, k.id)
+		}
+		w.avatarMu.Unlock()
+		if bound {
+			rec.avatar = w.detachSession(sid)
+		}
+	}
+	w.publishFootprint()
+	w.detachMail(m, changes)
+	for i, k := range tx.members {
+		rec := &data.records[i]
+		w.interestMu.Lock()
+		rec.owner, rec.owned = w.reg.Owner(k.id)
+		rec.group = w.visibility.EntityGroup(k.id)
+		w.visibility.RemoveEntity(k.id)
+		w.reg.Withdraw(k.id, false)
+		w.interestMu.Unlock()
+		mustAdopt(w.acceptSample(frozen[i], changes[i].next.revoked))
+		w.replicas[k.id].firstFlush = w.tick + 1
+	}
+	h.release()
+	return nil
+}
+
+// Publish transit while excluding admission to the old inbox. A sender
+// that raced this operation rechecks the generation under that same mutex.
+func (w *Worker) detachMail(m *migration, changes []authorityChange) {
+	in := w.messaging()
+	in.mu.Lock()
+	w.gateway.publishAuthority(changes)
+	if containsMovingKey(in.pending, m.entity.component.members) {
+		keep := in.order[:0]
+		for _, key := range in.order {
+			if key.lifetime == 0 || w.gateway.authority(key.id).transit != m || w.gateway.authority(key.id).lifetime != key.lifetime {
+				keep = append(keep, key)
+				continue
+			}
+			prefix := in.pending[key]
+			for _, msg := range prefix {
+				if msg.playerInput() {
+					in.players--
+				}
+			}
+			m.mail = append(m.mail, prefix...)
+			in.count -= len(prefix)
+			delete(in.pending, key)
+		}
+		in.order = keep
+		in.ready.Store(in.count != 0)
+	}
+	in.mu.Unlock()
+	if q := in.replies.Load(); q != nil {
+		m.replies = w.detachReplies(q, m.entity.component.members, m)
+	}
+}
+
+func (w *Worker) cancelMember(id int64, a authority) {
+	m := a.transit
+	in := w.messaging()
+	in.mu.Lock()
+	if w.gateway.authority(id).transit == m {
+		d := memberIdentity{id: id, lifetime: a.lifetime}
+		if !slices.Contains(m.deletes, d) {
+			m.deletes = append(m.deletes, d)
+		}
+	}
+	in.mu.Unlock()
+	m.destination.arrivals.recall(m, ErrAuthority)
+}
+
+func (w *Worker) attachMail(m *migration, changes []authorityChange) {
+	in := m.entity.source.messaging()
+	in.mu.Lock()
+	w.gateway.publishAuthority(changes)
+	tx := m.data.tx
+	tx.deletions = append(tx.deletions, m.deletes...)
+	in.mu.Unlock()
+	if len(m.mail) != 0 {
+		out := w.messaging()
+		out.mu.Lock()
+		// New admissions may have reached the new inbox before this lock.
+		// Insert the captured prefix ahead of them, retaining its reservations.
+		var newer map[workerMessageKey][]*workerMessage
+		for _, msg := range m.mail {
+			if suffix, ok := out.pending[msg.key]; ok {
+				if _, seen := newer[msg.key]; !seen {
+					if newer == nil {
+						newer = make(map[workerMessageKey][]*workerMessage)
+					}
+					newer[msg.key] = suffix
+					out.pending[msg.key] = nil
+				}
+			} else {
+				if newer == nil {
+					newer = make(map[workerMessageKey][]*workerMessage)
+				}
+				newer[msg.key] = nil
+			}
+			out.appendLocked(msg)
+		}
+		for key, q := range newer {
+			out.pending[key] = append(out.pending[key], q...)
+		}
+		out.mu.Unlock()
+		if in != out {
+			in.stats.forwarded.Add(uint64(len(m.mail)))
+		}
+	}
+	w.importReplies(m.replies)
+}
+
+func (w *Worker) land(m *migration) error {
+	data := m.data
+	tx := data.tx
+	if err := w.checkSpaceMutable("landing"); err != nil {
+		return err
+	}
+	w.transferring = true
+	defer w.finishTransfer()
+	for _, k := range tx.members {
+		if a := w.gateway.authority(k.id); a.transit != m || a.lifetime != k.lifetime {
+			return ErrAuthority
+		}
+		if _, ok := w.Get(k.id); ok {
+			return ErrAuthority
+		}
+		if w.admission != nil {
+			if err := w.admission(k.id, k.point()); err != nil {
+				return err
+			}
+		}
+	}
+	if len(w.transferDeletes) != 0 {
+		return ErrAuthority
+	}
+	var stages transferStages
+	if err := stages.validate(); err != nil {
+		return errors.Join(err, stages.rollback())
+	}
+	w.install(m, stages, nil, false)
+	h := m.entity
+	if h.tickResult != nil {
+		e := w.teleportEntity(h)
+		var err error
+		if e == nil {
+			err = ErrAuthority
+		}
+		h.tickResult.done(w, e, err)
+	} else {
+		h.complete(nil)
+	}
+	return nil
+}
+
+func (w *Worker) install(m *migration, stages transferStages, refusal error, shutdown bool) {
+	data := m.data
+	tx := data.tx
+	changes := make([]authorityChange, len(tx.members))
+	ids := make([]int64, len(tx.members))
+	for i, k := range tx.members {
+		if err := w.dropReplica(k.id, false); err != nil {
+			w.fault = err
+		}
+		q := k.point()
+		if refusal != nil {
+			q = entityPoint(k.entity)
+		}
+		changes[i] = w.nextAuthority(k.id, w.gateway.authority(k.id), q)
+		ids[i] = k.id
+	}
+	stages.commit()
+	for key, sides := range data.triggers {
+		if w.triggerPairs != nil {
+			w.triggerPairs[key] |= sides
+		}
+	}
+	for key, sides := range data.solids {
+		if w.solidPairs != nil {
+			w.solidPairs[key] |= sides
+		}
+	}
+	w.contactIndex = nil
+	for i, k := range tx.members {
+		rec := data.records[i]
+		if rec.owned {
+			mustAdopt(w.reg.AddProvisional(k.entity, rec.owner))
+		} else {
+			mustAdopt(w.reg.AddProvisional(k.entity))
+		}
+		w.SetEntityVisibilityGroup(k.id, rec.group)
+	}
+	mustAdopt(w.reg.CommitProvisional(ids...))
+	for _, g := range data.groups {
+		w.installGroup(g)
+	}
+	for i, k := range tx.members {
+		rec := data.records[i]
+		if v := rec.avatar; v != nil {
+			w.avatarMu.Lock()
+			w.avatarSession[k.id], w.sessionAvatar[v.sid] = v.sid, k.id
+			if rec.retained {
+				w.retainedAvatar[v.sid] = true
+			}
+			w.avatarMu.Unlock()
+			w.installSession(v)
+		}
+		pub := rec.publication
+		if pub == nil {
+			pub = &publication{}
+		}
+		pub.peers.set(tx.src.id, true)
+		pub.peers.set(w.id, false)
+		pub.generation = changes[i].next.generation
+		pub.visited = 0
+		pub.last = nil
+		pub.retry = peerSet{}
+		w.published[k.id] = pub
+		q := changes[i].next.landing
+		if owner, ok := w.partition.Locate(q); ok && owner != w.id {
+			w.footprint.include(k.id, q)
+		}
+	}
+	w.publishFootprint()
+	if refusal == nil {
+		tx.applyPoses()
+	}
+	w.attachMail(m, changes)
+	w.notifying = tx
+	for _, k := range tx.members {
+		if b, ok := k.entity.(ServerBinder); ok {
+			b.BindServer(w.Server)
+		}
+	}
+	if refusal == nil {
+		if err := tx.installSurroundings(data.surroundings); err != nil {
+			w.fault = err
+		}
+	}
+	w.transferring = false
+	if !shutdown {
+		stages.after()
+		for _, k := range tx.members {
+			if refusal == nil && w.arrive != nil {
+				w.arrive(k.entity, tx.src.id)
+			}
+			if refusal != nil && w.returned != nil {
+				w.returned(k.entity, m.destination.id, refusal)
+			}
+		}
+	}
+	w.notifying = nil
+	for _, d := range tx.deletions {
+		if a := w.gateway.authority(d.id); a.worker == w && a.lifetime == d.lifetime {
+			w.DeleteEntity(d.id)
+		}
+	}
+}
+
+func (w *Worker) settleEntities(shutdown bool) {
+	batch := w.departures
+	if len(batch) == 0 {
+		return
+	}
+	w.departures = nil
+	keep := batch[:0]
+	for _, m := range batch {
+		h := m.entity
+		dst := m.destination
+		state := m.status()
+		if state == offered && (shutdown || m.stalled()) {
+			dst.arrivals.recall(m, ErrWorkerUnavailable)
+			state = m.status()
+		}
+		switch state {
+		case queued:
+			if !h.canceled.Load() && !shutdown {
+				keep = append(keep, m)
+				continue
+			}
+			h.release()
+			if shutdown && h.tickResult == nil {
+				h.complete(ErrServerNotRunning)
+			}
+		case landed:
+			w.counters.transfers.Add(1)
+			d := m.finished.Sub(h.start)
+			w.handoffStats.Completed++
+			w.handoffStats.Latency += d
+			w.handoffStats.MaxLatency = max(w.handoffStats.MaxLatency, d)
+			w.counters.latency.Store(int64(d))
+			w.counters.longest.Store(max(int64(d), w.counters.longest.Load()))
+			if h.tickResult != nil {
+				w.teleportCount--
+			}
+		case returning:
+			err := m.failure
+			if !m.suspended.IsZero() {
+				w.install(m, nil, err, shutdown)
+			} else {
+				h.release()
+			}
+			if shutdown {
+				err = ErrServerNotRunning
+			} else {
+				h.reject(dst.id, err)
+				if h.target == nil && !errors.Is(err, ErrWorkerUnavailable) {
+					if e, ok := w.Get(h.id); ok {
+						if w.blocked == nil {
+							w.blocked = make(map[int64]Point)
+						}
+						w.blocked[h.id] = entityPoint(e)
+					}
+				}
+			}
+			if !shutdown || h.tickResult == nil {
+				h.complete(err)
+			}
+		default:
+			keep = append(keep, m)
+			continue
+		}
+		if !m.suspended.IsZero() {
+			w.settleIncident(dst)
+		}
+		dst.arrivals.release(m)
+	}
+	clear(batch[len(keep):])
+	w.departures = append(keep, w.departures...)
+}

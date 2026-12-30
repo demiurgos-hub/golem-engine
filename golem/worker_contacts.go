@@ -38,7 +38,7 @@ func (s *Server) contactIdentity(id int64) (contactIdentity, bool) {
 	a := s.gateway.authority(id)
 	// A peer may delete and reuse the ID after this tick received its
 	// samples. An older generation of the same lifetime is still valid.
-	if r := s.worker.replicas[id]; r != nil && (a.worker == nil || a.lifetime > r.sample.Generation) {
+	if r := s.worker.replicas[id]; r != nil && (a.worker == nil && a.transit == nil || a.lifetime > r.sample.Generation) {
 		return contactIdentity{}, false
 	}
 	return contactIdentity{id, a.lifetime}, true
@@ -82,7 +82,8 @@ func stageContactTransfer(tx *workerTransfer) (transferStage, error) {
 	}
 	return transferStage{commit: func() {
 		if planar {
-			tx.moveContactPairs()
+			tx.detachContacts(dst.triggerPairs, dst.solidPairs)
+			dst.contactIndex = nil
 		}
 		if physical {
 			tx.movePhysicsContacts()
@@ -92,8 +93,8 @@ func stageContactTransfer(tx *workerTransfer) (transferStage, error) {
 
 // Index at most once between steps, and only if a handoff needs it. A batch
 // of crossings should not scan every unrelated overlap once per entity.
-func (tx *workerTransfer) moveContactPairs() {
-	src, dst := tx.src, tx.dst
+func (tx *workerTransfer) detachContacts(triggers, solids contactPairs) {
+	src := tx.src
 	if src.contactIndex == nil {
 		src.contactIndex = make(map[contactIdentity][]contactPair)
 		for _, pairs := range [...]contactPairs{src.triggerPairs, src.solidPairs} {
@@ -110,16 +111,13 @@ func (tx *workerTransfer) moveContactPairs() {
 		receiver := contactIdentity{m.id, m.lifetime}
 		links := src.contactIndex[receiver]
 		delete(src.contactIndex, receiver)
-		if dst.contactIndex != nil && len(links) != 0 {
-			dst.contactIndex[receiver] = links
-		}
 		for _, key := range links {
 			side := contactA
 			if receiver == key[1] {
 				side = contactB
 			}
-			src.triggerPairs.move(dst.triggerPairs, key, side)
-			src.solidPairs.move(dst.solidPairs, key, side)
+			src.triggerPairs.move(triggers, key, side)
+			src.solidPairs.move(solids, key, side)
 		}
 	}
 }

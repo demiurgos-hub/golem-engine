@@ -205,15 +205,30 @@ func (w *Worker) drainArrivals(period time.Duration) {
 		return
 	}
 	start := time.Now()
+	var processed bool
+	defer func() {
+		if processed {
+			elapsed := time.Since(start)
+			w.handoffStats.Batches++
+			w.handoffStats.Processing += elapsed
+			w.handoffStats.MaxProcessing = max(w.handoffStats.MaxProcessing, elapsed)
+		}
+	}()
 	for !w.gateway.root.messagesStopped.Load() {
 		m := w.arrivals.claim()
 		if m == nil {
 			return
 		}
 		w.arrivals.current.Store(m.id)
-		err := w.receiveSession(m)
+		var err error
+		if m.login != nil {
+			err = w.receiveSession(m)
+		} else {
+			err = w.land(m)
+		}
 		w.arrivals.current.Store(0)
 		m.resolve(err)
+		processed = true
 		if time.Since(start) >= period/4 {
 			return
 		}

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 	"testing"
-	"time"
 
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
@@ -139,13 +138,7 @@ func (e *audienceAvatar) OnTriggerEnter(Entity) { e.enter() }
 
 func acceptAudienceMove(t *testing.T, dst *Worker) {
 	t.Helper()
-	select {
-	case h := <-dst.transfers:
-		dst.pending[h] = true
-		dst.acceptPending()
-	case <-time.After(time.Second):
-		t.Fatal("no transfer offer")
-	}
+	acceptGroup(t, dst)
 }
 
 func TestPartitionAudienceRapidHandoff(t *testing.T) {

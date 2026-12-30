@@ -222,6 +222,7 @@ func (g *Gateway) shutdown() {
 
 func (g *Gateway) close() {
 	for _, w := range g.workers {
+		w.settleEntities(true)
 		w.settleSessions(true)
 	}
 	g.listener.CloseSessions()

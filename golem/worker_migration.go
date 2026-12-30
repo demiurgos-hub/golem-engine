@@ -39,6 +39,11 @@ type migrationLane struct {
 // queued and only the claimant can finish a claimed transfer. A reserved
 // source entry doubles as the settlement slot, even if its queue is full.
 type migration struct {
+	entity                       *handoff
+	mail                         []*workerMessage // synchronized by the original inbox
+	replies                      []*workerReply
+	deletes                      []memberIdentity
+	data                         *transferPayload
 	id                           uint64
 	lane                         migrationLane
 	destination                  *Worker

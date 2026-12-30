@@ -143,7 +143,7 @@ func (w *Worker) resetReusedIDs() {
 			continue
 		}
 		a := w.gateway.authority(id)
-		if r := w.replicas[id]; r != nil && (a.worker == nil || r.sample.Generation < a.lifetime) {
+		if r := w.replicas[id]; r != nil && (a.worker == nil && a.transit == nil || r.sample.Generation < a.lifetime) {
 			// Deletion raced this tick after replica ingress.
 			p.invalidate(id)
 			continue

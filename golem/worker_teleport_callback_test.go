@@ -39,10 +39,10 @@ func TestTeleportOnTickCommit(t *testing.T) {
 					}
 					return
 				}
-				if w != b || err != nil || !a.gate.TryLock() {
+				if w != b || err != nil {
 					t.Fatal("source still held or wrong destination", err)
 				}
-				a.gate.Unlock()
+
 				if _, ok := b.Get(2); !ok {
 					t.Fatal("missing follower")
 				}
@@ -50,9 +50,7 @@ func TestTeleportOnTickCommit(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			b.pending[<-b.transfers] = true
-			b.acceptPending()
-			if count != 0 || len(b.pending) != 1 {
+			if count != 0 || b.arrivals.reserved.Load() != 1 {
 				t.Fatal("committed outside tick")
 			}
 			snap := queueMeshCapture(a.gateway.root)
@@ -62,15 +60,17 @@ func TestTeleportOnTickCommit(t *testing.T) {
 			if mask&2 != 0 {
 				b.capturePendingSnapshot()
 			}
+			a.publishDepartures()
 			driveWorker(t, b)
 			if mask == 1 || mask == 2 {
-				if count != 0 || len(b.pending) != 1 || len(a.outgoing) != 2 {
+				if count != 0 || int(b.arrivals.reserved.Load()) != 1 || len(a.outgoing) != 2 {
 					t.Fatal("crossed a partial capture")
 				}
 				driveWorker(t, a)
 				driveWorker(t, b)
 			}
 			driveWorker(t, a)
+			driveWorker(t, b)
 			driveWorker(t, ws[1])
 			got := <-snap
 			records, _, err := snapshot.DecodePartition(got.data, "fp")
@@ -164,6 +164,7 @@ func TestTeleportCallbackImmediateReversal(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	a.publishDepartures()
 	driveWorker(t, b)
 	driveWorker(t, a)
 	if events != "thereback" {

@@ -100,7 +100,7 @@ func (q *playerSequence) blocked(w *Worker, cmd playerInput, a authority) bool {
 	if q.ordered == 0 {
 		return false
 	}
-	if a.worker == nil || a.worker == w {
+	if a.worker == nil && a.transit == nil || a.worker == w {
 		return true
 	}
 	// Consecutive orders for one lifetime share its inbox FIFO. Other
@@ -237,7 +237,7 @@ func (s *Server) RoutePlayerCommand(senderID, entityID int64, command any, lane 
 			a = q.local
 		} else {
 			a = w.messageAuthority(entityID)
-			if a.worker == nil {
+			if a.worker == nil && a.transit == nil {
 				return nil
 			}
 		}
@@ -277,7 +277,7 @@ func (w *Worker) startPlayerCommand(r *sessionRoute, cmd playerInput, a authorit
 	if a.worker == w {
 		return cmd.execute(w, a)
 	}
-	if a.worker == nil || a.lifetime != cmd.key.lifetime || a.control.grant.Load() != cmd.grant {
+	if a.worker == nil && a.transit == nil || a.lifetime != cmd.key.lifetime || a.control.grant.Load() != cmd.grant {
 		return nil
 	}
 	q := &r.commands

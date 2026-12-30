@@ -12,15 +12,7 @@ func contactHandoff(t *testing.T, src, dst *Worker, id int64, x float32) error {
 	t.Helper()
 	done := src.Teleport(id, TeleportTarget{Position: p.Vec3{X: x}})
 	if src != dst {
-		select {
-		case err := <-done:
-			return err
-		case h := <-dst.transfers:
-			dst.pending[h] = true
-			dst.acceptPending()
-		default:
-			t.Fatal("no offer")
-		}
+		acceptGroup(t, dst)
 	}
 	select {
 	case err := <-done:

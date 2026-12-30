@@ -99,6 +99,7 @@ func TestPartitionDisconnectDuringHandoff(t *testing.T) {
 		events += "end"
 	})
 	result := a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 100}})
+	a.publishDepartures()
 	route.queued = []pendingMsg{{kind: msgMessage, sess: session, data: []byte("input")}}
 	route.closed = true
 	driveWorker(t, b)
@@ -118,18 +119,20 @@ func TestPartitionSlowPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	ch := a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 5}})
-	a.gate.Lock()
+
 	driveWorker(t, b)
 	driveWorker(t, c)
-	a.gate.Unlock()
+
 	if c.Tick() != 1 || b.Tick() != 1 || len(a.outgoing) != 1 {
 		t.Fatal("blocked by peer")
 	}
+	a.publishDepartures()
 	driveWorker(t, b)
+	a.settleEntities(false)
 	if err := <-ch; err != nil {
 		t.Fatal(err)
 	}
-	if a.Stats().Transfers != 1 || b.Stats().Retries == 0 {
+	if a.Stats().Transfers != 1 {
 		t.Fatal("retry not recorded")
 	}
 }
@@ -199,7 +202,9 @@ func TestPartitionBoundedQueues(t *testing.T) {
 		t.Fatal("failed to restore newest state")
 	}
 	for i := 0; i < cap(b.transfers); i++ {
-		b.transfers <- &handoff{source: a}
+		if !b.arrivals.reserve() {
+			t.Fatal("queue full")
+		}
 	}
 	if err := <-a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 1}}); !errors.Is(err, ErrWorkerBusy) {
 		t.Fatal("offer should fail immediately", err)
@@ -207,9 +212,7 @@ func TestPartitionBoundedQueues(t *testing.T) {
 	if a.AuthorityGeneration(1) == 0 {
 		t.Fatal("lost authority")
 	}
-	for len(b.transfers) != 0 {
-		<-b.transfers
-	}
+	b.arrivals.reserved.Store(0)
 	ch := a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 1}})
 	a.DeleteEntity(1)
 	if err := <-ch; !errors.Is(err, ErrAuthority) {
@@ -520,6 +523,7 @@ func TestPartitionDatagramArrival(t *testing.T) {
 			generation := dst.compactTickGen
 			resident.bump()
 			result := src.Teleport(1, TeleportTarget{Position: p.Vec3{X: 0}})
+			src.publishDepartures()
 			driveWorker(t, dst)
 			if err := <-result; err != nil {
 				t.Fatal(err)

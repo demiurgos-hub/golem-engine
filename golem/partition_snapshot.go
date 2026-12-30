@@ -15,12 +15,13 @@ import (
 // The pointer is the generation. A fresh slice keeps late results from an
 // aborted capture isolated from the next one.
 type partitionSnapshots struct {
-	hooked  bool         // configured before Run
-	direct  atomic.Int32 // synchronous captures without game hooks
-	busy    bool         // lifeMu, includes off-tick assembly and ordered write submission
-	active  atomic.Pointer[partitionCapture]
-	stop    chan struct{}
-	writers sync.WaitGroup
+	boundary sync.Mutex
+	hooked   bool         // configured before Run
+	direct   atomic.Int32 // synchronous captures without game hooks
+	busy     bool         // lifeMu, includes off-tick assembly and ordered write submission
+	active   atomic.Pointer[partitionCapture]
+	stop     chan struct{}
+	writers  sync.WaitGroup
 	// Optional timing wrapper used by the live capture benchmark.
 	testHookPhase   func(*Worker, time.Duration, bool)
 	testHookRelease func(time.Duration)
@@ -209,6 +210,16 @@ func (w *Worker) capturePendingSnapshot() {
 		return
 	}
 	var part workerSnapshot
+	if err == nil && w.partition != nil {
+		p := &w.gateway.snapshots
+		p.boundary.Lock()
+		c.progress[w.id].Store(snapshotClosing)
+		busy := w.incident != 0
+		p.boundary.Unlock()
+		if busy {
+			return
+		}
+	}
 	if err == nil {
 		part, err = c.freeze(w)
 	}
@@ -267,4 +278,30 @@ func combineSnapshots(parts []workerSnapshot, blocks snapshot.Blocks, fingerprin
 		links = append(links, part.links...)
 	}
 	return snapshot.EncodeWithBlocks(records, links, blocks, fingerprint, true)
+}
+
+const snapshotClosing = 3
+
+// Order enrollment against closing either endpoint. Incident counts span
+// generations, including transfers published before a save was requested.
+func (w *Worker) enroll(dst *Worker) bool {
+	p := &w.gateway.snapshots
+	p.boundary.Lock()
+	defer p.boundary.Unlock()
+	if c := p.active.Load(); c != nil {
+		a, b := c.progress[w.id].Load(), c.progress[dst.id].Load()
+		if a == snapshotClosing || b == snapshotClosing || (a == snapshotFrozen) != (b == snapshotFrozen) {
+			return false
+		}
+	}
+	w.incident++
+	dst.incident++
+	return true
+}
+func (w *Worker) settleIncident(dst *Worker) {
+	p := &w.gateway.snapshots
+	p.boundary.Lock()
+	w.incident--
+	dst.incident--
+	p.boundary.Unlock()
 }

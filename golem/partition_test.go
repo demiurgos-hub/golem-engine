@@ -144,6 +144,7 @@ func TestPartitionCrossings(t *testing.T) {
 		t.Fatal(err)
 	}
 	far := b.Teleport(1, TeleportTarget{Position: p.Vec3{X: 110}})
+	b.publishDepartures()
 	driveWorker(t, c)
 	if err := <-far; err != nil {
 		t.Fatal(err)
@@ -155,12 +156,15 @@ func TestPartitionCrossings(t *testing.T) {
 	}
 	a.AdmitTransfer(func(int64, Point) error { return p.ErrBusy })
 	refused := c.Teleport(1, TeleportTarget{Position: p.Vec3{X: -120}})
+	c.publishDepartures()
 	driveWorker(t, a)
+	c.settleEntities(false)
 	if !errors.Is(<-refused, p.ErrBusy) || e.x != 110 || e.srv != c.Server {
 		t.Fatal("invalid rollback")
 	}
 	a.AdmitTransfer(nil)
 	back := c.Teleport(1, TeleportTarget{Position: p.Vec3{X: -120}})
+	c.publishDepartures()
 	driveWorker(t, a)
 	if err := <-back; err != nil {
 		t.Fatal(err)

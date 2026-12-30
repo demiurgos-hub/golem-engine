@@ -88,6 +88,7 @@ func TestWireTickAcrossDelayedWorkerHandoff(t *testing.T) {
 		}
 		send(src)
 		src.Teleport(1, TeleportTarget{}) // the origin belongs to dst
+		src.publishDepartures()
 	})
 	dst.OnArrival(func(Entity, WorkerID) { send(dst) })
 	httpSrv := httptest.NewServer(root.Handler())

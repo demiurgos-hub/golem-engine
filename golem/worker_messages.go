@@ -191,20 +191,27 @@ func (w *Worker) queueEntityMessage(id int64, lifetime uint64, apply func(*Worke
 // with takeMovedMessages. If publication won the race, retry the same lifetime.
 func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) error {
 	sender := w.messaging()
-	for range 4 {
+	for range 128 {
 		dst := fixed
 		var a authority
 		if dst == nil {
 			a = w.messageAuthority(msg.key.id)
-			if a.worker == nil || a.lifetime != msg.key.lifetime {
+			if a.worker == nil && a.transit == nil || a.lifetime != msg.key.lifetime {
 				return w.rejectMessage(ErrAuthority)
 			}
 			dst = a.worker
+			if a.transit != nil {
+				dst = w.gateway.workers[a.transit.lane.source]
+			}
 		}
 		m := dst.messaging()
 		var err error
 		if msg.command != nil {
-			_, err = dst.commandHandler(msg, nil)
+			handler := dst
+			if a.transit != nil {
+				handler = a.transit.destination
+			}
+			_, err = handler.commandHandler(msg, nil)
 		}
 		m.mu.Lock()
 		if a.revoked != nil && a.revoked.Load() && w.gateway.authority(msg.key.id).generation != a.generation {
@@ -219,7 +226,7 @@ func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) erro
 			m.mu.Unlock()
 			return w.rejectMessage(err)
 		}
-		if m.fullLocked(msg.playerInput()) {
+		if m.fullLocked(msg.playerInput()) || a.transit != nil && len(a.transit.mail) >= workerMessageCapacity {
 			m.full++
 			m.mu.Unlock()
 			return w.rejectMessage(ErrWorkerBusy)
@@ -229,7 +236,11 @@ func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) erro
 			m.playerReserved.Add(1)
 		}
 		msg.reservation = m
-		m.appendLocked(msg)
+		if a.transit != nil {
+			a.transit.mail = append(a.transit.mail, msg)
+		} else {
+			m.appendLocked(msg)
+		}
 		sender.stats.accepted.Add(1)
 		m.mu.Unlock()
 		return nil

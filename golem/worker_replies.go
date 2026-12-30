@@ -211,19 +211,22 @@ func (id workerReplyID) complete(result any, err error) {
 // polling responsibility even for requests still waiting on another Worker.
 // Like command prefixes these retain their original reservation.
 func (w *Worker) takeMovedReplies(in *workerReplies, members []memberIdentity) {
+	w.importReplies(w.detachReplies(in, members, nil))
+}
+func (w *Worker) detachReplies(in *workerReplies, members []memberIdentity, m *migration) []*workerReply {
 	// Even a currently empty queue can have its first admission underway.
 	// The lock pairs with the sender's authority check before publication.
 	in.mu.Lock()
 	if !containsMovingKey(in.sources, members) {
 		in.mu.Unlock()
-		return
+		return nil
 	}
 	keep := in.local[:0]
 	var moved []*workerReply
 	for _, r := range in.local {
 		if r.source.lifetime != 0 {
 			a := w.messageAuthority(r.source.id)
-			if a.worker == w && a.lifetime == r.source.lifetime {
+			if (m == nil && a.worker == w || m != nil && a.transit == m) && a.lifetime == r.source.lifetime {
 				in.releaseSource(r.source)
 				moved = append(moved, r)
 				continue
@@ -235,6 +238,9 @@ func (w *Worker) takeMovedReplies(in *workerReplies, members []memberIdentity) {
 	in.local = keep
 	in.poll.Store(len(keep) > 0)
 	in.mu.Unlock()
+	return moved
+}
+func (w *Worker) importReplies(moved []*workerReply) {
 	if len(moved) != 0 {
 		out := w.messaging().replyQueue()
 		out.mu.Lock()

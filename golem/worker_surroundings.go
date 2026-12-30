@@ -101,9 +101,7 @@ func (tx *workerTransfer) installSurroundings(seeds []*sample) error {
 			continue
 		}
 		sub := inheritedSubscription{s.ID, s.Generation, dst.id}
-		if a.worker == tx.src {
-			tx.src.trackSubscription(sub)
-		} else {
+		{
 			// A previously queued exit can have a higher sequence than
 			// the borrowed baseline. It predates the new coverage.
 			r.ignoreExitsThrough = a.worker.footprint.publishing.Load()

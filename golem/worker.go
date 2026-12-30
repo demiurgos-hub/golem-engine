@@ -62,6 +62,10 @@ type Worker struct {
 	progress        workerProgress
 	arrivals        migrationQueue
 	relocations     []*migration
+	departures      []*migration
+	incident        int // snapshots.boundary
+	blocked         map[int64]Point
+	returned        func(Entity, WorkerID, error)
 	schedule        workerSchedule
 	snapshotPrepare func(SnapshotInfo) (bool, error)
 	snapshotCapture func(*SnapshotCapture) error
@@ -178,6 +182,14 @@ func (w *Worker) OnTick(fn func(float64, *Worker)) {
 // Do not mutate transferred entities, attachments, or backend topology.
 // Deleting a member queues its removal after all destination arrival hooks.
 func (w *Worker) OnDeparture(fn func(Entity, WorkerID)) { w.depart = fn }
+
+// OnTransferSuspend runs on the source immediately before suspension. Treat
+// the group as read-only. Pair local cleanup with OnTransferReturn.
+func (w *Worker) OnTransferSuspend(fn func(Entity, WorkerID)) { w.depart = fn }
+
+// OnTransferReturn runs on the source once the original group has resumed
+// following a rejected or recalled migration.
+func (w *Worker) OnTransferReturn(fn func(Entity, WorkerID, error)) { w.returned = fn }
 
 // OnArrival registers setup of local indexes after a committed handoff.
 // All members, authority records and avatar routes are installed first.
@@ -454,6 +466,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		}
 	}
 	if w.partition != nil {
+		w.settleEntities(false)
 		w.settleSessions(false)
 		w.drainArrivals(interval)
 	}
@@ -515,6 +528,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	}
 	if w.partition != nil {
 		w.publishSessions()
+		w.publishDepartures()
 	}
 	if w.partition != nil || w.gateway.snapshots.hooked {
 		w.capturePendingSnapshot()

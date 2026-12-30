@@ -67,6 +67,7 @@ type sample struct {
 // A replica is a read-only registry projection, with no simulation interfaces.
 // The backend's predicted pose never overwrites the accepted network sample.
 type replica struct {
+	firstFlush         uint64 // pending full registration of a suspended projection
 	sample             *sample
 	revoked            *authorityFence
 	ignoreExitsThrough uint64
@@ -409,6 +410,9 @@ func (w *Worker) publishEntity(e Entity) error {
 	id := e.EntityID()
 	q := entityPoint(e)
 	dst, inside := w.partition.Locate(q)
+	if dst == w.id {
+		delete(w.blocked, id)
+	}
 	if inside && dst != w.id {
 		if w.outgoing[id] == nil {
 			w.offerCrossing(id, dst)
@@ -499,6 +503,7 @@ func (w *Worker) forget(id int64) {
 	}
 	delete(w.published, id)
 	delete(w.paths, id)
+	delete(w.blocked, id)
 	if _, ok := w.footprint.pending[id]; ok {
 		delete(w.footprint.pending, id)
 		w.publishFootprint()
@@ -562,6 +567,9 @@ func (w *Worker) receiveReplicas() error {
 		}
 		a := w.gateway.authority(id)
 		// A transfer can overtake a pending exit from the previous authority.
+		if a.transit != nil && a.lifetime <= r.sample.Generation {
+			continue
+		}
 		if a.worker == nil || a.lifetime > r.sample.Generation ||
 			a.generation > r.sample.Generation && !r.sample.global && !w.seesLanding(a.landing) {
 			if err := w.dropReplica(id, true); err != nil {
@@ -613,6 +621,11 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 			privateOnly && (!r.dirty || r.suppressPublic)
 		r.dirty = r.dirty || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
 		r.sample = s
+		if r.firstFlush != 0 && r.firstFlush == w.tick {
+			// The registry consumes the latest full state on this pass and
+			// suppresses dirty reporters for new registrations.
+			r.dirty = false
+		}
 		if r.dirty {
 			r.handle.Mark()
 		}
