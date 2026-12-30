@@ -10,7 +10,7 @@ import (
 
 // BenchmarkWorkerHandoffPressure submits one teleport and two session moves
 // every other source tick. Use -benchtime=150x or more for tail measurements.
-// Each loop has a fixed amount of synthetic work, independent of any wait.
+// Each loop has fixed synthetic work. Report the other tick work separately.
 func BenchmarkWorkerHandoffPressure(b *testing.B) {
 	for _, tc := range []struct {
 		name                string
@@ -32,7 +32,11 @@ func BenchmarkWorkerHandoffPressure(b *testing.B) {
 			ctx, cancel := context.WithCancel(b.Context())
 			defer cancel()
 			var latency [3][]time.Duration
-			var wall, overhead []time.Duration
+			var wall, overhead, install, transit []time.Duration
+			dst.observeMigration = func(_ *migration, travel, cost time.Duration) {
+				transit = append(transit, travel)
+				install = append(install, cost)
+			}
 
 			var first, last time.Time
 			var work time.Duration
@@ -130,10 +134,15 @@ func BenchmarkWorkerHandoffPressure(b *testing.B) {
 				reportDurations(b, kind, latency[i])
 				missing -= len(latency[i])
 			}
+			reportDurations(b, "transit", transit)
+			reportDurations(b, "install", install)
 			reportDurations(b, "dst-tick", wall)
 			reportDurations(b, "dst-extra", overhead)
 			b.ReportMetric(float64(missing), "unresolved")
-			b.ReportMetric(float64(peak), "peak-teleports")
+			if missing != 0 {
+				b.Errorf("%d missing completions", missing)
+			}
+			b.ReportMetric(float64(peak), "peak-pending")
 			b.ReportMetric(float64(overruns), "dst-overruns")
 			b.ReportMetric(float64(len(wall)), "dst-ticks")
 			if last.After(first) {

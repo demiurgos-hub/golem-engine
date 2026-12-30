@@ -26,6 +26,16 @@ func BenchmarkPartitionSnapshot(b *testing.B) {
 	}
 }
 
+// BenchmarkMeshSaveOnly isolates durable capture from the end-to-end
+// latency of submitting a group move at the same time as every save.
+func BenchmarkMeshSaveOnly(b *testing.B) {
+	for _, n := range []int{1, 2, 4, 8} {
+		for _, reuse := range []bool{false, true} {
+			b.Run(fmt.Sprintf("workers=%d/reuse=%t", n, reuse), func(b *testing.B) { benchmarkPartitionSnapshot(b, n, reuse, "save-only") })
+		}
+	}
+}
+
 // BenchmarkSnapshotGame compares empty game hooks, one tick of deferred
 // preparation with a 4 KiB copy per Worker, and ongoing acknowledged trades
 // with that same payload embedded under each game-owned inventory key.
@@ -44,6 +54,7 @@ func reportDurations(b *testing.B, name string, values []time.Duration) {
 		return
 	}
 	slices.Sort(values)
+	b.ReportMetric(float64(values[len(values)-1])/1e6, name+"-max-ms")
 	b.ReportMetric(float64(values[(len(values)-1)/2]+values[len(values)/2])/2e6, name+"-median-ms")
 	b.ReportMetric(float64(values[(len(values)*99+99)/100-1])/1e6, name+"-p99-ms")
 }
@@ -219,7 +230,7 @@ func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool, mode string) {
 		}
 		src, dst := ws[i%n], ws[(i+1)%n]
 		var transfer chan (<-chan error)
-		if n > 1 {
+		if n > 1 && mode != "save-only" {
 			transfer = make(chan (<-chan error), 1)
 			if err := src.Post(func(*Server) {
 				transfer <- src.Teleport(population+1, TeleportTarget{Position: p.Vec3{X: float32(dst.ID() * 100)}})
@@ -233,7 +244,7 @@ func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool, mode string) {
 		}
 		saves = append(saves, time.Since(start))
 		saveTime += saves[i]
-		if n > 1 {
+		if n > 1 && mode != "save-only" {
 			peakQueue = max(peakQueue, dst.Stats().Pending)
 			if err := <-<-transfer; err != nil {
 				b.Fatal(err)
@@ -293,7 +304,7 @@ func benchmarkPartitionSnapshot(b *testing.B, n int, reuse bool, mode string) {
 	}
 	b.ReportMetric(float64(written)/1e6/ioTime.Seconds(), "write-MB/s")
 	b.ReportMetric(saveTime.Seconds()*1e3/float64(b.N), "save-ms")
-	if n > 1 {
+	if n > 1 && mode != "save-only" {
 		b.ReportMetric(handoff.Seconds()*1e3/float64(b.N), "handoff-ms")
 		b.ReportMetric(float64(peakQueue), "max-pending-at-save")
 		b.ReportMetric(float64(retries), "retries")
