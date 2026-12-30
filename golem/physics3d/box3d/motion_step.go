@@ -1,11 +1,14 @@
 package box3d
 
 import (
+	"maps"
+
 	b "github.com/demiurgos-hub/box3d-go"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
 type motionContactState struct {
+	policy  map[p.ContactPair]contactPolicy
 	sensors map[[2]b.ShapeID]bool
 	current map[p.ContactPair]int
 	bodies  map[b.BodyID]b.MotionBodySample
@@ -48,7 +51,7 @@ func motionSensorKey(a, z b.ShapeID) [2]b.ShapeID {
 }
 
 func (w *World) newMotionContactState() *motionContactState {
-	s := &motionContactState{sensors: map[[2]b.ShapeID]bool{}}
+	s := &motionContactState{sensors: map[[2]b.ShapeID]bool{}, policy: maps.Clone(w.policyContacts)}
 	for _, c := range w.sensorColliders {
 		for _, id := range c.shapes {
 			if !id.IsSensor() {

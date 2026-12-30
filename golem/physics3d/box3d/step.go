@@ -194,12 +194,14 @@ func (w *World) Simulate(f p.Frame) (result p.FrameResult, err error) {
 		}
 		if err != nil {
 			w.pendingTracker = nil
+			w.pendingPolicy = nil
 		}
 	}()
 	for i, key := range keys {
 		if pose, ok := projections[key]; ok {
 			started = true
 			w.bodyForHandle(key).id.SetTransform(bp(pose.Position), bq(pose.Rotation))
+			w.bodyForHandle(key).contactEdit = w.lastFrame
 			paths[i].Positions = append(paths[i].Positions, w.bodyState(key, w.bodyForHandle(key)).Anchor.Position)
 			paths[i].Poses = append(paths[i].Poses, pose)
 			paths[i].Fractions = append(paths[i].Fractions, 0)
@@ -250,6 +252,7 @@ func (w *World) Accept(id uint64) error {
 	w.lastFrame = id
 	w.stats.SimulatedSeconds += float64(r.Elapsed)
 	w.tracker = *w.pendingTracker
+	w.policyContacts, w.pendingPolicy = w.pendingPolicy, nil
 	w.prunePolicyContacts()
 	w.pendingTracker = nil
 	w.pending = nil
@@ -330,5 +333,6 @@ func (w *World) Reject(id uint64, cause error) error {
 	w.stats.RejectedFrames++
 	w.pending = nil
 	w.pendingTracker = nil
+	w.pendingPolicy = nil
 	return nil
 }

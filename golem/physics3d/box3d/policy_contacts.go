@@ -3,8 +3,19 @@ package box3d
 import (
 	"fmt"
 
+	b "github.com/demiurgos-hub/box3d-go"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
+
+type contactPolicy uint8
+
+const (
+	motionPolicyContact contactPolicy = iota + 1
+	parkedContact                     // Waiting for the first moving solver observation.
+	rebuildingContact                 // The one-sample allowance has been consumed.
+)
+
+func (c contactPolicy) fromParking() bool { return c == parkedContact || c == rebuildingContact }
 
 func (w *World) policyContactCandidates(affected func(p.BodyHandle) bool) ([]p.ContactPair, error) {
 	var pairs []p.ContactPair
@@ -58,8 +69,62 @@ func (w *World) policyPairEndpoint(pair p.ContactPair) (p.ContactEvent, bool, er
 	return event, touching, nil
 }
 
-func (w *World) policyEndpoint(values []p.ContactEvent) ([]p.ContactEvent, error) {
-	for pair := range w.policyContacts {
+// A parked dynamic is temporarily kinematic in the solver. Its authored
+// motion mode alone cannot tell us whether the solver can report this pair.
+func (w *World) solverPair(pair p.ContactPair) bool {
+	return w.bodies[w.colliders[pair.A].desc.Body].id.GetType() == b.DynamicBody ||
+		w.bodies[w.colliders[pair.B].desc.Body].id.GetType() == b.DynamicBody
+}
+
+type contactMotion func(p.ColliderHandle, *collider) ColliderMotion
+
+// An accepted support may have a small solver gap. Repeating an exact
+// overlap query on unmoved geometry would discard that support. Parked
+// guards cannot move, even if the solver renormalizes their rotation.
+func (s *motionContactState) retainSupport(w *World, pair p.ContactPair, current map[p.ContactPair]p.ContactEvent, motion contactMotion) (p.ContactEvent, bool) {
+	event, ok := current[pair]
+	if !ok || s.policy[pair] != parkedContact {
+		return event, false
+	}
+	var moved bool
+	var delta [2]p.Vec3
+	for i, h := range [...]p.ColliderHandle{pair.A, pair.B} {
+		c := w.colliders[h]
+		if w.bodies[c.desc.Body].contactEdit == w.lastFrame {
+			return event, false
+		}
+		if !w.parked[p.Handle(h)] {
+			m := motion(h, c)
+			if m.Start != m.End {
+				moved = true
+				local := m.Start.Rotation.Conjugate().Rotate(event.Point.Sub(m.Start.Position))
+				delta[i] = m.End.Transform(local).Sub(event.Point)
+			}
+		}
+	}
+	if moved {
+		// Changing type destroys the solver manifold. Allow one observation
+		// to rebuild it only if the old witnesses are closing within solver
+		// slop. Never extend a separating contact or start a new one.
+		if !w.solverPair(pair) {
+			return event, false
+		}
+		s.policy[pair] = rebuildingContact
+		relative := delta[1].Sub(delta[0])
+		if relative.Dot(event.Normal) >= 0 || relative.Length() > b.LinearSlop() {
+			return event, false
+		}
+	}
+	event.OwnerA, event.OwnerB = w.colliders[pair.A].desc.Owner, w.colliders[pair.B].desc.Owner
+	event.Force = p.Vec3{}
+	return event, true
+}
+
+func (s *motionContactState) policyEndpoint(w *World, values []p.ContactEvent, current map[p.ContactPair]p.ContactEvent, motion contactMotion) ([]p.ContactEvent, error) {
+	for pair := range s.policy {
+		if !w.policyPairEnabled(pair) {
+			continue
+		}
 		found := false
 		for _, v := range values {
 			if v.Pair == pair {
@@ -68,6 +133,10 @@ func (w *World) policyEndpoint(values []p.ContactEvent) ([]p.ContactEvent, error
 			}
 		}
 		if found {
+			continue
+		}
+		if event, held := s.retainSupport(w, pair, current, motion); held {
+			values = append(values, event)
 			continue
 		}
 		event, touching, err := w.policyPairEndpoint(pair)
@@ -81,10 +150,10 @@ func (w *World) policyEndpoint(values []p.ContactEvent) ([]p.ContactEvent, error
 	return values, nil
 }
 
-func (w *World) policyBoundaries(motion func(p.ColliderHandle, *collider) ColliderMotion, current map[p.ContactPair]p.ContactEvent) ([]motionSensorBoundary, error) {
+func (s *motionContactState) policyBoundaries(w *World, motion contactMotion, current map[p.ContactPair]p.ContactEvent) ([]motionSensorBoundary, error) {
 	var boundaries []motionSensorBoundary
 	intervals := make([]ContactInterval, 16)
-	for pair := range w.policyContacts {
+	for pair := range s.policy {
 		event := p.ContactEvent{Pair: pair}
 		if !w.policyPairEnabled(pair) {
 			if old, ok := current[pair]; ok {
@@ -92,12 +161,34 @@ func (w *World) policyBoundaries(motion func(p.ColliderHandle, *collider) Collid
 			}
 			continue
 		}
+		if prior, held := s.retainSupport(w, pair, current, motion); held {
+			current[pair] = prior
+			continue
+		}
 		a, z := w.colliders[pair.A], w.colliders[pair.B]
 		event.OwnerA, event.OwnerB = a.desc.Owner, z.desc.Owner
-		r, err := w.ColliderMotionIntervals(motion(pair.A, a), motion(pair.B, z), .00001, intervals)
+		ma, mz := motion(pair.A, a), motion(pair.B, z)
+		if s.policy[pair].fromParking() && w.solverPair(pair) {
+			// Until the first solver witness, check only the observed endpoint.
+			// A later impact may already have moved the live body elsewhere.
+			ma.Start, mz.Start = ma.End, mz.End
+			hit, err := w.castColliderMotion(ma, mz, .00001, p.IncludeBackfaces)
+			if err != nil {
+				return nil, err
+			}
+			touching := hit.Touching || hit.Penetrating
+			event.Point, event.Normal, event.Depth = hit.PointA, hit.Normal, hit.Depth
+			if _, active := current[pair]; active != touching {
+				boundaries = append(boundaries, motionSensorBoundary{1, touching, event})
+			} else if touching {
+				current[pair] = event
+			}
+			continue
+		}
+		r, err := w.ColliderMotionIntervals(ma, mz, .00001, intervals)
 		if err == nil && r.Incomplete && r.Total <= 16384 {
 			intervals = make([]ContactInterval, r.Total)
-			r, err = w.ColliderMotionIntervals(motion(pair.A, a), motion(pair.B, z), .00001, intervals)
+			r, err = w.ColliderMotionIntervals(ma, mz, .00001, intervals)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("physics3d: policy contact intervals incomplete: %w", err)
@@ -125,31 +216,32 @@ func (w *World) policyBoundaries(motion func(p.ColliderHandle, *collider) Collid
 }
 
 func (w *World) prunePolicyContacts() {
-	if len(w.policyContacts) == 0 {
-		return
-	}
-	current := w.tracker.Current()
 	for pair := range w.policyContacts {
-		found := false
-		for _, event := range current {
-			if event.Pair == pair {
-				found = true
-				break
-			}
-		}
 		// Kinematic guards have no solver manifold with other kinematics.
 		// Keep checking confirmed pairs through a real gap until resume.
-		if !found && !(w.policyPairEnabled(pair) && (w.parked[p.Handle(pair.A)] || w.parked[p.Handle(pair.B)])) {
+		if w.tracker.Retains(pair) {
+			continue
+		}
+		parked := w.parked[p.Handle(pair.A)] || w.parked[p.Handle(pair.B)]
+		if !parked || !w.policyPairEnabled(pair) || w.solverPair(pair) {
 			delete(w.policyContacts, pair)
 		}
 	}
+	if len(w.policyContacts) == 0 {
+		w.policyContacts = nil
+	}
 }
 
-func (w *World) preserveContacts(contacts []p.ContactPair) {
+func (w *World) preserveContacts(contacts []p.ContactPair, policy contactPolicy) {
 	if len(contacts) > 0 && w.policyContacts == nil {
-		w.policyContacts = map[p.ContactPair]struct{}{}
+		w.policyContacts = make(map[p.ContactPair]contactPolicy)
 	}
 	for _, pair := range contacts {
-		w.policyContacts[pair] = struct{}{}
+		if w.parked[p.Handle(pair.A)] || w.parked[p.Handle(pair.B)] {
+			// A neighbour can change motion policy while the guard is parked.
+			w.policyContacts[pair] = parkedContact
+		} else {
+			w.policyContacts[pair] = policy
+		}
 	}
 }

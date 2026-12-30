@@ -67,7 +67,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
-- Immediate reversals, replacement IDs and replica updates no longer collide with old parked assemblies or lose their new registrations. Box3D preserves real contacts when parking, protects private shapes and publishes query-ready worlds before callbacks.
+- Box3D no longer stops the server or spends long frames replaying dynamic contacts after a refused Worker crossing. Parking a body on uneven mesh terrain preserves its resting contact without an artificial exit and re-entry.
+- Immediate reversals, replacement IDs and replica updates no longer collide with old parked assemblies or lose their new registrations. Box3D protects private shapes and publishes query-ready worlds before callbacks.
 - A recoverable suspension failure restores source access before return hooks. An irrecoverable physics restoration stops the Worker and prevents a final entity save from replacing the last good snapshot.
 - Competing sources, crossings, teleports and login moves share available suspension slots. Following a moving login target preserves the detached view and pending input through reassignment.
 - Ordered player inputs wait across unrelated migrations. Commands sent to an entity returning home use its source handlers. Handoff statistics separate recalls, admission capacity refusals, rejections and callback time.

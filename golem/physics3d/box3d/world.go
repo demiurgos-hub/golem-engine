@@ -38,6 +38,8 @@ type body struct {
 	// cleared whenever a collider is added, removed, reshaped or toggled.
 	reach      float32
 	reachKnown bool
+	// Last accepted frame preceding an explicit pose or geometry edit.
+	contactEdit uint64
 }
 type forceCommand struct{ force, point p.Vec3 }
 type collider struct {
@@ -80,7 +82,8 @@ type World struct {
 	stats           p.Metrics
 	tracker         p.ContactTracker
 	pendingTracker  *p.ContactTracker
-	policyContacts  map[p.ContactPair]struct{}
+	policyContacts  map[p.ContactPair]contactPolicy
+	pendingPolicy   map[p.ContactPair]contactPolicy
 	sensorReplay    stationarySensorReplay
 	cleanup         []p.ContactEvent
 	restoring       bool
@@ -340,6 +343,7 @@ func (w *World) setPose(h p.BodyHandle, pose p.Pose, teleport bool) error {
 		}
 	}
 	v.id.SetTransform(bp(pose.Position), bq(pose.Rotation))
+	v.contactEdit = w.lastFrame
 	if teleport && v.desc.Enabled && v.desc.Mode != p.Static {
 		v.id.SetAwake(true)
 		w.changedBody(h)
@@ -505,6 +509,7 @@ func (w *World) CloseWithEvents() ([]p.ContactEvent, error) {
 	w.handleBindings = nil
 	w.pending, w.cleanup = nil, nil
 	w.pendingTracker = nil
+	w.policyContacts, w.pendingPolicy = nil, nil
 	w.workerResting = nil
 	w.sensorReplay = stationarySensorReplay{}
 	w.tracker = p.ContactTracker{}

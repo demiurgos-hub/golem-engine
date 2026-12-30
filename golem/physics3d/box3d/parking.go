@@ -7,7 +7,8 @@ import (
 
 // ParkAssembly reserves the original volumes using stationary kinematic
 // bodies. Keep the accepted states, impulses, forces and handle graph out of
-// the active frame. In particular no Disabled cleanup enters the event stream.
+// the active frame. Existing support survives parking without replaying
+// impulses. Separation from a moving neighbour still ends its contact.
 func (w *World) ParkAssembly(handles p.AssemblyHandles) error {
 	if err := w.guard(); err != nil {
 		return err
@@ -33,7 +34,7 @@ func (w *World) ParkAssembly(handles p.AssemblyHandles) error {
 	if err != nil {
 		return err
 	}
-	w.preserveContacts(contacts)
+	w.preserveContacts(contacts, parkedContact)
 	if w.parked == nil {
 		w.parked = make(map[p.Handle]bool)
 	}
@@ -64,7 +65,8 @@ func (w *World) ParkAssembly(handles p.AssemblyHandles) error {
 }
 
 // ResumeAssembly restores the original handles, motion and activation after
-// a rejected move. The same operation unseals handles for final retirement.
+// a rejected move. Native contacts take over as the solver rebuilds each
+// pair. The same operation unseals handles for final retirement.
 func (w *World) ResumeAssembly(handles p.AssemblyHandles) error {
 	if err := w.guard(); err != nil {
 		return err

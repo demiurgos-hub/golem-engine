@@ -217,6 +217,7 @@ func (w *World) SetColliderShape(h p.ColliderHandle, shape p.ShapeHandle, local 
 	next.refs++
 	w.releaseColliderShape(c.desc.Shape)
 	c.desc.Shape, c.desc.LocalPose = shape, local
+	v.contactEdit = w.lastFrame
 	v.reachKnown = false
 	w.adjustMass(v)
 	w.changedBody(c.desc.Body)

@@ -89,7 +89,7 @@ func (w *World) SetMotionPolicy(h p.BodyHandle, policy p.MotionPolicy) error {
 	if d.Controller.Enabled && policy.Velocity == p.VelocityRetain {
 		v.fallSpeed = d.LinearVelocity.Y
 	}
-	w.preserveContacts(contacts)
+	w.preserveContacts(contacts, motionPolicyContact)
 	w.changedBody(h)
 	// A type change can wake or release bodies in contact with this one.
 	w.dirtyAll = true

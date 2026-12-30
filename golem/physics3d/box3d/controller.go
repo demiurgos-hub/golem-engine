@@ -410,6 +410,7 @@ func (w *World) constrainControllerPairs(keys []p.BodyHandle, dt float32, poseBo
 
 func (w *World) integrateIntervals(f p.Frame, motions []p.Motion, keys []p.BodyHandle, paths []p.BodyPath, result *p.FrameResult) error {
 	contactState := w.newMotionContactState()
+	w.pendingPolicy = contactState.policy
 	pathIndex := map[p.BodyHandle]int{}
 	for i, h := range keys {
 		pathIndex[h] = i
@@ -672,7 +673,7 @@ func (w *World) integrateIntervals(f p.Frame, motions []p.Motion, keys []p.BodyH
 							}
 						}
 					}
-					if w.config.Continuous && len(w.sensorColliders) > 0 || len(w.policyContacts) > 0 {
+					if w.config.Continuous && len(w.sensorColliders) > 0 || len(contactState.policy) > 0 {
 						contactRecords = append(contactRecords, motionContactRecord{sample: sample, values: contactState.capturePrepared(w, sample, fraction), start: (at + phase + sample.StartFraction*interval) / f.Delta, end: fraction})
 					} else {
 						result.Events = append(result.Events, contactState.observePrepared(w, sample, f.ID, result.Revision, fraction)...)
