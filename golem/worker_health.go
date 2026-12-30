@@ -53,7 +53,8 @@ type WorkerHealth struct {
 }
 
 // WorkerHealth samples every Worker in site order without acquiring simulation
-// locks. A nonpositive timeout disables stall classification.
+// locks. A nonpositive timeout disables stall classification. Restart a
+// server if a Worker remains stalled. Claimed moves cannot be reclaimed.
 func (s *Server) WorkerHealth(timeout time.Duration) []WorkerHealth {
 	ws := s.gateway.workers
 	out := make([]WorkerHealth, len(ws))

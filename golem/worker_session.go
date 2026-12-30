@@ -21,7 +21,8 @@ type sessionMove struct {
 // MoveSession requests relocation of an unbound session from its current
 // Worker tick. An admission error schedules no callback. A successful admission
 // holds further input until done returns. Shutdown discards outstanding moves.
-// The destination processes ready sessions in a soft quarter-tick budget.
+// Ready moves, including same-Worker moves, share a soft quarter-tick
+// arrival budget. Games should queue players before admitting login bursts.
 func (w *Worker) MoveSession(sessionID int64, to WorkerID, done SessionMoveCallback) error {
 	if w.partition == nil || to < 0 || int(to) >= len(w.gateway.workers) {
 		return ErrWorkerUnavailable
@@ -31,6 +32,7 @@ func (w *Worker) MoveSession(sessionID int64, to WorkerID, done SessionMoveCallb
 
 // MoveSessionToEntity routes a reconnect to the current authority for a
 // published lifetime. It follows handoffs and rejects deletion or ID reuse.
+// Once detached, the session keeps its view and input through retargeting.
 // Waiting and callback timing follow MoveSession.
 func (w *Worker) MoveSessionToEntity(sessionID, entityID int64, done SessionMoveCallback) error {
 	if w.partition == nil {

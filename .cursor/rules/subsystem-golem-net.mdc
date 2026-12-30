@@ -1,15 +1,18 @@
 ---
-description: golem/net — Worker-scoped broadcasts, shared wire timestamps, integrated WebSocket/WebTransport routing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable and eventual-state queues, owned and borrowed ACK callbacks and the Gateway transport boundary, asynchronous session relocation, retained broadcast assignments and login liveness.
+description: golem/net — Worker-scoped broadcasts, shared wire timestamps, integrated WebSocket/WebTransport routing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable and eventual-state queues, owned and borrowed ACK callbacks and the Gateway transport boundary, asynchronous session relocation, retained broadcast assignments and login liveness, budgeted session moves and retargeting.
 globs:
   - golem/net/**/*.go
   - golem/gateway.go
   - golem/worker_session*.go
   - golem/worker_transit.go
   - golem/server_tick.go
+  - golem/worker_capacity_test.go
 alwaysApply: false
 ---
 
 # `golem/net`
+
+Preserve the original route, broadcast assignment, view, input and acknowledgements across intermediate login destinations. Clear obsolete admission gauges. Reinstall once at the final owner and dispatch the callback before input. Same-Worker moves share the destination budget without detaching a local view.
 
 A session keeps its physical connection and its Gateway route for explicit moves and avatar crossings. A session can start closing before its disconnect event. Check liveness before binding. Preserve detached input batches, command completions, ordered receipts and the destination callback before replay.
 

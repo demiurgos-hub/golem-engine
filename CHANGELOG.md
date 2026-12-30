@@ -47,6 +47,11 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- **Breaking for custom partitioned 3D detectors.** Add `CaptureRetirement(id int64) func()`. The returned function removes only the registration it captured. Replace the registration identity on `Add` or `Set` and preserve it on `Update`. The built-in SimpleBackend implements this contract. Ordinary collision backends are unchanged.
+- Groups finish game-controlled navigation traversals on their current Worker. Cross-Worker teleports return `ErrWorkerBusy` while a member is traversing. Finish the action or stop navigation before retrying.
+- After an automatic crossing is refused, moving entities retry after at least 250 ms and stationary entities after one second, rounded up to simulation ticks. A different destination or admission policy allows an earlier attempt. A recalled crossing waits for the stalled destination to complete a tick.
+- Queue logins in the game or an external service. Same-Worker session moves now share the arrival budget and FIFO ordering. Restart a server whose Worker remains stalled. Migration does not provide failover.
+
 - **Breaking for server meshing.** Replace `Worker.OnDeparture` with `OnTransferSuspend` and restore local indexes in `OnTransferReturn` if a landing fails. `OnArrival` follows handle remapping on success. A suspended group keeps its IDs and objects but pauses simulation. Messages follow the original lifetimes. Local teleports retain their existing behavior.
 - Workers now accept region crossings, teleports and logins at the start of their own ticks. Each landing and its callback run on the same tick. A soft budget of one quarter of a tick (5 ms at 50 Hz) spreads bursts across ticks. An admitted move can pause while the destination is busy. Handle `ErrWorkerBusy` at admission. An expensive callback can still overrun its own Worker. Snapshot hooks run after pending entity transfers settle on the affected Workers.
 - **Breaking for monitoring.** Replace `SlotWait*` and `Priority*` samples with queue depth, queue time, transit time, installation, restoration, settlement and callback timing from `Worker.Stats` and `TakeHandoffStats`. Use `Server.AuthoritativeCount()` to include suspended entities and `WorkerHealth.ActiveMigration` to identify a stalled installation.
@@ -61,6 +66,11 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 - Partitioned servers skip publication work for entities outside peer visibility and batch stream writer wakeups until the Worker finishes replication. When a player changes Workers, both stream and datagram replication refresh only that player's view.
 
 ### Fixed
+
+- Immediate reversals, replacement IDs and replica updates no longer collide with old parked assemblies or lose their new registrations. Box3D preserves real contacts when parking, protects private shapes and publishes query-ready worlds before callbacks.
+- A recoverable suspension failure restores source access before return hooks. An irrecoverable physics restoration stops the Worker and prevents a final entity save from replacing the last good snapshot.
+- Competing sources, crossings, teleports and login moves share available suspension slots. Following a moving login target preserves the detached view and pending input through reassignment.
+- Ordered player inputs wait across unrelated migrations. Commands sent to an entity returning home use its source handlers. Handoff statistics separate recalls, admission capacity refusals, rejections and callback time.
 
 - Disconnecting during a pending login move no longer triggers a timing adjustment for the abandoned move.
 - Sessions moving between regions now clear previously removed views reliably, including private avatar state after takeover or unbinding.

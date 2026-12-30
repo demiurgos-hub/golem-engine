@@ -118,7 +118,9 @@ type Worker struct {
 }
 
 // WorkerStats reports cumulative inter-Worker traffic and authority changes.
-// LastRejection describes the latest failed handoff attempt, or is empty
+// Completed entity transfers are counted at source settlement. Refused
+// counts capacity failures. A recall does not increment Rejected.
+// LastRejection describes the latest rejected handoff attempt, or is empty
 // before any rejection. It includes the entity ID and destination Worker.
 type WorkerStats struct {
 	// Incoming reservations include queued and suspended groups and sessions.
@@ -209,7 +211,9 @@ func (w *Worker) OnTick(fn func(float64, *Worker)) {
 func (w *Worker) OnTransferSuspend(fn func(Entity, WorkerID)) { w.depart = fn }
 
 // OnTransferReturn runs on the source once the original group has resumed
-// following a rejected or recalled migration.
+// following a rejected or recalled migration, including a failed park after
+// suspension notification. Normal gameplay APIs are available again. Member
+// deletions take effect after the last return notification.
 func (w *Worker) OnTransferReturn(fn func(Entity, WorkerID, error)) { w.returned = fn }
 
 // OnArrival registers setup of local indexes after a committed handoff.

@@ -1,5 +1,5 @@
 ---
-description: collision and collision3d — typed backends, shared named-layer policy, and backend-local spatial traversal, deferred kinematic circles and portable Worker assemblies with source-local parking and replica projection.
+description: collision and collision3d — typed backends, shared named-layer policy, and backend-local spatial traversal, deferred kinematic circles and portable Worker assemblies with source-local parking and replica projection, registration identity and guard retirement.
 globs:
   - golem/collision/**/*
   - golem/collision3d/**/*
@@ -9,10 +9,14 @@ globs:
   - golem/worker_parking.go
   - golem/worker_contacts*.go
   - golem/collision_events.go
+  - golem/worker_retirement_test.go
+  - golem/worker_backend*.go
 alwaysApply: false
 ---
 
 # Collision
+
+Require CaptureRetirement on partitioned 3D detectors only. Each Add or Set creates a new identity. Update preserves it. Cleanup closures can retire only their own registration. Keep Chipmunk stationary guards distinct from prediction bodies, including helper bodies in the retired assembly.
 
 Use SimpleBackend.CaptureOverlaps on the source and pass only its immutable evidence to the destination. SimpleBackend.CanTransfer may preserve an existing overlap with the same solid on an ordinary Worker crossing. Reject new obstructions. Explicit teleports still use CanPlace and their requested penetration tolerance. Validate 3D schema colliders against the destination's bound layers even when the source has no detector.
 

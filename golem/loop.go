@@ -1126,7 +1126,9 @@ func (s *Server) SetCollisionBackend(b collision.Backend) {
 // SetCollisionBackend, shapes the game registers itself move only through
 // SpaceTransfer.MoveShapes. Panics when b already serves another space, as its
 // backend or bound to its layer helper. A typed nil is treated as nil.
-// Partitioned games require shape capture and placement support. Run rejects
+// Partitioned games require shape capture, placement checks and
+// CaptureRetirement(id int64) func(). Cleanup must remove only the captured
+// registration. Add and Set replace it, while Update preserves it. Run rejects
 // incompatible backends and installing one during Run panics.
 func (s *Server) SetCollision3DBackend(b collision3d.Backend) {
 	s.requireLocal()

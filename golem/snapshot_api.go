@@ -35,7 +35,8 @@ var writeSnapshotAsync = snapshot.WriteAsync
 // the file header and validated on Load to detect schema changes between saves.
 // Each entity's space is recorded; the file keeps snapshot format version 1
 // while every entity is in space 0 and there are no saved links or game blocks.
-// Partitioned parents capture before Run or after it returns. Use
+// Partitioned parents capture before Run or after it returns. A fatal
+// Worker restoration fault disables final capture to protect prior saves. Use
 // SaveSnapshotOnTick during Run. Scoped Workers return ErrPartitioned.
 // Registered capture hooks may add game blocks. With hooks, a synchronous
 // capture that overlaps another capture or its write submission returns an

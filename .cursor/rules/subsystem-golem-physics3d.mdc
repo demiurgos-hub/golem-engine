@@ -1,5 +1,5 @@
 ---
-description: physics3d — independent float32 contracts, native Box3D stepping and targeted CCD, retained controller/support trajectories, staged frame safety, per-space root worlds and attached-body space transfer, recovery/debug captures, Unity dynamics comparisons and actual-server qualification and per-Worker assembly export, reversible parking, indexed joint assemblies and correction.
+description: physics3d — independent float32 contracts, native Box3D stepping and targeted CCD, retained controller/support trajectories, staged frame safety, per-space root worlds and attached-body space transfer, recovery/debug captures, Unity dynamics comparisons and actual-server qualification and per-Worker assembly export, reversible parking, indexed joint assemblies and correction, contact continuity and parked shape ownership.
 globs:
   - golem/physics3d/**/*
   - golem/physics*.go
@@ -11,10 +11,13 @@ globs:
   - golem/worker_physics*.go
   - golem/worker_parking.go
   - golem/worker_contacts*.go
+  - golem/worker_transit.go
 alwaysApply: false
 ---
 
 # Physics 3D
+
+Capture affected confirmed solid pairs once per assembly before changing motion type. Recheck pair geometry and motion while parked, including genuine exits and re-entry. Fence private retiring shapes on collider creation and replacement. Synchronize migration mutations before game queries, including settlement projections and inherited surroundings. Fault the Worker and services if rollback or restoration fails.
 
 Only partitioned worlds opt into Box3D's EnableWorkerHingePivots. Preserve the composed anchor for ordinary servers and checkpoints. Existing ungrouped single-Worker games may reset jointed parts individually. Use TeleportBody for admitted moves, wake movable bodies on teleport and preserve sleep on ordinary crossings. Check inherited sleeping solid contacts against live geometry. Apply helper tolerance per joint-connected assembly. Retire obsolete replica handles before executing queued commands.
 

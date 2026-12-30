@@ -290,6 +290,9 @@ func mustAdopt(err error) {
 // AdmitTransfer installs the destination's terrain/streaming coverage check.
 // It runs once per proposed member on the destination tick before any mutation.
 // The check must not change the entities or their services.
+// Replacing it allows an immediate automatic retry. Otherwise a refusal
+// delays retries by 250 ms while moving or one second at rest, rounded
+// up to whole simulation ticks on the source.
 func (w *Worker) AdmitTransfer(fn func(int64, Point) error) {
 	w.admission = fn
 	w.admissionRevision.Add(1)
