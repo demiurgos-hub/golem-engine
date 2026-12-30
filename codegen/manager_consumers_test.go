@@ -7,6 +7,15 @@ import("testing";"reflect"; "github.com/demiurgos-hub/golem-engine/golem-go-clie
 type hookedActor struct { *SyncedActor; remove func() }
 func (a *hookedActor) OnSpawn() {}
 func (a *hookedActor) OnRemove() { a.remove() }
+func TestMovementReplay(t *testing.T) {
+ m:=NewEntityManager()
+ var seen []MovementUpdate
+ m.OnMovement(func(_ SyncedEntity,u MovementUpdate){seen=append(seen,u)})
+ m.ApplyTimedCompactUpdate([]byte{7,2,1,21,0,0,128,63},12,11)
+ m.ApplyTimedUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorState{ActorState:&ActorState{EntityId:7,Revision:1}},MovementTick:8},10)
+ m.ApplyTimedCompactUpdate([]byte{7,1,1},13,12)
+ if !reflect.DeepEqual(seen,[]MovementUpdate{{8,10,0,true},{11,12,1,false}}){t.Fatal(seen)}
+}
 func TestManagerLifecycle(t *testing.T) {
  m:=NewEntityManager(); var order []string
  m.RegisterActor(func(id int64) ActorClientEntity { return &hookedActor{NewSyncedActor(id),func(){if m.Get(id)!=nil {t.Fatal("membership during lifecycle")}; order=append(order,"hook")}} })
@@ -17,7 +26,7 @@ func TestManagerLifecycle(t *testing.T) {
  if !reflect.DeepEqual(order,[]string{"hook","listener"}) {t.Fatal(order)}
  remove(7,8);state(7,7);if m.Get(7)!=nil||len(order)!=2 {t.Fatal("tombstone")};state(7,8)
  updates:=0;m.OnUpdate(func(SyncedEntity){updates++})
- m.applyDeltaActor(&ActorDelta{EntityId:7,Revision:9});if len(m.Get(7).(*hookedActor).Items())!=1 {t.Fatal("absent collection")}
+ m.ApplyEntityUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorDelta{ActorDelta:&ActorDelta{EntityId:7,Revision:9}}});if len(m.Get(7).(*hookedActor).Items())!=1 {t.Fatal("absent collection")}
  compact:=func(id int64,rev,mask uint64,body []byte){m.ApplyCompactUpdate((&pb.Writer{}).Int64(id).Uint64(rev).Uint64(mask).Raw(body).Finish())}
  compact(7,10,1,(&ActorDelta{EntityId:99,Revision:99,Items:[]Item{}}).Marshal())
  if updates!=2||m.Get(7).(*hookedActor).Revision()!=10||len(m.Get(7).(*hookedActor).Items())!=0 {t.Fatal("compact parity/header/presence")}
@@ -130,6 +139,12 @@ import { EntityManager } from './out/EntityManager.js';
 import { SyncedActor } from './out/ActorSynced.js';
 import { ActorState, ActorDelta } from './out/entities_pb.js';
 import { PbWriter } from 'golem-engine';
+const timed = new EntityManager(), seen = [];
+timed.onMovement((entity, ...args)=>seen.push([entity.posX, ...args]));
+timed.applyTimedCompactUpdate(Uint8Array.of(7,2,1,21,0,0,128,63),12,11);
+timed.applyTimedUpdate({actorState:Object.assign(new ActorState(),{entityId:7,revision:1,posX:0}),movementTick:8},10);
+timed.applyTimedCompactUpdate(Uint8Array.of(7,1,1),13,12);
+assert.deepEqual(seen,[[0,8,10,0n,true],[1,11,12,1n,false]]);
 const m = new EntityManager(); let order = [];
 class Actor extends SyncedActor { onRemove() { assert.equal(m.get(this.entityId),undefined); order.push('hook'); } }
 m.registerActor(Actor);
@@ -219,6 +234,13 @@ static class ManagerContract {
  class Actor : SyncedActor, IEntityLifecycle { public Action Remove; public Actor(long id,Action remove):base(id){Remove=remove;} public void OnSpawn(){} public void OnRemove(){Remove();} }
  static void Check(bool value,string message){if(!value)throw new Exception(message);}
  public static void Run(){
+ var timed=new EntityManager();
+ var seen=new List<(float,ulong,ulong,ulong,bool)>();
+ timed.OnMovement((e,s,b,mask,baseline)=>seen.Add((((SyncedActor)e).PosX,s,b,mask,baseline)));
+ timed.ApplyTimedCompactUpdate(new byte[]{7,2,1,21,0,0,128,63},12,11);
+ timed.ApplyTimedUpdate(new EntityUpdate{ActorState=new ActorState{EntityId=7,Revision=1},MovementTick=8},10);
+ timed.ApplyTimedCompactUpdate(new byte[]{7,1,1},13,12);
+ Check(seen.Count==2 && seen[0]==(0f,8UL,10UL,0UL,true) && seen[1]==(1f,11UL,12UL,1UL,false),"timed replay");
  var m=new EntityManager();var order=new List<string>();
  m.RegisterActor(id=>new Actor(id,()=>{Check(m.Get(id)==null,"membership during hook");order.Add("hook");}));
  m.OnRemove(id=>{Check(m.Get(id)==null,"membership during notification");order.Add("listener");});

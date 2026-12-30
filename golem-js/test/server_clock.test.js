@@ -213,3 +213,14 @@ test("GameClient forgets the server tick on disconnect and reconnect", () => {
   assert.equal(client.serverTick, undefined);
   assert.equal(client.serverTickRate, undefined);
 });
+
+test("timed state unwraps batch ticks once and preserves sample age", () => {
+  const {client,receive} = receiver();
+  const seen = [];
+  client.entities.applyCompactUpdate = () => seen.push("ordinary");
+  client.entities.applyTimedCompactUpdate = (_, b, s) => seen.push([b, s]);
+  receive(message([7, serverTick(4294967294, 60)]));
+  client._handleCompactStateBatch(Uint8Array.of(0,4,128,1,7, 0,0,0,1,8, 255,255,0,1,9, 0,0,0,2));
+  assert.equal(client.serverTick, 4294967298);
+  assert.deepEqual(seen, [[4294967298,4294967295],"ordinary",[4294967298,0]]);
+});

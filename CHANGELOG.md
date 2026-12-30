@@ -8,6 +8,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Use the Unity server tick clock and generated `OnMovement` / `onMovement` callbacks in C#, Go and JavaScript. Append `golem_movement=1` to the WebTransport URL for compact timing. Other clients keep legacy datagram framing.
+
 - Declare `movement_sample: [yaw, moving]` (or `[]` for position alone) on an entity and enable `ServerConfig.SendMovementSamples` for authoritative movement timing. Regenerate bindings together. The optional reliable metadata uses EntityUpdate tags 2046 and 2047. Save data and schema fingerprints are unchanged.
 
 - Use `Worker.OnSnapshotPrepare` and `Worker.OnSnapshotCapture` to save game data on the same local ticks as persistent entities. Check `Snapshotting()` under the game's exchange admission lock, drain both sides of outstanding transactions, and stage external records by capture ID. `CaptureSnapshotWithID` and `CaptureSnapshotOnTickWithID` return that ID with the bytes. Regenerate Go server bindings for the matching runtime helpers.

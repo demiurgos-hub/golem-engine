@@ -56,6 +56,8 @@ function clientPacketEntrySize(frame: Uint8Array): number {
 export interface EntityManagerLike {
   applyUpdate(update: unknown): void;
   applyCompactUpdate?(frame: Uint8Array): void;
+  applyTimedUpdate?(update: unknown, batch: number): void;
+  applyTimedCompactUpdate?(frame: Uint8Array, batch: number, sample: number): void;
   get(entityId: number): unknown;
   /** Optional: drop all entities (fires remove listeners). Called on disconnect. */
   clear?(): void;
@@ -440,6 +442,7 @@ export class GameClient {
   private _heldBatches: Uint8Array[] = [];
   private _heldBytes = 0;
   private readonly _serverClock = new ServerTickClock();
+  private _streamTick = 0;
   private readonly _now: () => number;
 
   constructor(options: GameClientOptions) {
@@ -1019,12 +1022,8 @@ export class GameClient {
   }
 
   /**
-   * Server tick of the last ServerTick received. A server with
-   * `ServerConfig.SendServerTicks` starts the first reliable stream message
-   * of each tick with that tick, so while an entity update, world update or
-   * event from the stream applies, this is the tick the server queued it in.
-   * Datagrams carry no tick: compact state and datagram-lane events apply
-   * under the last tick seen on the stream. Idle sessions get the tick about
+   * Latest stream or timed movement batch tick. Use onMovement for the
+   * time of the individual sample. Idle sessions get the tick about
    * once per second. Undefined until the first tick on a connection, and
    * always for servers that do not send ticks.
    */
@@ -1192,7 +1191,10 @@ export class GameClient {
     const live = () => this._isCurrentGeneration(generation);
     visitServerMessage(bytes, {
       entityUpdate: payload => {
-        if (live()) this.entities.applyUpdate(this._decode(payload));
+        if (!live()) return;
+        const update = this._decode(payload);
+        if (this.entities.applyTimedUpdate) this.entities.applyTimedUpdate(update, this._streamTick);
+        else this.entities.applyUpdate(update);
       },
       worldUpdate: this._decodeWorld && this.world
         ? payload => {
@@ -1216,7 +1218,9 @@ export class GameClient {
       serverTick: payload => {
         if (!live()) return;
         const { tick, tickRate } = decodeServerTick(payload);
-        this._serverClock.observe(tick, tickRate, this._now());
+        if (tickRate > 0) this._streamTick = tick;
+        if (tickRate !== this.serverTickRate || tick >= (this.serverTick ?? 0))
+          this._serverClock.observe(tick, tickRate, this._now());
       },
     });
   }
@@ -1276,7 +1280,17 @@ export class GameClient {
     this.world?.clearWorld?.(name);
   }
 
+  private _movementBatchTick(bytes: Uint8Array): number {
+    const low = new DataView(bytes.buffer, bytes.byteOffset + bytes.length - 4, 4).getUint32(0);
+    const anchor = this.serverTick;
+    return anchor === undefined ? low : Math.max(0, anchor + ((low - anchor) | 0));
+  }
+
   private _handleCompactStateBatch(bytes: Uint8Array): void {
+    if (bytes.length >= 8 && (bytes[2] & 128) && this.serverTickRate) {
+      const batch = this._movementBatchTick(bytes);
+      if (batch > (this.serverTick ?? 0)) this._serverClock.observe(batch, this.serverTickRate, this._now());
+    }
     if (this._spaceTransition === undefined) {
       this._applyCompactStateBatch(bytes);
       return;
@@ -1298,6 +1312,23 @@ export class GameClient {
     }
     // A callback may disconnect or reconnect; later frames belong to the old connection.
     const generation = this._connectionGeneration;
+    if (bytes.length >= 8 && (bytes[2] & 128)) {
+      const batch = this._movementBatchTick(bytes);
+      const end = bytes.length - 4;
+      for (let i = 0; i < end;) {
+        if (!this._isCurrentGeneration(generation) || end - i < 4) return;
+        const age = bytes[i] * 256 + bytes[i + 1];
+        const n = (bytes[i + 2] & (i === 0 ? 127 : 255)) * 256 + bytes[i + 3];
+        i += 4;
+        if (!n || n > end - i) return;
+        const frame = bytes.subarray(i, i + n);
+        if (age && this.entities.applyTimedCompactUpdate)
+          this.entities.applyTimedCompactUpdate(frame, batch, age === 65535 || age > batch ? 0 : batch - age + 1);
+        else this.entities.applyCompactUpdate(frame);
+        i += n;
+      }
+      return;
+    }
     for (const frame of decodeReliableBatchPayload(bytes)) {
       if (!this._isCurrentGeneration(generation)) return;
       // Event records start with a zero tag; a compact record's varint entity ID never does.
@@ -1330,6 +1361,7 @@ export class GameClient {
   private _clearSessionState(): void {
     this._space = 0;
     this._serverClock.reset();
+    this._streamTick = 0;
     this._currentTransition = 0;
     this._clearSpaceTransition();
     this.entities.clear?.();

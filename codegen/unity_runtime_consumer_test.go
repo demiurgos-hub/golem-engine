@@ -33,7 +33,7 @@ func TestUnityRuntimePolicyConsumer(t *testing.T) {
 		writeConsumerFile(t, target, filepath.Base(source), string(data))
 	}
 	for _, name := range []string{
-		"AssemblyInfo.cs", "Client/ClientContracts.cs", "Client/GameClient.cs",
+		"AssemblyInfo.cs", "Client/ClientContracts.cs", "Client/GameClient.cs", "Client/ServerTickClock.cs",
 		"Client/GolemConnectOptions.cs", "Client/GolemRealtimeBootstrap.cs", "Client/GolemDispatchQueue.cs",
 		"Client/GolemBoundedDownloadHandler.cs", "Client/GolemUnityLog.cs",
 		"Codec/PbReader.cs", "Codec/PbWriter.cs", "Transport/GolemDatagramProtocol.cs",

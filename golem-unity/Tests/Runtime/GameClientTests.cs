@@ -7,6 +7,23 @@ namespace GolemEngine.Unity.Tests
     public sealed partial class GameClientTests
     {
         [Test]
+        public void MovementClockSmoothsAndReanchors()
+        {
+            var clock = new ServerTickClock();
+            Assert.IsNull(clock.Estimate(0));
+            clock.Observe(40, 20, 1000);
+            clock.Observe(41, 20, 1050);
+            Assert.AreEqual(42, clock.Estimate(1100).Value, 0.001);
+            Assert.AreEqual(1050, clock.TickTime(41).Value, 0.001);
+            Assert.IsTrue(clock.Stale(3050));
+            Assert.AreEqual(81, clock.Estimate(4000).Value, 0.001);
+            clock.Observe(42, 20, 4100);
+            Assert.AreEqual(42, clock.Estimate(4100).Value, 0.001);
+            clock.Reset();
+            Assert.IsTrue(clock.Stale(4100));
+        }
+
+        [Test]
         public void DispatchesServerMessageToEntityManager()
         {
             var manager = new RecordingEntityManager();

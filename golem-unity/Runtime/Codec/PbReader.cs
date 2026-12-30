@@ -62,24 +62,30 @@ namespace GolemEngine.Unity
         public float Float()
         {
             EnsureAvailable(4);
+            if (BitConverter.IsLittleEndian)
+            {
+                var value = BitConverter.ToSingle(_buffer, _position);
+                _position += 4;
+                return value;
+            }
             var bytes = Slice(_position, 4);
             _position += 4;
-            if (!BitConverter.IsLittleEndian)
-            {
-                Array.Reverse(bytes);
-            }
+            Array.Reverse(bytes);
             return BitConverter.ToSingle(bytes, 0);
         }
 
         public double Double()
         {
             EnsureAvailable(8);
+            if (BitConverter.IsLittleEndian)
+            {
+                var value = BitConverter.ToDouble(_buffer, _position);
+                _position += 8;
+                return value;
+            }
             var bytes = Slice(_position, 8);
             _position += 8;
-            if (!BitConverter.IsLittleEndian)
-            {
-                Array.Reverse(bytes);
-            }
+            Array.Reverse(bytes);
             return BitConverter.ToDouble(bytes, 0);
         }
 

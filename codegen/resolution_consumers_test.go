@@ -74,6 +74,8 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 `, filepath.ToSlash(root), filepath.ToSlash(filepath.Join(root, "golem/collision")), filepath.ToSlash(filepath.Join(root, "golem/nav")), filepath.ToSlash(filepath.Join(root, "golem/physics3d"))))
 	for _, target := range []string{"server", "client"} {
 		pd := resolutionFixture(2)
+		pd.Entities[0].MovementMask = 3
+		pd.Layout.Entity.Movement = true
 		types := map[string]schema.CustomTypeData{"Item": pd.CustomTypes[0]}
 		worlds := append(pd.WorldTypes,
 			schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "TiledMap", Source: &schema.WorldSourceDef{Format: "tiled", Extract: []schema.WorldExtractDef{{Name: "speed", Type: "float"}}}}, types),
@@ -345,6 +347,8 @@ func TestResolutionGeneratedJSConsumer(t *testing.T) {
 	}
 	dir := t.TempDir()
 	pd := resolutionFixture(2)
+	pd.Entities[0].MovementMask = 3
+	pd.Layout.Entity.Movement = true
 	pd.Events = append(pd.Events,
 		schema.BuildEventData(schema.EventSchemaFile{Event: "Pulse", Target: "entity", EntityType: "Beacon"}, nil),
 		schema.BuildEventData(schema.EventSchemaFile{Event: "Private", Target: "session"}, nil))
@@ -394,6 +398,8 @@ func TestResolutionGeneratedCSharpConsumer(t *testing.T) {
 	}
 	dir := t.TempDir()
 	pd := resolutionFixture(2)
+	pd.Entities[0].MovementMask = 3
+	pd.Layout.Entity.Movement = true
 	if err := generateCSharpProto(dir, "GolemEngine.Unity", "Generated", pd.Entities, pd.Commands, pd.WorldTypes, pd.Events, pd); err != nil {
 		t.Fatal(err)
 	}

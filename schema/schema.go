@@ -401,6 +401,16 @@ type SharedData struct {
 	Fingerprint             string   // SHA-256 of all entity schemas at bake time
 }
 
+// HasMovement reports whether this protocol exposes movement callbacks.
+func (sd SharedData) HasMovement() bool {
+	for _, e := range sd.Entities {
+		if e.MovementMask != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // CommandCustomTypeNames returns the sorted custom type names that command
 // fields use, for templates whose command helpers name those types.
 func (sd SharedData) CommandCustomTypeNames() []string {

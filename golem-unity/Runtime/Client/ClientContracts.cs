@@ -93,6 +93,13 @@ namespace GolemEngine.Unity
         object Get(long entityId);
     }
 
+    /// <summary>Generated movement managers preserve timing through hold and replay.</summary>
+    public interface ITimedEntityManager
+    {
+        void ApplyTimedUpdate(object update, ulong batch);
+        void ApplyTimedCompactUpdate(byte[] frame, ulong batch, ulong sample);
+    }
+
     /// <summary>Optional contract implemented by generated managers that can apply compact datagram state records.</summary>
     public interface ICompactEntityManager
     {
