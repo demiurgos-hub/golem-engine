@@ -8,7 +8,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
-- Smooth remote motion in Go, JS and Unity with `PlaybackClock`, `MovementSample` and `MovementInterpolator`. Use one clock for a group of entities with the same reporting interval. Each entity keeps its own 16-sample history with velocity-aware interpolation and at most 50 ms of extrapolation.
+- Smooth remote motion in Go, JS and Unity with `PlaybackClock`, `MovementSample` and `MovementInterpolator`. Use one clock for a group of entities with the same reporting interval. Each entity keeps its own 16-sample history with velocity-aware interpolation and at most 50 ms of extrapolation. Pass movement callbacks to `PlaybackClock.Apply` to preserve timed refreshes, smooth starts and stops and adapt to late movement without adding delay for idle entities.
 
 - Use the Unity server tick clock and generated `OnMovement` / `onMovement` callbacks in C#, Go and JavaScript. Append `golem_movement=1` to the WebTransport URL for compact timing. Other clients keep legacy datagram framing.
 

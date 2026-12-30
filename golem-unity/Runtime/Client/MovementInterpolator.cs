@@ -22,16 +22,23 @@ namespace GolemEngine.Unity
 
         internal static bool Finite(double value) => !double.IsNaN(value) && !double.IsInfinity(value);
 
-        /// <summary>Observe each distinct movement tick once. Ignore long quiet periods.</summary>
+        /// <summary>Observe fresh deltas only. Use Apply to exclude baselines and same-entity repairs.</summary>
         public void Observe(double sampleMs, double serverMs)
         {
-            if (!Finite(sampleMs) || !Finite(serverMs) || sampleMs <= _lastSample) return;
-            double interval = IntervalMs > 0 && Finite(IntervalMs) ? IntervalMs : 50;
+            if (!Finite(sampleMs) || !Finite(serverMs) || sampleMs == _lastSample) return;
+            double interval = Interval;
+            if (serverMs - sampleMs > Math.Max(120, 3 * interval + 10)) return;
             double gap = sampleMs - _lastSample;
             if (gap <= 3 * interval + 1) interval = Math.Max(interval, gap);
-            _lastSample = sampleMs;
+            if (gap > 0) _lastSample = sampleMs;
             DelayMs = Math.Min(120, Math.Max(DelayMs, interval + 10 + Math.Max(0, serverMs - sampleMs)));
         }
+
+        internal double Interval => IntervalMs > 0 && Finite(IntervalMs) ? IntervalMs : 50;
+
+        /// <summary>Apply one callback. A zero time seeds an untimed pose. Timed baselines continue history.</summary>
+        public bool Apply(MovementInterpolator history, MovementSample s, bool baseline, double serverMs)
+            => history.ApplyUpdate(s, baseline, serverMs, this);
 
         /// <summary>Hold briefly when delay increases. Release headroom at 10 ms per second.</summary>
         public double Advance(double serverMs)
@@ -95,31 +102,75 @@ namespace GolemEngine.Unity
             Normalize(ref q);
         }
 
-        /// <summary>Copy an authoritative sample. Same-time writes replace the endpoint.</summary>
-        public bool Push(MovementSample s)
+        private static void Compose(ref MovementSample result, MovementSample a, MovementSample b, bool inverse)
         {
-            if (!PlaybackClock.Finite(s.TimeMs) || !PlaybackClock.Finite(s.X) ||
-                !PlaybackClock.Finite(s.Y) || !PlaybackClock.Finite(s.Z) ||
-                (s.HasVelocity && (!PlaybackClock.Finite(s.VX) ||
-                 !PlaybackClock.Finite(s.VY) || !PlaybackClock.Finite(s.VZ)))) return false;
-            double latest = At(_count - 1).TimeMs;
-            if (_count != 0 && s.TimeMs < latest) return false;
-            bool predicted = _rendered && _last.TimeMs > latest;
-            if (_count == 0 || s.TimeMs > latest)
+            if (inverse) { b.QX = -b.QX; b.QY = -b.QY; b.QZ = -b.QZ; }
+            result.QX = a.QW*b.QX + a.QX*b.QW + a.QY*b.QZ - a.QZ*b.QY;
+            result.QY = a.QW*b.QY - a.QX*b.QZ + a.QY*b.QW + a.QZ*b.QX;
+            result.QZ = a.QW*b.QZ + a.QX*b.QY - a.QY*b.QX + a.QZ*b.QW;
+            result.QW = a.QW*b.QW - a.QX*b.QX - a.QY*b.QY - a.QZ*b.QZ;
+        }
+
+        private static bool Valid(in MovementSample s) =>
+            PlaybackClock.Finite(s.TimeMs) && PlaybackClock.Finite(s.X) &&
+            PlaybackClock.Finite(s.Y) && PlaybackClock.Finite(s.Z) &&
+            (!s.HasVelocity || (PlaybackClock.Finite(s.VX) && PlaybackClock.Finite(s.VY) && PlaybackClock.Finite(s.VZ)));
+
+        internal bool ApplyUpdate(MovementSample s, bool baseline, double serverMs, PlaybackClock clock)
+        {
+            if (!Valid(s) || s.TimeMs < 0) return false;
+            if (s.TimeMs == 0)
+            {
+                Seed(s, 0);
+                return true;
+            }
+            bool fresh = true;
+            if (_count > 0)
+            {
+                var prev = At(_count - 1);
+                fresh = s.TimeMs > prev.TimeMs;
+                if (prev.TimeMs == 0 || s.TimeMs - prev.TimeMs > 3 * clock.Interval + 1)
+                    Seed(prev, s.TimeMs - clock.Interval);
+            }
+            if (!Insert(s)) return false;
+            if (fresh && !baseline) clock.Observe(s.TimeMs, serverMs);
+            return true;
+        }
+
+        private void Seed(MovementSample s, double time)
+        {
+            Reset();
+            s.TimeMs = time;
+            s.HasVelocity = true;
+            s.VX = s.VY = s.VZ = 0;
+            Insert(s);
+        }
+
+        /// <summary>Copy an authoritative sample. Same-time writes replace the endpoint.</summary>
+        public bool Push(MovementSample s) => Valid(s) && Insert(s);
+
+        private bool Insert(MovementSample s)
+        {
+            double latest = _count > 0 ? At(_count - 1).TimeMs : double.NegativeInfinity;
+            if (s.TimeMs < latest) return false;
+            if (s.TimeMs > latest)
             {
                 if (_count == 16) _first = (_first + 1) & 15;
                 else _count++;
             }
             Normalize(ref s);
             At(_count - 1) = s;
-            if (predicted)
+            // Derived tangents and same-time replacements can also revise the rendered segment.
+            if (_rendered && (_last.TimeMs > At(Math.Max(0, _count - 3)).TimeMs || _count == 1))
             {
                 var actual = Evaluate(_last.TimeMs);
                 _correction = _last;
                 _correction.X -= actual.X;
                 _correction.Y -= actual.Y;
                 _correction.Z -= actual.Z;
-                _correcting = true;
+                Compose(ref _correction, _last, actual, true);
+                _correcting = _correction.X != 0 || _correction.Y != 0 || _correction.Z != 0 ||
+                    Math.Abs(_correction.QW) < 1 - 1e-14;
             }
             return true;
         }
@@ -154,7 +205,8 @@ namespace GolemEngine.Unity
             {
                 if (i == _count - 1)
                 {
-                    double dt = Math.Min(50, ms - a.TimeMs) / 1000;
+                    double age = ms - a.TimeMs;
+                    double dt = age > 50 ? 0.05 * Math.Exp((50 - age) / 50) : age / 1000;
                     a.X += dt * a.VX; a.Y += dt * a.VY; a.Z += dt * a.VZ;
                 }
                 else
@@ -189,7 +241,9 @@ namespace GolemEngine.Unity
                     pose.X += _correction.X * weight;
                     pose.Y += _correction.Y * weight;
                     pose.Z += _correction.Z * weight;
-                    Mix(ref pose, _correction, weight);
+                    var delta = new MovementSample { QW = 1 };
+                    Mix(ref delta, _correction, weight);
+                    Compose(ref pose, delta, pose, false);
                 }
             }
             _last = pose;

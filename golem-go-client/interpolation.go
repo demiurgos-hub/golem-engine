@@ -21,24 +21,69 @@ func (c *PlaybackClock) DelayMs() float64 {
 	return c.delay
 }
 
-// Observe records a fresh sample and the estimated server time at receipt,
-// both in milliseconds. Concurrent entities sharing a tick count once.
+// Observe records a fresh delta in server milliseconds. Exclude baselines and
+// same-entity repairs. Apply handles these checks for generated callbacks.
 func (c *PlaybackClock) Observe(sampleMs, serverMs float64) {
-	if !finiteMovement(sampleMs) || !finiteMovement(serverMs) || c.observed && sampleMs <= c.lastSample {
+	if !finiteMovement(sampleMs) || !finiteMovement(serverMs) || c.observed && sampleMs == c.lastSample {
 		return
 	}
-	interval := c.IntervalMs
-	if !(interval > 0) || !finiteMovement(interval) {
-		interval = 50
+	interval := c.interval()
+	if serverMs-sampleMs > max(120, 3*interval+10) {
+		return // stale replay
 	}
 	gap := sampleMs - c.lastSample
 	// Long idle gaps do not imply sustained packet loss.
 	if c.observed && gap <= 3*interval+1 {
 		interval = max(interval, gap)
 	}
+	if gap > 0 || !c.observed {
+		c.lastSample = sampleMs
+	}
 	c.observed = true
-	c.lastSample = sampleMs
 	c.delay = min(120, max(c.DelayMs(), interval+10+max(0, serverMs-sampleMs)))
+}
+
+func (c *PlaybackClock) interval() float64 {
+	if c.IntervalMs > 0 && finiteMovement(c.IntervalMs) {
+		return c.IntervalMs
+	}
+	return 50
+}
+
+// Apply processes a movement callback for one entity. Use TimeMs zero for an
+// untimed pose. Timed baselines continue history without affecting delay.
+func (c *PlaybackClock) Apply(m *MovementInterpolator, s MovementSample, baseline bool, serverMs float64) bool {
+	if !validMovement(s) || s.TimeMs < 0 {
+		return false
+	}
+	if s.TimeMs == 0 {
+		m.Reset()
+		s.HasVelocity = true
+		s.VX, s.VY, s.VZ = 0, 0, 0
+		return m.insert(s)
+	}
+	fresh := true
+	if m.count > 0 {
+		prev := m.at(m.count - 1)
+		fresh = s.TimeMs > prev.TimeMs
+		// The first step after an idle period spans one reporting interval.
+		interval := c.interval()
+		if prev.TimeMs == 0 || s.TimeMs-prev.TimeMs > 3*interval+1 {
+			seed := *prev
+			seed.TimeMs = s.TimeMs - interval
+			seed.HasVelocity = true
+			seed.VX, seed.VY, seed.VZ = 0, 0, 0
+			m.Reset()
+			m.insert(seed)
+		}
+	}
+	if !m.insert(s) {
+		return false
+	}
+	if fresh && !baseline {
+		c.Observe(s.TimeMs, serverMs)
+	}
+	return true
 }
 
 // Advance returns nondecreasing playback time. Build headroom by holding
@@ -111,19 +156,38 @@ func mixMovement(q *MovementSample, b MovementSample, t float64) {
 	normalizeMovement(q)
 }
 
+// composeMovement multiplies two unit rotations, optionally inverting b.
+func composeMovement(out *MovementSample, a, b MovementSample, inverse bool) {
+	if inverse {
+		b.QX, b.QY, b.QZ = -b.QX, -b.QY, -b.QZ
+	}
+	out.QX = a.QW*b.QX + a.QX*b.QW + a.QY*b.QZ - a.QZ*b.QY
+	out.QY = a.QW*b.QY - a.QX*b.QZ + a.QY*b.QW + a.QZ*b.QX
+	out.QZ = a.QW*b.QZ + a.QX*b.QY - a.QY*b.QX + a.QZ*b.QW
+	out.QW = a.QW*b.QW - a.QX*b.QX - a.QY*b.QY - a.QZ*b.QZ
+}
+
+func validMovement(s MovementSample) bool {
+	return finiteMovement(s.TimeMs) && finiteMovement(s.X) && finiteMovement(s.Y) && finiteMovement(s.Z) &&
+		(!s.HasVelocity || (finiteMovement(s.VX) && finiteMovement(s.VY) && finiteMovement(s.VZ)))
+}
+
 // Push copies the newest authoritative sample. Same-time writes replace the
 // endpoint. Older samples and nonfinite positions or velocities are rejected.
 func (m *MovementInterpolator) Push(s MovementSample) bool {
-	if !finiteMovement(s.TimeMs) || !finiteMovement(s.X) || !finiteMovement(s.Y) || !finiteMovement(s.Z) ||
-		s.HasVelocity && (!finiteMovement(s.VX) || !finiteMovement(s.VY) || !finiteMovement(s.VZ)) {
-		return false
+	return validMovement(s) && m.insert(s)
+}
+
+func (m *MovementInterpolator) insert(s MovementSample) bool {
+	replace := false
+	if m.count > 0 {
+		latest := m.at(m.count - 1).TimeMs
+		if s.TimeMs < latest {
+			return false
+		}
+		replace = s.TimeMs == latest
 	}
-	latest := m.at(m.count - 1).TimeMs
-	if m.count > 0 && s.TimeMs < latest {
-		return false
-	}
-	prediction := m.rendered && m.last.TimeMs > latest
-	if m.count == 0 || s.TimeMs > latest {
+	if !replace {
 		if m.count == 16 {
 			m.first = (m.first + 1) & 15
 		} else {
@@ -132,13 +196,16 @@ func (m *MovementInterpolator) Push(s MovementSample) bool {
 	}
 	normalizeMovement(&s)
 	*m.at(m.count - 1) = s
-	if prediction {
+	// A replacement or a newly derived tangent can change the last rendered segment.
+	if m.rendered && (m.last.TimeMs > m.at(max(0, m.count-3)).TimeMs || (replace && m.count == 1)) {
 		actual := m.evaluate(m.last.TimeMs)
 		m.correction = m.last
 		m.correction.X -= actual.X
 		m.correction.Y -= actual.Y
 		m.correction.Z -= actual.Z
-		m.correcting = true
+		composeMovement(&m.correction, m.last, actual, true)
+		c := &m.correction
+		m.correcting = c.X != 0 || c.Y != 0 || c.Z != 0 || math.Abs(c.QW) < 1-1e-14
 	}
 	return true
 }
@@ -177,7 +244,11 @@ func (m *MovementInterpolator) evaluate(ms float64) MovementSample {
 	a := m.endpoint(i)
 	if ms > a.TimeMs {
 		if i == m.count-1 {
-			dt := min(50, ms-a.TimeMs) / 1000
+			age := ms - a.TimeMs
+			dt := age / 1000
+			if age > 50 {
+				dt = 0.05 * math.Exp((50-age)/50)
+			}
 			a.X += dt * a.VX
 			a.Y += dt * a.VY
 			a.Z += dt * a.VZ
@@ -213,7 +284,9 @@ func (m *MovementInterpolator) Sample(ms float64) (MovementSample, bool) {
 			out.X += c.X * weight
 			out.Y += c.Y * weight
 			out.Z += c.Z * weight
-			mixMovement(&out, c, weight)
+			delta := MovementSample{QW: 1}
+			mixMovement(&delta, c, weight)
+			composeMovement(&out, delta, out, false)
 		}
 	}
 	m.last = out

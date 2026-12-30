@@ -33,8 +33,19 @@ func TestMovementTrace(t *testing.T) {
 		switch f[0] {
 		case "reset":
 			m.Reset()
+		case "clock":
+			c.IntervalMs = n(1)
+			c.Reset()
+		case "apply":
+			if !c.Apply(&m, MovementSample{TimeMs: n(1), X: n(2)}, n(3) != 0, n(4)) {
+				t.Fatal(line)
+			}
+			check(c.DelayMs(), 5)
 		case "push":
 			s := MovementSample{TimeMs: n(1), X: n(2), QZ: n(4), QW: n(5), HasVelocity: f[3] != "-"}
+			if len(f) > 6 {
+				s.Y, s.Z, s.QX, s.QY = n(6), n(7), n(8), n(9)
+			}
 			if s.HasVelocity {
 				s.VX = n(3)
 			}
@@ -52,6 +63,13 @@ func TestMovementTrace(t *testing.T) {
 			}
 			check(p.X, 2)
 			check(p.QZ, 3)
+			if len(f) > 4 {
+				check(p.Y, 4)
+				check(p.Z, 5)
+				check(p.QX, 6)
+				check(p.QY, 7)
+				check(p.QW, 8)
+			}
 		case "observe":
 			c.Observe(n(1), n(2))
 			check(c.DelayMs(), 3)

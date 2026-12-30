@@ -15,14 +15,24 @@ export class PlaybackClock {
     this.playback = 0;
   }
 
-  /** Observe each distinct movement tick once. Ignore long quiet periods. */
+  /** Observe fresh deltas only. Use apply to exclude baselines and same-entity repairs. */
   observe(sampleMs: number, serverMs: number): void {
-    if (!Number.isFinite(sampleMs) || !Number.isFinite(serverMs) || sampleMs <= this.lastSample) return;
-    let interval = this.intervalMs > 0 && Number.isFinite(this.intervalMs) ? this.intervalMs : 50;
+    if (!Number.isFinite(sampleMs) || !Number.isFinite(serverMs) || sampleMs === this.lastSample) return;
+    let interval = this.interval();
+    if (serverMs - sampleMs > Math.max(120, 3 * interval + 10)) return;
     const gap = sampleMs - this.lastSample;
     if (gap <= 3 * interval + 1) interval = Math.max(interval, gap);
-    this.lastSample = sampleMs;
+    if (gap > 0) this.lastSample = sampleMs;
     this.delay = Math.min(120, Math.max(this.delay, interval + 10 + Math.max(0, serverMs - sampleMs)));
+  }
+
+  private interval(): number {
+    return this.intervalMs > 0 && Number.isFinite(this.intervalMs) ? this.intervalMs : 50;
+  }
+
+  /** Apply one callback. A zero time seeds an untimed pose. Timed baselines continue history. */
+  apply(history: MovementInterpolator, s: MovementSample, baseline: boolean, serverMs: number): boolean {
+    return history.applyUpdate(s, baseline, serverMs, this, this.interval());
   }
 
   /** Hold briefly when delay increases. Release headroom at 10 ms per second. */
@@ -73,6 +83,16 @@ function mix(q: MovementSample, b: MovementSample, t: number): void {
   normalize(q);
 }
 
+// Read both inputs before writing so out may alias a or b.
+function compose(out: MovementSample, a: MovementSample, b: MovementSample, inverse: boolean): void {
+  const x = inverse ? -b.qx : b.qx, y = inverse ? -b.qy : b.qy, z = inverse ? -b.qz : b.qz;
+  const qx = a.qw*x + a.qx*b.qw + a.qy*z - a.qz*y;
+  const qy = a.qw*y - a.qx*z + a.qy*b.qw + a.qz*x;
+  const qz = a.qw*z + a.qx*y - a.qy*x + a.qz*b.qw;
+  out.qw = a.qw*b.qw - a.qx*x - a.qy*y - a.qz*z;
+  out.qx = qx; out.qy = qy; out.qz = qz;
+}
+
 // Limit tangents at stops and reversals.
 function hermite(a: number, b: number, va: number, vb: number, span: number, t: number): number {
   const d = b - a;
@@ -101,26 +121,61 @@ export class MovementInterpolator {
 
   private at(i: number): MovementSample { return this.ring[(this.first + i) & 15]; }
 
+  private valid(s: MovementSample): boolean {
+    return Number.isFinite(s.timeMs) && Number.isFinite(s.x) && Number.isFinite(s.y) && Number.isFinite(s.z) &&
+      (!s.hasVelocity || (Number.isFinite(s.vx) && Number.isFinite(s.vy) && Number.isFinite(s.vz)));
+  }
+
+  /** @internal Used by PlaybackClock.apply. */
+  applyUpdate(s: MovementSample, baseline: boolean, serverMs: number, clock: PlaybackClock, interval: number): boolean {
+    if (!this.valid(s) || s.timeMs < 0) return false;
+    if (s.timeMs === 0) {
+      this.seed(s, 0);
+      return true;
+    }
+    const prev = this.count ? this.at(this.count - 1) : undefined;
+    const fresh = !prev || s.timeMs > prev.timeMs;
+    if (prev && (prev.timeMs === 0 || s.timeMs - prev.timeMs > 3 * interval + 1))
+      this.seed(prev, s.timeMs - interval);
+    if (!this.insert(s)) return false;
+    if (fresh && !baseline) clock.observe(s.timeMs, serverMs);
+    return true;
+  }
+
+  private seed(s: MovementSample, time: number): void {
+    this.reset();
+    const slot = this.ring[0];
+    copy(slot, s);
+    normalize(slot);
+    slot.timeMs = time;
+    slot.hasVelocity = true;
+    slot.vx = slot.vy = slot.vz = 0;
+    this.count = 1;
+  }
+
   /** Copy an authoritative sample. Same-time writes replace the endpoint. */
   push(s: MovementSample): boolean {
-    if (!Number.isFinite(s.timeMs) || !Number.isFinite(s.x) || !Number.isFinite(s.y) || !Number.isFinite(s.z) ||
-        (s.hasVelocity && (!Number.isFinite(s.vx) || !Number.isFinite(s.vy) || !Number.isFinite(s.vz)))) return false;
-    const latest = this.at(this.count - 1).timeMs;
-    if (this.count && s.timeMs < latest) return false;
-    const predicted = this.rendered && this.last.timeMs > latest;
-    if (!this.count || s.timeMs > latest) {
+    return this.valid(s) && this.insert(s);
+  }
+
+  private insert(s: MovementSample): boolean {
+    const latest = this.count ? this.at(this.count - 1).timeMs : -Infinity;
+    if (s.timeMs < latest) return false;
+    if (s.timeMs > latest) {
       if (this.count === 16) this.first = (this.first + 1) & 15;
       else this.count++;
     }
     const slot = this.at(this.count - 1);
     copy(slot, s);
     normalize(slot);
-    if (predicted) {
+    // Derived tangents and same-time replacements can also revise the rendered segment.
+    if (this.rendered && (this.last.timeMs > this.at(Math.max(0, this.count - 3)).timeMs || this.count === 1)) {
       this.evaluate(this.last.timeMs, this.actual);
       const c = this.correction;
       copy(c, this.last);
       c.x -= this.actual.x; c.y -= this.actual.y; c.z -= this.actual.z;
-      this.correcting = true;
+      compose(c, this.last, this.actual, true);
+      this.correcting = c.x !== 0 || c.y !== 0 || c.z !== 0 || Math.abs(c.qw) < 1 - 1e-14;
     }
     return true;
   }
@@ -140,7 +195,8 @@ export class MovementInterpolator {
     this.endpoint(i, a);
     if (ms > a.timeMs) {
       if (i === this.count - 1) {
-        const dt = Math.min(50, ms - a.timeMs) / 1000;
+        const age = ms - a.timeMs;
+        const dt = age > 50 ? 0.05 * Math.exp((50 - age) / 50) : age / 1000;
         a.x += dt * a.vx; a.y += dt * a.vy; a.z += dt * a.vz;
       } else {
         const b = this.right;
@@ -168,7 +224,11 @@ export class MovementInterpolator {
       if (weight < 0.001) this.correcting = false;
       else {
         out.x += c.x * weight; out.y += c.y * weight; out.z += c.z * weight;
-        mix(out, c, weight);
+        const delta = this.actual;
+        delta.qx = delta.qy = delta.qz = 0;
+        delta.qw = 1;
+        mix(delta, c, weight);
+        compose(out, delta, out, false);
       }
     }
     copy(this.last, out);

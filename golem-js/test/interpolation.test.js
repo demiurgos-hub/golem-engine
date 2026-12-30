@@ -9,17 +9,25 @@ test("shared movement and playback trace", () => {
   assert.equal(m.sample(0, out), false);
   for (const line of csv.trim().split(/\r?\n/)) {
     if (line.startsWith("#")) continue;
-    const [op, time, x, v, z, w] = line.split(",");
+    const [op, time, x, v, z, w, ...extra] = line.split(",");
     const near = (a,b) => assert.ok(Math.abs(a - Number(b)) < 1e-8, line + " got " + a);
     switch (op) {
       case "reset": m.reset(); break;
+      case "clock": c.intervalMs = +time; c.reset(); break;
+      case "apply":
+        assert.ok(c.apply(m, Object.assign(new MovementSample(), {timeMs:+time, x:+x}), !!+v, +z));
+        near(c.delayMs,w);
+        break;
       case "push":
         assert.ok(m.push(Object.assign(new MovementSample(), {
           timeMs: +time, x: +x, hasVelocity: v !== "-", vx: v === "-" ? 0 : +v, qz: +z, qw: +w,
+          y: +extra[0] || 0, z: +extra[1] || 0, qx: +extra[2] || 0, qy: +extra[3] || 0,
         })));
         break;
       case "reject": assert.equal(m.push(Object.assign(new MovementSample(), {timeMs:+time, x:+x})), false); break;
-      case "sample": assert.ok(m.sample(+time, out)); near(out.x,x); near(out.qz,v); break;
+      case "sample": assert.ok(m.sample(+time, out)); near(out.x,x); near(out.qz,v);
+        if (z !== undefined) [out.y,out.z,out.qx,out.qy,out.qw].forEach((a,i) => near(a,[z,w,...extra][i]));
+        break;
       case "observe": c.observe(+time,+x); near(c.delayMs,v); break;
       case "advance": near(c.advance(+time),x); break;
       default: assert.fail(line);

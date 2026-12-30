@@ -39,9 +39,15 @@ foreach (var line in File.ReadLines("movement.csv"))
     switch (fields[0])
     {
         case "reset": m.Reset(); break;
+        case "clock": c.IntervalMs = N(1); c.Reset(); break;
+        case "apply":
+            if (!c.Apply(m, new MovementSample { TimeMs = N(1), X = N(2) }, N(3) != 0, N(4))) throw new Exception(line);
+            Check(c.DelayMs, 5); break;
         case "push":
             bool has = fields[3] != "-";
             if (!m.Push(new MovementSample { TimeMs = N(1), X = N(2), HasVelocity = has,
+                Y = fields.Length > 6 ? N(6) : 0, Z = fields.Length > 6 ? N(7) : 0,
+                QX = fields.Length > 6 ? N(8) : 0, QY = fields.Length > 6 ? N(9) : 0,
                 VX = has ? N(3) : 0, QZ = N(4), QW = N(5) })) throw new Exception(line);
             break;
         case "reject":
@@ -49,7 +55,9 @@ foreach (var line in File.ReadLines("movement.csv"))
             break;
         case "sample":
             if (!m.Sample(N(1), out var s)) throw new Exception(line);
-            Check(s.X, 2); Check(s.QZ, 3); break;
+            Check(s.X, 2); Check(s.QZ, 3);
+            if (fields.Length > 4) { Check(s.Y, 4); Check(s.Z, 5); Check(s.QX, 6); Check(s.QY, 7); Check(s.QW, 8); }
+            break;
         case "observe": c.Observe(N(1), N(2)); Check(c.DelayMs, 3); break;
         case "advance": Check(c.Advance(N(1)), 2); break;
         default: throw new Exception(line);
