@@ -25,6 +25,32 @@ namespace GolemEngine.Unity.Tests
         }
 
         [Test]
+        public void SupersededReceiveCannotJoinTheNewClockOrSpace()
+        {
+            var manager = new RecordingCompactEntityManager();
+            var client = new GameClient(manager, bytes => bytes, _ => Array.Empty<byte>(),
+                _ => Array.Empty<byte>(), _ => new RecordingTransport());
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            client.Connect("https://example.invalid/first");
+            var old = typeof(GameClient).GetMethod("CurrentGeneration", flags).Invoke(client, Array.Empty<object>());
+            client.Connect("https://example.invalid/second");
+
+            // Resume old actions immediately after their dispatcher check.
+            var batch = new byte[] { 0, 4, 128, 1, 7, 0, 0, 0, 42 };
+            var stamp = new PbWriter().Tag(7, 2).Bytes(new byte[] { 8, 41, 16, 60 }).Finish();
+            typeof(GameClient).GetMethod("ReceiveCompactStateBatch", flags).Invoke(client, new[] { batch, old });
+            typeof(GameClient).GetMethod("HandleStream", flags).Invoke(client,
+                new object[] { Concat(stamp, SpaceChangedField(3, 1)), ServerTickClock.NowMs, old });
+            Assert.IsNull(client.ServerTick);
+            Assert.AreEqual(0u, client.Space);
+            InvokePrivate(client, "HandleMessage", stamp);
+            Assert.IsNull(manager.LastCompactUpdate);
+            InvokeBatch(client, "ReceiveCompactStateBatch", batch);
+            Assert.AreEqual(39UL, manager.Sample);
+            client.Disconnect();
+        }
+
+        [Test]
         public void MovementClockSmoothsAndReanchors()
         {
             var clock = new ServerTickClock();
@@ -912,6 +938,8 @@ namespace GolemEngine.Unity.Tests
             public event Action<byte[]> EventualStateMessageEvent;
             public event Action<GolemDisconnectInfo> DisconnectedEvent;
             public Exception SendFailure { get; set; }
+            public void ReceiveStream(byte[] bytes) => MessageEvent?.Invoke(bytes);
+            public void ReceiveEventual(byte[] bytes) => EventualStateMessageEvent?.Invoke(bytes);
             public void Connect(string url) { ConnectedEvent?.Invoke(); }
             public void Send(byte[] bytes)
             {

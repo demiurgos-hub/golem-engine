@@ -51,6 +51,7 @@ func TestUnityRuntimePolicyConsumer(t *testing.T) {
 	}
 	writeConsumerFile(t, runtimeDir, "Runtime.csproj", `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework><AssemblyName>GolemEngine.Unity</AssemblyName><LangVersion>9.0</LangVersion><Nullable>disable</Nullable></PropertyGroup></Project>`)
 	writeConsumerFile(t, runtimeDir, "UnityBoundaries.cs", unityPolicyBoundaries)
+	writeConsumerFile(t, testsDir, "MovementDispatch.cs", movementDispatchTest)
 	writeConsumerFile(t, testsDir, "Tests.csproj", `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework><AssemblyName>GolemEngine.Unity.Tests</AssemblyName><LangVersion>9.0</LangVersion><Nullable>disable</Nullable><IsTestProject>true</IsTestProject></PropertyGroup><ItemGroup><ProjectReference Include="../Runtime/Runtime.csproj"/><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1"/><PackageReference Include="NUnit" Version="3.14.0"/><PackageReference Include="NUnit3TestAdapter" Version="4.6.0"/></ItemGroup></Project>`)
 	runConsumer(t, testsDir, "dotnet", "test", "Tests.csproj", "--nologo", "--logger", "console;verbosity=normal")
 }
@@ -82,7 +83,50 @@ namespace GolemEngine.Unity {
  public static class GolemMainThreadDispatcher {
   // EditMode has no frame pump. Tests flush commands explicitly and inspect
   // connection state; callback/frame execution is covered by Unity tests.
-  public static void Enqueue(Action action) {}
+  [ThreadStatic] public static Action<Action> Capture;
+  public static void Enqueue(Action action) => Capture?.Invoke(action);
+ }
+}
+`
+
+const movementDispatchTest = `using System;
+using System.Collections.Generic;
+using NUnit.Framework;
+namespace GolemEngine.Unity.Tests {
+ public sealed partial class GameClientTests {
+  [Test]
+  public void WiredMovementWaitsForBothAnchorsAndDropsOldConnection()
+  {
+    var actions = new Queue<Action>();
+    GolemMainThreadDispatcher.Capture = actions.Enqueue;
+    void Pump() { while (actions.Count > 0) actions.Dequeue()(); }
+    try {
+      var manager = new RecordingCompactEntityManager();
+      RecordingTransport channel = null;
+      var client = new GameClient(manager, bytes => bytes, _ => Array.Empty<byte>(),
+          _ => Array.Empty<byte>(), _ => channel = new RecordingTransport());
+      var stamp = new byte[] { 58, 4, 8, 41, 16, 60 };
+      var batch = new byte[] { 0, 4, 128, 1, 7, 0, 0, 0, 42 };
+      client.Connect("https://example.invalid/first");
+      channel.ReceiveEventual(batch);
+      channel.ReceiveStream(stamp);
+      client.Connect("https://example.invalid/second");
+      Pump();
+      Assert.IsNull(client.ServerTick);
+      Assert.IsNull(manager.LastCompactUpdate);
+      channel.ReceiveEventual(batch);
+      channel.ReceiveStream(SpaceChangedField(3, 1));
+      channel.ReceiveStream(stamp);
+      Pump();
+      Assert.IsNull(manager.LastCompactUpdate);
+      Assert.AreEqual(41UL, client.ServerTick);
+      channel.ReceiveStream(SpaceSettledField(1));
+      Pump();
+      Assert.AreEqual(39UL, manager.Sample);
+      Assert.AreEqual(42UL, manager.Batch);
+      client.Disconnect();
+    } finally { GolemMainThreadDispatcher.Capture = null; }
+  }
  }
 }
 `
