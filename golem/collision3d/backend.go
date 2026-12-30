@@ -3,6 +3,7 @@ package collision3d
 import "math"
 
 type entry struct {
+	serial  uint64
 	id      int64
 	shape   Shape
 	layer   uint32
@@ -15,6 +16,7 @@ type entry struct {
 // It tests registered shapes pairwise, so it is intended as an MVP backend for
 // modest collider counts and as a correctness target for future broadphases.
 type SimpleBackend struct {
+	serial  uint64
 	entries map[int64]entry
 }
 
@@ -30,6 +32,8 @@ func (b *SimpleBackend) Add(entityID int64, shape Shape, layer, mask uint32, tri
 	}
 	e := b.entries[entityID]
 	e.id = entityID
+	b.serial++
+	e.serial = b.serial
 	e.shape = shape
 	e.layer = layer
 	e.mask = mask
@@ -114,6 +118,17 @@ func (b *SimpleBackend) ShapeFor(id int64) (Shape, uint32, uint32, bool, bool) {
 	return e.shape, e.layer, e.mask, e.trigger, ok
 }
 
+// CaptureRetirement returns a tick-local cleanup that removes only the
+// current registration. Add and Set replace its identity. Update preserves it.
+func (b *SimpleBackend) CaptureRetirement(id int64) func() {
+	serial := b.entries[id].serial
+	return func() {
+		if b.entries[id].serial == serial {
+			b.Remove(id)
+		}
+	}
+}
+
 // Remove unregisters entityID.
 func (b *SimpleBackend) Remove(entityID int64) {
 	delete(b.entries, entityID)
@@ -125,6 +140,8 @@ func (b *SimpleBackend) Set(entityID int64, shape Shape, layer, mask uint32, tri
 	if !ok || shape == nil {
 		return
 	}
+	b.serial++
+	e.serial = b.serial
 	e.shape = shape
 	e.layer = layer
 	e.mask = mask

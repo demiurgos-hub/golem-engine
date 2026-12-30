@@ -28,6 +28,7 @@ type physicalCopy struct {
 	body            *bodyImage
 }
 type localBody struct {
+	retireDetector    func()
 	handle            p.BodyHandle
 	source            *physicalCopy
 	projectionFailed  bool
@@ -124,10 +125,9 @@ func (w *Worker) removeCopy(id int64, r *replica) error {
 	if c.legacy.add2D {
 		w.space0.layers.Remove(id)
 	}
-	if c.legacy.add3D {
-		w.space0.layers3D.Remove(id)
-	} else if c.shape3D != nil {
-		w.space0.collision3D.Remove(id)
+	if retire := r.local.retireDetector; retire != nil {
+		retire()
+		r.local.retireDetector = nil
 	}
 	if c.body != nil {
 		if err := w.physics.removeReplicaBody(r.local.handle); err != nil {
@@ -203,6 +203,9 @@ func (w *Worker) correctBody(r *replica) error {
 	}
 	if old == nil {
 		w.addShapes(id, c)
+		if c.legacy.add3D || c.shape3D != nil {
+			r.local.retireDetector = w.detector().(workerDetector).CaptureRetirement(id)
+		}
 	}
 	if c.projection != nil {
 		w.correctProjection2D(id, &r.local, c)

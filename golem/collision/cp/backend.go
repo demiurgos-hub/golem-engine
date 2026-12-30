@@ -20,6 +20,7 @@ type bodyEntry struct {
 	trigger  bool
 	dynamic  bool
 	proxy    *bodyRecord
+	guard    bool
 }
 
 // CpBackend implements collision.Backend using jakecoffman/cp (Chipmunk2D port).

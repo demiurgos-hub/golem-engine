@@ -200,6 +200,11 @@ func (b *CpBackend) ExportMigration(members []collision.TransferMember, observe 
 			r.velocity, r.force, r.spin, r.torque = cp.Vector{}, cp.Vector{}, 0, 0
 			guard := r.stage()
 			b.installBody(guard, true)
+			if r.primary >= 0 {
+				e := b.entries[r.id]
+				e.guard = true
+				b.entries[r.id] = e
+			}
 			guards = append(guards, guard)
 		}
 		return nil
@@ -311,7 +316,7 @@ func (im *sourceImage) stage(dst collision.Backend, move collision.Transfer, loc
 		}
 		for id, m := range members {
 			if e, exists := d.entries[id]; exists && !local {
-				if !m.ReplaceReplica || e.proxy == nil {
+				if !m.ReplaceReplica || e.proxy == nil || e.guard {
 					return fmt.Errorf("collisioncp: occupied destination ID %d", id)
 				}
 				exclude[e.body] = true

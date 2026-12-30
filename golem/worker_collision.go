@@ -9,6 +9,7 @@ import (
 
 type workerDetector interface {
 	collision3d.Backend
+	CaptureRetirement(int64) func()
 	ShapeFor(int64) (collision3d.Shape, uint32, uint32, bool, bool)
 	CaptureOverlaps(int64, collision3d.Vec3) collision3d.Overlaps
 	CanTransfer(collision3d.Overlaps, int64, collision3d.Shape, uint32, uint32, collision3d.Vec3, map[int64]bool, func(int64) bool) bool
@@ -87,7 +88,13 @@ func (d *transferPayload) exportDetectors() ([]func(), error) {
 				d.observe(id)
 			}
 		}
-		retire = append(retire, func() { from.Remove(k.id) })
+		if tx.src != tx.dst {
+			b, ok := from.(workerDetector)
+			if !ok {
+				return nil, p.ErrUnsupported
+			}
+			retire = append(retire, b.CaptureRetirement(k.id))
+		}
 	}
 	return retire, nil
 }

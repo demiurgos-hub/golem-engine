@@ -598,6 +598,10 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 			r = nil
 		}
 	}
+	w.retireObsolete(id)
+	if w.fault != nil {
+		return w.fault
+	}
 	register := r == nil
 	metadataChanged := register || r.sample.owner != s.owner || r.sample.group != s.group
 	if register {
@@ -658,6 +662,10 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 }
 
 func (w *Worker) dropReplica(id int64, exit bool) error {
+	w.retireObsolete(id)
+	if w.fault != nil {
+		return w.fault
+	}
 	r := w.replicas[id]
 	if r == nil {
 		return nil

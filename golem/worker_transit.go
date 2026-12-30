@@ -101,7 +101,7 @@ func (w *Worker) suspend(m *migration) error {
 	w.notifying = tx
 	defer w.finishTransfer()
 	defer func() { w.notifying = nil }()
-	if err := w.parkServices(m, data); err != nil {
+	if err := w.parkServices(m, data, changes[0].next.revoked); err != nil {
 		for _, del := range tx.deletions {
 			w.transferDeletes = append(w.transferDeletes, del.id)
 		}
@@ -235,6 +235,12 @@ func (w *Worker) land(m *migration) error {
 	tx := data.tx
 	if err := w.checkSpaceMutable("landing"); err != nil {
 		return err
+	}
+	for _, k := range tx.members {
+		w.retireObsolete(k.id)
+	}
+	if w.fault != nil {
+		return w.fault
 	}
 	m.policy = w.admissionRevision.Load()
 	w.transferring = true

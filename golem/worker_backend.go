@@ -21,7 +21,7 @@ func (w *Worker) validateBackend(backend any) error {
 		}
 	case collision3d.Backend:
 		if _, ok := backend.(workerDetector); !ok {
-			return missing("3D shape capture and placement checks (ShapeFor, CaptureOverlaps, CanPlace and CanTransfer)")
+			return missing("3D shape capture and placement checks (ShapeFor, CaptureOverlaps, CanPlace, CanTransfer and CaptureRetirement)")
 		}
 	case p.World:
 		if _, ok := backend.(p.PlacementValidator); !ok {

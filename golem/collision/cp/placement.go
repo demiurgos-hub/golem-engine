@@ -48,10 +48,7 @@ func (b *CpBackend) captureOverlaps(old []stagedBody, retiring map[*cp.Body]bool
 				if retiring[other.Body()] || other.Sensor() || other.Filter.Reject(probe.Filter) {
 					return
 				}
-				id, registered := b.owners[other.Body()]
-				if !b.circles.disabled {
-					id, registered = other.Body().UserData.(int64)
-				}
+				id, registered := b.placementOwner(other.Body())
 				if !registered && other.Body().GetType() != cp.BODY_STATIC {
 					return
 				}
@@ -93,10 +90,7 @@ func (p *priorPlacement) permits(dst *CpBackend, i, k int, probe, other *cp.Shap
 	if err != nil {
 		return false
 	}
-	id, registered := dst.owners[other.Body()]
-	if !dst.circles.disabled {
-		id, registered = other.Body().UserData.(int64)
-	}
+	id, registered := dst.placementOwner(other.Body())
 	if registered && p.sameEntity != nil && !p.sameEntity(id) {
 		return false
 	}
@@ -113,4 +107,13 @@ func (p *priorPlacement) permits(dst *CpBackend, i, k int, probe, other *cp.Shap
 		}
 	}
 	return false
+}
+
+func (b *CpBackend) placementOwner(body *cp.Body) (int64, bool) {
+	if !b.circles.disabled {
+		id, ok := body.UserData.(int64)
+		return id, ok
+	}
+	id, ok := b.owners[body]
+	return id, ok
 }

@@ -10,6 +10,10 @@ import (
 
 // Service handles and borrowed routes never leave the source Worker.
 type parkedServices struct {
+	id         uint64
+	members    []int64
+	fence      *authorityFence
+	from       p.AssemblyHandles
 	planar     collision.Parking
 	detector   []func()
 	bodies     []*physicsAttachment
@@ -23,7 +27,7 @@ type routeIntent struct {
 	path   *NavAgent
 }
 
-func (w *Worker) parkServices(m *migration, d *transferPayload) error {
+func (w *Worker) parkServices(m *migration, d *transferPayload, fence *authorityFence) error {
 	tx := d.tx
 	a, err := exportAssembly(tx)
 	if err != nil {
@@ -65,6 +69,7 @@ func (w *Worker) parkServices(m *migration, d *transferPayload) error {
 			}
 			return err
 		}
+		park.from = a.from // Handles are immutable after export.
 		park.actions = make(map[int64]*physicsTrajectory)
 		for id := range a.agents {
 			b := ps.agents[id]
@@ -100,17 +105,35 @@ func (w *Worker) parkServices(m *migration, d *transferPayload) error {
 	}
 	if a != nil || len(park.navigation) > 0 || park.planar.Retire != nil || len(park.detector) > 0 {
 		if w.parked == nil {
-			w.parked = make(map[uint64]parkedServices)
+			w.parked = make(map[uint64]*parkedServices)
+			w.parkedMember = make(map[int64]*parkedServices)
 		}
-		w.parked[m.id] = park
+		park.id, park.fence = m.id, fence
+		w.parked[m.id] = &park
+		for _, k := range tx.members {
+			park.members = append(park.members, k.id)
+			w.parkedMember[k.id] = &park
+		}
 	}
 	return nil
 }
 
-func (w *Worker) finishPark(m *migration, resume bool) {
-	d := m.data
-	park := w.parked[m.id]
-	delete(w.parked, m.id)
+// A landing revokes the whole group's transit generation before callbacks.
+// The claimant still owns the payload. Only use source-local handles here.
+func (w *Worker) retireObsolete(id int64) {
+	if park := w.parkedMember[id]; park != nil && park.fence.Load() {
+		w.releasePark(park, false)
+	}
+}
+
+func (w *Worker) releasePark(park *parkedServices, resume bool) {
+	if park == nil {
+		return
+	}
+	delete(w.parked, park.id)
+	for _, id := range park.members {
+		delete(w.parkedMember, id)
+	}
 	if resume {
 		if park.planar.Resume != nil {
 			park.planar.Resume()
@@ -123,15 +146,15 @@ func (w *Worker) finishPark(m *migration, resume bool) {
 			retire()
 		}
 	}
-	if a := d.assembly; a != nil {
+	if len(park.from.Bodies) != 0 {
 		ps := w.physics
-		if err := ps.world.(assemblyParkingWorld).ResumeAssembly(a.from); err != nil {
+		if err := ps.world.(assemblyParkingWorld).ResumeAssembly(park.from); err != nil {
 			w.fault = err
 			ps.space.faultServices(err)
 			return
 		}
 		if !resume {
-			w.retireAssembly(a.from)
+			w.retireAssembly(park.from)
 		} else {
 			for _, b := range park.bodies {
 				ps.bodies[b.body], ps.agents[b.id] = b.id, b
@@ -155,8 +178,12 @@ func (w *Worker) finishPark(m *migration, resume bool) {
 			n.releaseRoute(a)
 		}
 	}
+}
+
+func (w *Worker) finishPark(m *migration, resume bool) {
+	w.releasePark(w.parked[m.id], resume)
 	if resume {
-		for _, r := range d.routes {
+		for _, r := range m.data.routes {
 			if r.path != nil {
 				r.path.srv = w.Server
 				w.paths[r.id] = r.path

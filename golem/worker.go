@@ -64,7 +64,8 @@ type Worker struct {
 	arrivals          migrationQueue
 	relocations       []*migration
 	departures        []*migration
-	parked            map[uint64]parkedServices
+	parked            map[uint64]*parkedServices
+	parkedMember      map[int64]*parkedServices
 	incident          int // snapshots.boundary
 	blocked           map[int64]refusedCrossing
 	admissionRevision atomic.Uint64
@@ -589,8 +590,17 @@ func (w *Worker) reserveAuthority(id int64) error {
 		return fmt.Errorf("golem: invalid entity ID %d", id)
 	}
 	g := w.gateway
+	if r := w.replicas[id]; r != nil && r.revoked.Load() && w.gateway.authority(id).lifetime == 0 {
+		if err := w.dropReplica(id, true); err != nil {
+			return err
+		}
+	}
 	if _, exists := w.reg.Get(id); exists {
 		return fmt.Errorf("golem: entity ID %d is already present", id)
+	}
+	w.retireObsolete(id)
+	if w.fault != nil {
+		return w.fault
 	}
 	v := g.version.Add(1)
 	if _, exists := g.owners.LoadOrStore(id, authority{

@@ -51,7 +51,7 @@ func (b *CpBackend) ProjectBody(id int64) (collision.Projection, error) {
 			r.shapes[r.primary].filter.Mask = uint(filter.Mask)
 		}
 		if old, exists := d.entries[id]; exists {
-			if old.proxy == nil {
+			if old.proxy == nil || old.guard {
 				return errors.New("collisioncp: projection would overwrite local body")
 			}
 			if r.sameShapes(old.proxy) {
@@ -69,7 +69,7 @@ func (b *CpBackend) ProjectBody(id int64) (collision.Projection, error) {
 
 // RemoveProjection removes a remote copy only if it is still registered as one.
 func (b *CpBackend) RemoveProjection(id int64) {
-	if b.entries[id].proxy != nil {
+	if e := b.entries[id]; e.proxy != nil && !e.guard {
 		b.Remove(id)
 	}
 }
