@@ -108,12 +108,25 @@ func TestPhysicsBindingsPreserveOrdinaryWireAndClients(t *testing.T) {
 }
 
 func TestPhysicsBindingGeneratedConsumers(t *testing.T) {
+	for _, timed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("movement=%t", timed), func(t *testing.T) {
+			testPhysicsBindingConsumer(t, timed)
+		})
+	}
+}
+
+func testPhysicsBindingConsumer(t *testing.T, timed bool) {
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
 	pd := physicsBindingFixture(true)
+	if timed {
+		// Native XYZ, public orientation W and velocity X.
+		pd.Entities[0].MovementMask = 7 | 1<<6 | 1<<7
+		pd = schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: 3}}, pd.Entities, nil, nil, nil, nil)
+	}
 	entity := pd.Entities[0]
 	goDir := filepath.Join(dir, "go")
 	writeConsumerFile(t, goDir, "go.mod", fmt.Sprintf(`module physicsconsumer

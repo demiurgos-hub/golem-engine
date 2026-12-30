@@ -91,9 +91,10 @@ func generateCSharpEntitiesProto(outDir, golemImport, namespace string, entities
 	for _, ct := range proto.CustomTypes {
 		writeCSCustomType(&b, ct)
 	}
+	timed := (schema.SharedData{Entities: entities}).HasMovement()
 	for _, ent := range entities {
 		writeCSMessageClass(&b, ent.Name+"State", entityStateCSFields(ent))
-		writeCSMessageClass(&b, ent.Name+"Delta", entityDeltaCSFields(ent))
+		writeCSMessageClassWithReader(&b, ent.Name+"Delta", entityDeltaCSFields(ent), timed)
 	}
 	writeCSMessageClass(&b, "EntityRemoved", []msgField{
 		{Name: "EntityId", ProtoType: "int64", Tag: 1},
@@ -238,6 +239,10 @@ func nullableCSType(protoType string, presence schema.CSDeltaPresence) string {
 }
 
 func writeCSMessageClass(b *strings.Builder, name string, fields []msgField) {
+	writeCSMessageClassWithReader(b, name, fields, false)
+}
+
+func writeCSMessageClassWithReader(b *strings.Builder, name string, fields []msgField, borrowed bool) {
 	w := func(format string, args ...any) { fmt.Fprintf(b, format+"\n", args...) }
 	w("    public sealed class %s", name)
 	w("    {")
@@ -271,7 +276,7 @@ func writeCSMessageClass(b *strings.Builder, name string, fields []msgField) {
 	w("")
 	writeCSMessageEncode(b, name, fields)
 	w("")
-	writeCSMessageDecode(b, name, fields)
+	writeCSMessageDecode(b, name, fields, borrowed)
 	w("    }")
 	w("")
 }
@@ -305,11 +310,20 @@ func writeCSMessageEncode(b *strings.Builder, name string, fields []msgField) {
 	w("        }")
 }
 
-func writeCSMessageDecode(b *strings.Builder, name string, fields []msgField) {
+func writeCSMessageDecode(b *strings.Builder, name string, fields []msgField, borrowed bool) {
 	w := func(format string, args ...any) { fmt.Fprintf(b, format+"\n", args...) }
 	w("        public static %s Decode(byte[] bytes)", name)
 	w("        {")
-	w("            var r = new PbReader(bytes);")
+	if borrowed {
+		// The compact header already has a reader bounded to this record.
+		w("            return _DecodeCompact(new PbReader(bytes));")
+		w("        }")
+		w("")
+		w("        internal static %s _DecodeCompact(PbReader r)", name)
+		w("        {")
+	} else {
+		w("            var r = new PbReader(bytes);")
+	}
 	w("            var m = new %s();", name)
 	w("            while (!r.Done)")
 	w("            {")

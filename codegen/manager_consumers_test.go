@@ -259,6 +259,11 @@ static class ManagerContract {
  timed.OnMovement((e,s,b,mask,baseline)=>seen.Add((((SyncedActor)e).PosX,s,b,mask,baseline)));
  timed.ApplyTimedCompactUpdate(new byte[]{99,7,2,1,21,0,0,128,63,255},1,8,12,11);
  timed.ApplyTimedUpdate(new EntityUpdate{ActorState=new ActorState{EntityId=7,Revision=1},MovementTick=8},10);
+ // A malformed float must stop at the record end even if the next record has enough bytes.
+ bool truncated=false;
+ try { timed.ApplyTimedCompactUpdate(new byte[]{7,3,1,21,0,0,128,63},0,5,13,12); }
+ catch (InvalidOperationException) { truncated=true; }
+ Check(truncated,"cross-record read");
  timed.ApplyTimedCompactUpdate(new byte[]{7,1,1},0,3,13,12);
  Check(seen.Count==2 && seen[0]==(0f,8UL,10UL,0UL,true) && seen[1]==(1f,11UL,12UL,1UL,false),"timed replay");
  timed.ApplyCompactUpdate(new byte[]{7,3,1});

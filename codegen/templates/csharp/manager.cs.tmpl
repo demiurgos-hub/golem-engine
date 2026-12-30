@@ -157,11 +157,13 @@ namespace {{.GoPackage}}
                 HoldCompact(id, frame{{if .HasMovement}}, offset, length, batch, sample{{end}});
                 return;
             }
+{{- if not .HasMovement}}
             var body = reader.Remaining();
+{{- end}}
 {{range .Entities}}
             if (existing is Synced{{.Name}})
             {
-                var delta = {{.Name}}Delta.Decode(body);
+                var delta = {{.Name}}Delta.{{if $.HasMovement}}_DecodeCompact(reader){{else}}Decode(body){{end}};
                 delta.EntityId = id;
                 delta.Revision = revision;
                 ApplyDelta{{.Name}}(delta{{if .MovementMask}}, batch, sample, mask{{end}});
