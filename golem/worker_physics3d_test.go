@@ -515,3 +515,45 @@ func TestMigrationResumeFailureReleasesNavigation(t *testing.T) {
 		t.Fatal("incomplete cleanup", err, view.released.Load(), path.srv == a.Server)
 	}
 }
+
+type dirtyProjectionWorld struct{ *workerAssemblyWorld }
+
+func (w *dirtyProjectionWorld) ImportBody(body p.CheckpointBody, colliders []p.CheckpointCollider, shapes []p.ShapeDesc) (p.BodyHandle, error) {
+	h, err := w.workerAssemblyWorld.ImportBody(body, colliders, shapes)
+	w.dirty = err == nil
+	return h, err
+}
+
+func TestMigrationProjectionBatchesReadyForQueries(t *testing.T) {
+	tx, src, dst := workerAssemblyFixture(t)
+	a, b := tx.src, tx.dst
+	a.physics.world = &dirtyProjectionWorld{src}
+	b.physics.world = &dirtyProjectionWorld{dst}
+	seed, err := a.capture(tx.members[1].entity, a.AuthorityGeneration(2), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	b.OnArrival(func(Entity, WorkerID) {
+		called = true
+		if dst.dirty || b.replicas[2] == nil || b.replicas[2].local.source == nil {
+			t.Error("surroundings unavailable at arrival")
+		}
+	})
+	done := a.Teleport(1, TeleportTarget{Position: p.Vec3{X: -49}})
+	a.publishDepartures()
+	m := b.arrivals.claim()
+	if m == nil {
+		t.Fatal("missing offer")
+	}
+	// Inject an inherited sample on the claimant, independently of border selection.
+	m.data.surroundings = []*sample{seed}
+	m.resolve(b.land(m))
+	a.settleEntities(false)
+	if err := <-done; err != nil || !called {
+		t.Fatal("failed landing", err)
+	}
+	if src.dirty || a.replicas[1] == nil || a.replicas[1].local.source == nil {
+		t.Fatal("settlement projection still dirty without inbox updates")
+	}
+}

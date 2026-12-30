@@ -615,3 +615,39 @@ func TestMigrationLocalRefusalPolicyAndReuse(t *testing.T) {
 		t.Fatal("refusal survived deletion")
 	}
 }
+
+func TestMigrationRefusalClearsOnRegionChange(t *testing.T) {
+	for _, home := range []bool{false, true} {
+		ws := scheduledWorkers(t, 3)
+		a, b, c := ws[0], ws[1], ws[2]
+		e := person(1, 100)
+		if err := a.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		b.AdmitTransfer(func(int64, Point) error { return ErrWorkerBusy })
+		a.offerCrossing(1, b.id)
+		acceptGroup(t, b)
+		if _, ok := a.blocked[1]; !ok {
+			t.Fatal("missing refusal")
+		}
+		if home {
+			e.SetPosition(0, 0)
+			if err := a.publishEntity(e); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := a.blocked[1]; ok {
+				t.Fatal("retained refusal at home")
+			}
+			e.SetPosition(100, 0)
+		} else {
+			e.SetPosition(200, 0)
+		}
+		if err := a.publishEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		if a.outgoing[1] == nil || (!home && c.Stats().Pending != 1) {
+			t.Fatal("unrelated refusal prevented admission")
+		}
+		a.settleEntities(true)
+	}
+}
