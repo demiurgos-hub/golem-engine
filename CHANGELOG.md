@@ -58,7 +58,9 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
-- Region crossings, teleports and session moves can now complete when busy Workers repeatedly miss each other's tick boundaries. After two nonblocking retries on distinct ticks, the destination can wait for a progressing source once per tick for up to two periods (40 ms at 50 Hz, capped at 100 ms). The source can yield for up to 1 ms between ticks to let the destination finish the batch. A tick may run late. The simulation step stays fixed.
+- Region crossings, teleports and session moves can now complete when busy Workers repeatedly miss each other's tick boundaries. After two nonblocking retries on distinct ticks, the destination can wait for a progressing source once per tick for up to two periods (40 ms at 50 Hz, capped at 100 ms). The source can yield for up to 1 ms between ticks to let the destination finish the batch. Sustained contention can cause repeated overruns and reduce tick frequency. The simulation step stays fixed.
+- Busy Workers rotate priority among competing regions and transfer types so a steady stream of teleports can no longer monopolize the wait ahead of logins. Destinations remember slow source ticks after a timeout to avoid repeatedly waiting the full limit.
+- `TeleportOnTick` processes remote arrivals from the same source together before running their successful callbacks. If an earlier callback deletes a later arrival, the later callback receives a nil entity and `ErrAuthority` on the destination, even if the ID has already been reused.
 - Disconnecting during a pending login move no longer triggers a timing adjustment for the abandoned move.
 - Deleting a lead or a group member during a teleport now frees the destination queue entry even when the source stays busy. The destination skips canceled arrivals before scheduling a retry, including when a group member disappears during an earlier landing callback.
 - Frequent snapshots no longer prevent a pending `TeleportOnTick` from finding a free source tick. Transfers still wait when only one region has captured the current snapshot.

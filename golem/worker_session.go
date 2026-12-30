@@ -31,7 +31,8 @@ type sessionMoves struct {
 // On contention the destination first retries without blocking and may
 // shift its next deadline by up to one eighth of a period. After two busy
 // ticks it can wait for a progressing source for up to two tick periods
-// (capped at 100 ms). This can overrun a tick. The timestep stays fixed.
+// (capped at 100 ms). Sustained contention can cause repeated overruns
+// and reduce tick frequency. The simulation step stays fixed.
 func (w *Worker) MoveSession(sessionID int64, to WorkerID, done SessionMoveCallback) error {
 	if w.partition == nil || to < 0 || int(to) >= len(w.gateway.workers) {
 		return ErrWorkerUnavailable
@@ -124,7 +125,7 @@ func (w *Worker) drainSessionMoves() {
 			if m.destinationNow() != w || r.closing() {
 				continue
 			}
-			if !w.waitForTransfer(src, &m.retry) {
+			if !w.waitForTransfer(src, &m.retry, tickSession) {
 				if m.destinationNow() == w && !r.closing() {
 					w.missedSlot(src)
 				}

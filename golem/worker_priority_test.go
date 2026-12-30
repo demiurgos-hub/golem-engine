@@ -282,6 +282,126 @@ func TestPriorityWaitStallAndShutdown(t *testing.T) {
 	}
 }
 
+func TestPriorityWaitBudgetAcrossPhases(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ws := scheduledWorkers(t, 3)
+		a, b, dst := ws[0], ws[1], ws[2]
+		dst.config.TickRate = 10
+		dst.schedule.stop = t.Context().Done()
+		sendTestTeleport(t, a, dst, 1, func() { t.Error("unexpected landing") })
+		bindTestRoute(b, 2)
+		if err := b.MoveSession(2, dst.id, func(*Worker, *Session, error) { t.Error("unexpected login") }); err != nil {
+			t.Fatal(err)
+		}
+		a.gate.Lock()
+		b.gate.Lock()
+		driveWorker(t, dst)
+		a.progress.record(1)
+		b.progress.record(1)
+		driveWorker(t, dst)
+		driveWorker(t, dst)
+		if stats := dst.TakeHandoffStats(); stats.PriorityWaits != 1 || stats.PriorityWait != 100*time.Millisecond {
+			t.Fatalf("teleport and login did not share one capped wait: %+v", stats)
+		}
+		driveWorker(t, dst)
+		if stats := dst.TakeHandoffStats(); stats.PriorityWaits != 1 || stats.PriorityWait != 100*time.Millisecond {
+			t.Fatalf("second source did not get the next tick: %+v", stats)
+		}
+		a.gate.Unlock()
+		b.gate.Unlock()
+		checkTransferSlots(t, ws)
+	})
+}
+
+func TestPriorityTurnGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ws := scheduledWorkers(t, 2)
+		src, dst := ws[0], ws[1]
+		for _, delay := range []time.Duration{500 * time.Microsecond, 3 * time.Millisecond} {
+			turn := dst.reserveTransferTurn(src)
+			if turn == nil {
+				t.Fatal("missing turn")
+			}
+			turn.granted.Store(true)
+			start := time.Now()
+			go func() {
+				time.Sleep(delay)
+				dst.finishTransferTurn()
+			}()
+			src.lockExecutionSlot()
+			if elapsed := time.Since(start); elapsed != min(delay, time.Millisecond) {
+				t.Errorf("source resumed after %v for %v batch", elapsed, delay)
+			}
+			src.gate.Unlock()
+			time.Sleep(delay)
+			checkTransferSlots(t, ws)
+		}
+	})
+}
+
+func TestPriorityReciprocalWaitLimits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ws := scheduledWorkers(t, 2)
+		for _, w := range ws {
+			w.progress.record(2)
+			w.tickStats.record(2, 100*time.Millisecond, 20*time.Millisecond, 50)
+			w.schedule.timeouts = make([]transferTimeout, 2)
+			w.schedule.timeouts[1-w.id].progress = 1
+		}
+		var seen [2]bool
+		for tick := uint64(3); tick <= 18; tick++ {
+			var limits [2]time.Duration
+			for i, w := range ws {
+				w.tick = tick
+				limits[i] = w.retryLimit(ws[1-i])
+				if limits[i] <= 0 || limits[i] > 40*time.Millisecond {
+					t.Fatal(limits[i])
+				}
+			}
+			if (limits[0] >= 20*time.Millisecond) == (limits[1] >= 20*time.Millisecond) {
+				t.Fatalf("reciprocal waits in same half: %v", limits)
+			}
+			if limits[0] > limits[1] {
+				seen[0] = true
+			} else {
+				seen[1] = true
+			}
+		}
+		if !seen[0] || !seen[1] {
+			t.Error("waits never exchanged halves")
+		}
+	})
+}
+
+func TestPriorityOverdueTickAdmitsQueuedOffers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ws := scheduledWorkers(t, 2)
+		src, dst := ws[0], ws[1]
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		dst.gate.Lock()
+		go func() { done <- dst.run(ctx) }()
+		// The first timer has fired and its loop is blocked taking the slot.
+		// Offers arriving now cannot be picked by the outer select.
+		time.Sleep(45 * time.Millisecond)
+		synctest.Wait()
+		var landed int
+		for id := int64(1); id <= 8; id++ {
+			sendTestTeleport(t, src, dst, id, func() { landed++ })
+		}
+		dst.gate.Unlock()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if landed != 8 || dst.Tick() != 1 || dst.Stats().Pending != 0 {
+			t.Errorf("landed %d on tick %d", landed, dst.Tick())
+		}
+	})
+}
+
 func TestPriorityWaitRechecksCapture(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ws := scheduledWorkers(t, 2)

@@ -1,5 +1,5 @@
 ---
-description: Single-process partitioning with independent Worker ticks, bounded priority waits and timing adjustments for contended transfers, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion.
+description: Single-process partitioning with independent Worker ticks, rotating priority and bounded waits for contended transfers, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion.
 globs:
   - golem/partition*.go
   - golem/snapshot*.go
@@ -28,7 +28,9 @@ Try each stride in both directions. When advancing a deadline, preserve at least
 
 After two busy attempts on distinct destination ticks, a transfer may wait for a progressing source even when the destination is over budget. Share one such wait per local tick across crossings, teleports and session moves. Reserve disjoint Worker pairs in site order and pass the execution slot directly to a queued waiter. Limit each wait to two periods capped at 100 ms and interrupt it on shutdown. After timeout, wait for new source progress before promoting another offer from that source. Vary retry timing for very long ticks. Allow the source to yield for up to 1 ms for the rest of the batch. Release the source slot before completion callbacks and recheck lifetimes, connection state and snapshot cuts after acquiring it. Check `TestPriorityTransferUnderLoad`, `TestPriorityTransferCycle` and `BenchmarkWorkerHandoffPressure`.
 
-Only `TeleportOnTick` offers wait for a real destination tick. Release the source gate before delivering successful completion and keep failed offers reserved until the source tick. Never let a replacement ID receive an old callback. Worker progress advances after all end hooks return.
+Rotate the priority wait across eligible sources and transfer phases, independently of the lowest-site timing hint. Let competing destinations take turns at a busy source. Preferences expire without holding execution slots and never block immediate acquisitions. Retain the slow-tick estimate after successful waits. Sustained contention can cause repeated overruns at a fixed simulation step. Exercise continuous demand in both directions with `TestPriorityManySources`, `TestPriorityManyDestinations` and `TestPriorityConcurrentPhases`.
+
+Only `TeleportOnTick` offers wait for a real destination tick. Process arrivals from one source before running their successful completions. Release the source gate before each completion and keep failed offers reserved until the source tick. Recheck each lifetime before delivery. A lead deleted by an earlier completion gets nil and `ErrAuthority` on the destination. Never let a replacement ID receive an old callback. Worker progress advances after all end hooks return.
 
 Deleting any reserved member cancels the entire offer. The source owns completion. Allow the destination to discard canceled queue entries without taking the source slot, including between ticks. Recheck cancellation before recording a busy retry because a follower can disappear while an earlier callback runs.
 

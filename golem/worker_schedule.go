@@ -10,6 +10,7 @@ import (
 type workerSchedule struct {
 	stop         <-chan struct{}
 	waited       uint64
+	priority     destinationPriority
 	timeouts     []transferTimeout
 	misses       []slotMiss
 	adjust       bool

@@ -247,8 +247,27 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 		}
 		return cmp.Compare(a.id, b.id)
 	})
+	phase := betweenTicks
+	if onTick {
+		phase = tickTeleport
+	}
+	for len(batch) != 0 {
+		src := batch[0].source
+		n := 1
+		for n < len(batch) && batch[n].source == src {
+			n++
+		}
+		w.acceptFrom(src, batch[:n], phase)
+		batch = batch[n:]
+	}
+}
+
+func (w *Worker) acceptFrom(src *Worker, batch []*handoff, phase transferPhase) {
+	// Reuse the consumed prefix. A slow completion must not consume the
+	// source's entire grace period before its other offers have been tried.
+	landed := batch[:0]
+	onTick := phase == tickTeleport
 	for _, h := range batch {
-		src := h.source
 		if !src.gate.TryLock() {
 			// A previous landing callback may have overlapped the deletion
 			// of a follower. The lead's lifetime alone cannot detect that.
@@ -266,7 +285,7 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 				w.counters.retries.Add(1)
 				continue
 			}
-			if !w.waitForTransfer(src, &h.retry) {
+			if !w.waitForTransfer(src, &h.retry, phase) {
 				if onTick && !h.canceled.Load() && w.gateway.authority(h.id).lifetime == h.tickResult.lifetime {
 					w.missedSlot(src)
 				}
@@ -315,8 +334,8 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 			if h.tickResult != nil && err == nil {
 				if e := w.teleportEntity(h); e != nil {
 					src.teleportCount--
+					landed = append(landed, h)
 					src.gate.Unlock()
-					h.tickResult.done(w, e, nil)
 					continue
 				}
 				// Arrival hooks can delete the lead before adoption returns.
@@ -325,6 +344,15 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 			h.complete(err)
 		}
 		src.gate.Unlock()
+	}
+	for _, h := range landed {
+		// Earlier arrivals or completions can delete a later lead and
+		// immediately reuse its ID on this same destination tick.
+		if e := w.teleportEntity(h); e != nil {
+			h.tickResult.done(w, e, nil)
+		} else {
+			h.tickResult.done(w, nil, ErrAuthority)
+		}
 	}
 }
 

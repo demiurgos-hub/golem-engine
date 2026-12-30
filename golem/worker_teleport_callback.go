@@ -8,12 +8,16 @@ import (
 // TeleportOnTick requests a lead and its complete group move from this tick.
 // Admission errors schedule no callback. While running, done runs once after
 // success on the destination tick, or after rejection on the source tick.
-// The entity is nil if its original lifetime ended. Use the supplied Worker,
-// never mutable state from the submitting Worker. Shutdown discards pending work.
+// Remote arrivals from one source are processed as a batch before their
+// successful callbacks. If the original lifetime ends before delivery, done
+// receives a nil entity and ErrAuthority, even if the transfer committed.
+// Use the supplied Worker, never mutable state from the submitting Worker.
+// Shutdown discards pending work.
 // On contention the destination first retries without blocking and may
 // shift its next deadline by up to one eighth of a period. After two busy
 // ticks it can wait for a progressing source for up to two tick periods
-// (capped at 100 ms). This can overrun a tick. The timestep stays fixed.
+// (capped at 100 ms). Sustained contention can cause repeated overruns
+// and reduce tick frequency. The simulation step stays fixed.
 func (w *Worker) TeleportOnTick(entityID int64, target TeleportTarget, done func(*Worker, Entity, error)) error {
 	if done == nil {
 		return errors.New("golem: missing teleport callback")

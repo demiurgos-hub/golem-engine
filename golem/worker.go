@@ -72,6 +72,7 @@ type Worker struct {
 	// Only disjoint pairs may wait for a contended transfer.
 	gate           executionSlot
 	pair           atomic.Pointer[transferTurn]
+	contenders     sourceContenders
 	sessionMu      sync.RWMutex // admission and tick-owned session membership
 	admitting      map[int64]struct{}
 	audience       *audiencePass
