@@ -1,36 +1,56 @@
 // Compiled into golem only by the generated-entity benchmark overlay.
 package golem
 
-import golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
+import (
+	"math/rand/v2"
+
+	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
+)
 
 // MovementBenchDriver holds four sessions and deterministic feedback counters.
 type MovementBenchDriver struct {
 	server      *Server
 	peers       [4]*Session
-	loss        bool
-	sent        uint64
+	loss        float64
+	random      [4]*rand.Rand
 	pending     [][]feedback
 	StreamBytes int
 	Lost        int
+	RefreshACKs int
 }
 
 type feedback struct {
-	tracker *eventualStateTracker
-	result  golemnet.EventualStateDelivery
+	tracker    *eventualStateTracker
+	result     golemnet.EventualStateDelivery
+	refresh    bool
+	transition uint64
 }
 
 // NewMovementBenchDriver attaches peers to the first four generated entities.
-func NewMovementBenchDriver(s *Server, timed, mixed bool, ackTicks int) *MovementBenchDriver {
-	d := &MovementBenchDriver{server: s, loss: mixed, pending: make([][]feedback, ackTicks)}
+func NewMovementBenchDriver(s *Server, timed, mixed bool, ackTicks int, lossPercent float64) *MovementBenchDriver {
+	d := &MovementBenchDriver{server: s, loss: lossPercent / 100, pending: make([][]feedback, ackTicks)}
 	for i := range d.pending {
 		d.pending[i] = make([]feedback, 0, 64)
 	}
 	for i := range d.peers {
 		sid := int64(i + 1)
+		d.random[i] = rand.New(rand.NewPCG(42, uint64(sid)))
 		d.peers[i] = s.listener.MovementBenchPeer(sid, timed && (!mixed || i%2 == 0))
 		s.AssignFOI(sid, int64(65536+i), 16, 2)
 	}
 	return d
+}
+
+func (d *MovementBenchDriver) apply(f feedback) {
+	if f.refresh {
+		if !f.tracker.receiptPending || f.tracker.receiptTransition != f.transition {
+			panic("unexpected refresh receipt")
+		}
+		f.tracker.acknowledgeRefresh(f.transition)
+		d.RefreshACKs++
+		return
+	}
+	f.tracker.applySingleFeedback(f.result, d.server.reg, nil, nil)
 }
 
 // MaskBuilds counts actual outstanding-mask index builds across peers.
@@ -51,7 +71,7 @@ func (d *MovementBenchDriver) Report(hz int, move func()) (int, int) {
 		if len(d.pending) > 0 {
 			due = &d.pending[s.tick%uint64(len(d.pending))]
 			for _, f := range *due {
-				f.tracker.applySingleFeedback(f.result, s.reg, nil, nil)
+				d.apply(f)
 			}
 			*due = (*due)[:0]
 		}
@@ -64,21 +84,25 @@ func (d *MovementBenchDriver) Report(hz int, move func()) (int, int) {
 			panic(err)
 		}
 		s.sendServerTickHeartbeats()
-		for _, peer := range d.peers {
+		for i, peer := range d.peers {
 			tracker := s.eventualTracker(peer.ID)
-			k, l, stream := peer.MovementBenchDrainAll(func(tok uint64) {
-				d.sent++
-				delivered := !d.loss || d.sent%100 != 0
+			queue := func(f feedback) {
+				if due == nil {
+					d.apply(f)
+				} else {
+					*due = append(*due, f)
+				}
+			}
+			k, l, stream, marker := peer.MovementBenchDrainAll(func(tok uint64) {
+				delivered := d.loss == 0 || d.random[i].Float64() >= d.loss
 				if !delivered {
 					d.Lost++
 				}
-				result := golemnet.EventualStateDelivery{Token: tok, Delivered: delivered}
-				if due == nil {
-					tracker.applySingleFeedback(result, s.reg, nil, nil)
-				} else {
-					*due = append(*due, feedback{tracker, result})
-				}
-			})
+				queue(feedback{tracker: tracker, result: golemnet.EventualStateDelivery{Token: tok, Delivered: delivered}})
+			}, defaultRefreshMarker)
+			if marker {
+				queue(feedback{tracker: tracker, refresh: true, transition: tracker.receiptTransition})
+			}
 			packets += k
 			bytes += l
 			d.StreamBytes += stream

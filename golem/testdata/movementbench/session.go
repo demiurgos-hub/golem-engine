@@ -1,7 +1,10 @@
 // This overlay runs packet assembly synchronously without network goroutines.
 package net
 
-import "time"
+import (
+	"bytes"
+	"time"
+)
 
 // MovementBenchPeer admits a single in-memory WebTransport session.
 func (l *Listener) MovementBenchPeer(id int64, timed bool) *Session {
@@ -17,13 +20,14 @@ func (l *Listener) MovementBenchPeer(id int64, timed bool) *Session {
 // MovementBenchDrain assembles complete packets and returns their wire sizes.
 // Drain transport state in order to isolate replication from network latency.
 func (s *Session) MovementBenchDrain(ack func(uint64)) (int, int) {
-	count, size, _ := s.MovementBenchDrainAll(ack)
+	count, size, _, _ := s.MovementBenchDrainAll(ack, nil)
 	return count, size
 }
 
-// MovementBenchDrainAll also counts logical stream bytes, including heartbeats.
-func (s *Session) MovementBenchDrainAll(ack func(uint64)) (int, int, int) {
+// MovementBenchDrainAll also counts stream bytes and detects a delivered refresh marker.
+func (s *Session) MovementBenchDrainAll(ack func(uint64), marker []byte) (int, int, int, bool) {
 	var count, size, stream int
+	received := false
 	for {
 		item, ok := s.eventualQ.pop()
 		if !ok {
@@ -49,8 +53,14 @@ func (s *Session) MovementBenchDrainAll(ack func(uint64)) (int, int, int) {
 		}
 		for _, frame := range frames {
 			stream += len(frame)
+			if len(marker) != 0 && bytes.Equal(frame, marker) {
+				if received {
+					panic("duplicate refresh marker before receipt")
+				}
+				received = true
+			}
 		}
 		s.streamQ.finishPump(&s.streamPump, owner)
 	}
-	return count, size, stream
+	return count, size, stream, received
 }

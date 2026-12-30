@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 MODULE = "github.com/demiurgos-hub/golem-engine"
 
 
-def build(root, mode, output, work):
+def build(root, mode, output, work, padding):
     def run(*args, cwd=work):
         subprocess.run(args, cwd=cwd, check=True, env={**os.environ, "GOWORK": "off"})
 
@@ -34,14 +34,20 @@ integrations:
         "entity: Mover\n" + ("movement_sample: [yaw]\n" if sampled else "")
         + "vars:\n" + "".join(f"  {field}: {{type: float, tag: {i}}}\n"
                               for i, field in enumerate(("a", "b", "c", "d", "yaw"), 1))
-        + "  padding: {type: bytes, tag: 6}\n"
+        + ("  padding: {type: bytes, tag: 6}\n" if padding else "")
     )
     run(work / "bake")
+    generated = "\n".join(f.read_text() for f in (work / "server").glob("*.go"))
+    compact = generated.split("func (s *SyncedMover) golem_appendCompactDeltaLocked(", 1)[1].split("\n}", 1)[0]
+    if ("pb.PutFloat32(" in compact) == padding:
+        raise ValueError("unexpected generated compact encoder for mover schema")
     (work / "server/generated_test.go").write_text((HERE / "generated_test.go").read_text())
-    flags = {"clock": not mode.startswith("off"), "timed": timed, "mixed": mode == "mixed"}
+    flags = {"clock": not mode.startswith("off"), "timed": timed, "mixed": mode == "mixed",
+             "hasPadding": padding}
     config = "package server\n" + f'import "{MODULE}/golem"\n'
     config += "".join(f"const {k} = {str(v).lower()}\n" for k, v in flags.items())
-    config += f"const header = {34 if timed else 30}\n"
+    set_padding = "e.SetPadding(p)" if padding else 'panic("rebuild with --oversized-field")'
+    config += "func setPadding(e *SyncedMover, p []byte) { " + set_padding + " }\n"
     configure = "cfg.SendMovementSamples=true" if timed else ""
     config += "func configure(cfg *golem.ServerConfig) { " + configure + " }\n"
     (work / "server/config_test.go").write_text(config)
@@ -58,6 +64,7 @@ integrations:
     (work / "overlay.json").write_text(json.dumps({"Replace": overlay}))
     run("go", "mod", "tidy")
     run("go", "test", "-overlay=overlay.json", "-c", "-o", output, "./server")
+    run(output, "-test.run=^TestMovementBench")
 
 
 if __name__ == "__main__":
@@ -65,6 +72,7 @@ if __name__ == "__main__":
     parser.add_argument("engine", type=Path)
     parser.add_argument("mode", choices=("off", "off-sampled", "clock", "clock-sampled", "timed", "mixed"))
     parser.add_argument("output", type=Path)
+    parser.add_argument("--oversized-field", action="store_true", help="include bytes for stream fallback trials")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        build(args.engine.resolve(), args.mode, args.output.resolve(), Path(temp))
+        build(args.engine.resolve(), args.mode, args.output.resolve(), Path(temp), args.oversized_field)

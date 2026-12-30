@@ -10,100 +10,112 @@ go test ./golem-go-client -run '^$' -bench MovementPlayback -benchmem
 
 ## Generated movement qualification
 
-Run on Linux from the candidate module root with `GOWORK=off`. Point `BASE` to an unmodified archive of the reference engine. The generator builds each engine's own `golem-bake` and uses a Go overlay for the fixture. The modes below use the same four in-memory WebTransport peers and generated entity layout, with or without the optional sample tick.
+Use Linux with Go, Python 3.10+ and `taskset`. Run from the candidate module root. Set `BASE` to an unmodified archive of the reference engine. Each build uses that engine's own `golem-bake` and overlays the same in-memory peers and feedback driver. The overlay never changes either engine on disk.
 
 ```sh
 export GOWORK=off
 dir=golem/testdata/movementbench
 out=$(mktemp -d)
-python3 "$dir/generated.py" "$BASE" off "$out/base"
-for mode in off off-sampled clock clock-sampled timed mixed; do
-    python3 "$dir/generated.py" . "$mode" "$out/$mode"
+for mode in base off off-sampled clock clock-sampled timed mixed; do
+    root=. m=$mode
+    if [ "$mode" = base ]; then root=$BASE m=off; fi
+    python3 "$dir/generated.py" "$root" "$m" "$out/$mode"
+    python3 "$dir/generated.py" "$root" "$m" "$out/$mode-padding" --oversized-field
 done
-focus='^BenchmarkGenerated$/^direct$/^60Hz$/^200$'
-python3 "$dir/compare.py" "$out" --bench "$focus" --reports 15000 > "$out/focus.csv"
-python3 "$dir/compare.py" "$out" > "$out/matrix.csv"
-python3 "$dir/compare.py" "$out" --reports 1000 --ack-ticks 4 --sparse --oversized > "$out/sparse.csv"
-python3 "$dir/compare.py" "$out" --bench "$focus" --rounds 14 --reports 30000 > "$out/extended.csv"
+run_matrix() {
+    name=$1
+    shift
+    python3 "$dir/compare.py" "$out" --summary "$out/$name-summary.csv" "$@" > "$out/$name.csv"
+}
+focus='^BenchmarkGenerated$/^direct$/^(20|60)Hz$/^200$'
+run_matrix matrix --reports 1200
+run_matrix recovery --reports 600 --ack-ticks 4 --sparse --oversized
+run_matrix clean --reports 2400 --bench "$focus" --ack-ticks 4
+run_matrix loss --reports 2400 --bench "$focus" --ack-ticks 4 --loss-percent 1
+run_matrix focus --bench '^BenchmarkGenerated$/^direct$/^60Hz$/^200$' --reports 15000
+run_matrix bytes --bench "$focus" --ack-ticks 4 --sparse --oversized-field --reports 1200
 ```
 
-- **Base** runs the reference. **Off** and **clock** omit the schema declaration. **Off-sampled** and **clock-sampled** declare `movement_sample: [yaw]` with movement transmission disabled. Clock modes publish reliable server ticks.
-- **Timed** enables movement on all four peers. **Mixed** enables it on two peers and reports every hundredth packet lost to the tracker across the four peers. Compare timed to clock-sampled to isolate enabling timing on an already opted-in type. Compare off-sampled to off for the cost of the schema declaration alone.
-- All peers see every mover. Each period includes setters, interest, encoding, packing, queueing, packet assembly and feedback. At 20 Hz the cost includes two additional quiet simulation steps. IDs and revisions start at 65,536. XYZ and yaw change together in the dense run. Four other scalar fields put yaw at bit 7. A compact record including the prefix is 32 bytes.
-- The second matrix delays tracker feedback by four 60 Hz simulation ticks (about 67 ms). The ring retires due tokens before replication, including on quiet steps. `--sparse` changes yaw every third report and a separate public scalar every fifth, staggered across movers. `--oversized` alternates 1,200 and 1,201 bytes on the last mover every twentieth report to force stream fallback. The three options can run independently. The driver reports index builds, packet loss and stream payload bytes including clock messages. It drains the transport synchronously, so the delay applies to replication tracking only.
-- Each binary runs on logical CPU 2 by default. Change it with `--cpu`. The script rotates the first mode each round. The benchmark measures process user plus system CPU with Linux `getrusage` and elapsed time over the same loop. Setup, warmup, process startup, sockets, QUIC and rendering are excluded. Use `GOLEM_REPORT_LATENCY=1` on an individual binary for a separate 10,000-period percentile pass.
+### What each comparison measures
+
+- **Base** runs the reference. **Off** and **clock** omit the schema declaration. **Off-sampled** and **clock-sampled** declare `movement_sample: [yaw]` with movement transmission disabled. Clock modes publish reliable server ticks. Compare off to base for the disabled path and off-sampled to off for the schema cost.
+- **Timed** enables timing on all four peers. **Mixed** enables it on two. Compare timed to clock-sampled to isolate transmission on an opted-in type. Both mixed and timed run loss-free by default.
+- All four peers see every mover. Each report includes setters, interest, encoding, packing, queueing, packet assembly and feedback. At 20 Hz the cost includes two additional quiet simulation ticks. IDs and revisions start at 65,536. Four extra floats put yaw at bit 7. A dense XYZ and yaw record is 32 bytes including its prefix.
+- The default schema uses the fixed-scalar compact encoder. The build checks the emitted code. `--oversized-field` selects a separate binary with a bytes field and the general encoder. `--oversized` selects that same binary and alternates 1,200 and 1,201 bytes on the last mover every twentieth report. Use these two runs to isolate fallback from the change of encoder.
+- With `--sparse`, yaw changes every third report and another scalar every fifth, staggered across movers. The last mover continues sending XYZ and yaw every report so its next compact covers all movement fields streamed while awaiting a receipt.
+- `--ack-ticks` delays both datagram feedback and receipts for actual reliable refresh markers by the selected number of 60 Hz simulation ticks. The driver applies due feedback before replication, including on quiet ticks. Zero gives immediate feedback. Each bytes build tests two consecutive recovery cycles on both paths at zero and four ticks. The driver counts receipts and logical stream bytes, including heartbeats.
+- `--loss-percent` independently sets the probability of reporting a lost datagram in every mode. A reproducible random sequence per peer avoids always dropping the same peer's packets. Equal packet sequences get identical losses. The reported rate is the observed fraction of packets marked lost. Stream receipts remain reliable. The transport drains synchronously, so only replication feedback is delayed or lost.
+- The default is seven rounds on logical CPU 2. Change these with `--rounds` and `--cpu`. Each round shuffles mode order reproducibly (`--seed`). The CSV records the order, workload, process user plus system CPU from Linux `getrusage` and elapsed time over the same loop. `--summary` gives the median of same-round ratios and the count of rounds in which the mode cost more. Setup, warmup, process startup, sockets, QUIC and rendering are excluded. Use `GOLEM_REPORT_LATENCY=1` on an individual binary for a separate 10,000-period percentile pass.
 
 ### Measured server cost
 
-Ubuntu 26.04 under WSL2, Linux 6.18.33.2 x86-64, Intel Core Ultra 9 275HX, Go 1.26.12. Reference `04867d64`, candidate runtime and generator `64235eab`. Values are medians. A report covers all four observers. The first table uses 200 direct movers at 60 Hz, dense updates and immediate feedback.
+Ubuntu 26.04 under WSL2, Linux 6.18.33.2 x86-64, Intel Core Ultra 9 275HX, Go 1.26.12, logical CPU 2. Reference `04867d64`, candidate runtime and generator `3ca8ae8`. These results replace earlier generated measurements that always included a bytes field, combined mixed clients with loss and omitted refresh receipts.
 
-| Mode | CPU µs, 7 × 15k | CPU µs, 14 × 30k | Elapsed µs, 14 × 30k | CPU range µs, 14 × 30k | B/report | Allocations/report |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| base | 26.35 | 28.49 | 28.54 | 26.04–46.41 | 0 | 0 |
-| off | 27.76 | 27.43 | 27.45 | 26.42–44.56 | 0 | 0 |
-| off-sampled | 27.49 | 28.28 | 28.31 | 25.93–41.28 | 0 | 0 |
-| clock | 29.00 | 29.07 | 29.07 | 26.57–43.54 | 40 | 2 |
-| clock-sampled | 27.32 | 29.86 | 29.86 | 26.19–47.82 | 40 | 2 |
-| timed | 28.10 | 29.63 | 29.64 | 26.38–39.52 | 40 | 2 |
-| mixed | 36.72 | 38.87 | 38.91 | 35.71–66.10 | 42 | 2 |
+For 200 direct movers at 60 Hz with dense scalar changes and immediate ACKs, seven rounds of 15,000 reports gave the following medians. A report covers all four observers.
 
-In the longer dense runs, timed CPU relative to base was +4.00%, off was -3.73% and off-sampled was -0.75%. Timed relative to clock-sampled was -0.78%. These are ratios of medians. The shorter focused timed comparison gave +6.66%. Measuring CPU and elapsed over the same loop largely resolves the discrepancy between those metrics within a trial. Run-to-run variation remains large. **Neither sub-1% CPU overhead nor disabled-path equivalence is established.** Repeat on isolated native Linux before making a capacity claim.
+| Mode | CPU µs | Elapsed µs | CPU range µs | B/report | Allocations/report |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| base | 27.82 | 27.82 | 26.10–39.60 | 0 | 0 |
+| off | 26.67 | 26.67 | 25.05–38.56 | 0 | 0 |
+| off-sampled | 26.57 | 26.57 | 25.43–37.59 | 0 | 0 |
+| clock | 29.96 | 29.96 | 25.85–42.60 | 40 | 2 |
+| clock-sampled | 27.97 | 27.97 | 26.53–34.64 | 40 | 2 |
+| timed | 27.41 | 27.41 | 25.99–33.64 | 40 | 2 |
+| mixed | 27.11 | 27.11 | 26.15–32.10 | 40 | 2 |
+
+The median paired CPU change for timed compared with base was +1.17% (higher in 4 of 7 rounds). Compared with clock-sampled it was −2.72% (higher in 3 of 7). Off compared with base was −4.03% (higher in 2 of 7). The spread is too large to establish sub-1% overhead or disabled-path equivalence. Repeat on isolated native Linux before making capacity claims.
+
+### Quiet ticks and independent loss controls
+
+With 200 direct movers and four ticks of feedback delay, 20 Hz updates required **4 index builds per report instead of 12** across four peers. The two quiet simulation steps required none. At 60 Hz both builds needed four. The counts held in the clean and loss runs. A reduction in index builds does not imply the same reduction in total CPU.
+
+Median CPU µs per report, seven rounds of 2,400 reports each. The 1% setting produced 1.01% observed loss in all modes. Each new dense report already covers the previous fields, so these runs had the same packet counts with and without loss.
+
+| Hz | Loss | Base | Off | Off-sampled | Clock | Clock-sampled | Timed | Mixed |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | 0% | 42.90 | 43.95 | 43.36 | 40.19 | 41.46 | 40.70 | 43.70 |
+| 60 | 0% | 28.60 | 39.53 | 31.15 | 30.28 | 33.21 | 30.71 | 29.38 |
+| 20 | 1.01% | 45.19 | 39.72 | 42.74 | 42.75 | 50.67 | 42.26 | 43.49 |
+| 60 | 1.01% | 34.15 | 30.60 | 32.95 | 30.26 | 31.42 | 32.09 | 34.74 |
 
 ### CPU across workloads
 
-The following matrices report median process CPU in µs per report for seven rounds. Short trials are particularly sensitive to scheduling and processor speed changes under WSL2. Use the longer runs above for the focused comparison. Mixed includes 1% synthetic loss and a different peer mix.
+Median process CPU in µs per report for all four peers. The scalar workload uses dense changes and immediate ACKs (1,200 reports per round). Recovery uses sparse changes, four ticks of ACK delay and an oversized field every twentieth report (600 reports per round). Each row represents seven rounds. Both workloads use zero loss.
 
-#### Dense, immediate feedback, 2,000 reports per trial
+| Path | Hz | Movers | Scalar base | Off | Clock-sampled | Timed | Mixed | Recovery base | Off | Clock-sampled | Timed | Mixed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| direct | 20 | 50 | 13.00 | 21.43 | 13.43 | 12.60 | 14.72 | 18.29 | 17.17 | 17.07 | 17.37 | 19.44 |
+| direct | 20 | 100 | 22.44 | 21.84 | 20.49 | 20.83 | 22.98 | 35.08 | 37.65 | 39.76 | 34.00 | 37.22 |
+| direct | 20 | 200 | 46.49 | 53.25 | 39.77 | 43.76 | 41.79 | 71.05 | 60.52 | 68.48 | 78.83 | 66.98 |
+| direct | 60 | 50 | 13.03 | 10.18 | 9.24 | 7.14 | 8.05 | 17.14 | 17.12 | 19.33 | 19.80 | 19.18 |
+| direct | 60 | 100 | 21.93 | 13.54 | 15.78 | 13.82 | 13.63 | 34.89 | 42.88 | 44.25 | 36.80 | 41.00 |
+| direct | 60 | 200 | 28.41 | 28.07 | 42.26 | 27.38 | 27.71 | 78.34 | 82.68 | 71.64 | 92.83 | 89.58 |
+| wrapped | 20 | 50 | 32.55 | 42.11 | 34.83 | 33.94 | 34.46 | 33.44 | 31.67 | 35.83 | 36.11 | 36.85 |
+| wrapped | 20 | 100 | 68.77 | 98.23 | 67.19 | 74.88 | 65.31 | 73.05 | 78.38 | 66.87 | 69.82 | 64.28 |
+| wrapped | 20 | 200 | 123.91 | 167.43 | 141.93 | 144.44 | 156.38 | 136.79 | 174.11 | 124.05 | 141.51 | 150.85 |
+| wrapped | 60 | 50 | 31.39 | 36.73 | 27.75 | 34.09 | 42.88 | 30.32 | 32.78 | 28.41 | 32.84 | 40.46 |
+| wrapped | 60 | 100 | 51.84 | 61.42 | 58.09 | 67.87 | 77.09 | 66.55 | 65.13 | 58.15 | 79.41 | 65.81 |
+| wrapped | 60 | 200 | 110.90 | 119.26 | 109.92 | 123.51 | 131.87 | 117.22 | 113.76 | 130.29 | 156.08 | 140.70 |
 
-| Encoder | Hz | Movers | Base | Off | Off-sampled | Clock | Clock-sampled | Timed | Mixed |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| direct | 20 | 50 | 12.16 | 20.50 | 12.72 | 11.59 | 12.54 | 13.70 | 14.74 |
-| direct | 20 | 100 | 21.02 | 34.61 | 26.84 | 22.21 | 21.25 | 26.97 | 24.36 |
-| direct | 20 | 200 | 40.71 | 64.59 | 51.68 | 41.29 | 42.98 | 59.90 | 43.55 |
-| direct | 60 | 50 | 7.17 | 9.27 | 7.90 | 7.89 | 7.75 | 9.36 | 8.65 |
-| direct | 60 | 100 | 19.73 | 15.08 | 14.02 | 15.21 | 13.85 | 19.13 | 16.57 |
-| direct | 60 | 200 | 29.78 | 42.83 | 26.86 | 27.75 | 27.41 | 38.03 | 45.36 |
-| wrapped | 20 | 50 | 34.39 | 47.08 | 39.09 | 35.50 | 31.68 | 41.35 | 40.81 |
-| wrapped | 20 | 100 | 70.98 | 73.68 | 65.75 | 64.76 | 63.50 | 69.13 | 80.53 |
-| wrapped | 20 | 200 | 144.54 | 160.69 | 157.95 | 134.77 | 119.49 | 162.05 | 147.91 |
-| wrapped | 60 | 50 | 31.51 | 43.38 | 28.36 | 28.28 | 28.61 | 36.38 | 28.67 |
-| wrapped | 60 | 100 | 55.03 | 82.27 | 53.36 | 54.15 | 56.53 | 70.01 | 68.43 |
-| wrapped | 60 | 200 | 107.44 | 151.06 | 130.33 | 132.68 | 119.88 | 148.94 | 153.33 |
-
-#### Sparse with delayed ACKs and stream fallback, 1,000 reports per trial
-
-| Encoder | Hz | Movers | Base | Off | Off-sampled | Clock | Clock-sampled | Timed | Mixed |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| direct | 20 | 50 | 20.22 | 19.49 | 21.73 | 24.47 | 21.88 | 21.50 | 21.84 |
-| direct | 20 | 100 | 35.10 | 36.09 | 36.58 | 35.02 | 43.24 | 36.86 | 39.22 |
-| direct | 20 | 200 | 66.20 | 68.84 | 68.10 | 69.07 | 90.35 | 91.91 | 77.52 |
-| direct | 60 | 50 | 20.22 | 19.56 | 19.59 | 22.84 | 29.29 | 22.41 | 22.79 |
-| direct | 60 | 100 | 43.20 | 39.68 | 36.20 | 37.98 | 46.31 | 49.55 | 43.33 |
-| direct | 60 | 200 | 77.08 | 74.01 | 79.83 | 87.22 | 89.77 | 77.81 | 89.31 |
-| wrapped | 20 | 50 | 36.63 | 33.37 | 36.66 | 38.07 | 36.78 | 36.08 | 36.10 |
-| wrapped | 20 | 100 | 70.85 | 67.88 | 65.70 | 65.58 | 67.51 | 71.40 | 72.09 |
-| wrapped | 20 | 200 | 131.63 | 135.86 | 132.83 | 153.60 | 139.77 | 162.15 | 140.07 |
-| wrapped | 60 | 50 | 36.71 | 30.01 | 46.40 | 31.99 | 31.41 | 30.41 | 31.89 |
-| wrapped | 60 | 100 | 59.71 | 58.90 | 60.31 | 79.72 | 80.02 | 68.64 | 62.27 |
-| wrapped | 60 | 200 | 117.89 | 122.13 | 125.98 | 134.81 | 156.70 | 123.69 | 141.03 |
+The timed build used more CPU than base in 54 of 84 paired trials in each matrix. Against clock-sampled the counts were 45 of 84 for scalar and 54 of 84 for recovery. Short runs varied considerably even within a mode. Compare paired changes using the summary CSV rather than dividing table medians.
 
 ### Wire cost and storage
 
-Measured state datagram bytes per second per client, including the Golem packet header. Each cell compares base to timed. Off, off-sampled, clock and clock-sampled all matched base datagrams. The reliable stream and transport overhead are separate. Changing record size can change the packet count.
+Measured B/s per client from base to timed. Datagram totals include the Golem packet header. The reliable column counts logical outbound stream bytes, including refresh markers and clock messages. These totals exclude client ACK bytes and transport overhead.
 
-| Movers | Hz | Dense B/s | Sparse B/s |
-| ---: | ---: | ---: | ---: |
-| 50 | 20 | 33,200 → 33,360 | 32,560 → 32,720 |
-| 50 | 60 | 99,600 → 100,080 | 109,440 → 109,920 |
-| 100 | 20 | 65,800 → 66,040 | 65,160 → 65,400 |
-| 100 | 60 | 197,400 → 198,120 | 221,040 → 222,000 |
-| 200 | 20 | 131,600 → 132,080 | 130,960 → 131,440 |
-| 200 | 60 | 394,800 → 396,240 | 442,440 → 444,120 |
+| Movers | Hz | Scalar datagrams | Recovery datagrams | Recovery stream |
+| ---: | ---: | ---: | ---: | ---: |
+| 50 | 20 | 33,200 → 33,360 | 33,136 → 33,296 | 1,276 → 1,312 |
+| 50 | 60 | 99,600 → 100,080 | 110,976 → 111,456 | 4,024 → 4,202 |
+| 100 | 20 | 65,800 → 66,040 | 65,736 → 65,976 | 1,276 → 1,312 |
+| 100 | 60 | 197,400 → 198,120 | 222,576 → 223,536 | 4,024 → 4,202 |
+| 200 | 20 | 131,600 → 132,080 | 131,536 → 132,016 | 1,276 → 1,312 |
+| 200 | 60 | 394,800 → 396,240 | 443,976 → 445,656 | 4,024 → 4,202 |
 
-- At 200 movers and 60 Hz the dense case packs 36 records per full datagram. Six packets per report add 1,440 B/s per client (+0.36%). The timed stream also averaged about 7 B/s per client for heartbeats.
-- The delayed sparse case built the outstanding-mask index four times per report at 60 Hz and twelve times at 20 Hz across four peers. With 200 movers at 60 Hz, overlapping fields raised the packet count to seven per report. Timed added 1,680 datagram B/s. The logical stream averaged 5,456 B/s on base, 5,873 on clock-sampled and 6,311 on timed per client. The oversized record and recovery contribute to those stream totals.
-- The generated mover grew from 120 to 128 bytes on amd64 when sampling was declared, even with timing off. The server stores no per-observer pose history. The delayed-feedback ring exists only in the benchmark.
-- At 200 movers and 60 Hz, direct dense clock-sampled and timed each allocated 40 bytes in two allocations per report. Direct sparse clock-sampled and timed measured 365 and 386 bytes respectively in four allocations each. Dense wrapped clock-sampled and timed each made 411 allocations, using 17,312 and 20,512 bytes respectively. The additional temporary storage was 16 bytes per mover.
+- At 200 movers and 60 Hz the scalar case fits 36 records per full datagram. Six packets per report add 1,440 B/s per client (+0.36%). The timed stream adds about 7 B/s per client for heartbeats.
+- In the recovery workload each peer acknowledged exactly one marker per 20 reports. At 200 movers and 60 Hz, overlapping fields raised the count to seven packets per report. Timing added 1,680 datagram B/s and 178 stream B/s over base. With the same bytes schema and no oversized writes, timed traffic at that cadence was 446,040 datagram B/s, about 7 stream B/s and zero refresh receipts.
+- Declaring movement sampling increased the generated mover from 96 to 104 bytes for the scalar schema, and from 120 to 128 bytes with the bytes field on amd64. The server stores no per-observer pose history. Delayed feedback storage exists only in this fixture.
+- At 200 movers and 60 Hz, direct scalar clock-sampled and timed each allocated 40 bytes in two allocations per report. The corresponding recovery cases averaged 308 and 310 bytes per report. Wrapped scalar clock-sampled and timed each made 411 allocations per report, using 17,312 and 20,512 bytes respectively.
 
 An earlier parallel stream control on this branch used 256 sessions, 100 entities and four logical CPUs. Across five 500 ms trials it measured 132.14 µs with the clock off and 144.70 µs with it on. That separate stream workload predates this recheck.
 
