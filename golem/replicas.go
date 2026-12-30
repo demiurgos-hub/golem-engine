@@ -510,6 +510,9 @@ func (w *Worker) forget(id int64) {
 	}
 	if h := w.outgoing[id]; h != nil {
 		h.canceled.Store(true)
+		if m := h.ticket; m != nil {
+			m.destination.arrivals.withdraw(m)
+		}
 		h.release()
 		h.complete(ErrAuthority)
 	}

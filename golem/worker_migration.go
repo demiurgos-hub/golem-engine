@@ -1,6 +1,7 @@
 package golem
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,6 +78,7 @@ type migrationQueue struct {
 	mu                   sync.Mutex
 	lanes                map[migrationLane][]*migration
 	ready                []migrationLane
+	waiting              []*migration
 	reserved             atomic.Int32
 	logins, intervalPeak atomic.Int32
 	intervalRefused      atomic.Uint64
@@ -121,6 +123,7 @@ func (m *migration) loginDestination(dst *Worker) {
 		return
 	}
 	if m.destination != nil {
+		m.destination.arrivals.withdraw(m)
 		m.destination.arrivals.logins.Add(-1)
 	}
 	m.destination = dst
@@ -229,4 +232,38 @@ func (m *migration) stalled() bool {
 	}
 	last := m.destination.LastTickCompleted()
 	return last.IsZero() || time.Since(last) >= migrationStallTimeout
+}
+
+// Under contention each eligible lane can claim one of the next free
+// slots. A successful head leaves the rotation, so a busy lane can use
+// surplus capacity but cannot take the last slot from an older waiter.
+func (q *migrationQueue) takeSlot(m *migration) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	free := maxDetached - int(q.detached.Load())
+	for i, head := range q.waiting {
+		if head.lane != m.lane {
+			continue
+		}
+		if head != m || i >= free {
+			return false
+		}
+		q.waiting = slices.Delete(q.waiting, i, i+1)
+		q.detached.Add(1)
+		return true
+	}
+	if free <= len(q.waiting) {
+		q.waiting = append(q.waiting, m)
+		return false
+	}
+	q.detached.Add(1)
+	return true
+}
+
+func (q *migrationQueue) withdraw(m *migration) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if i := slices.Index(q.waiting, m); i >= 0 {
+		q.waiting = slices.Delete(q.waiting, i, i+1)
+	}
 }

@@ -44,15 +44,17 @@ func (w *Worker) publishDepartures() {
 		}
 		dst := m.destination
 		if m.entity.target == nil && (m.entity.traversing() || dst.migrationStalled()) {
+			dst.arrivals.withdraw(m)
 			m.entity.release()
 			m.entity.canceled.Store(true)
 			continue
 		}
-		if !reserveCount(&dst.arrivals.detached, maxDetached) {
+		if !w.enroll(dst) {
+			dst.arrivals.withdraw(m)
 			continue
 		}
-		if !w.enroll(dst) {
-			dst.arrivals.detached.Add(-1)
+		if !dst.arrivals.takeSlot(m) {
+			w.settleIncident(dst)
 			continue
 		}
 		w.arrivals.current.Store(m.id)
@@ -488,6 +490,7 @@ func (w *Worker) settleEntities(shutdown bool) {
 		start := time.Now()
 		switch state {
 		case queued:
+			dst.arrivals.withdraw(m)
 			w.counters.canceled.Add(1)
 			w.handoffStats.Canceled++
 			h.release()

@@ -35,6 +35,7 @@ type handoff struct {
 	result     chan error
 	tickResult *teleportResult
 	start      time.Time
+	ticket     *migration
 	canceled   atomic.Bool // source deleted a member and owns completion
 
 }
@@ -262,6 +263,7 @@ func (h *handoff) offer(to WorkerID) error {
 	}
 	m := src.newMigration(dst, kind)
 	m.entity = h
+	h.ticket = m
 	m.started = h.start
 	src.departures = append(src.departures, m)
 	for _, k := range h.component.members {

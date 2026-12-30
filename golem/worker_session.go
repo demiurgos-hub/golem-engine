@@ -107,18 +107,24 @@ func (w *Worker) publishSessions() {
 		if m.status() != queued {
 			continue
 		}
-		s := m.login
-		dst, err := s.targetWorker()
-		if err != nil || dst == nil {
-			continue
+		dst, err := m.login.targetWorker()
+		if err != nil {
+			dst = nil
 		}
-		if !reserveCount(&dst.arrivals.detached, maxDetached) {
-			continue
-		}
-		m.loginDestination(dst)
-		s.view = w.detachSession(s.route.session.ID)
-		dst.arrivals.publish(m)
+		w.offerSession(m, dst)
 	}
+}
+
+func (w *Worker) offerSession(m *migration, dst *Worker) {
+	m.loginDestination(dst)
+	if dst == nil || !dst.arrivals.takeSlot(m) {
+		return
+	}
+	s := m.login
+	if dst != w && s.view == nil {
+		s.view = w.detachSession(s.route.session.ID)
+	}
+	dst.arrivals.publish(m)
 }
 
 func (w *Worker) settleSessions(shutdown bool) {
@@ -148,32 +154,42 @@ func (w *Worker) settleSessions(shutdown bool) {
 		switch state {
 		case queued:
 			dst, e := s.targetWorker()
-			if !shutdown && e == nil && dst != w {
+			if !shutdown && e == nil {
+				if dst == w {
+					w.offerSession(m, dst)
+				} else {
+					m.loginDestination(dst)
+				}
 				keep = append(keep, m)
 				continue
 			}
 			err = e
 		case returning:
-			if m.recalled {
-				w.counters.recalled.Add(1)
-				w.handoffStats.Recalled++
-			}
 			err = m.failure
-			w.installSession(s.view)
-			s.view = nil
-			s.epoch = s.route.epoch
-			w.handoffStats.Restored++
-
 			if !shutdown && errors.Is(err, errFollowSession) {
+				// Keep the original route detached and retain its view. Even a single
+				// replication pass on the source could consume pending exit revisions.
+				m.loginDestination(nil)
+				m.failure, m.recalled, m.recallTick = nil, false, 0
+				m.suspended, m.finished, m.callbacks = time.Time{}, time.Time{}, 0
 				m.state.Store(uint32(queued))
 				keep = append(keep, m)
 				continue
+			}
+			if m.recalled && !shutdown {
+				w.counters.recalled.Add(1)
+				w.handoffStats.Recalled++
 			}
 		case landed:
 		// The destination resumed the original route before resolving.
 		default:
 			keep = append(keep, m)
 			continue
+		}
+		if state != landed && s.view != nil {
+			w.installSession(s.view)
+			s.view = nil
+			w.handoffStats.Restored++
 		}
 		m.state.Store(uint32(settled))
 		w.gateway.moving.Add(-1)
@@ -222,7 +238,9 @@ func (w *Worker) receiveSession(m *migration) error {
 	if s.route.epoch != s.epoch || s.route.move != s {
 		return ErrWorkerUnavailable
 	}
-	w.installSession(s.view)
+	if s.view != nil {
+		w.installSession(s.view)
+	}
 	start := time.Now()
 	s.complete(w, nil)
 	m.callbacks += time.Since(start)
