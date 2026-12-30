@@ -143,6 +143,14 @@ func (s *Synced{{.Name}}) BindServer(srv *golem.Server) {
 {{- if .MovementMask}}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.srv != srv {
+		if !s.srv.Partitioned() || !srv.Partitioned() || s.srv.Partitioner() != srv.Partitioner() {
+			s.golem_movementTick = 0
+		} else if s.dirty & {{.MovementMask}} != 0 {
+			// Landing pose setters run before rebinding. Include the destination step.
+			s.golem_movementTick = max(s.golem_movementTick, srv.MovementTick())
+		}
+	}
 {{- end}}
 	s.srv = srv
 }
@@ -173,7 +181,13 @@ func (s *Synced{{.Name}}) BindDirtyHandle(h *golem.DirtyHandle) bool {
 func (s *Synced{{.Name}}) golem_markDirty(mask uint64) {
 {{- if .MovementMask}}
 	if mask & {{.MovementMask}} != 0 {
-		s.golem_movementTick = s.srv.MovementTick()
+		// A delayed destination can accept a transfer one scheduled step behind.
+		// Same-tick writes replace the endpoint, but older writes would be dropped.
+		if tick := s.srv.MovementTick(); tick != 0 {
+			s.golem_movementTick = max(s.golem_movementTick, tick)
+		} else {
+			s.golem_movementTick = 0
+		}
 	}
 {{- end}}
 	if s.dirty == 0 && s.golem_dirtyHandle != nil {

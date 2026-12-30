@@ -11,6 +11,7 @@ import (
 
 	"github.com/demiurgos-hub/golem-engine/golem"
 	gc "github.com/demiurgos-hub/golem-engine/golem-go-client"
+	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 	"movementtest/client"
 	"movementtest/server"
 )
@@ -198,8 +199,7 @@ func TestMovement(t *testing.T) {
 	}
 }
 
-func TestMovementHandoff(t *testing.T) {
-	cfg := config(t)
+func partition(t *testing.T, cfg golem.ServerConfig) *golem.Server {
 	root, err := golem.NewPartitionedServer(cfg, golem.PartitionConfig{
 		Connect: func(*golem.Session) golem.WorkerID { return 0 },
 		Bounds:  golem.Bounds{Min: golem.Point{X: -50, Y: -50}, Max: golem.Point{X: 50, Y: 50}},
@@ -207,9 +207,79 @@ func TestMovementHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, w := range root.Workers() {
+		server.NewWorkerRuntime(w)
+	}
+	return root
+}
+
+func TestDelayedMovementHandoff(t *testing.T) {
+	cfg := config(t)
+	root := partition(t, cfg)
 	a, b := root.Workers()[0], root.Workers()[1]
-	server.NewWorkerRuntime(a)
-	server.NewWorkerRuntime(b)
+	actor := server.NewSyncedRunner(1, 0, 0, 0, nil, 1)
+	if err := b.CreateEntity(actor); err != nil {
+		t.Fatal(err)
+	}
+	step := func(w *golem.Worker, scheduled, wire uint64) {
+		t.Helper()
+		if err := w.MovementTestStep(scheduled, wire); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(w *golem.Worker, want uint64) {
+		t.Helper()
+		tick, _ := actor.Golem_MovementTime(0)
+		if actor.Server() != w.Server || tick != want {
+			t.Fatalf("bound server %p tick %d, want %p tick %d", actor.Server(), tick, w.Server, want)
+		}
+	}
+	step(a, 100, 100)
+	step(b, 101, 101)
+	b.OnTick(func(_ float64, w *golem.Worker) {
+		if w.MovementTick() == 102 {
+			actor.SetPosition(-1, 0)
+		}
+	})
+	step(b, 102, 102)
+	check(b, 102)
+	a.OnArrival(func(e golem.Entity, _ golem.WorkerID) {
+		if e == actor {
+			actor.SetPosition(-2, 0)
+		}
+	})
+	step(a, 101, 102)
+	check(a, 102)
+	step(a, 103, 103)
+	check(a, 102)
+	a.OnTick(func(_ float64, w *golem.Worker) {
+		if w.MovementTick() == 104 {
+			actor.SetYaw(42)
+		}
+	})
+	step(a, 104, 104)
+	check(a, 104)
+	if err := a.TeleportOnTick(1, golem.TeleportTarget{Position: p.Vec3{X: 5}}, func(_ *golem.Worker, _ golem.Entity, err error) {
+		if err != nil {
+			t.Error(err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	step(a, 105, 105)
+	step(b, 107, 107)
+	check(b, 107)
+	cfg.SendMovementSamples = false
+	actor.BindServer(golem.NewServer(cfg))
+	if tick, _ := actor.Golem_MovementTime(0); tick != 0 {
+		t.Fatal("cross-epoch tick", tick)
+	}
+}
+
+func TestMovementHandoff(t *testing.T) {
+	cfg := config(t)
+	root := partition(t, cfg)
+	a, b := root.Workers()[0], root.Workers()[1]
 	actor := server.NewSyncedRunner(1, 0, 0, 0, nil, 1)
 	if err := b.CreateEntity(actor); err != nil {
 		t.Fatal(err)

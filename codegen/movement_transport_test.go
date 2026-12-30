@@ -1,7 +1,9 @@
 package codegen
 
 import (
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/demiurgos-hub/golem-engine/schema"
@@ -42,7 +44,32 @@ vars:
 	}
 	writeConsumerFile(t, dir, "server/transport_test.go", string(src))
 	runConsumer(t, dir, "go", "mod", "tidy")
-	args := []string{"test", "-count=1", "-timeout=60s"}
+	// Drive real Worker steps with deterministic deadlines without adding a runtime test hook.
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeConsumerFile(t, dir, "step.go", `package golem
+import "time"
+
+// MovementTestStep simulates a scheduled step, with a possibly newer shared wire clock.
+func (w *Worker) MovementTestStep(step, wire uint64) error {
+	parent := w.gateway.root
+	parent.tick = wire
+	parent.beginServerTick()
+	w.movementStep.Store(step)
+	w.movementEpoch = time.Now().Add(-time.Duration(wire-1)*(time.Second/60))
+	return w.step(1.0/60, time.Second/60)
+}
+`)
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
+		filepath.Join(root, "golem", "movement_step_overlay.go"): filepath.Join(dir, "step.go"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeConsumerFile(t, dir, "overlay.json", string(overlay))
+	args := []string{"test", "-overlay=overlay.json", "-count=1", "-timeout=60s"}
 	if os.Getenv("GOLEM_CONSUMER_RACE") == "1" {
 		args = append(args, "-race")
 	}
