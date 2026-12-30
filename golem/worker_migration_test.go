@@ -594,9 +594,17 @@ func TestMigrationLocalRefusalPolicyAndReuse(t *testing.T) {
 	tx, src, _ := workerAssemblyFixture(t)
 	a, b := tx.src, tx.dst
 	b.AdmitTransfer(func(int64, Point) error { return nil })
+	state := src.bodies[a.physics.agents[1].body]
+	state.Pose.Position.X = 0
+	state.Anchor.Position.X = 0
+	src.bodies[state.Handle] = state
+	tx.members[0].entity.(*navigationTestEntity).SetPosition3D(0, 0, 0)
 	src.projectionError = errors.New("source export failed")
 	a.offerCrossing(1, b.id)
 	a.publishDepartures()
+	if !errors.Is(a.departures[0].failure, src.projectionError) {
+		t.Fatal(a.departures[0].failure)
+	}
 	a.settleEntities(false)
 	a.offerCrossing(1, b.id)
 	if a.outgoing[1] != nil || a.blocked[1].revision == 0 {

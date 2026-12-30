@@ -492,3 +492,26 @@ func TestMigrationRestoreFault(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrationResumeFailureReleasesNavigation(t *testing.T) {
+	tx, src, _ := workerAssemblyFixture(t)
+	a, b := tx.src, tx.dst
+	backend := &navigationTestBackend{revision: 1}
+	if err := a.SetSurfaceNavigation(backend, NavigationConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	view := &navigationTestView{backend: backend}
+	a.navigation.addAgent(1, transferNavConfig)
+	a.navigation.agents[1].view = view
+	path := &NavAgent{srv: a.Server}
+	a.paths[1] = path
+	src.resumeErr = errors.New("resume failure")
+	b.AdmitTransfer(func(int64, Point) error { return ErrWorkerBusy })
+	done := a.Teleport(1, TeleportTarget{})
+	a.publishDepartures()
+	b.drainArrivals(50000000)
+	a.settleEntities(false)
+	if err := <-done; !errors.Is(err, src.resumeErr) || !view.released.Load() || path.srv != a.Server || a.paths[1] != path {
+		t.Fatal("incomplete cleanup", err, view.released.Load(), path.srv == a.Server)
+	}
+}

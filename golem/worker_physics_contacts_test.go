@@ -266,3 +266,24 @@ func TestWorkerContactsRawDetector3D(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerPhysicsContactsReplacementInTransit(t *testing.T) {
+	tx, _, _ := workerAssemblyFixture(t)
+	a, b := tx.src, tx.dst
+	old := physicsOverlap(p.SolidContact, 1, 1, 2)
+	contactFrame(t, a, old)
+	a.DeleteEntity(2)
+	if err := b.CreateEntity(person(2, 0)); err != nil {
+		t.Fatal(err)
+	}
+	b.Teleport(2, TeleportTarget{Position: p.Vec3{X: 100}})
+	b.publishDepartures()
+	if !a.gateway.authority(2).moving() {
+		t.Fatal("replacement did not suspend")
+	}
+	old.Phase = p.Exit
+	got := contactFrame(t, a, old)
+	if len(got) != 1 || got[0].OwnerA != 1 || got[0].OwnerB != 0 {
+		t.Fatal("stale contact addresses moving replacement", got)
+	}
+}

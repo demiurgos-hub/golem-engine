@@ -60,6 +60,9 @@ func (w *Worker) parkServices(m *migration, d *transferPayload, fence *authority
 	if a != nil {
 		ps := w.physics
 		if err = ps.world.(assemblyParkingWorld).ParkAssembly(a.from); err != nil {
+			if errors.Is(err, p.ErrFaulted) || ps.world.Metrics().Fault != nil {
+				w.failMigration(err)
+			}
 			if park.planar.Resume != nil {
 				park.planar.Resume()
 			}
@@ -111,11 +114,14 @@ func (w *Worker) parkServices(m *migration, d *transferPayload, fence *authority
 			w.parked = make(map[uint64]*parkedServices)
 			w.parkedMember = make(map[int64]*parkedServices)
 		}
-		park.id, park.fence = m.id, fence
-		w.parked[m.id] = &park
-		for _, k := range tx.members {
-			park.members = append(park.members, k.id)
-			w.parkedMember[k.id] = &park
+		// Allocate a retained record only for migrations with parked services.
+		saved := park
+		saved.id, saved.fence = m.id, fence
+		saved.members = make([]int64, len(tx.members))
+		w.parked[m.id] = &saved
+		for i, k := range tx.members {
+			saved.members[i] = k.id
+			w.parkedMember[k.id] = &saved
 		}
 	}
 	return nil
@@ -167,7 +173,7 @@ func (w *Worker) releasePark(park *parkedServices, resume bool) {
 	}
 	for _, a := range park.navigation {
 		n := w.navigation
-		if resume {
+		if resume && w.fault == nil {
 			n.agents[a.id] = a
 			n.order = append(n.order, a.id)
 			if a.requesting {
@@ -175,7 +181,6 @@ func (w *Worker) releasePark(park *parkedServices, resume bool) {
 				a.needsPath = a.state.HasDestination
 			}
 		} else {
-
 			n.releaseRoute(a)
 		}
 	}

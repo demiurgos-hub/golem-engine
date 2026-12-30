@@ -386,6 +386,9 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 		}
 	}
 	w.attachMail(m, changes)
+	if w.fault != nil {
+		return
+	}
 	w.notifying = tx
 	for _, k := range tx.members {
 		if b, ok := k.entity.(ServerBinder); ok {
@@ -432,7 +435,9 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 			}
 		}
 	}
-	w.applyMemberDeletes(tx)
+	if w.fault == nil {
+		w.applyMemberDeletes(tx)
+	}
 }
 
 func (w *Worker) returnUnparked(m *migration, err error) {
@@ -446,7 +451,9 @@ func (w *Worker) returnUnparked(m *migration, err error) {
 		w.notifying = nil
 		w.recordCallbacks(time.Since(start))
 	}
-	w.applyMemberDeletes(tx)
+	if w.fault == nil {
+		w.applyMemberDeletes(tx)
+	}
 }
 
 func (w *Worker) applyMemberDeletes(tx *workerTransfer) {
