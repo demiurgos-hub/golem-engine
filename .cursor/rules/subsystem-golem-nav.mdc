@@ -1,5 +1,5 @@
 ---
-description: nav — 2D backends, independent 3D surface/regional safety and corridor-transfer contracts, staged runtime physics navigation with per-space services, navmesh-go adapter, geometry baking and qualification.
+description: nav — 2D backends, independent 3D surface/regional safety and corridor-transfer contracts, staged runtime physics navigation with per-space services, navmesh-go adapter, geometry baking and qualification and Worker route parking and navigation intent migration, group traversal eligibility.
 globs:
   - golem/nav/**/*
   - golem/navigation*.go
@@ -9,10 +9,22 @@ globs:
   - examples/navigation-stress/**/*
   - examples/physics-stress/**/*
   - qualification/**/*
+  - golem/worker_physics.go
+  - golem/nav_agent*.go
+  - golem/worker_local_teleport.go
+  - golem/worker_parking.go
+  - golem/handoff.go
+  - golem/worker_transit.go
 alwaysApply: false
 ---
 
 # Navigation
+
+Keep the complete group active on its source until every traversal finishes or is cancelled. Reject explicit remote moves with ErrWorkerBusy during traversal. Check again at suspension. Never invoke gameplay traversal cancellation from asynchronous retirement.
+
+Track active NavAgent paths lazily on ordinary servers and on partitioned Workers. Only a successful teleport cancels a registered path. Preserve the original path on rejection and release its index entry on reset, completion or deletion.
+
+Park local route resources until return or retirement. Restore them on rejection and release borrowed views on retirement or fatal cleanup. When a Worker changes, transfer the destination and request a new route locally. Bind 2D NavAgent paths to the current scoped Server. Invalidate previous routes on teleports. Never migrate a view, path query or backend handle.
 
 `RetargetNavigationDestination` preserves an accepted ordinary route and speed while a replacement is queued/running; `SetNavigationDestination` still stops immediately. Identical active targets are idempotent. Retarget requests coalesce one latest-goal slot behind a bounded in-flight search, including before first admission; frequent changes must not cancel every search and starve turning. Safe intermediate results may become routes while latest Destination/RetargetPending stay explicit; only latest-goal arrival is final. Admission metrics keep the accepted worker generation/destination separate from the coalesced latest goal. Before swapping established support, project the actual current body within support tolerance and repair the candidate corridor using `CorridorQuery`; never accept its captured start after the body moved. First admission retains ordinary bounded projection. Preserve partial policy, regional safety, view ownership and speed. Latest-goal failures stop the retained route; reaching its old endpoint or directed link waits Pending. Stop, reprojection, removal and invalidation cancel both. Standalone TeleportPhysics retains its existing contract; callers use ReprojectNavigation explicitly. Staged frames must retain their normal generation fences.
 

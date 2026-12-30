@@ -2,6 +2,8 @@ package net
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -10,6 +12,54 @@ import (
 type testSlabLease int
 
 func (l *testSlabLease) Release() { *l++ }
+
+func TestReplicationBatchRefusal(t *testing.T) {
+	for _, path := range []string{"general", "owned", "validated", "wakes", "slab"} {
+		for _, stamp := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stamp=%t", path, stamp), func(t *testing.T) {
+				s := newSession(1, nil, nil, nil)
+				l := &Listener{sessions: map[int64]*Session{1: s}}
+				if stamp {
+					s.tickStamps = &l.tickStamp
+					l.SetTickStamp(1, []byte{1})
+				}
+				var wakes StreamWakes
+				var lease testSlabLease
+				frames := [][]byte{{2}}
+				enqueue := func() error {
+					switch path {
+					case "general":
+						return l.SendReplicationBatch(s.ID, frames)
+					case "owned":
+						return s.SendBatchOwned(frames, &lease)
+					case "validated":
+						return s.SendBatchOwnedPrevalidated(frames, &lease)
+					case "wakes":
+						return wakes.SendBatchOwnedPrevalidated(s, frames, &lease)
+					default:
+						return wakes.SendSlabBatchPrevalidated(s, frames[0], []SlabFrame{{Len: 1}}, &lease, stamp)
+					}
+				}
+				for range sendBufSize {
+					s.Send(frames[0])
+				}
+				if stamp {
+					l.SetTickStamp(2, []byte{3})
+				}
+				if err := enqueue(); !errors.Is(err, ErrSessionNotFound) || !s.IsClosing() {
+					t.Fatalf("overflow returned %v, closing=%v", err, s.IsClosing())
+				}
+				s.waitClosed()
+				if err := enqueue(); !errors.Is(err, ErrSessionNotFound) {
+					t.Fatalf("closed session returned %v", err)
+				}
+				if path != "general" && lease != 2 {
+					t.Fatalf("two rejected submissions released %d times", lease)
+				}
+			})
+		}
+	}
+}
 
 func TestSlabRingGrowthAndRelease(t *testing.T) {
 	var q streamQueue

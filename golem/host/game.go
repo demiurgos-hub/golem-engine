@@ -70,7 +70,9 @@ type SnapshotOptions struct {
 	//
 	// With final false the server is running (or beginning to stop) and Save
 	// runs on a goroutine of RunGame, never on the tick goroutine: touch the
-	// world only through the tick. Post a callback that calls
+	// world only through the tick. On a partitioned parent, use
+	// CaptureSnapshotOnTick(ctx, fingerprint) for the combined entity bytes.
+	// On an ordinary server, post a callback that calls
 	// Server.CaptureSnapshot and reads the other state in the same callback,
 	// wait for its result, store the other state, then write the bytes with
 	// snapshot.WriteAsync; Post fails with golem.ErrServerNotRunning once
@@ -204,6 +206,9 @@ func RunGame(ctx context.Context, srv *golem.Server, b GameBindings, opts GameOp
 	g, err := newGame(srv, b, opts)
 	if err != nil {
 		return err
+	}
+	if srv.Partitioned() && (srv.Worker() != nil || inspector.OptionsFromEnv().HubURL != "") {
+		return golem.ErrPartitioned
 	}
 	restored, err := g.restore()
 	if err != nil {
@@ -351,6 +356,11 @@ func (g *game) realtimeHandler() http.Handler {
 	return g.srv.RealtimeConfigHandler(g.realtime)
 }
 
+// Restore and final save run with all Workers quiescent.
+func (g *game) entityCount() int {
+	return g.srv.AuthoritativeCount()
+}
+
 // makeSnapshotDir is snapshot.MkdirAll; tests replace it to see it used.
 var makeSnapshotDir = snapshot.MkdirAll
 
@@ -368,7 +378,7 @@ func (g *game) restore() (bool, error) {
 	restored, err := g.b.LoadSnapshotIfExists(g.path)
 	if err == nil {
 		if restored {
-			log.Printf("golem/host: restored snapshot path=%q entities=%d", g.path, g.srv.Len())
+			log.Printf("golem/host: restored snapshot path=%q entities=%d", g.path, g.entityCount())
 		}
 		return restored, nil
 	}
@@ -490,7 +500,7 @@ func (g *game) finalSave() error {
 	if err != nil {
 		return fmt.Errorf("final snapshot %s: %w", g.path, err)
 	}
-	log.Printf("golem/host: saved final snapshot path=%q entities=%d in %s", g.path, g.srv.Len(), time.Since(start).Round(time.Millisecond))
+	log.Printf("golem/host: saved final snapshot path=%q entities=%d in %s", g.path, g.entityCount(), time.Since(start).Round(time.Millisecond))
 	return nil
 }
 

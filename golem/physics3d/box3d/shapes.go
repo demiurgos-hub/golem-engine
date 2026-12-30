@@ -17,7 +17,7 @@ func (w *World) CreateCollider(d p.ColliderDesc) (p.ColliderHandle, error) {
 		return p.ColliderHandle{}, err
 	}
 	s, ok := w.shapes[d.Shape]
-	if !ok {
+	if !ok || w.parked[p.Handle(d.Shape)] {
 		return p.ColliderHandle{}, staleHandle(p.Handle(d.Shape))
 	}
 	if !d.LocalPose.Valid() || !p.Finite(d.Density) || d.Density < 0 || !p.Finite(d.Material.Friction) || d.Material.Friction < 0 || !p.Finite(d.Material.Restitution) || d.Material.Restitution < 0 || d.Material.Restitution > 1 || !p.Finite(d.Material.RollingResistance) || d.Material.RollingResistance < 0 {
@@ -142,7 +142,7 @@ func (w *World) DestroyCollider(h p.ColliderHandle, reason p.CleanupReason) erro
 		return err
 	}
 	c, ok := w.colliders[h]
-	if !ok {
+	if !ok || w.parked[p.Handle(h)] {
 		return staleHandle(p.Handle(h))
 	}
 	v := w.bodies[c.desc.Body]
@@ -159,7 +159,7 @@ func (w *World) DestroyCollider(h p.ColliderHandle, reason p.CleanupReason) erro
 			break
 		}
 	}
-	w.shapes[c.desc.Shape].refs--
+	w.releaseColliderShape(c.desc.Shape)
 	v.reachKnown = false
 	w.cleanup = append(w.cleanup, w.tracker.Remove(h, reason, w.revision+1)...)
 	delete(w.colliders, h)
@@ -179,11 +179,11 @@ func (w *World) SetColliderShape(h p.ColliderHandle, shape p.ShapeHandle, local 
 		return err
 	}
 	c, ok := w.colliders[h]
-	if !ok {
+	if !ok || w.parked[p.Handle(h)] {
 		return staleHandle(p.Handle(h))
 	}
 	next, ok := w.shapes[shape]
-	if !ok {
+	if !ok || w.parked[p.Handle(shape)] {
 		return staleHandle(p.Handle(shape))
 	}
 	if !local.Valid() {
@@ -214,13 +214,23 @@ func (w *World) SetColliderShape(h p.ColliderHandle, shape p.ShapeHandle, local 
 			id.SetCapsule(&capsule)
 		}
 	}
-	previous.refs--
 	next.refs++
+	w.releaseColliderShape(c.desc.Shape)
 	c.desc.Shape, c.desc.LocalPose = shape, local
+	v.contactEdit = w.lastFrame
 	v.reachKnown = false
 	w.adjustMass(v)
 	w.changedBody(c.desc.Body)
 	return nil
+}
+
+func (w *World) releaseColliderShape(h p.ShapeHandle) {
+	s := w.shapes[h]
+	s.refs--
+	if s.private && s.refs == 0 {
+		delete(w.shapes, h)
+		w.releaseHandle(p.Handle(h))
+	}
 }
 
 // SetColliderEnabled turns one collider off or on without replacing it. Turning
@@ -232,7 +242,7 @@ func (w *World) SetColliderEnabled(h p.ColliderHandle, enabled bool) error {
 		return err
 	}
 	c, ok := w.colliders[h]
-	if !ok {
+	if !ok || w.parked[p.Handle(h)] {
 		return staleHandle(p.Handle(h))
 	}
 	if c.desc.Enabled == enabled {

@@ -1,0 +1,91 @@
+---
+description: Single-process partitioning with independent Worker ticks, asynchronous migration with fair suspension queues and generation-fenced reversible parking, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion.
+globs:
+  - golem/partition*.go
+  - golem/snapshot*.go
+  - golem/content_snapshot*.go
+  - golem/worker*.go
+  - golem/gateway.go
+  - golem/avatar*.go
+  - golem/player_commands*.go
+  - golem/replica*.go
+  - golem/eventual_*.go
+  - golem/owner_replication.go
+  - golem/handoff.go
+  - examples/partition/**/*
+alwaysApply: false
+---
+
+# Single-process partitioning
+
+An existing avatar binding retains its entity on disconnect. Transfer the disconnect policy with both avatar indexes. Takeover must compare the old session, change ownership once and retire the old view even without a replacement FOI. Keep both connections alive until the game chooses otherwise.
+
+Keep broadcast membership on the source until route reassignment. Scan only that Worker’s suspended assignments. Never scan a mesh-wide relocation list. Use `MoveSession` for known sites and `MoveSessionToEntity` for a particular entity lifetime. A move pauses the remaining route batch, command sequence and decoded packet tail. Advance the route epoch on reassignment and keep the admission reservation, feedback and visibility intact. Resume only after the tick callback. A stale target or closing connection returns to the source for cleanup.
+
+Never take another Worker's simulation context. Admit the entire group and reserve destination capacity. Keep it active while queued. Reserve up to 1,024 group moves per destination, 4,096 session moves across the mesh and 128 simultaneous suspensions per destination. Release the suspension limit on resolution and the admission reservation on settlement. Detach after replication and stream joins. Transfer original instances through an owned ticket. Only an unclaimed offer can be recalled. Recheck destination progress after ten seconds. An unresolved claim stays with its destination. Process returns and settlements first on real ticks, then rotate ready sources and categories. Give eligible work at least one turn even when overdue. A soft quarter-period budget includes installation and callbacks. Keep the simulation step fixed and coalesce missed absolute deadlines.
+
+Rotate contested suspension slots by the first eligible offer in each source and migration category. Withdraw stale heads on cancellation, retarget, snapshot deferral and shutdown. Process same-site relocations through the budgeted arrival queue. Keep detached sessions off the source grid until a final return or landing. Games own login rate control.
+
+Retire a complete old park on the source before conflicting placement, replica replacement or ID reuse once the transit fence is revoked. Do not touch claimant-owned payloads. Keep settlement and snapshot incident accounting on the source ticket. A failed park releases admission and restores normal API access before return hooks. Fence deferred deletions by lifetime.
+
+Run `OnTransferSuspend` before parking. Keep reversible resources on the source. Stage the destination privately. Publish the entire authority transition with one commit bit and fresh generation fences. Remap handles before `OnArrival`. Restore the original objects, motion and handles before `OnTransferReturn` on refusal. Defer member deletions through notifications, check lifetimes again before completions and prevent replacement IDs receiving old callbacks. After automatic refusal recheck at 250 ms when moving or one second when stationary, rounding up in source ticks. Retry immediately after a destination or policy change. Clear refusal history on return home or deletion. Skip a known stalled destination and wait for progress after recalling an unclaimed offer at ten seconds. A persistently stalled Worker requires an operational restart.
+
+Close each snapshot boundary only after game preparation. Enroll both endpoints under the snapshot metadata mutex before suspension and retain incident counts through settlement. Serialize outside the mutex once drained. A queued group remains active and serializable. Keep unbound logins independent. See `subsystem-golem-snapshot.mdc`.
+
+Move pending stream refreshes with the session tracker. Route ordered receipts through the Gateway to the current session Worker. Batch invalidations of retired replica feedback before loss processing and keep feedback for unrelated entities.
+
+Retain an authorized full state for each replica projection. Compact datagram delivery needs a matching generation, ownership, revision and field mask. Fence late feedback when local authority changes. Retry only records covered by the current immutable projection and refresh reliably when necessary. Suppress private-only changes for public viewers. Stream-only servers skip compact encoding. Sample TakeReplicaStats once per interval on the Worker tick.
+
+Before changing affinity, require a distinct physical core per Worker and spare execution capacity. When the proposed background logical CPU count falls below GOMAXPROCS, require evidence of a compatible fixed launch setting or disabled automatic adjustment. Keep Go parallelism under application control. SMT is optional.
+
+The session route owns player command sequencing. Preserve the route across avatar moves, including pending and completed commands. Pipeline orders to the same lifetime or to distinct lifetimes with the same active Worker. Never equate two missing owners. Validate commands on the source during return and otherwise on the destination, then check again at execution. Fence execution by session sequence, including the previous error callback. Unordered inputs bypass this queue. Finish admitted work before OnDisconnect. Preserve each ownership grant during handoff and replace it on an actual SetOwner change, even if a player later regains the entity. Only a preceding ordered session callback can confer a previously absent local grant. Never forward before authorization. Reserve 1,024 of the 4,096 inbox slots for server traffic.
+
+An immediately runnable command can reuse the previous local authority record for the same target only on the owning Worker and while its generation is live. Always reload the grant and verify registry ownership before dispatch. Queued and remote commands must resolve the current authority.
+
+Resolve each authority group from explicit links and connected physical components. Use the explicit lead or the lowest stable attached entity ID. Reserve all member lifetimes with one offer. Export services before departure and validate every landing on the receiving tick. Publish all new authorities with one shared commit bit and give each new generation its own revocation fence. Finish each session handoff before arrival hooks. Never expose a partially migrated group.
+
+Hold member deletions through departure, handle remapping, navigation notifications and the last arrival. Apply them on the destination for the original lifetime only. Failed setup may remove only the claim it created. OnSpawn can delete and release an ID for immediate reuse elsewhere.
+
+Reject explicit links that introduce conflicting leads. A later joint between existing groups selects the lowest explicit lead temporarily. Move all explicit associations intact so detaching restores both groups. A topology resolution error must block raw teleports and be diagnosable through WorkerStats.LastRejection. Ordinary followers and static fixtures do not count as rejected handoffs.
+
+An outlying member extends its Worker's coverage by the Worker FOI around its own position. Use one immutable snapshot for conservative reach and exact publication. Reconsider unchanged entities when a peer's footprint changes. Each avatar still uses its own position and visibility policy.
+
+Carry immutable surroundings outside the target border at group handoff before the first destination simulation. Tell the original publisher about each inherited subscription so an immediate reversal cannot strand a replica. Ignore exits from publications predating that footprint. A rejected single avatar also needs extended coverage until it can return or complete the transfer.
+
+Worker broadcasts use the local session list. Parent broadcasts are global. SessionsKnowing on either scope reads the shared lifetime-aware index. Resolve missing exit revisions on the source before moving any session. Preserve positive deletion revisions. Move the original known IDs and exit revision floors until a destination commits a visibility diff, including consecutive transfers before a tick. Withdrawal never retires an audience.
+
+World pushes also include assignments awaiting their first Worker drain. Commit audience exits with the visibility decision. Publish new viewers after reliable queue acceptance, including partial delivery failures, and recheck lifetime and visibility during publication. Retain the old audience through OnRemove until a new claim or the end of the callback.
+
+Internal messages drain after session input and before navigation. Keep inboxes lazy, bounded and ordered by target lifetime. Move the older prefix and append new lifetime-addressed work to the transfer mailbox. Order admission with directory publication under the original inbox lock. Release it before installing prefixes at the new owner. Keep the original reservation until consumption. Handler selection belongs to the destination and gameplay callbacks run outside inbox locks. Ordinary servers use Worker zero and registry incarnations.
+
+Reserve reply capacity on the originating Worker before exposing a command. Poll cancellation and deadlines on ticks. Move callback responsibility with the source lifetime even when a group member moves before completion. A stale source returns to the sender with ErrWorkerSourceStale and a nil entity. Shutdown releases reservations without running gameplay callbacks. Test real generated callers as well as runtime scheduling.
+
+Measure queue, transit, installation, callback, restoration and retirement time separately. TakeHandoffStats drains a tick-owned interval. Preserve cumulative Worker.Stats and report end-to-end delay separately from added tick work. Exercise BenchmarkMeshTraffic with -benchtime=1x and BenchmarkWorkerHandoffPressure with -benchtime=150x.
+
+TakeCommandQueueStats measures inbox pressure under the existing inbox lock. Include transferred prefixes in the destination peak, keep reservations at their original Worker, and begin the next interval at the current depth. Sampling an idle Worker must preserve lazy allocation.
+
+Validate installed adapters before simulation, including backends reached through layer helpers. Physics setup returns errors directly. Collision setters have no error return, so Run reports invalid startup configuration and a late incompatible installation panics before replacing the running backend. Do not require backends in empty regions or apply transfer requirements to ordinary games.
+
+Linux Worker placement is opt-in and process-wide. The single and partitioned loops share the same setup. Respect the inherited CPU mask and SMT siblings. Set up every locked thread before starting any tick, keep background work off the reserved cores, and restore affinity on fallback and shutdown. Test changes with the isolated affinity subprocess and the race detector.
+
+Keep one Server lifecycle, Gateway, immutable Voronoi Partitioner and one independent tick per Worker. Use XY or XZ and break distance ties by site index. A Worker's field of interest includes every region within the configured distance, even at a corner. A game's terrain extent is independent of that margin.
+
+A Worker owns its scoped Server, entity instances, physics and navigation services, session membership and interest slots. A remote replica is an immutable network projection with a separate local prediction body. Do not expose it through Get, All or OwnedEntity, execute its gameplay callbacks or publish its predicted pose. Coalesced deltas need a full baseline. Check lifetime, authority generation and sequence before applying updates.
+
+Use `Worker.Replicas` to enumerate current detached public views on the tick. Keep the same ownership and privacy guarantees as `Replica(id)`. A game should not need a second list of border IDs.
+
+The Gateway retains pending input, resyncs and disconnects on the session route. Notify its current Worker once per drain. A reassignment changes the route epoch and registers any backlog on the new Worker, even on a quick return to the same Worker. Release the notification lock before locking a session or running a callback. Keep ordered replication entries separate from ready input.
+
+Hand off directly, including teleports to non-neighbours. Withdraw the old registry entry without ordinary lifecycle hooks. Keep a frozen replica while in transit. Discard its pending mutable registry events and retain visibility, private state authorization and exit floors. The Gateway keeps the session route, ordered tails, broadcast assignment and feedback until installation. Resume input after the callback.
+
+For stable direct reporters, use the interest grid to identify possible border entities. Publish globals and revisit previous subscriptions for exits even when objects leave the overlap. Invalidate previous replica generations on deletion and adoption. Keep publication state only for current or pending peer subscriptions. Replace the cached generation on adoption.
+
+Restore prior membership before computing the diff. Reconcile transferred sessions individually in the diff arena for both stream and datagram replication. Refresh the incoming session's visible entities and preserve exit revisions, including IDs unknown at the destination. Retire superseded datagram changes on enter and exit without clearing other sessions' trackers. Ordinary RemoveFOI orphans retain the general path.
+
+Stage up to 64 updates per peer. Keep publication records on the sending Worker and pass only immutable messages across the queue. The bounded receiver coalesces by ID, generation and sequence. A rejected exit must retain the subscription for retry. Keep the overflow path for Worker IDs above 63.
+
+Track footprint changes and retries per peer. Replaying a quiet sample for a new subscriber advances its queue sequence while replayOf preserves the shared delta baseline. Preserve accepted full-state reason counts on the concurrent stream path. Only publish new audience members after successful reliable submission.
+
+Workers offset their initial ticks to spread network traffic. For a large stream pass with direct reporters and no grouping or observers, the interest helper may diff cached positions while the Worker flushes dirty fields. Capture the slot capacity before launching the helper. It owns the Manager until it releases the interest lock. Join it before reading or resetting the arena, including on failure. A large steady stream pass can submit validated batches concurrently with neighbour publication. Use disjoint session ranges when splitting this work. Join all submissions, finish the per-session accounting and flush writer wakes before recording wall time. Keep callbacks, ownership changes and mutable entity access on the Worker.
+
+Run the partition tests with the race detector. For standalone checks, pin pushed Engine and backend revisions in examples/partition, disable the workspace with GOWORK=off, run go tool golem-bake --check in each world and test the nested module. A local workspace can exercise pending edits but can mask outdated adapters. Measure timing separately from race tests and unrelated workloads. Record workload, cadence, queue pressure and missing measurements.

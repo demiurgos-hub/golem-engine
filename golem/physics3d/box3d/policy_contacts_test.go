@@ -106,3 +106,98 @@ func testMotionPolicyRotation(t *testing.T, depth float32) {
 	_ = ch
 	_ = zh
 }
+
+func TestParkMovingPlatform(t *testing.T) {
+	t.Run("sliding", func(t *testing.T) { testParkMovingPlatform(t, 0) })
+	t.Run("rotating", func(t *testing.T) { testParkMovingPlatform(t, 1) })
+}
+
+func testParkMovingPlatform(t *testing.T, yaw float32) {
+	cfg := p.DefaultConfig()
+	cfg.Gravity = p.Vec3{}
+	w, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	box, err := w.CreateShape(p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: 1, Y: 1, Z: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeBody := func(mode p.MotionMode, y float32) p.BodyHandle {
+		d := p.DefaultBody(mode)
+		d.Pose.Position.Y = y
+		if mode == p.FreeDynamic {
+			d.Locks.LinearY = true
+		} else {
+			d.LinearVelocity.X = .01
+		}
+		h, err := w.CreateBody(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = w.CreateCollider(p.DefaultCollider(h, box)); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	h, platform := makeBody(p.FreeDynamic, 1.999), makeBody(p.Kinematic, 0)
+	frame := func(id uint64, phase p.ContactPhase) {
+		if err := w.Synchronize(); err != nil {
+			t.Fatal(err)
+		}
+		f, err := w.Simulate(p.Frame{ID: id, Delta: .05})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, e := range f.Events {
+			if e.Phase == phase {
+				if id == 3 || id == 4 {
+					sample := e.Fraction * float32(cfg.Substeps)
+					onBoundary := sample == float32(int(sample))
+					if found || onBoundary != (yaw != 0) {
+						t.Fatalf("frame %d: unexpected transition timing %+v", id, f.Events)
+					}
+				}
+				found = true
+			} else if e.Phase != p.Stay {
+				t.Fatalf("frame %d: %+v", id, f.Events)
+			}
+			if id > 1 && id < 6 && e.Force != (p.Vec3{}) {
+				t.Fatal("artificial force", e)
+			}
+		}
+		if !found {
+			t.Fatalf("frame %d: missing %v: %+v", id, phase, f.Events)
+		}
+		if err = w.Accept(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	frame(1, p.Enter)
+	_, park, err := w.CaptureAssembly([]p.BodyHandle{h})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.ParkAssembly(park); err != nil {
+		t.Fatal(err)
+	}
+	frame(2, p.Stay)
+	if err = w.SetVelocity(platform, p.Vec3{X: 60}, p.Vec3{Y: yaw}); err != nil {
+		t.Fatal(err)
+	}
+	frame(3, p.Exit)
+	if err = w.SetVelocity(platform, p.Vec3{X: -60}, p.Vec3{Y: -yaw}); err != nil {
+		t.Fatal(err)
+	}
+	frame(4, p.Enter)
+	if err = w.SetVelocity(platform, p.Vec3{}, p.Vec3{}); err != nil {
+		t.Fatal(err)
+	}
+	frame(5, p.Stay)
+	if err = w.ResumeAssembly(park); err != nil {
+		t.Fatal(err)
+	}
+	frame(6, p.Stay)
+}

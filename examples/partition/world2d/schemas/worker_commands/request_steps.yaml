@@ -1,0 +1,8 @@
+worker_command: RequestSteps
+target: entity
+entity_type: Walker
+fields:
+  token: bytes
+reply:
+  steps: uint32
+  token: bytes

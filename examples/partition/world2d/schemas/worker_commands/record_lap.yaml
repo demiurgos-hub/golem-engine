@@ -1,0 +1,5 @@
+worker_command: RecordLap
+target: worker
+fields:
+  walker_id: int64
+  steps: uint32

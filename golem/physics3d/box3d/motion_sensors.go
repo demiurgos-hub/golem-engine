@@ -53,14 +53,20 @@ func (s *stationarySensorReplay) remember(sample b.MotionStepSample) {
 }
 
 func (s *motionContactState) replay(w *World, record motionContactRecord, frame, revision uint64) ([]p.ContactEvent, error) {
-	if !w.config.Continuous || len(w.sensorColliders) == 0 && len(w.policyContacts) == 0 {
-		values, err := w.policyEndpoint(record.values)
-		if err != nil {
-			return nil, err
+	if len(s.policy) != 0 {
+		// Let the solver report any later separation in this frame.
+		// Only Accept retires the saved pair from the world.
+		for _, v := range record.values {
+			if _, resting := w.workerResting[v.Pair]; !resting && s.policy[v.Pair].fromParking() && w.solverPair(v.Pair) {
+				delete(s.policy, v.Pair)
+			}
 		}
-		return motionTrackEndpoint(w, values, frame, revision, record.end), nil
+		w.sensorReplay.ready = false
 	}
-	if len(w.policyContacts) == 0 && w.sensorReplay.unchanged(record.sample) {
+	if len(s.policy) == 0 && (!w.config.Continuous || len(w.sensorColliders) == 0) {
+		return motionTrackEndpoint(w, record.values, frame, revision, record.end), nil
+	}
+	if len(s.policy) == 0 && w.sensorReplay.unchanged(record.sample) {
 		values := make([]p.ContactEvent, 0, len(record.values))
 		for _, event := range record.values {
 			if event.Pair.Kind != p.SensorContact {
@@ -87,26 +93,35 @@ func (s *motionContactState) replay(w *World, record motionContactRecord, frame,
 		pose := w.bodyState(c.desc.Body, body).Pose
 		return ColliderMotion{h, pose, pose}
 	}
-	var targets []ColliderMotion
-	for key := range w.activeBodies {
-		body := w.bodies[key]
-		if _, ok := poses[body.id]; !ok {
-			continue
-		}
-		for _, h := range body.colliders {
-			targets = append(targets, motion(h, w.colliders[h]))
-		}
-	}
 	current := map[p.ContactPair]p.ContactEvent{}
 	for _, event := range w.pendingTracker.Current() {
 		current[event.Pair] = event
 	}
 	var boundaries []motionSensorBoundary
-	if len(w.policyContacts) > 0 {
+	if len(s.policy) > 0 {
+		if !w.config.Continuous {
+			values, err := s.policyEndpoint(w, record.values, current, motion)
+			if err != nil {
+				return nil, err
+			}
+			return motionTrackEndpoint(w, values, frame, revision, record.end), nil
+		}
 		var err error
-		boundaries, err = w.policyBoundaries(motion, current)
+		boundaries, err = s.policyBoundaries(w, motion, current)
 		if err != nil {
 			return nil, err
+		}
+	}
+	var targets []ColliderMotion
+	if len(w.sensorColliders) != 0 {
+		for key := range w.activeBodies {
+			body := w.bodies[key]
+			if _, ok := poses[body.id]; !ok {
+				continue
+			}
+			for _, h := range body.colliders {
+				targets = append(targets, motion(h, w.colliders[h]))
+			}
 		}
 	}
 	seen := map[p.ContactPair]bool{}
@@ -205,15 +220,15 @@ func (s *motionContactState) replay(w *World, record motionContactRecord, frame,
 			}
 		}
 	}
-	values := make([]p.ContactEvent, 0, len(record.values)+len(w.policyContacts))
+	values := make([]p.ContactEvent, 0, len(record.values)+len(s.policy))
 	for _, event := range record.values {
-		_, policy := w.policyContacts[event.Pair]
+		_, policy := s.policy[event.Pair]
 		if event.Pair.Kind != p.SensorContact && !policy {
 			values = append(values, event)
 		}
 	}
 	for pair, event := range current {
-		_, policy := w.policyContacts[pair]
+		_, policy := s.policy[pair]
 		if pair.Kind == p.SensorContact || policy {
 			event.Force = p.Vec3{}
 			if policy {
@@ -228,7 +243,7 @@ func (s *motionContactState) replay(w *World, record motionContactRecord, frame,
 		}
 	}
 	events = append(events, motionTrackEndpoint(w, values, frame, revision, record.end)...)
-	if len(w.policyContacts) == 0 {
+	if len(s.policy) == 0 {
 		w.sensorReplay.remember(record.sample)
 	} else {
 		w.sensorReplay.ready = false

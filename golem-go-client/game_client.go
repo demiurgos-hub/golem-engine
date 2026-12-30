@@ -110,6 +110,8 @@ type GameClient struct {
 
 	mu                 sync.Mutex
 	dispatchMu         sync.Mutex
+	cleanupMu          sync.Mutex
+	clearPending       bool
 	channel            ReliableMessageChannel
 	inbound            *inboundDispatcher
 	onOpen             func()
@@ -530,10 +532,32 @@ func (c *GameClient) failConnection(d *inboundDispatcher, err error) {
 	}
 }
 
+// Disconnect can run inside an entity callback. Defer clearing in that case
+// and when a transport closes concurrently with delivery. cleanupMu orders
+// the last pending check with releasing dispatchMu so a clear cannot get lost.
 func (c *GameClient) clearEntities() {
-	if clearer, ok := c.entities.(clearableEntityManager); ok {
-		clearer.Clear()
+	if _, ok := c.entities.(clearableEntityManager); !ok {
+		return
 	}
+	c.cleanupMu.Lock()
+	c.clearPending = true
+	acquired := c.dispatchMu.TryLock()
+	c.cleanupMu.Unlock()
+	if acquired {
+		c.finishDispatch()
+	}
+}
+
+func (c *GameClient) finishDispatch() {
+	c.cleanupMu.Lock()
+	for c.clearPending {
+		c.clearPending = false
+		c.cleanupMu.Unlock()
+		c.entities.(clearableEntityManager).Clear()
+		c.cleanupMu.Lock()
+	}
+	c.dispatchMu.Unlock()
+	c.cleanupMu.Unlock()
 }
 
 // Send encodes and sends a command over the reliable unordered datagram lane
@@ -607,7 +631,7 @@ func (c *GameClient) dispatchInboundEvent(dispatcher *inboundDispatcher, event i
 	default:
 	}
 	c.dispatchMu.Lock()
-	defer c.dispatchMu.Unlock()
+	defer c.finishDispatch()
 	select {
 	case <-dispatcher.done:
 		return

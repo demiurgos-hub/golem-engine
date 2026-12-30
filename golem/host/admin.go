@@ -70,6 +70,9 @@ type AdminOptions struct {
 	// running after the timeout response, and later requests get 409 until it
 	// returns.
 	SnapshotTimeout time.Duration
+	// WorkerStallTimeout makes readiness fail when a Worker stops completing
+	// ticks. Zero defaults to ten seconds on meshes and disables it otherwise.
+	WorkerStallTimeout time.Duration
 	// Profiling enables GET /profile/{kind}, behind the same token as every
 	// other endpoint. It is off by default; a capture costs what the same
 	// net/http/pprof request would, and nothing while none runs. Captures
@@ -119,6 +122,9 @@ type adminConfig struct {
 }
 
 func newAdminConfig(opts AdminOptions) (*adminConfig, error) {
+	if opts.WorkerStallTimeout < 0 {
+		return nil, fmt.Errorf("golem/host: negative WorkerStallTimeout")
+	}
 	cfg := &adminConfig{opts: opts}
 	if opts.Token != "" {
 		if len(opts.Token) < MinAdminTokenLength {
@@ -221,15 +227,51 @@ func (a *adminServer) waitSnapshotIdle() {
 	a.snapshotSem <- struct{}{}
 }
 
-// notReadyReason returns "", "starting" or "stopping".
-func (a *adminServer) notReadyReason() string {
+func (a *adminServer) stallTimeout() time.Duration {
+	timeout := a.cfg.opts.WorkerStallTimeout
+	if timeout == 0 && a.server.Partitioned() {
+		return 10 * time.Second
+	}
+	return timeout
+}
+
+type adminWorkerHealth struct {
+	ActiveMigration uint64         `json:"active_migration,omitempty"`
+	ID              golem.WorkerID `json:"id"`
+	Tick            uint64         `json:"tick"`
+	Last            string         `json:"last_tick_completed,omitempty"`
+	AgeMs           float64        `json:"age_ms"`
+	Stalled         bool           `json:"stalled"`
+}
+
+func (a *adminServer) workerHealth(stalledOnly bool) []adminWorkerHealth {
+	var result []adminWorkerHealth
+	for _, h := range a.server.WorkerHealth(a.stallTimeout()) {
+		if stalledOnly && !h.Stalled {
+			continue
+		}
+		v := adminWorkerHealth{ActiveMigration: h.ActiveMigration, ID: h.ID, Tick: h.Tick, AgeMs: durationMs(h.Elapsed), Stalled: h.Stalled}
+		if h.Tick != 0 {
+			v.Last = h.LastTickCompleted.UTC().Format(time.RFC3339Nano)
+		}
+		result = append(result, v)
+	}
+	return result
+}
+
+func (a *adminServer) readiness() (string, []adminWorkerHealth) {
 	if a.ctx.Err() != nil {
-		return "stopping"
+		return "stopping", nil
 	}
 	if !a.ready.Load() {
-		return "starting"
+		return "starting", nil
 	}
-	return ""
+	if a.stallTimeout() > 0 {
+		if stalled := a.workerHealth(true); len(stalled) > 0 {
+			return "worker_stalled", stalled
+		}
+	}
+	return "", nil
 }
 
 func (a *adminServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -299,13 +341,14 @@ func (a *adminServer) authorized(r *http.Request) bool {
 }
 
 type adminReadyResponse struct {
-	Ready  bool   `json:"ready"`
-	Reason string `json:"reason,omitempty"`
+	Stalled []adminWorkerHealth `json:"stalled_workers,omitempty"`
+	Ready   bool                `json:"ready"`
+	Reason  string              `json:"reason,omitempty"`
 }
 
 func (a *adminServer) handleReady(w http.ResponseWriter) {
-	if reason := a.notReadyReason(); reason != "" {
-		writeAdminJSON(w, http.StatusServiceUnavailable, adminReadyResponse{Reason: reason})
+	if reason, stalled := a.readiness(); reason != "" {
+		writeAdminJSON(w, http.StatusServiceUnavailable, adminReadyResponse{Reason: reason, Stalled: stalled})
 		return
 	}
 	writeAdminJSON(w, http.StatusOK, adminReadyResponse{Ready: true})
@@ -453,6 +496,7 @@ type adminTaskStats struct {
 }
 
 type adminStatsResponse struct {
+	Workers       []adminWorkerHealth   `json:"workers"`
 	UptimeSeconds float64               `json:"uptime_seconds"`
 	Sessions      int                   `json:"sessions"`
 	Entities      int                   `json:"entities"`
@@ -463,12 +507,10 @@ type adminStatsResponse struct {
 
 func (a *adminServer) handleStats(w http.ResponseWriter) {
 	tick := a.server.TickStats()
-	repl := a.server.ReplicationStats()
-	tasks := a.server.TaskStats()
-	writeAdminJSON(w, http.StatusOK, adminStatsResponse{
+	stats := adminStatsResponse{Workers: a.workerHealth(false),
 		UptimeSeconds: time.Since(a.started).Seconds(),
 		Sessions:      a.server.SessionCount(),
-		Entities:      a.server.Len(),
+		Replication:   adminReplicationStats(a.server.ReplicationStats()),
 		Tick: adminTickStats{
 			Tick:     tick.Tick,
 			Rate:     tick.TickRate,
@@ -477,30 +519,34 @@ func (a *adminServer) handleStats(w http.ResponseWriter) {
 			MaxMs:    durationMs(tick.MaxDuration),
 			Overruns: tick.Overruns,
 		},
-		Replication: adminReplicationStats{
-			LastTick:              repl.LastTick,
-			DeltasFlushed:         repl.DeltasFlushed,
-			StreamBatchedFrames:   repl.StreamBatchedFrames,
-			StreamWireMsgs:        repl.StreamWireMsgs,
-			DatagramBatchedFrames: repl.DatagramBatchedFrames,
-			DatagramWirePayloads:  repl.DatagramWirePayloads,
-		},
-		Tasks: adminTaskStats{
-			QueuedTasks:             tasks.QueuedTasks,
-			RunningTasks:            tasks.RunningTasks,
-			QueuedCompletions:       tasks.QueuedCompletions,
-			QueuedPosts:             tasks.QueuedPosts,
-			TasksAccepted:           tasks.TasksAccepted,
-			TasksFinished:           tasks.TasksFinished,
-			TaskCompletionsExecuted: tasks.TaskCompletionsExecuted,
-			TasksRejectedFull:       tasks.TasksRejectedFull,
-			TasksCancelled:          tasks.TasksCancelled,
-			TaskPanics:              tasks.TaskPanics,
-			PostsAccepted:           tasks.PostsAccepted,
-			PostsExecuted:           tasks.PostsExecuted,
-			PostsRejectedFull:       tasks.PostsRejectedFull,
-		},
-	})
+	}
+	if a.server.Partitioned() && a.server.Worker() == nil {
+		for _, worker := range a.server.Workers() {
+			stats.addLocal(worker.Server)
+		}
+	} else {
+		stats.addLocal(a.server)
+	}
+	stats.Entities = a.server.AuthoritativeCount()
+	writeAdminJSON(w, http.StatusOK, stats)
+}
+
+func (s *adminStatsResponse) addLocal(srv *golem.Server) {
+
+	t := srv.TaskStats()
+	s.Tasks.QueuedTasks += t.QueuedTasks
+	s.Tasks.RunningTasks += t.RunningTasks
+	s.Tasks.QueuedCompletions += t.QueuedCompletions
+	s.Tasks.QueuedPosts += t.QueuedPosts
+	s.Tasks.TasksAccepted += t.TasksAccepted
+	s.Tasks.TasksFinished += t.TasksFinished
+	s.Tasks.TaskCompletionsExecuted += t.TaskCompletionsExecuted
+	s.Tasks.TasksRejectedFull += t.TasksRejectedFull
+	s.Tasks.TasksCancelled += t.TasksCancelled
+	s.Tasks.TaskPanics += t.TaskPanics
+	s.Tasks.PostsAccepted += t.PostsAccepted
+	s.Tasks.PostsExecuted += t.PostsExecuted
+	s.Tasks.PostsRejectedFull += t.PostsRejectedFull
 }
 
 func durationMs(d time.Duration) float64 {
@@ -518,7 +564,7 @@ func (a *adminServer) handleSnapshot(w http.ResponseWriter) {
 		writeAdminError(w, http.StatusNotImplemented, "not_implemented", "snapshot is not configured")
 		return
 	}
-	if reason := a.notReadyReason(); reason != "" {
+	if reason, _ := a.readiness(); reason != "" {
 		writeAdminNotReady(w, reason)
 		return
 	}

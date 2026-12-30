@@ -82,6 +82,10 @@ func bake(projectRoot string, output func(*schema.Config) (string, error)) error
 	if err := schema.ValidateCommands(commands, entities); err != nil {
 		return err
 	}
+	workerCommands, err := schema.LoadWorkerCommands(filepath.Join(projectRoot, cfg.WorkerCommandSchemas), customTypesMap, entities, commands)
+	if err != nil {
+		return err
+	}
 
 	worldDir := filepath.Join(projectRoot, cfg.WorldSchema)
 	worldTypes, err := schema.LoadWorldSchemas(worldDir, customTypesMap)
@@ -118,15 +122,17 @@ func bake(projectRoot string, output func(*schema.Config) (string, error)) error
 		}
 	}
 	var contentCode []byte
-	if contentData != nil {
-		if integration, ok := cfg.Integrations["go-server"]; ok {
+	if integration, ok := cfg.Integrations["go-server"]; ok && (contentData != nil || len(workerCommands) != 0) {
+		names := goServerNames(protoData, protocolConstantSets)
+		if err := claimWorkerCommandNames(names, workerCommands); err != nil {
+			return err
+		}
+		if contentData != nil {
 			contentPackage := integration.Package
 			if contentPackage == "" {
 				contentPackage = integrationSpecs["go-server"].defaultPackage
 			}
-			contentProto := protoData
-			contentProto.ProtocolConstantSets = protocolConstantSets
-			contentCode, err = renderGoContent(contentData, contentPackage, contentProto)
+			contentCode, err = renderGoContent(contentData, contentPackage, names)
 			if err != nil {
 				return err
 			}
@@ -212,6 +218,9 @@ func bake(projectRoot string, output func(*schema.Config) (string, error)) error
 			WorldCatalogCustomTypes: schema.WorldCatalogCustomTypeNames(worldTypes),
 			Fingerprint:             ComputeSchemaFingerprint(entities),
 		}
+		if integName == "go-server" {
+			sd.WorkerCommands = workerCommands
+		}
 
 		for _, output := range selectIntegrationOutputs(integName, sd) {
 			switch output.role {
@@ -261,7 +270,11 @@ func bake(projectRoot string, output func(*schema.Config) (string, error)) error
 		}
 	}
 
-	logf("golem-bake: generated code for %d entity type(s), %d command(s), %d world type(s), %d event(s), %d custom type(s), and %d protocol constant set(s)\n", len(entities), len(commands), len(worldTypes), len(events), len(customTypesList), len(protocolConstantSets))
+	commandSummary := fmt.Sprintf("%d command(s)", len(commands))
+	if _, server := cfg.Integrations["go-server"]; server && len(workerCommands) != 0 {
+		commandSummary = fmt.Sprintf("%d player command(s), %d Worker command(s)", len(commands), len(workerCommands))
+	}
+	logf("golem-bake: generated code for %d entity type(s), %s, %d world type(s), %d event(s), %d custom type(s), and %d protocol constant set(s)\n", len(entities), commandSummary, len(worldTypes), len(events), len(customTypesList), len(protocolConstantSets))
 	return nil
 }
 
@@ -347,8 +360,13 @@ func loadEmbeddedTemplate(path string) (*template.Template, error) {
 			}
 			return sum
 		},
+		"WorkerCloneHelpers": goWorkerCloneHelpers,
 	}
-	t, err := template.New(filepath.Base(path)).Funcs(funcs).ParseFS(templateFS, path)
+	paths := []string{path}
+	if path == "templates/go_server/shared.go.tmpl" {
+		paths = append(paths, "templates/go_server/worker_commands.go.tmpl")
+	}
+	t, err := template.New(filepath.Base(path)).Funcs(funcs).ParseFS(templateFS, paths...)
 	if err != nil {
 		return nil, fmt.Errorf("parsing template %s: %w", path, err)
 	}

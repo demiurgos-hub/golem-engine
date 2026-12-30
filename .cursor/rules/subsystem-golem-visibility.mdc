@@ -1,10 +1,16 @@
 ---
-description: golem/visibility — named visibility group policy manager (non-thread-safe).
-globs: golem/visibility/**/*.go
+description: golem/visibility — named visibility group policy manager (non-thread-safe) and owned Worker session views during asynchronous migration.
+globs:
+  - golem/visibility/**/*.go
+  - golem/handoff.go
+  - golem/worker_transit.go
+  - golem/worker_session_view.go
 alwaysApply: false
 ---
 
 # `golem/visibility`
+
+SessionGroups returns a copy for handoff. Transfer membership and entity policy under the respective interest locks, and apply visibility to remote replicas before any client sends.
 
 **Named visibility groups:** a lower-level `Manager` owns `entityID → group` and `sessionID → groups` exactly once. Empty/absent entity group means public. Key methods: `SetEntityGroup`, `JoinGroup`, `LeaveGroup`, `RemoveSession`, `RemoveEntity`, `Allows(sessionID, entityID)`, `HasGroupedEntities`, `EntityGroup`, `InGroup`, `Generation` (monotonic, bumped on mutation).
 

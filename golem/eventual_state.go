@@ -13,6 +13,8 @@ type eventualStateChange struct {
 	mask   uint64
 	full   bool
 	public bool // true = serialize public/redacted payload for non-owners
+	retry  bool // contains fields requeued after a lost replica record
+	stream bool // keep this change ordered behind a reliable refresh
 }
 
 type eventualInFlightEntry struct {
@@ -40,6 +42,10 @@ type eventualStateTracker struct {
 	// SpaceAck; releaseGated turns them into dirty state. Nil when unused.
 	gated map[int64]eventualStateChange
 
+	refreshes                     map[int64]streamRefresh
+	receiptNeeded, receiptPending bool
+	receiptTransition             uint64
+
 	// srv and sid register this tracker in Server.eventualDirtyTrackers only
 	// while dirtySet or gated is non-empty, keeping global removal clears O(1).
 	srv *Server
@@ -54,6 +60,7 @@ type eventualStateFrame struct {
 	// ownerScoped marks frames of OwnerScopedEntity entities, whose private
 	// bytes are re-checked against the recipient's ownership before sending.
 	ownerScoped bool
+	replica     replicaReason
 }
 
 type eventualPreparedFrame struct {
@@ -74,6 +81,7 @@ type eventualStateFrameKey struct {
 	mask   uint64
 	full   bool
 	public bool
+	stream bool
 }
 
 type eventualStateTickCache struct {
@@ -97,10 +105,107 @@ func (c *eventualStateTickCache) reset() {
 }
 
 type eventualStateSendScratch struct {
-	dirtyChanges   []eventualStateChange
-	pendingChanges []eventualStateChange
-	streamChanges  []eventualStateChange
-	streamFrames   [][]byte
+	retiredReplicas []int64
+	outstanding     *outstandingMaskIndex
+	dirtyChanges    []eventualStateChange
+	pendingChanges  []eventualStateChange
+	streamChanges   []eventualStateChange
+	streamFrames    [][]byte
+}
+
+// One tick-owned index per Server. Use the low ID bits for locality, but
+// always compare the entire ID. Collisions spill to an exact, reusable map.
+type outstandingMaskIndex struct {
+	slots      [512]outstandingMaskSlot
+	removed    [2048]uint64
+	generation uint64
+	overflow   map[int64]uint64
+}
+
+type outstandingMaskSlot struct {
+	id         int64
+	mask       uint64
+	generation uint64
+}
+
+func (m *outstandingMaskIndex) slot(id int64) *outstandingMaskSlot {
+	return &m.slots[uint64(id)%uint64(len(m.slots))]
+}
+
+func (m *outstandingMaskIndex) mask(id int64) uint64 {
+	if m == nil {
+		return 0
+	}
+	slot := m.slot(id)
+	if slot.generation != m.generation {
+		return 0
+	}
+	if slot.id == id {
+		return slot.mask
+	}
+	return m.overflow[id]
+}
+
+// Each bucket retains an upper bound on the retirement tokens of all its
+// IDs. Pruning can leave this high, which only costs an extra exact lookup.
+func (m *outstandingMaskIndex) retire(id int64, token uint64) {
+	i := uint64(id) % uint64(len(m.removed))
+	m.removed[i] = max(m.removed[i], token)
+}
+
+// ACKs describe receipt, not the order in which the client applied revisions.
+// If two packets arrive in reverse order, both may be acknowledged even
+// though the earlier one was discarded. Include its fields in the newer
+// record. Build this index only when transmissions overlap, reusing one
+// scratch index across sessions and leaving the ordinary FIFO ACK path alone.
+func (s *Server) outstandingMasks(t *eventualStateTracker) *outstandingMaskIndex {
+	if t.inFlightCount() == 0 {
+		return nil
+	}
+	masks := s.eventualScratch.outstanding
+	if masks == nil {
+		masks = new(outstandingMaskIndex)
+		s.eventualScratch.outstanding = masks
+		for id, token := range s.eventualRemoved {
+			masks.retire(id, token)
+		}
+	}
+	masks.generation++
+	if masks.generation == 0 {
+		clear(masks.slots[:])
+		masks.generation = 1
+	}
+	clear(masks.overflow)
+	for _, entry := range t.inFlight[t.inFlightHead:] {
+		changes := t.inFlightBuf[entry.start : entry.start+entry.count]
+		for i := range changes {
+			ch := &changes[i]
+			removed := masks.removed[uint64(ch.id)%uint64(len(masks.removed))]
+			if entry.token <= removed && len(s.eventualRemoved) != 0 && entry.token <= s.eventualRemoved[ch.id] {
+				continue
+			}
+			slot := masks.slot(ch.id)
+			if slot.generation != masks.generation {
+				slot.id, slot.mask, slot.generation = ch.id, ch.mask, masks.generation
+			} else if slot.id == ch.id {
+				slot.mask |= ch.mask
+			} else {
+				if masks.overflow == nil {
+					masks.overflow = make(map[int64]uint64)
+				}
+				masks.overflow[ch.id] |= ch.mask
+			}
+		}
+	}
+	return masks
+}
+
+// Handoffs and the inbox can both replace projections before the next
+// feedback drain. Collect their fences so pruning scans the trackers once.
+func (s *Server) retireReplicaFeedback(id int64) {
+	if len(s.eventualTrackers) != 0 {
+		s.eventualScratch.retiredReplicas = append(s.eventualScratch.retiredReplicas, id)
+	}
 }
 
 // eventualPayloadBuf is a pooled datagram payload buffer implementing
@@ -198,6 +303,7 @@ func (t *eventualStateTracker) markDirtyFull(id int64) {
 func mergeEventualChange(existing, incoming eventualStateChange) eventualStateChange {
 	// Public is sticky until a full ownership refresh explicitly clears the tracker.
 	existing.public = existing.public || incoming.public
+	existing.retry = existing.retry || incoming.retry
 	if existing.full || incoming.full {
 		existing.full = true
 		existing.mask = 0
@@ -280,6 +386,11 @@ func (t *eventualStateTracker) resetInFlight() {
 func (t *eventualStateTracker) markSent(token uint64, changes []eventualStateChange) {
 	if len(changes) == 0 {
 		return
+	}
+	if len(t.refreshes) != 0 {
+		for _, ch := range changes {
+			delete(t.refreshes, ch.id)
+		}
 	}
 
 	// Handle rare overwrite of an existing token (synthetic tests).
@@ -398,6 +509,7 @@ func (t *eventualStateTracker) clearDirtyAndGated(id int64) {
 }
 
 func (t *eventualStateTracker) clearEntity(id int64) {
+	delete(t.refreshes, id)
 	t.clearDirtyAndGated(id)
 	if t.inFlightHead == len(t.inFlight) {
 		return
@@ -566,8 +678,18 @@ func (t *eventualStateTracker) requeueLostChanges(lostToken uint64, lost []event
 			}
 		}
 		if reg != nil {
-			if _, ok := reg.Get(ch.id); !ok {
+			e, ok := reg.Get(ch.id)
+			if !ok {
 				continue
+			}
+			if r, remote := e.(*replica); remote {
+				if r.revoked.Load() {
+					continue
+				}
+				if t.srv != nil {
+					t.srv.worker.replicaStats.LostRecords++
+				}
+				ch.retry = true
 			}
 		} else if isLive != nil && !isLive(ch.id) {
 			continue
@@ -614,7 +736,8 @@ func (t *eventualStateTracker) subtractNewerInFlight(lostToken uint64, ch eventu
 			return eventualStateChange{}
 		}
 	}
-	return eventualStateChange{id: ch.id, mask: mask, public: ch.public}
+	ch.mask = mask
+	return ch
 }
 
 func (s *Server) eventualTracker(sessionID int64) *eventualStateTracker {
@@ -632,6 +755,10 @@ func (s *Server) eventualTracker(sessionID int64) *eventualStateTracker {
 }
 
 func (s *Server) nextEventualStateToken() uint64 {
+	if s.Partitioned() {
+		s.nextEventualToken = s.gateway.token.Add(1)
+		return s.nextEventualToken
+	}
 	s.nextEventualToken++
 	return s.nextEventualToken
 }
@@ -642,6 +769,9 @@ func (s *Server) eventualChangeForDelta(id int64) eventualStateChange {
 	e, ok := s.reg.Get(id)
 	if !ok {
 		return eventualStateChange{id: id, full: true}
+	}
+	if r, ok := e.(*replica); ok && r.incremental {
+		return eventualStateChange{id: id, mask: r.sample.mask}
 	}
 	if d, ok := e.(registry.ReplicationDeltaEntity); ok {
 		if mask := d.LastFlushMask(); mask != 0 {
@@ -670,11 +800,17 @@ func (s *Server) clearEventualEntities(entityIDs []int64) {
 		return
 	}
 	watermark := s.nextEventualToken
+	if s.Partitioned() {
+		watermark = s.gateway.token.Load()
+	}
 	if s.eventualRemoved == nil {
 		s.eventualRemoved = make(map[int64]uint64, len(entityIDs))
 	}
 	for _, id := range entityIDs {
 		s.eventualRemoved[id] = watermark
+		if masks := s.eventualScratch.outstanding; masks != nil {
+			masks.retire(id, watermark)
+		}
 	}
 	if len(s.eventualDirtyTrackers) > 0 {
 		for _, t := range s.eventualDirtyTrackers {
@@ -711,7 +847,7 @@ func (s *Server) pruneEventualRemoved() {
 }
 
 func (c *eventualStateTickCache) frame(s *Server, ch eventualStateChange) (eventualStateFrame, bool, error) {
-	key := eventualStateFrameKey{id: ch.id, mask: ch.mask, full: ch.full, public: ch.public}
+	key := eventualStateFrameKey{id: ch.id, mask: ch.mask, full: ch.full, public: ch.public, stream: ch.stream}
 	if f, ok := c.frames[key]; ok {
 		return f, true, nil
 	}
@@ -760,6 +896,9 @@ func (s *Server) eventualFrameForEntity(e Entity, ch eventualStateChange) (event
 }
 
 func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, cache *eventualStateTickCache) (eventualStateFrame, bool, error) {
+	if r, ok := e.(*replica); ok {
+		return r.eventualFrame(s, ch), true, nil
+	}
 	if ch.full {
 		if ch.public && !entityIsOwnerScoped(e) {
 			return eventualStateFrame{}, true, fmt.Errorf("public full for eventual entity %d: missing OwnerScopedEntity", ch.id)
@@ -787,7 +926,7 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 
 	var compact []byte
 	var err error
-	if cache != nil {
+	if !ch.stream && cache != nil {
 		start := len(cache.compactBuf)
 		var hasCompact bool
 		cache.compactBuf, hasCompact, err = appendCompactDeltaForEntity(e, ch.id, mask, cache.compactBuf)
@@ -798,7 +937,7 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 			end := len(cache.compactBuf)
 			compact = cache.compactBuf[start:end:end]
 		}
-	} else {
+	} else if !ch.stream {
 		compact, err = compactDeltaForEntity(e, ch.id, mask)
 		if err != nil {
 			return eventualStateFrame{}, true, err
@@ -883,13 +1022,16 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 	}
 
 	var (
-		scratch        = &s.eventualScratch
-		streamFrames   = scratch.streamFrames[:0]
-		streamChanges  = scratch.streamChanges[:0]
-		pendingChanges = scratch.pendingChanges[:0]
-		payloadBuf     *eventualPayloadBuf
-		pendingBytes   int
-		stats          eventualStateSendStats
+		scratch         = &s.eventualScratch
+		streamFrames    = scratch.streamFrames[:0]
+		streamChanges   = scratch.streamChanges[:0]
+		pendingChanges  = scratch.pendingChanges[:0]
+		payloadBuf      *eventualPayloadBuf
+		compactReplicas replicaVolume
+		retries         uint64
+		streamReplicas  replicaStreamBatch
+		pendingBytes    int
+		stats           eventualStateSendStats
 	)
 	defer func() {
 		clear(streamFrames)
@@ -916,6 +1058,8 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 			return false, err
 		}
 		t.markSent(token, pendingChanges)
+		s.commitCompact(compactReplicas, retries)
+		compactReplicas, retries = replicaVolume{}, 0
 		stats.datagramBatchedFrames += len(pendingChanges)
 		stats.datagramWirePayloads++
 		pendingChanges = pendingChanges[:0]
@@ -923,14 +1067,27 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		return false, nil
 	}
 
+	outstanding := s.outstandingMasks(t)
 	for i := 0; i < count; i++ {
 		var ch eventualStateChange
 		var frame eventualStateFrame
 		var live bool
 		if prepared != nil {
-			ch, frame, live = prepared[i].change, prepared[i].frame, prepared[i].live
+			ch = prepared[i].change
 		} else {
 			ch = changes[i]
+		}
+		original := ch.mask
+		if !ch.full {
+			ch.mask |= outstanding.mask(ch.id)
+		}
+		ch.stream = t.needsStream(ch.id, ch.mask)
+		if prepared != nil && !ch.stream && original == ch.mask {
+			frame, live = prepared[i].frame, prepared[i].live
+		} else {
+			if cache == nil {
+				cache = newEventualStateTickCache()
+			}
 			var err error
 			frame, live, err = cache.frame(s, ch)
 			if err != nil {
@@ -953,6 +1110,9 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 			continue
 		}
 		if !frame.fitsDatagram {
+			if frame.replica != 0 {
+				streamReplicas.add(frame.replica, len(frame.stream))
+			}
 			streamFrames = append(streamFrames, frame.stream)
 			streamChanges = append(streamChanges, ch)
 			continue
@@ -966,7 +1126,17 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		if payloadBuf == nil {
 			payloadBuf = acquireEventualPayloadBuf()
 		}
+		// Redundant fields belong to their original token. Charging them to
+		// every later packet would keep a one-off field alive indefinitely
+		// when the RTT exceeds the tick interval.
+		ch.mask &= original
 		pendingChanges = append(pendingChanges, ch)
+		if frame.replica != 0 {
+			compactReplicas.add(frame.payloadLen)
+			if ch.retry {
+				retries++
+			}
+		}
 		payloadBuf.buf = golemnet.AppendCompactStateDatagramFrame(payloadBuf.buf, frame.datagram)
 		pendingBytes += frame.payloadLen
 	}
@@ -987,8 +1157,9 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 			return stats, err
 		}
 		stats.add(sent)
+		streamReplicas.commit(s)
 		for _, ch := range streamChanges {
-			t.clearDirty(ch.id)
+			t.streamed(ch)
 		}
 	}
 	return stats, nil
@@ -1002,13 +1173,18 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 // what markSent records, so a retry after datagram loss stays public. cache may
 // be nil (prepared frames).
 func (s *Server) publicEventualFrame(ch eventualStateChange, cache *eventualStateTickCache) (eventualStateChange, eventualStateFrame, bool, error) {
-	pub := eventualStateChange{id: ch.id, full: ch.full, public: true}
+	pub := eventualStateChange{id: ch.id, full: ch.full, public: true, retry: ch.retry, stream: ch.stream}
 	if !ch.full {
 		e, ok := s.reg.Get(ch.id)
 		if !ok {
 			return pub, eventualStateFrame{}, false, nil
 		}
-		pub.mask = e.(registry.OwnerScopedEntity).PublicReplicationMask(ch.mask)
+		if r, remote := e.(*replica); remote {
+			// A loss can outlive the sample whose mask it carried.
+			pub.mask = ch.mask & r.sample.publicFields
+		} else {
+			pub.mask = e.(registry.OwnerScopedEntity).PublicReplicationMask(ch.mask)
+		}
 		if pub.mask == 0 {
 			// Nothing public changed: the caller drops the change.
 			return pub, eventualStateFrame{}, true, nil

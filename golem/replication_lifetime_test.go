@@ -548,7 +548,7 @@ func TestArenaOrphanRemovalRevision(t *testing.T) {
 			s.interest.ComputeDiffsInto(&s.diffArena, nil)
 			s.RemoveFOI(sid)
 			s.DeleteEntity(1)
-			if err := s.deliverInterestArenaTick(nil, nil); err != nil {
+			if err := s.deliverInterestArenaTick(nil, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if got := s.foiOrphanKnown[sid][1]; got != 18 {

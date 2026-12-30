@@ -1,5 +1,5 @@
 ---
-description: integration/go-client - Go client runtime, generated client protocol, and endpoint policy over shared internal/netwire primitives.
+description: integration/go-client - Go client runtime, generated client protocol, and endpoint policy over shared internal/netwire primitives and safe entity cleanup during dispatch.
 globs:
   - golem-go-client/**/*.go
   - codegen/templates/go_client/**/*.tmpl
@@ -9,10 +9,13 @@ globs:
   - codegen/go_entity_codec.go
   - codegen/envelope_codecs.go
   - codegen/codec_metadata.go
+  - examples/partition/**/*
 alwaysApply: false
 ---
 
 # `integration/go-client`
+
+Serialize EntityManager.Clear with inbound delivery. A disconnect inside an entity callback defers clearing to dispatch completion without reacquiring the same lock. Keep Worker transfers invisible to the Go client.
 
 `golem-go-client` publishes the native Go client runtime: `GameClient`, WebSocket/WebTransport channels, generated-manager contracts, realtime bootstrap helpers, and the protobuf helper package that generated Go clients import. It is a client runtime and must not import or duplicate the `golem.Server` game loop.
 

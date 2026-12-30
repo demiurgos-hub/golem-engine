@@ -194,12 +194,14 @@ func (w *World) Simulate(f p.Frame) (result p.FrameResult, err error) {
 		}
 		if err != nil {
 			w.pendingTracker = nil
+			w.pendingPolicy = nil
 		}
 	}()
 	for i, key := range keys {
 		if pose, ok := projections[key]; ok {
 			started = true
 			w.bodyForHandle(key).id.SetTransform(bp(pose.Position), bq(pose.Rotation))
+			w.bodyForHandle(key).contactEdit = w.lastFrame
 			paths[i].Positions = append(paths[i].Positions, w.bodyState(key, w.bodyForHandle(key)).Anchor.Position)
 			paths[i].Poses = append(paths[i].Poses, pose)
 			paths[i].Fractions = append(paths[i].Fractions, 0)
@@ -207,6 +209,9 @@ func (w *World) Simulate(f p.Frame) (result p.FrameResult, err error) {
 	}
 	result = p.FrameResult{ID: f.ID, Revision: w.revision + 1, Substeps: w.config.Substeps, Paths: paths, RejectedMotions: rejected, Events: append([]p.ContactEvent(nil), w.cleanup...)}
 	started = true
+	if err = w.refreshWorkerRestingContacts(); err != nil {
+		return
+	}
 	if err = w.integrateIntervals(f, motions, keys, paths, &result); err != nil {
 		return
 	}
@@ -235,9 +240,11 @@ func (w *World) Accept(id uint64) error {
 	}
 	r := w.pending
 	for _, state := range r.Bodies {
-		w.bodyForHandle(state.Handle).committed = state
-		w.bodyForHandle(state.Handle).forces = nil
-		w.bodyForHandle(state.Handle).torque = p.Vec3{}
+		v := w.bodyForHandle(state.Handle)
+		v.committed = state
+		v.projectedPivot = w.workerHingePivots && len(v.joints) != 0 && state.Anchor.Position != state.Pose.Transform(v.desc.Anchor.Position)
+		v.forces = nil
+		v.torque = p.Vec3{}
 	}
 	w.revision = r.Revision
 	w.stats.AcceptedFrames++
@@ -245,6 +252,7 @@ func (w *World) Accept(id uint64) error {
 	w.lastFrame = id
 	w.stats.SimulatedSeconds += float64(r.Elapsed)
 	w.tracker = *w.pendingTracker
+	w.policyContacts, w.pendingPolicy = w.pendingPolicy, nil
 	w.prunePolicyContacts()
 	w.pendingTracker = nil
 	w.pending = nil
@@ -325,5 +333,6 @@ func (w *World) Reject(id uint64, cause error) error {
 	w.stats.RejectedFrames++
 	w.pending = nil
 	w.pendingTracker = nil
+	w.pendingPolicy = nil
 	return nil
 }

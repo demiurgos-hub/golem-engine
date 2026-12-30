@@ -243,6 +243,9 @@ type PhysicsTransferSource struct {
 // carried: the client keeps them and receives their full state inside the
 // space transition instead of a removal and respawn.
 func (s *Server) MoveToSpace(t SpaceTransfer) error {
+	if s.Partitioned() {
+		return ErrPartitioned
+	}
 	const op = "MoveToSpace"
 	if len(t.Entities) == 1 {
 		// Keep SetEntitySpace's historical diagnostics.
@@ -310,6 +313,9 @@ func (s *Server) transferBusy(op string) error {
 // call for a session that is not connected (unknown, or already disconnected)
 // is ignored.
 func (s *Server) SetSessionSpace(sessionID int64, space SpaceID) {
+	if s.Partitioned() {
+		panic(ErrPartitioned)
+	}
 	s.interestMu.Lock()
 	if _, closed := s.closedSessions[sessionID]; closed {
 		s.interestMu.Unlock()
@@ -361,7 +367,7 @@ func (s *Server) SessionSpace(sessionID int64) SpaceID {
 // Space.BroadcastServerEvent follows each session to the space it is moving
 // to instead, because its events are held until the transition.
 func (s *Server) SessionsInSpace(space SpaceID) []int64 {
-	all := s.listener.SessionIDs()
+	all := s.sessionIDs()
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 	var out []int64
@@ -385,6 +391,10 @@ type Space struct {
 
 // Space returns a handle to space id. The space does not need any entity.
 func (s *Server) Space(id SpaceID) *Space {
+	s.requireLocal()
+	if s.Partitioned() && id != 0 {
+		panic(ErrPartitioned)
+	}
 	return &Space{srv: s, id: id}
 }
 
@@ -429,7 +439,7 @@ func (sp *Space) BroadcastServerEvent(delivery EventDelivery, event []byte) erro
 // is space, and those among them whose client has not been told yet (a switch
 // is pending, or planned and not queued). Call with announceMu held.
 func (s *Server) spaceEventRecipients(space SpaceID) (sessions, moving []int64) {
-	connected := s.listener.SessionIDs()
+	connected := s.sessionIDs()
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 	if !s.spacesActiveLocked() {

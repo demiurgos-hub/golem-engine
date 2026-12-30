@@ -1,5 +1,22 @@
 package golem
 
+// WireTick returns the latest tick published for client ServerTick frames.
+// It is safe to read from any goroutine and returns zero before publication
+// or when SendServerTicks is off. Ordinary servers publish their simulation
+// tick. Partitioned servers and all their Workers share one wire clock that
+// advances independently of each simulation. Use WireTick for replicated
+// action timestamps and deadlines, and Tick for local simulation durations.
+func (s *Server) WireTick() uint64 {
+	if s.listener == nil {
+		return 0
+	}
+	return s.listener.WireTick()
+}
+
+// WireTick reads the Server's shared client clock, including across handoffs.
+// It has the same concurrency and publication semantics as Server.WireTick.
+func (w *Worker) WireTick() uint64 { return w.Server.WireTick() }
+
 // beginServerTick publishes the current tick's ServerTick frame to the
 // listener when ServerConfig.SendServerTicks is on. From then until the next
 // tick, the first reliable stream message queued for each session, from any

@@ -1,0 +1,108 @@
+// WorkerCommandRouter sends internal commands and registers handlers on one
+// Worker. Use NewWorkerRuntime on each Worker of a partitioned server.
+type WorkerCommandRouter struct {
+	worker *golem.Worker
+}
+
+{{WorkerCloneHelpers .}}
+{{- define "workerFields"}}
+{{- range .}}
+	{{.GoName}} {{.GoType}}
+{{- end}}
+{{- end}}
+{{- define "workerCopy"}}
+{{- range .}}
+{{- if .Custom}}
+	m.{{.GoName}} = m.{{.GoName}}.golemClone()
+{{- else if eq .GoType "[]byte"}}
+	m.{{.GoName}} = _golemCloneBytes(&m.{{.GoName}})
+{{- end}}
+{{- end}}
+	return m
+{{- end}}
+{{- range .WorkerCommands}}
+{{- $entity := eq .Target "entity"}}
+{{- $id := "workerID golem.WorkerID"}}
+{{- $target := "golem.WorkerTarget(workerID)"}}
+{{- $raw := "golem.Entity"}}
+{{- if $entity}}
+	{{- $id = "entityID int64"}}
+	{{- $target = "golem.WorkerEntityTarget(entityID)"}}
+{{- end}}
+{{- if .EntityType}}{{ $raw = "_provider" }}{{end}}
+
+// {{.Name}}WorkerCommand is the in-memory payload for {{.Name}}.
+type {{.Name}}WorkerCommand struct {
+	{{- template "workerFields" .Fields}}
+}
+
+func (m {{.Name}}WorkerCommand) golemClone() {{.Name}}WorkerCommand {
+	{{- template "workerCopy" .Fields}}
+}
+{{- if .RequestName}}
+
+// {{.Name}}WorkerReply is the result returned by the {{.Name}} handler.
+type {{.Name}}WorkerReply struct {
+	{{- template "workerFields" .Reply}}
+}
+
+func (m {{.Name}}WorkerReply) golemClone() {{.Name}}WorkerReply {
+	{{- template "workerCopy" .Reply}}
+}
+{{- end}}
+
+// Send{{.Name}} queues an owned copy for deferred one-way delivery.
+// A nil error reports admission only.{{if .RequestName}} The handler's result is discarded.{{end}}
+func (r *WorkerCommandRouter) Send{{.Name}}({{$id}}, cmd {{.Name}}WorkerCommand) error {
+	return golem.SendWorkerCommand(r.worker, {{$target}}, cmd.golemClone())
+}
+{{- if .RequestName}}
+
+// {{.RequestName}} queues an owned copy and delivers the result on this Worker.
+// The default timeout is five seconds when ctx has no deadline.
+func (r *WorkerCommandRouter) {{.RequestName}}(ctx context.Context, {{$id}}, cmd {{.Name}}WorkerCommand, done func({{.Name}}WorkerReply, error)) error {
+	return golem.RequestWorkerCommand[{{.Name}}WorkerReply](ctx, r.worker, {{$target}}, cmd.golemClone(), done)
+}
+
+// {{.RequestName}}From follows the source entity to its current Worker.
+// Use the callback's Worker and entity, avoiding mutable state captured from
+// the original Worker. A stale source completes there with a nil entity.
+func (r *WorkerCommandRouter) {{.RequestName}}From(ctx context.Context, sourceID int64, {{$id}}, cmd {{.Name}}WorkerCommand, done func(*golem.Worker, golem.Entity, {{.Name}}WorkerReply, error)) error {
+	return golem.RequestWorkerCommandFrom[{{.Name}}WorkerReply](ctx, r.worker, sourceID, {{$target}}, cmd.golemClone(), done)
+}
+{{- end}}
+
+// On{{.Name}} installs this Worker's tick handler. Pass nil to unregister it.
+// The runtime supplies the sender's Worker ID.
+func (r *WorkerCommandRouter) On{{.Name}}(fn func(from golem.WorkerID, {{if .EntityType}}target *Synced{{.EntityType}}, {{else if $entity}}target golem.Entity, {{end}}cmd {{.Name}}WorkerCommand){{if .RequestName}} ({{.Name}}WorkerReply, error){{end}}) {
+{{- if .EntityType}}
+	type _provider interface {
+		golem.Entity
+		GetSynced{{.EntityType}}() *Synced{{.EntityType}}
+	}
+{{- end}}
+	var handler func(golem.WorkerID, {{if $entity}}{{$raw}}, {{end}}{{.Name}}WorkerCommand) (any, error)
+	if fn != nil {
+		handler = func(from golem.WorkerID, {{if .EntityType}}raw _provider, {{else if $entity}}target golem.Entity, {{end}}cmd {{.Name}}WorkerCommand) (any, error) {
+			{{- if .EntityType}}
+			target := raw.GetSynced{{.EntityType}}()
+			if target == nil {
+				return nil, golem.ErrWorkerCommandType
+			}
+			{{- end}}
+			{{- if .RequestName}}
+			reply, err := fn(from, {{if $entity}}target, {{end}}cmd)
+			return reply.golemClone(), err
+			{{- else}}
+			fn(from, {{if $entity}}target, {{end}}cmd)
+			return nil, nil
+			{{- end}}
+		}
+	}
+	{{- if $entity}}
+	golem.RegisterEntityWorkerCommand(r.worker, handler)
+	{{- else}}
+	golem.RegisterWorkerCommand(r.worker, handler)
+	{{- end}}
+}
+{{- end}}

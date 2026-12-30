@@ -25,7 +25,7 @@ import (
 // Listener manages client sessions and bridges the game-loop deltas to the
 // configured primary transport plus any explicitly mounted fallback handler.
 type Listener struct {
-	writers  writeGroup
+	writers  []writeGroup
 	registry *registry.Registry
 	config   Config
 
@@ -99,6 +99,7 @@ func NewListener(reg *registry.Registry, cfg Config) *Listener {
 		}
 	}
 	return &Listener{
+		writers:         newWriteGroups(),
 		registry:        reg,
 		config:          cfg,
 		sessions:        make(map[int64]*Session),
@@ -441,6 +442,14 @@ func (l *Listener) HasWebSocketSessions() bool {
 	return l.wsSessions.Load() > 0
 }
 
+// SessionActive reports whether a registered connection is still open for gameplay.
+func (l *Listener) SessionActive(id int64) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	s := l.sessions[id]
+	return s != nil && !s.IsClosing()
+}
+
 // SessionTransport returns the transport used by a connected session.
 func (l *Listener) SessionTransport(sessionID int64) (Transport, bool) {
 	l.mu.RLock()
@@ -549,6 +558,17 @@ func (l *Listener) Wrap(data []byte) []byte { return l.wrap(data) }
 // SendBatch queues a set of pre-wrapped frames to a specific session. The
 // caller is responsible for wrapping each entity frame before enqueueing.
 func (l *Listener) SendBatch(sessionID int64, frames [][]byte) error {
+	return l.sendBatch(sessionID, frames, false)
+}
+
+// SendReplicationBatch queues pre-wrapped frames and reports
+// ErrSessionNotFound if the stream closes or refuses the batch. Replication
+// can publish visibility and account traffic only after successful admission.
+func (l *Listener) SendReplicationBatch(sessionID int64, frames [][]byte) error {
+	return l.sendBatch(sessionID, frames, true)
+}
+
+func (l *Listener) sendBatch(sessionID int64, frames [][]byte, requireAdmission bool) error {
 	if len(frames) == 0 {
 		return nil
 	}
@@ -561,7 +581,9 @@ func (l *Listener) SendBatch(sessionID int64, frames [][]byte) error {
 	if !ok {
 		return fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
 	}
-	s.SendBatch(frames)
+	if !s.queueStreamWithWakes(frames, nil, nil) && requireAdmission {
+		return fmt.Errorf("%w: %d", ErrSessionNotFound, sessionID)
+	}
 	return nil
 }
 
@@ -658,7 +680,7 @@ func (l *Listener) BroadcastReliableOrderedBatch(deltas [][]byte) error {
 	if err != nil {
 		return err
 	}
-	return l.forDatagramRecipients(reliableDatagrams, func(s *Session) error {
+	return l.forDatagramRecipients(nil, reliableDatagrams, func(s *Session) error {
 		for _, payload := range payloads {
 			if err := s.SendReliableOrdered(payload); err != nil {
 				return err
@@ -700,7 +722,7 @@ func (l *Listener) BroadcastUnreliableStateWrappedBatch(frames [][]byte) error {
 	if err != nil {
 		return err
 	}
-	return l.forDatagramRecipients(rawDatagrams, func(s *Session) error {
+	return l.forDatagramRecipients(nil, rawDatagrams, func(s *Session) error {
 		for _, payload := range payloads {
 			if err := s.sendUnreliableStateOwned(payload); err != nil {
 				return err
@@ -723,18 +745,22 @@ func (l *Listener) SendUnreliable(sessionID int64, data []byte) error {
 // BroadcastUnreliable sends one datagram to every datagram-capable session. A
 // pure WebSocket listener returns ErrUnreliableNotSupported.
 func (l *Listener) BroadcastUnreliable(data []byte) error {
+	return l.broadcastUnreliable(nil, data)
+}
+
+// SendUnreliableTo broadcasts to the listed connected datagram-capable sessions.
+func (l *Listener) SendUnreliableTo(ids []int64, data []byte) error {
+	return l.broadcastUnreliable(&ids, data)
+}
+
+func (l *Listener) broadcastUnreliable(ids *[]int64, data []byte) error {
 	if err := l.requireDatagramTransport(rawDatagrams); err != nil {
 		return err
 	}
 	if err := validateDatagramSize(data); err != nil {
 		return err
 	}
-	return l.forDatagramRecipients(rawDatagrams, func(s *Session) error {
-		if err := s.SendUnreliable(data); err != nil {
-			return err
-		}
-		return nil
-	})
+	return l.forDatagramRecipients(ids, rawDatagrams, func(s *Session) error { return s.SendUnreliable(data) })
 }
 
 // SendReliableUnordered sends one reliable unordered datagram to a specific session when supported.
@@ -746,7 +772,12 @@ func (l *Listener) SendReliableUnordered(sessionID int64, data []byte) error {
 // datagram-capable session. A pure WebSocket listener returns
 // ErrReliableDatagramsNotSupported.
 func (l *Listener) BroadcastReliableUnordered(data []byte) error {
-	return l.broadcastReliableDatagram(datagramLaneReliableUnordered, data)
+	return l.broadcastReliableDatagram(nil, datagramLaneReliableUnordered, data)
+}
+
+// SendReliableUnorderedTo broadcasts to the listed connected datagram-capable sessions.
+func (l *Listener) SendReliableUnorderedTo(ids []int64, data []byte) error {
+	return l.broadcastReliableDatagram(&ids, datagramLaneReliableUnordered, data)
 }
 
 // SendReliableOrdered sends one reliable ordered datagram to a specific session when supported.
@@ -758,7 +789,12 @@ func (l *Listener) SendReliableOrdered(sessionID int64, data []byte) error {
 // datagram-capable session. A pure WebSocket listener returns
 // ErrReliableDatagramsNotSupported.
 func (l *Listener) BroadcastReliableOrdered(data []byte) error {
-	return l.broadcastReliableDatagram(datagramLaneReliableOrdered, data)
+	return l.broadcastReliableDatagram(nil, datagramLaneReliableOrdered, data)
+}
+
+// SendReliableOrderedTo broadcasts to the listed connected datagram-capable sessions.
+func (l *Listener) SendReliableOrderedTo(ids []int64, data []byte) error {
+	return l.broadcastReliableDatagram(&ids, datagramLaneReliableOrdered, data)
 }
 
 // SendEventualState sends one state-aware datagram payload with a feedback token.
@@ -1367,7 +1403,8 @@ func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *h
 	if l.onConnect != nil {
 		l.onConnect(sess)
 	}
-	go l.writers.serve(ctx, sess)
+	group := &l.writers[uint64(sess.ID)%uint64(len(l.writers))]
+	go group.serve(ctx, sess)
 	sess.readPump(ctx, l.onMessage, l.onDatagram, l.onReliableUnordered, l.onReliableOrdered, l.onEventualStateFeedback, l.onSpaceAck, l.onEntityResync)
 	log.Printf("golem/net: session %d disconnected remote=%q transport=%q", sess.ID, sess.RemoteAddr, sess.TransportKind())
 	if l.onDisconnect != nil {
@@ -1665,9 +1702,20 @@ func (l *Listener) withDatagramSession(id int64, capability datagramCapability, 
 
 // forDatagramRecipients runs after caller-specific preparation. The primary
 // transport check must happen before preparation, even with no recipients.
-func (l *Listener) forDatagramRecipients(capability datagramCapability, send func(*Session) error) error {
+// A nil pointer selects the whole listener. A supplied list may itself be empty.
+func (l *Listener) forDatagramRecipients(ids *[]int64, capability datagramCapability, send func(*Session) error) error {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
+	if ids != nil {
+		for _, id := range *ids {
+			if s := l.sessions[id]; s != nil && capability.supported(s) {
+				if err := send(s); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 	for _, s := range l.sessions {
 		if !capability.supported(s) {
 			continue
@@ -1688,12 +1736,12 @@ func (l *Listener) sendReliableDatagram(id int64, lane datagramLane, data []byte
 	})
 }
 
-func (l *Listener) broadcastReliableDatagram(lane datagramLane, data []byte) error {
+func (l *Listener) broadcastReliableDatagram(ids *[]int64, lane datagramLane, data []byte) error {
 	if err := l.requireDatagramTransport(reliableDatagrams); err != nil {
 		return err
 	}
 	if err := validateReliableDatagramMessageSize(lane, data); err != nil {
 		return err
 	}
-	return l.forDatagramRecipients(reliableDatagrams, func(s *Session) error { return s.queueReliable(lane, data) })
+	return l.forDatagramRecipients(ids, reliableDatagrams, func(s *Session) error { return s.queueReliable(lane, data) })
 }

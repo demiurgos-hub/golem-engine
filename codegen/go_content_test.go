@@ -44,11 +44,11 @@ func contentFixture(t *testing.T) *schema.ContentData {
 
 func TestGeneratedContentConsumer(t *testing.T) {
 	data := contentFixture(t)
-	code, err := renderGoContent(data, "generated", schema.ProtoTemplateData{})
+	code, err := renderGoContent(data, "generated", map[string]string{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := renderGoContent(data, "generated", schema.ProtoTemplateData{})
+	again, err := renderGoContent(data, "generated", map[string]string{})
 	if err != nil || !bytes.Equal(code, again) {
 		t.Fatal("non-deterministic content generation", err)
 	}
@@ -107,16 +107,16 @@ func TestContentGoNameCollisions(t *testing.T) {
 	data := contentFixture(t)
 	data.Schema.Types = append(data.Schema.Types, content.Type{Name: "Monster_fire", Kind: "enum", Values: []string{"value"}})
 	data.Schema.Types = append(data.Schema.Types, content.Type{Name: "MonsterFire", Kind: "record"})
-	if _, err := renderGoContent(data, "generated", schema.ProtoTemplateData{}); err == nil {
+	if _, err := renderGoContent(data, "generated", map[string]string{}); err == nil {
 		t.Fatal("accepted colliding type names")
 	}
 	data = contentFixture(t)
 	proto := schema.ProtoTemplateData{CustomTypes: []schema.CustomTypeData{{Name: "ContentMonster"}}}
-	if _, err := renderGoContent(data, "generated", proto); err == nil {
+	if _, err := renderGoContent(data, "generated", goServerNames(proto, nil)); err == nil {
 		t.Fatal("accepted collision with protocol type")
 	}
 	proto = schema.ProtoTemplateData{ProtocolConstantSets: []schema.ProtocolConstantSetData{{Name: "ContentSchema", Members: []schema.ProtocolConstantData{{Name: "Hash"}}}}}
-	if _, err := renderGoContent(data, "generated", proto); err == nil {
+	if _, err := renderGoContent(data, "generated", goServerNames(proto, proto.ProtocolConstantSets)); err == nil {
 		t.Fatal("accepted collision with protocol constant")
 	}
 }

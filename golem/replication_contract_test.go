@@ -42,6 +42,13 @@ func replicationTestPeerWith(t testing.TB, cfg ServerConfig) (*Server, *webtrans
 	_ = pc.Close()
 	cfg.Addr, cfg.DevSelfSignedCert = addr, true
 	s := NewServer(cfg)
+	startReplicationListener(t, s)
+	peer, stream, sid := dialReplicationPeer(t, s)
+	return s, peer, stream, sid
+}
+
+func startReplicationListener(t testing.TB, s *Server) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.listener.ListenAndServe(ctx) }()
@@ -61,8 +68,6 @@ func replicationTestPeerWith(t testing.TB, cfg ServerConfig) (*Server, *webtrans
 	if err := s.WaitReady(readyCtx); err != nil {
 		t.Fatal(err)
 	}
-	peer, stream, sid := dialReplicationPeer(t, s)
-	return s, peer, stream, sid
 }
 
 func dialReplicationPeer(t testing.TB, s *Server) (*webtransport.Session, io.Reader, int64) {
@@ -1133,6 +1138,7 @@ func TestEntityResyncAnsweredByReplicationPass(t *testing.T) {
 			if got := decodeServerTokens(t, mustReadReliableFrame(t, stream)); !slices.Equal(got, []string{"crate-public"}) {
 				t.Fatalf("resync frame = %q", got)
 			}
+			acknowledgeRefreshMarker(t, s, sid, stream)
 			if got := entityResyncInbox(s, sid); len(got) != 0 {
 				t.Fatalf("requests left after the pass = %v", got)
 			}
@@ -1142,6 +1148,7 @@ func TestEntityResyncAnsweredByReplicationPass(t *testing.T) {
 			if got := append(decodeServerTokens(t, mustReadReliableFrame(t, stream)), decodeServerTokens(t, mustReadReliableFrame(t, stream))...); !slices.Equal(got, []string{"avatar-full", "crate-public"}) {
 				t.Fatalf("resync frames = %q", got)
 			}
+			acknowledgeRefreshMarker(t, s, sid, stream)
 			// The view follows the current owner (the grant comes first).
 			if !s.SetOwner(crate.id, sid) {
 				t.Fatal("SetOwner")
@@ -1150,11 +1157,13 @@ func TestEntityResyncAnsweredByReplicationPass(t *testing.T) {
 			if got := decodeServerTokens(t, mustReadReliableFrame(t, stream)); !slices.Equal(got, []string{"crate-full"}) {
 				t.Fatalf("ownership grant = %q", got)
 			}
+			acknowledgeRefreshMarker(t, s, sid, stream)
 			sendEntityResyncs(t, s, stream, sid, 2)
 			tick()
 			if got := decodeServerTokens(t, mustReadReliableFrame(t, stream)); !slices.Equal(got, []string{"crate-full"}) {
 				t.Fatalf("owner resync frame = %q", got)
 			}
+			acknowledgeRefreshMarker(t, s, sid, stream)
 			tick()
 			expectStreamMarker(t, s, stream, sid)
 		})
@@ -1208,6 +1217,7 @@ func TestEntityResyncBurstBeyondHeldRecordCap(t *testing.T) {
 	if got := readAll(n); !slices.Equal(got, want) {
 		t.Fatalf("resync answered %d frames, want %d", len(got), n)
 	}
+	acknowledgeRefreshMarker(t, s, sid, stream)
 	if err := s.runBroadcastTick(); err != nil {
 		t.Fatal(err)
 	}
@@ -1465,6 +1475,7 @@ func TestDatagramArenaFastPathOwnerMultiAndLossRequeue(t *testing.T) {
 	// 3. Multi-datagram split: two compact frames each > half the budget -> 2 datagrams.
 	half := golemnet.EventualStateDatagramPayloadBudget()/2 + 32
 	ownerEnt.pubCompact = bytes.Repeat([]byte("A"), half)
+	ownerEnt.authCompact = ownerEnt.pubCompact // pkt2's private bit is still outstanding
 	otherEnt.pubCompact = bytes.Repeat([]byte("B"), half)
 	ownerEnt.revision = 4
 	ownerEnt.dirtyMask = 0b001
@@ -1500,8 +1511,13 @@ func TestDatagramArenaFastPathOwnerMultiAndLossRequeue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// ownerEnt had lost 0b101 (subtracting 0b001 sent in newer token -> 0b100) merged with 0b010 -> 0b110!
-	if !bytes.Contains(pktRetry.Payload, []byte{1, 5, 0b110}) || !bytes.Contains(pktRetry.Payload, []byte("MERGED-RETRY")) {
+	// Loss contributes 0b100 (0b101 less the newer 0b001) plus this tick's
+	// 0b010. On the wire we must also cover that unacknowledged 0b001.
+	changes, ok := s.eventualTrackers[sid].inFlightChangesForToken(pktRetry.StateToken)
+	if !ok || !slices.ContainsFunc(changes, func(ch eventualStateChange) bool { return ch.id == 1 && ch.mask == 0b110 }) {
+		t.Fatalf("wrong retry masks: %+v", changes)
+	}
+	if !bytes.Contains(pktRetry.Payload, []byte{1, 5, 0b111}) || !bytes.Contains(pktRetry.Payload, []byte("MERGED-RETRY")) {
 		t.Fatalf("merged retry payload = %x (%q)", pktRetry.Payload, pktRetry.Payload)
 	}
 	assertInterestScratchCleared(t, s)

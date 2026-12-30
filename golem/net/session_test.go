@@ -132,6 +132,25 @@ func TestSessionSendOverflowDoesNotBlockOnTransportClose(t *testing.T) {
 	close(closeRelease)
 }
 
+func TestCommandErrorLogLimitPerSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var output bytes.Buffer
+		defer log.SetOutput(log.Writer())
+		log.SetOutput(&output)
+		a, b := &Session{ID: 1}, &Session{ID: 2}
+		err := errors.New("command rejected")
+		for range 256 {
+			a.LogCommandError(err)
+		}
+		b.LogCommandError(err)
+		time.Sleep(time.Second)
+		a.LogCommandError(err)
+		if got := strings.Count(output.String(), "command rejected"); got != 3 {
+			t.Fatalf("got %d reports, want 3", got)
+		}
+	})
+}
+
 func TestSessionSendOverflowLogsBufferOverflow(t *testing.T) {
 	conn, cleanup := testWSPair(t)
 	defer cleanup()

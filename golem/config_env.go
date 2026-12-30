@@ -28,6 +28,8 @@ const (
 	EnvWebTransportSocketCount = "GOLEM_WT_SOCKET_COUNT"
 	// EnvTickRate overrides ServerConfig.TickRate with a positive integer.
 	EnvTickRate = "GOLEM_TICK_RATE"
+	// EnvWorkerCPUs selects "auto", "off", or a logical CPU ID per Worker.
+	EnvWorkerCPUs = "GOLEM_WORKER_CPUS"
 )
 
 // Environment variables read by RealtimeConfigOptionsFromEnv.
@@ -44,7 +46,7 @@ const (
 
 // ServerConfigFromEnv returns base with fields overridden by the GOLEM_ADDR,
 // GOLEM_TLS_CERT_FILE, GOLEM_TLS_KEY_FILE, GOLEM_TLS_RELOAD_INTERVAL,
-// GOLEM_WT_ALLOWED_ORIGINS, GOLEM_WT_SOCKET_COUNT and GOLEM_TICK_RATE
+// GOLEM_WT_ALLOWED_ORIGINS, GOLEM_WT_SOCKET_COUNT, GOLEM_WORKER_CPUS and GOLEM_TICK_RATE
 // environment variables. Unset or blank values leave fields unchanged.
 // GOLEM_WT_ALLOWED_ORIGINS is comma-separated (entries trimmed, empty entries
 // dropped) and replaces the base list. The socket count and reload duration
@@ -78,6 +80,23 @@ func ServerConfigFromEnv(base ServerConfig) ServerConfig {
 	cfg.WebTransportSocketCount = envIntAtLeast(EnvWebTransportSocketCount, base.WebTransportSocketCount, 0,
 		"want a non-negative integer, or 0 for automatic selection")
 	cfg.TickRate = envIntAtLeast(EnvTickRate, base.TickRate, 1, "want a positive integer")
+	if v, ok := lookupEnvTrimmed(EnvWorkerCPUs); ok {
+		switch v {
+		case "auto", "off":
+			cfg.DedicatedWorkerCores, cfg.WorkerCPUs = v == "auto", nil
+		default:
+			var cpus []int
+			for id := range strings.SplitSeq(v, ",") {
+				cpu, err := strconv.Atoi(strings.TrimSpace(id))
+				if err != nil || cpu < 0 {
+					log.Printf("golem: ignoring %s, expected auto, off or comma-separated CPU IDs", EnvWorkerCPUs)
+					return cfg
+				}
+				cpus = append(cpus, cpu)
+			}
+			cfg.DedicatedWorkerCores, cfg.WorkerCPUs = true, cpus
+		}
+	}
 	return cfg
 }
 

@@ -3,6 +3,7 @@ package registry
 import (
 	"fmt"
 	"reflect"
+	"sync"
 )
 
 // AddProvisional reserves an identity for setup without publishing the entity.
@@ -43,6 +44,48 @@ func (r *Registry) AddProvisionalIn(space SpaceID, e Entity, owner ...int64) err
 func (r *Registry) CommitProvisional(ids ...int64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := r.validateProvisionalLocked(ids); err != nil {
+		return err
+	}
+	r.publishProvisionalLocked(ids)
+	return nil
+}
+
+// ProvisionalBatch identifies prepared entities on one registry.
+type ProvisionalBatch struct {
+	Registry *Registry
+	IDs      []int64
+}
+
+// Only multi-registry commits acquire more than one registry lock. Serialize
+// their lock acquisition so callers can supply registries in any order.
+var batchCommitMu sync.Mutex
+
+// CommitProvisionalBatches publishes all prepared batches without hooks, or
+// leaves all of them provisional if any identity fails validation.
+func CommitProvisionalBatches(batches []ProvisionalBatch) error {
+	batchCommitMu.Lock()
+	defer batchCommitMu.Unlock()
+	seen := make(map[*Registry]bool, len(batches))
+	for _, b := range batches {
+		r := b.Registry
+		if r == nil || seen[r] {
+			return fmt.Errorf("registry: nil or duplicate provisional registry")
+		}
+		seen[r] = true
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if err := r.validateProvisionalLocked(b.IDs); err != nil {
+			return err
+		}
+	}
+	for _, b := range batches {
+		b.Registry.publishProvisionalLocked(b.IDs)
+	}
+	return nil
+}
+
+func (r *Registry) validateProvisionalLocked(ids []int64) error {
 	seen := make(map[int64]bool, len(ids))
 	for _, id := range ids {
 		e := r.provisional[id]
@@ -51,6 +94,9 @@ func (r *Registry) CommitProvisional(ids ...int64) error {
 		}
 		seen[id] = true
 	}
+	return nil
+}
+func (r *Registry) publishProvisionalLocked(ids []int64) {
 	for _, id := range ids {
 		e := r.provisional[id]
 		delete(r.provisional, id)
@@ -58,7 +104,6 @@ func (r *Registry) CommitProvisional(ids ...int64) error {
 		r.trackPublishedLocked(id, e)
 		r.spawned = append(r.spawned, e)
 	}
-	return nil
 }
 
 // DiscardProvisional removes a prepared entity, its owner, space and

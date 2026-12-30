@@ -51,3 +51,20 @@ func TestSimpleBackendRaycastAllSortsHits(t *testing.T) {
 		t.Fatalf("hit order = %d,%d; want 2,1", hits[0].EntityID, hits[1].EntityID)
 	}
 }
+
+func TestCaptureRetirement(t *testing.T) {
+	b := NewSimpleBackend()
+	b.Add(1, Sphere{R: 1}, 1, 1, false)
+	old := b.CaptureRetirement(1)
+	b.Set(1, Sphere{R: 2}, 1, 1, false)
+	old()
+	if _, _, _, _, ok := b.ShapeFor(1); !ok {
+		t.Fatal("removed replacement")
+	}
+	current := b.CaptureRetirement(1)
+	b.Update(1, 1, 2, 3)
+	current()
+	if _, _, _, _, ok := b.ShapeFor(1); ok {
+		t.Fatal("leaked original")
+	}
+}

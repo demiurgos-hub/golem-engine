@@ -1,10 +1,23 @@
 ---
-description: golem/interest — dense grid slots, per-space fields of interest, inverse membership and reusable diff storage.
-globs: golem/interest/**/*.go
+description: golem/interest — dense grid slots, per-space fields of interest, cross-Worker audiences, inverse membership, reusable diff storage, asynchronous Worker handoffs, parked views and exit revisions, including conservative grid queries for peer visibility, detached session continuity.
+globs:
+  - golem/interest/**/*.go
+  - golem/handoff.go
+  - golem/worker_transit.go
+  - golem/worker_session_view.go
+  - golem/avatar_binding.go
+  - golem/worker_session_view_test.go
+  - golem/partition_audience.go
+  - golem/worker_session.go
+  - golem/worker_capacity_test.go
 alwaysApply: false
 ---
 
 # `golem/interest`
+
+When a session follows a moving target, reuse its detached view across offers. Preserve known IDs, orphan revisions, feedback and visibility until terminal installation. Avoid a transient source replication pass.
+
+During a Worker handoff export known IDs with RemoveFOI, then RestoreKnown only after the destination grid update, preserving hysteresis and inverse membership. Keep missing prior IDs for exit reconciliation. Grid slots are local to the receiving Manager. Resolve zero orphan revisions from the source registry before transfer. Preserve the first deletion across ID reuse and repeated moves. Consume forced avatar exits in both arrival paths so later ordinary FOI removal freezes the new view.
 
 **Spatial interest management:** a `Grid` (spatial hash with configurable cell size, Insert/Remove/Move/Query) and a `Manager` that tracks per-session fields of interest. `FOI` describes a circular area anchored to an entity with a radius and hysteresis margin. `Diff` holds per-session enter/stay/exit entity ID lists computed each tick plus `Space`, the session's space for that tick.
 
@@ -12,10 +25,14 @@ alwaysApply: false
 
 Each space has its own grid and global set. Space 0 uses dense live slots with a bounded registry change log. A gap in that log, a new registry or a space change requires reconciliation with the published registry. Read positions independently of replication flushes. In 3D, project X and Z. The spaced path uses AppendSpaced. Resolve the session space from the anchor when present and otherwise keep the last space. Keep TestUpdateGridSpacedTracksRandomChanges passing.
 
-**Not thread-safe.** All methods are called exclusively from the game tick goroutine (single-writer), under Server `interestMu`. The parent **`golem`** package creates and drives the Manager inside `runLoop`; consumers interact via `Server.AssignFOI` / `Server.RemoveFOI`.
+The Manager has a single simulation writer under Server `interestMu`. Partitioned Workers enable an atomic negative filter before sharing it. Only `MayHaveSlot` allows concurrent queries. Include retired slots until the last knower leaves. Positive hits can include collisions and still need the exact locked lookup. Consumers interact via `Server.AssignFOI` / `Server.RemoveFOI`.
 
 Grid slots track cell membership with swap removal. Same-cell moves update only coordinates. Dense cells have a sparse overflow path. Manager keeps the known sets and their reverse index synchronized on every enter, exit, reset and FOI removal. Only recycle a dead slot after all previous knowers are gone.
 
 `ComputeDiffsInto` fills a reusable `DiffArena` in ascending session ID order. Keep that order for `AppendSessionExited` to use binary search. `StayedDirect` borrows the stayed prefix of the session’s known slots, excluding new entries. Consume it before changing membership or computing the next diff. When nil, use the span in `StayedSlots`. Set `NeedStayedIDs` when the consumer also needs IDs. Reset the arena after delivery to drop borrowed references. With a single space, no globals and no policy filter, a session can reuse membership if the motion bound, arrival history and explicit boundary checks all hold. Deletions and teleports invalidate affected sessions. Keep the brute-force differential test and mixed-policy coverage.
+
+Partitioned Workers publish each committed visibility diff to a shared reverse index sharded by entity ID. Keep the prior complete audience readable throughout grid computation. Apply the final enter and exit lists after arrival and orphan reconciliation, including the concurrent stream path. Retire a deleted lifetime and use ForgetEntity after grid update to force a fresh decision on ID reuse. Never return storage owned by the Manager or the index.
+
+`AppendWithinReach` provides a conservative list for Worker publication from the last grid update. Use the complete registry after callbacks, custom reporters or structural changes. Always revisit prior publications to send exits.
 
 Depends on **`golem/registry`** for the `Entity` interface, `SpaceID`, `Registry.All()`, `SpacesInUse()` and `AppendSpaced()`. Does **not** import `golem`, `golem/net`, `golem/visibility`, or `golem/world`.

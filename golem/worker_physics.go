@@ -1,0 +1,311 @@
+package golem
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"reflect"
+
+	"github.com/demiurgos-hub/golem-engine/golem/collision"
+	"github.com/demiurgos-hub/golem-engine/golem/nav/surface"
+	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
+	"github.com/demiurgos-hub/golem-engine/golem/registry"
+)
+
+type bodyImage struct {
+	Body      p.CheckpointBody
+	Colliders []p.CheckpointCollider
+	Shapes    []p.ShapeDesc
+}
+type physicalCopy struct {
+	legacy          colliderAdd
+	shape3D         CollisionShape3D
+	layer3D, mask3D uint32
+	trigger3D       bool
+	projection      collision.Projection
+	projectionLayer string
+	body            *bodyImage
+}
+type localBody struct {
+	retireDetector    func()
+	handle            p.BodyHandle
+	source            *physicalCopy
+	projectionFailed  bool
+	projectionBackend collision.Backend
+}
+
+func (w *Worker) capturePhysical(e Entity) (*physicalCopy, error) {
+	id := e.EntityID()
+	legacy, err := w.planColliderAdd(&w.space0, e)
+	if err != nil {
+		return nil, err
+	}
+	var c physicalCopy
+	c.legacy = legacy
+	if b, ok := w.backend2D().(collision.WorkerBackend); ok {
+		w.captureProjection2D(id, &c, b)
+	}
+	if b, ok := w.space0.collision3D.(interface {
+		ShapeFor(int64) (CollisionShape3D, uint32, uint32, bool, bool)
+	}); ok && !legacy.add3D {
+		c.shape3D, c.layer3D, c.mask3D, c.trigger3D, _ = b.ShapeFor(id)
+	}
+	if ps := w.physics; ps != nil && ps.agents[id] != nil {
+		tw, ok := ps.world.(p.AssemblyWorld)
+		if !ok {
+			return nil, fmt.Errorf("%w: physics backend cannot transfer bodies", p.ErrUnsupported)
+		}
+		if err := w.syncMigration(); err != nil {
+			return nil, err
+		}
+		im, colliders, shapes, err := tw.CaptureReplica(ps.agents[id].body)
+		if err != nil {
+			if !optionalProjectionError(ps, err) {
+				return nil, err
+			}
+			log.Printf("golem: Worker %d cannot project physics for entity %d: %v", w.id, id, err)
+		} else {
+			c.body = &bodyImage{im, colliders, shapes}
+		}
+	}
+	if c.projection == nil && c.body == nil && c.shape3D == nil && !c.legacy.add2D && !legacy.add3D {
+		return nil, nil
+	}
+	return &c, nil
+}
+
+func (w *Worker) checkBody(c *physicalCopy) error {
+	if c == nil {
+		return nil
+	}
+	if c.body != nil {
+		if w.physics == nil {
+			return p.ErrUnsupported
+		}
+		if ready, _, err := w.PhysicsReady(); err != nil {
+			return fmt.Errorf("%w: %v", p.ErrFaulted, err)
+		} else if !ready {
+			return p.ErrBusy
+		}
+		if _, ok := w.physics.world.(p.AssemblyWorld); !ok {
+			return p.ErrUnsupported
+		}
+	}
+	if c.shape3D != nil && w.space0.collision3D == nil {
+		return p.ErrUnsupported
+	}
+	if c.legacy.add2D {
+		l := w.space0.layers
+		if l == nil || !l.Bound() {
+			return p.ErrUnsupported
+		}
+		if _, _, ok := l.Lookup(c.legacy.layer2D); !ok {
+			return p.ErrUnsupported
+		}
+	}
+	if c.legacy.add3D {
+		l := w.space0.layers3D
+		if l == nil || !l.Bound() {
+			return p.ErrUnsupported
+		}
+		if _, _, ok := l.Lookup(c.legacy.layer3D); !ok {
+			return p.ErrUnsupported
+		}
+	}
+	return nil
+}
+
+func (w *Worker) removeCopy(id int64, r *replica) error {
+	r.local.removeProjection2D(id)
+	c := r.local.source
+	if c == nil {
+		return nil
+	}
+	if c.legacy.add2D {
+		w.space0.layers.Remove(id)
+	}
+	if retire := r.local.retireDetector; retire != nil {
+		retire()
+		r.local.retireDetector = nil
+	}
+	if c.body != nil {
+		if err := w.physics.removeReplicaBody(r.local.handle); err != nil {
+			return err
+		}
+		r.local.handle = p.BodyHandle{}
+	}
+	r.local.source = nil
+	return nil
+}
+
+func (w *Worker) addShapes(id int64, c *physicalCopy) {
+	w.space0.applyColliderAdd(id, c.legacy)
+	if c.shape3D != nil {
+		w.space0.collision3D.Add(id, c.shape3D, c.layer3D, c.mask3D, c.trigger3D)
+	}
+}
+
+func sameCopyShape(a, b *physicalCopy) bool {
+	if (a.projection == nil) != (b.projection == nil) || !reflect.DeepEqual(a.legacy, b.legacy) ||
+		a.shape3D != b.shape3D || a.layer3D != b.layer3D || a.mask3D != b.mask3D || a.trigger3D != b.trigger3D ||
+		(a.body == nil) != (b.body == nil) {
+		return false
+	}
+	if a.body == nil {
+		return true
+	}
+	da, db := a.body.Body.Description, b.body.Body.Description
+	da.Pose, da.LinearVelocity, da.AngularVelocity = db.Pose, db.LinearVelocity, db.AngularVelocity
+	da.Enabled, da.Awake, da.Controller.Velocity = db.Enabled, db.Awake, db.Controller.Velocity
+	if da.Mode == p.Kinematic {
+		da.Anchor = db.Anchor // corrected with the pose, without replacing colliders
+	}
+	return da == db && reflect.DeepEqual(a.body.Colliders, b.body.Colliders) && reflect.DeepEqual(a.body.Shapes, b.body.Shapes)
+}
+
+func optionalProjectionError(ps *physicsService, err error) bool {
+	return (errors.Is(err, p.ErrUnsupported) || errors.Is(err, p.ErrInvalid)) &&
+		!errors.Is(err, p.ErrFaulted) && !errors.Is(err, p.ErrStale) &&
+		(ps == nil || ps.fault == nil && ps.world.Metrics().Fault == nil)
+}
+
+func (w *Worker) omitProjection(r *replica, err error) error {
+	if !r.local.projectionFailed {
+		log.Printf("golem: Worker %d omitting physical replica of entity %d from Worker %d: %v", w.id, r.EntityID(), r.sample.Authority, err)
+		r.local.projectionFailed = true
+	}
+	return w.removeCopy(r.EntityID(), r)
+}
+
+func (w *Worker) correctBody(r *replica) error {
+	id := r.EntityID()
+	c, old := r.sample.physical, r.local.source
+	if c == nil {
+		return w.removeCopy(id, r)
+	}
+	if err := w.checkBody(c); err != nil {
+		if c.body != nil {
+			if !errors.Is(err, p.ErrBusy) && !optionalProjectionError(w.physics, err) {
+				return err
+			}
+			return w.omitProjection(r, err)
+		}
+		// A destination can stream geometry in after the view arrives.
+		// Never publish speculative physics or kill other Workers for a missing backend.
+		return w.removeCopy(id, r)
+	}
+	if old != nil && !sameCopyShape(old, c) {
+		if err := w.removeCopy(id, r); err != nil {
+			return err
+		}
+		old = nil
+	}
+	if old == nil {
+		w.addShapes(id, c)
+		if c.legacy.add3D || c.shape3D != nil {
+			r.local.retireDetector = w.detector().(workerDetector).CaptureRetirement(id)
+		}
+	}
+	if c.projection != nil {
+		w.correctProjection2D(id, &r.local, c)
+	}
+	if c.legacy.add2D {
+		w.space0.collision.Update(id, r.sample.Position.X, r.sample.Position.Y)
+	}
+	if c.legacy.add3D || c.shape3D != nil {
+		w.space0.collision3D.Update(id, r.sample.Position.X, r.sample.Elevation, r.sample.Position.Y)
+	}
+	if c.body != nil {
+		tw := w.physics.world.(p.AssemblyWorld)
+		var err error
+		if old == nil {
+			r.local.handle, err = tw.ImportBody(c.body.Body, c.body.Colliders, c.body.Shapes)
+		} else {
+			err = tw.CorrectBody(r.local.handle, c.body.Body)
+		}
+		if err != nil {
+			if !optionalProjectionError(w.physics, err) {
+				return err
+			}
+			if old == nil {
+				// Import rolled back its own body. Remove any legacy shapes
+				// installed for this sample without destroying a zero handle.
+				partial := *c
+				partial.body = nil
+				r.local.source = &partial
+			}
+			return w.omitProjection(r, err)
+		}
+	}
+	r.local.source = c
+	r.local.projectionFailed = false
+	return nil
+}
+
+// A loaded profile can still have holes at the requested destination. Do
+// this before removing either physical copy, using only destination handles.
+func (w *Worker) checkNavigationLanding(cfg NavigationAgentConfig, pos p.Vec3) error {
+	n := w.navigation
+	ctx := w.runCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	view, err := n.backend.Acquire(ctx, cfg.Profile)
+	if err != nil {
+		return err
+	}
+	if view == nil {
+		return p.ErrBusy
+	}
+	defer view.Release()
+	query, err := view.NewQuery(n.config.Limits)
+	if err != nil {
+		return err
+	}
+	point := surface.Vec3{X: float64(pos.X), Y: float64(pos.Y), Z: float64(pos.Z)}
+	tol := cfg.SupportTolerance
+	projected := query.Project(ctx, point, surface.ProjectionOptions{Horizontal: tol, Up: tol, Down: tol}, cfg.Filter)
+	if projected.Code != surface.Complete || projected.Location == nil || navDistance(point, projected.Location.Position()) > tol {
+		return errors.New("golem: teleport destination lacks navigation support")
+	}
+	if safety := n.regionalSafety(cfg.Profile); safety != nil && (!safety.SafeLocation(projected.Location) || !safety.SafeSegment(point, projected.Location.Position())) {
+		return p.ErrBusy
+	}
+	if n.backend.CurrentRevision(cfg.Profile) != view.Revision() {
+		return p.ErrBusy
+	}
+	return nil
+}
+
+func (w *Worker) finishServices(e Entity) {
+	id := e.EntityID()
+	if ps := w.physics; ps != nil && ps.agents[id] != nil {
+		a := ps.agents[id]
+		a.incarnation, _ = w.reg.Incarnation(id)
+		state, err := ps.world.Body(a.body)
+		if err != nil {
+			w.fault = err
+			return
+		}
+		ps.write(a, state, true)
+	} else {
+		if b := w.space0.collision; b != nil {
+			x, y := e.Position()
+			b.Update(id, float64(x), float64(y))
+		}
+		if b := w.space0.collision3D; b != nil {
+			if sp, ok := e.(registry.Spatial3DEntity); ok {
+				x, y, z := sp.Position3D()
+				b.Update(id, float64(x), float64(y), float64(z))
+			}
+		}
+	}
+}
+
+func (w *Worker) replicaPair(a, b int64) bool {
+	if w.replicas[a] == nil && w.replicas[b] == nil {
+		return false
+	}
+	return w.AuthorityGeneration(a) == 0 && w.AuthorityGeneration(b) == 0
+}

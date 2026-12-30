@@ -1,0 +1,4 @@
+entity: Walker
+vars:
+  steps: {tag: 1, type: uint32, sync: tick}
+  secret: {tag: 2, type: uint32, sync: tick, visibility: owner}

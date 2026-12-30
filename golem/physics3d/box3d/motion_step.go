@@ -1,11 +1,14 @@
 package box3d
 
 import (
+	"maps"
+
 	b "github.com/demiurgos-hub/box3d-go"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
 type motionContactState struct {
+	policy  map[p.ContactPair]contactPolicy
 	sensors map[[2]b.ShapeID]bool
 	current map[p.ContactPair]int
 	bodies  map[b.BodyID]b.MotionBodySample
@@ -25,7 +28,7 @@ func (s *motionContactState) bodyState(w *World, key p.BodyHandle, body *body) p
 	if sample, ok := s.bodies[body.id]; ok {
 		pose := p.Pose{Position: pp(sample.End.P), Rotation: pq(sample.End.Q)}
 		return p.BodyState{Handle: key, ID: body.desc.ID, Owner: body.desc.Owner, Mode: body.desc.Mode,
-			Pose: pose, Anchor: pose.Compose(body.desc.Anchor), CenterOfMass: pose.Transform(pv(body.id.GetLocalCenter())),
+			Pose: pose, Anchor: w.gameplayAnchor(key, body, pose), CenterOfMass: pose.Transform(pv(body.id.GetLocalCenter())),
 			LinearVelocity: pv(sample.LinearVelocity), AngularVelocity: pv(sample.AngularVelocity),
 			Mass: body.id.GetMass(), Enabled: body.id.IsEnabled(), Awake: body.id.IsAwake(), Support: body.support}
 	}
@@ -48,7 +51,7 @@ func motionSensorKey(a, z b.ShapeID) [2]b.ShapeID {
 }
 
 func (w *World) newMotionContactState() *motionContactState {
-	s := &motionContactState{sensors: map[[2]b.ShapeID]bool{}}
+	s := &motionContactState{sensors: map[[2]b.ShapeID]bool{}, policy: maps.Clone(w.policyContacts)}
 	for _, c := range w.sensorColliders {
 		for _, id := range c.shapes {
 			if !id.IsSensor() {
@@ -142,6 +145,13 @@ func (s *motionContactState) capturePrepared(w *World, sample b.MotionStepSample
 	// Its owned witness contributes a solid response, never a sensor overlap.
 	for _, c := range sample.ImpulseContacts {
 		captureContact(c, true)
+	}
+	for pair, event := range w.workerResting {
+		if _, observed := s.current[pair]; observed || !w.sleepingPair(pair) {
+			delete(w.workerResting, pair)
+			continue
+		}
+		add(event)
 	}
 	for _, event := range sample.SensorEvents.EndEvents {
 		delete(s.sensors, motionSensorKey(event.SensorShapeId, event.VisitorShapeId))

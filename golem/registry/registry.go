@@ -2,6 +2,7 @@ package registry
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -256,7 +257,15 @@ func (r *Registry) SetOwner(entityID, sessionID int64) bool {
 // space move.
 // If the entity implements Remover, OnRemove is called after deletion. No-op if
 // the ID doesn't exist.
-func (r *Registry) DeleteEntity(id int64) {
+func (r *Registry) DeleteEntity(id int64) { r.remove(id, true, true) }
+
+// Withdraw retires an entry without gameplay hooks. A view exit retains the
+// last accepted revision so re-entry at that same revision stays possible.
+// Pending spawns and structural history through that entry's addition are
+// retired so a later flush or grid update cannot read a migrated entity.
+func (r *Registry) Withdraw(id int64, exit bool) { r.remove(id, false, exit) }
+
+func (r *Registry) remove(id int64, deleted, exit bool) {
 	r.mu.Lock()
 	if _, pending := r.provisional[id]; pending {
 		delete(r.provisional, id)
@@ -275,14 +284,37 @@ func (r *Registry) DeleteEntity(id int64) {
 		delete(r.moveGen, id)
 		r.setSpaceLocked(id, 0)
 		r.dropMoveLocked(id)
-		r.despawned = append(r.despawned, id)
-		r.despawnedRevision = append(r.despawnedRevision, removalRevision(e))
+		if !deleted {
+			r.retirePendingLocked(id)
+		}
+		if exit {
+			rev := removalRevision(e)
+			if !deleted {
+				rev--
+			}
+			r.despawned = append(r.despawned, id)
+			r.despawnedRevision = append(r.despawnedRevision, rev)
+		}
 	}
 	r.mu.Unlock()
 
-	if exists {
+	if exists && deleted {
 		if rm, ok := e.(Remover); ok {
 			rm.OnRemove()
+		}
+	}
+}
+
+// Earlier lifetimes can share the same pointer or ID. Keep the recent
+// removal incremental, but make lagging readers reconcile from live state
+// instead of following an old addition into another Worker's simulation.
+func (r *Registry) retirePendingLocked(id int64) {
+	r.spawned = slices.DeleteFunc(r.spawned, func(e Entity) bool { return e.EntityID() == id })
+	for i := len(r.structLog) - 1; i >= 0; i-- {
+		if ev := &r.structLog[i]; ev.ID == id && ev.Kind == StructAdded {
+			r.structLog = slices.Delete(r.structLog, 0, i+1)
+			r.structLogBase += uint64(i + 1)
+			break
 		}
 	}
 }

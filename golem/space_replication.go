@@ -150,6 +150,7 @@ func (s *Server) clearSessionSpaceLocked(sessionID int64) {
 	delete(s.spaceAckPending, sessionID)
 	delete(s.spaceAnnouncing, sessionID)
 	delete(s.foiOrphanKnown, sessionID)
+	delete(s.exitAvatarView, sessionID)
 }
 
 // releaseSpaceGate ends stream-only delta and event delivery for a session
@@ -185,7 +186,11 @@ func (s *Server) releaseSpaceGate(sessionID int64, transition uint64) bool {
 // applySpaceAck handles a client's SpaceAck on the tick goroutine.
 // Acknowledgements of unknown or superseded transitions are ignored.
 func (s *Server) applySpaceAck(sessionID int64, transition uint64) {
-	s.releaseSpaceGate(sessionID, transition)
+	if !s.releaseSpaceGate(sessionID, transition) {
+		if t := s.eventualTrackers[sessionID]; t != nil {
+			t.acknowledgeRefresh(transition)
+		}
+	}
 }
 
 // storeSpaceAck records a client's SpaceAck for the next drainMessages. Only
@@ -298,6 +303,12 @@ func (s *Server) queueSpaceTransition(sessionID int64, transport golemnet.Transp
 	}()
 	scratch := tick.replicationScratch
 	datagramCapable := s.usesDatagramStateUpdates() && transport == golemnet.TransportWebTransport
+	if t := s.eventualTrackers[sessionID]; datagramCapable && t != nil {
+		// The real transition supersedes every earlier refresh. Its receipt
+		// has a new transition number and covers all carried entities.
+		t.receiptPending, t.receiptNeeded = false, false
+		clear(t.refreshes)
+	}
 	exits := make([][]byte, 0, len(diff.Exited))
 	for _, id := range diff.Exited {
 		if datagramCapable {

@@ -498,8 +498,9 @@ func TestAvatarUnlinkPreservesReservationsAndReplacementIndexes(t *testing.T) {
 	if s.sessionAvatar[2] != 20 {
 		t.Fatal("reservation release removed committed avatar")
 	}
-	if _, ok := s.takeAvatarBySession(1); ok {
-		t.Fatal("pending reservation returned as avatar")
+	s.cleanupAvatarOnDisconnect(1)
+	if s.sessionAvatar[1] != avatarSpawnPending {
+		t.Fatal("disconnect released pending reservation")
 	}
 }
 

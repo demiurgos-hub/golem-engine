@@ -77,6 +77,7 @@ func (s *Server) appendEntityResyncFrames(
 	stayed []int64,
 	tick *replicationTick,
 	streamFrames [][]byte,
+	replicas *replicaStreamBatch,
 ) ([][]byte, error) {
 	if len(requested) == 0 {
 		return streamFrames, nil
@@ -96,7 +97,9 @@ func (s *Server) appendEntityResyncFrames(
 			return streamFrames, fmt.Errorf("entity resync full update for entity %d: %w", id, err)
 		}
 		if ok {
+			s.eventualTracker(sessionID).refreshEntity(id)
 			streamFrames = append(streamFrames, frame)
+			replicas.record(s, id, replicaResync, len(frame))
 		}
 	}
 	return streamFrames, nil

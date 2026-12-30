@@ -8,11 +8,123 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Use `Worker.OnSnapshotPrepare` and `Worker.OnSnapshotCapture` to save game data on the same local ticks as persistent entities. Check `Snapshotting()` under the game's exchange admission lock, drain both sides of outstanding transactions, and stage external records by capture ID. `CaptureSnapshotWithID` and `CaptureSnapshotOnTickWithID` return that ID with the bytes. Regenerate Go server bindings for the matching runtime helpers.
+- Add named binary game data with `SnapshotCapture.PutBlock` and register `Server.OnSnapshotRestore` before loading. Saves with blocks use format 4 and require a block-aware reader. Files without blocks retain their earlier formats. Hooked live captures have a ten-second preparation and capture deadline by default, configurable with `ServerConfig.SnapshotCaptureTimeout`.
+- Use `BindAvatar` to attach a session to a live character that stays in the world on disconnect. `UnbindAvatar` keeps the character. `TakeOverAvatar` transfers control from an expected session and removes its view while leaving the connection open. `SpawnAvatar` retains its automatic deletion policy.
+- Route an unbound session after login with `Worker.MoveSession` or follow an existing character with `MoveSessionToEntity`. The destination callback runs before queued input resumes, without another connect event.
+- Use `Worker.TeleportOnTick` to apply the result of a group teleport on the destination tick after success or the source tick after rejection. A rejected submission returns an error immediately.
+- Monitor progress through `Worker.LastTickCompleted` and `Server.WorkerHealth`. Admin `/stats` reports each Worker. Partitioned `/ready` and `POST /snapshot` return HTTP 503 after ten seconds without tick completion. Set `AdminOptions.WorkerStallTimeout` to change this threshold or opt in on ordinary servers.
+
+- Use `Server.WireTick()` or `Worker.WireTick()` for client-facing timestamps that survive a region change. They return zero until the first server tick stamp is published and when tick transmission is disabled. Continue using `Tick()` for local simulation time.
+- Call `Worker.TakeReplicaStats()` on the tick for interval counts of compact records, reliable fallbacks, loss recovery and traffic between Workers.
+
+- Define internal Worker commands in `schemas/worker_commands/` or set `worker_command_schema` in `golem.yaml`. Regenerate the Go server bindings to use `rt.WorkerCommands` for entity or Worker destinations. Client bindings and wire fingerprints stay unchanged.
+- Add `reply` to a Worker command to request a typed result asynchronously. Use the generated `Request…From` method to follow a source entity across transfers. Requests default to a five-second timeout when the context has no deadline.
+
+- Implement `PhysicsTransferReceiver.OnPhysicsTransfer` to rebind Box3D body, collider, joint and shape handles after a Worker transfer. Partitioned physics worlds must support `physics3d.AssemblyWorld`, `ParkAssembly` and `ResumeAssembly`. Ordinary games can still teleport a standalone body in place.
+
+- Use Chipmunk's `AddJoint` with a `JointDesc` to create managed constraints. Use `Joint` to resolve a `JointID` on its current backend. Directly registered Resolv shapes now support staged placement checks and transfer with their filters and trigger settings.
+
+- Keep vehicles, occupants and other related entities together with `Worker.SetAuthorityGroup`. Query the lead with `AuthorityGroup` and remove explicit links with `RemoveAuthorityGroup`. The lead controls region changes. Teleporting it moves the entire group and rejects the move if any member cannot land.
+- Box3D can capture and import complete jointed assemblies, including helper bodies and shared collider shapes. A hinge anchored to static geometry keeps its gameplay pivot fixed when the body anchor is at the hinge.
+
+- Use `golem.SendRequest(srv.Worker(), ...)` on an ordinary server. Requests run on the owning tick, follow handoffs in order and expire if the entity is deleted. `WorkerMessagingStats()` reports delivery and queue activity.
+- Use `Worker.TakeCommandQueueStats()` to measure peak inbox depth and capacity rejections over a reporting interval, including messages moved by handoffs.
+
+
+- On Linux, set `ServerConfig.DedicatedWorkerCores` to give each simulation Worker a separate physical core within the game process. Use `WorkerCPUs` for explicit placement or `GOLEM_WORKER_CPUS` with `ServerConfigFromEnv`. Unsupported layouts log a warning and use normal scheduling.
+
+- Use `golem.NewPartitionedServer` to divide one continuous map between independently ticking Workers in one process. A shared Gateway keeps players connected across region changes and direct teleports. Set fixed Voronoi sites and a Worker visibility margin in Go. Cross-border physics is approximate. Inspector and transfers between Spaces remain unavailable on partitioned servers.
+- Save and restore persistent entities across Workers with the parent Server. Use `SaveSnapshotOnTick` or `CaptureSnapshotOnTick` during play and `SaveSnapshot` or `CaptureSnapshot` before startup or after shutdown. Each Worker captures on its own tick. A handoff waits if only one participant has captured. Sessions, physics bodies, navigation intents and queued commands are excluded.
+- Restore space-zero snapshots on a different partition layout. Saved members follow their saved lead. When a lead is absent, its members restore independently. Files with explicit links use version 3 and require a partitioned server, which can have a single site. Ungrouped space-zero saves retain version 1. Strict and content-pinned restoration publish all Workers together.
+- Regenerate Go server bindings with `golem-bake` and use `NewRuntime(parent).Host` for startup restore, autosave, admin saves and shutdown saves. Continue installing gameplay handlers with `NewWorkerRuntime` on each Worker.
+- Iterate over a Worker's remote entities with `for view := range w.Replicas()` during the tick. Each view contains an owned copy of public state.
+- Bind generated Go command, event and removal helpers to a Worker with `NewWorkerRuntime`. Existing single-Worker games keep their current bindings and wire format.
+
 - Use `nav/avoidance.Solver` to choose speed-limited velocities for nearby moving and stationary discs with configurable priorities and neighbor limits.
 
 - Use `nav/agent.Agent.DesiredVelocity` and `StepWithVelocity` to steer a follower around moving obstacles or pause on its route. Existing `Step` callers retain their original route following.
 
+### Changed
+
+- **Breaking for custom partitioned 3D detectors.** Add `CaptureRetirement(id int64) func()`. The returned function removes only the registration it captured. Replace the registration identity on `Add` or `Set` and preserve it on `Update`. The built-in SimpleBackend implements this contract. Ordinary collision backends are unchanged.
+- Groups finish game-controlled navigation traversals on their current Worker. Cross-Worker teleports return `ErrWorkerBusy` while a member is traversing. Finish the action or stop navigation before retrying.
+- After an automatic crossing is refused, moving entities retry after at least 250 ms and stationary entities after one second, rounded up to simulation ticks. A different destination or admission policy allows an earlier attempt. A recalled crossing waits for the stalled destination to complete a tick.
+- Queue logins in the game or an external service. Same-Worker session moves now share the arrival budget and FIFO ordering. Restart a server whose Worker remains stalled. Migration does not provide failover.
+
+- **Breaking for server meshing.** Replace `Worker.OnDeparture` with `OnTransferSuspend` and restore local indexes in `OnTransferReturn` if a landing fails. `OnArrival` follows handle remapping on success. A suspended group keeps its IDs and objects but pauses simulation. Messages follow the original lifetimes. Local teleports retain their existing behavior.
+- Workers now accept region crossings, teleports and logins at the start of their own ticks. Each landing and its callback run on the same tick. A soft budget of one quarter of a tick (5 ms at 50 Hz) spreads bursts across ticks. An admitted move can pause while the destination is busy. Handle `ErrWorkerBusy` at admission. An expensive callback can still overrun its own Worker. Snapshot hooks run after pending entity transfers settle on the affected Workers.
+- **Breaking for monitoring.** Replace `SlotWait*` and `Priority*` samples with queue depth, queue time, transit time, installation, restoration, settlement and callback timing from `Worker.Stats` and `TakeHandoffStats`. Use `Server.AuthoritativeCount()` to include suspended entities and `WorkerHealth.ActiveMigration` to identify a stalled installation.
+- Upgrade physics and collision modules alongside the engine. Partitioned 2D adapters now implement `collision.MigrationBackend`. Replace `PrepareTransfer` with `PrepareLocal` for local teleports and `ExportMigration` for regional moves. Detection-only 3D adapters must export overlap evidence and validate placement against it. Incompatible adapters fail at startup.
+
+- WebTransport reuses a lookup table across clients to check unacknowledged fields and keeps previously encoded records when one entity needs extra fields.
+- Partitioned games skip repeated authority lookups for immediate commands to the same local entity. Each command still checks its sender's current ownership.
+
+- A moving trailer across a Worker boundary no longer resends unchanged border entities to existing viewers. Full replica updates with a shared view can use concurrent WebSocket submission.
+
+- Network writers drain separate session queues. During a Worker tick, local stream events can share a writer wake with that tick’s state updates. Event ordering is unchanged.
+- Partitioned servers skip publication work for entities outside peer visibility and batch stream writer wakeups until the Worker finishes replication. When a player changes Workers, both stream and datagram replication refresh only that player's view.
+
 ### Fixed
+
+- Box3D keeps simulating when a sliding mesh platform passes a parked body and the exact contact time cannot be resolved. As with rotating platforms, it checks contact at the physics sample boundary. Parking on uneven terrain preserves resting contacts, and a refused crossing no longer causes expensive replay of dynamic contacts.
+- Immediate reversals, replacement IDs and replica updates no longer collide with old parked assemblies or lose their new registrations. Box3D protects private shapes and publishes query-ready worlds before callbacks.
+- A recoverable suspension failure restores source access before return hooks. An irrecoverable physics restoration stops the Worker and prevents a final entity save from replacing the last good snapshot.
+- Competing sources, crossings, teleports and login moves share available suspension slots. Following a moving login target preserves the detached view and pending input through reassignment.
+- Ordered player inputs wait across unrelated migrations. Commands sent to an entity returning home use its source handlers. Handoff statistics separate recalls, admission capacity refusals, rejections and callback time.
+
+- Disconnecting during a pending login move no longer triggers a timing adjustment for the abandoned move.
+- Sessions moving between regions now clear previously removed views reliably, including private avatar state after takeover or unbinding.
+- On servers with snapshot hooks, synchronous captures that overlap another capture or its write submission now return an error matching `ErrSnapshotNotReady`. Retry on a later tick. This prevents an older queued save from replacing a newer direct save.
+- Reusing an entity ID on the same Worker across its snapshot tick no longer rejects a valid save. Ambiguous reuse across Workers still fails.
+- `LoadSnapshot` reserves recognized entity IDs before spawning so helper entities receive fresh IDs. On partitioned servers, groups created by `OnSpawn` keep their members and take precedence over conflicting saved links.
+
+- Standalone navigation builds use the same tile-border projection correction as the development build. Equally near surfaces within the baked climb height resolve to the highest support. Larger separations still require a floor hint.
+
+- WebTransport clients no longer miss a reliable ownership or recovery update when a newer datagram arrives first. The server keeps updates for the affected entities on the stream until the client acknowledges the refresh.
+- WebTransport updates now repeat outstanding fields when newer packets could overtake them. Slow connections can use more bandwidth for retries and ordered refreshes. Existing clients acknowledge each refresh batch automatically.
+
+- Cross-Worker events can reach existing viewers during `OnRemove`. A new viewer becomes eligible after the spawn batch enters its reliable queue. Worker world-data pushes now include assigned connections awaiting `OnConnect`.
+
+- Replication reports refused reliable batches when a connection closes or its send queue fills. Traffic counters exclude those batches.
+
+- Chipmunk pivots report the moving body position by default. To report a door's stationary hinge instead, set `GameplayPivot: true` on its managed static pivot. Kinematic facing stays under game control.
+- Chipmunk and Resolv preserve existing overlaps across ordinary crossings, validate newly applicable schema colliders and honor explicit teleport tolerances. Chipmunk wakes teleported assemblies. Unrelated native collision handlers no longer block a transfer.
+
+- Box3D preserves ordinary hinge behavior and older checkpoints. Removing or disabling a hinge keeps the accepted pose valid. Existing single-Worker games can still reset jointed parts outside explicit groups.
+- Box3D transfers preserve sleeping contacts and apply each assembly's placement allowance to helper bodies. Teleports wake enabled movable bodies. Queued operations against retired replica handles no longer stop the server.
+
+- The 3D overlap detector preserves existing contacts during ordinary crossings and installs schema colliders when an entity first enters a region with a configured detector. New obstructions still block transfers.
+
+- Passengers crossing with a group keep their view of nearby entities through the first destination tick. A rejected crossing keeps the avatar's field of interest active beyond its Worker's border.
+
+- Consecutive player commands to a remote Worker can now execute in order in the same tick. A queued boarding command can grant control before a local driving command runs. Remote player traffic leaves a quarter of the inbox reserved for server commands.
+
+- Two occupied vehicles joined for towing can cross together. The lower explicit lead ID controls the combined assembly until detachment. Check `Worker.Stats().LastRejection` for the cause of a failed handoff.
+
+- Creating another generated command router on a Worker leaves its active handlers intact. Bound stream handlers report each failed command in a packet. Default partitioned command logs are limited to one message per session per second. Regenerate the Go server bindings for these changes.
+
+- Deleting a group member during a handoff now leaves it available through the last arrival callback. The destination then removes it. Reusing an ID during `OnSpawn` no longer loses the replacement's authority.
+
+- WebTransport clients receive compact datagram updates for entities on other Workers when the baseline and visibility match. Missing baselines and unrecoverable losses still use reliable state.
+- Partitioned servers now honor `LogReplicationStats` and `GOLEM_LOG_REPLICATION_STATS`. The parent Server and admin endpoint report combined replication counts and the lowest completed Worker tick.
+- Linux dedicated-core placement falls back to ordinary scheduling when the proposed CPU mask could reduce Go's parallelism. The warning explains how to configure a compatible limit.
+
+- Continuing 2D overlaps and 3D physics contacts retain their history when authority changes. Enable contact callbacks on each participating Worker. A remote 2D partner exposes only public state. A game still decides which authoritative entity applies an effect.
+- A successful `Worker.Teleport` cancels a registered `NavAgent` path on ordinary servers. A rejected teleport keeps the original path.
+
+- Players can command owned entities on other Workers, including units outside the player's field of interest. Regenerate the partitioned game's Go server bindings and register handlers on every Worker. Existing clients and ordinary single-Worker bindings remain compatible. Ordered commands wait for prior remote execution, which can add tick latency.
+
+- Chipmunk and Resolv keep a replacement local shape when an older remote copy leaves view or fails a correction.
+
+- `SessionsKnowing` and generated field-of-interest events now include players on every Worker that knows the entity. Visibility survives rapid handoffs until the receiving Worker reconciles the session. Remove manual unions of Worker audiences.
+- Worker broadcasts, including raw datagrams and world-data pushes, reach only assigned sessions. Use the parent Server for a game-wide broadcast.
+
+- Partitioned games now report the Worker and missing transfer capability when an old collision or physics adapter would lose bodies during handoff. Update the adapter module alongside the Engine. Single-Worker games can keep existing adapters.
+
+- The admin `/stats` endpoint works on partitioned servers. Golem Deploy can read authoritative entity counts, replication activity and task counters across Workers.
+
+- The Go client defers entity cleanup when a disconnect overlaps an inbound update. Concurrent Chipmunk worlds now serialize body allocation to protect the underlying library's ID counter.
 
 - Steering retains the requested speed limit when the follower repairs its route after displacement or a mesh update.
 

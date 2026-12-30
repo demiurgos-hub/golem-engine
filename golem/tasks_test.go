@@ -1542,7 +1542,7 @@ func TestTickPhaseOrderWithAsyncAndSession(t *testing.T) {
 		order = append(order, label)
 		mu.Unlock()
 	}
-	done := make(chan struct{})
+	firstTick := make(chan []string, 1)
 	gate := make(chan struct{})
 	ready := make(chan struct{})
 
@@ -1554,12 +1554,13 @@ func TestTickPhaseOrderWithAsyncAndSession(t *testing.T) {
 	srv.OnMessage(func(*Session, []byte) { record("session") })
 	srv.OnTick(func(float64, *Server) { record("onTick") })
 	srv.OnUpdates(func([][]byte) { record("replication") })
-	srv.OnTickEnd(func(uint64, time.Duration) {
-		record("onTickEnd")
-		select {
-		case <-done:
-		default:
-			close(done)
+	srv.OnTickEnd(func(tick uint64, _ time.Duration) {
+		if tick == 1 {
+			// The next tick may start before the test goroutine wakes up.
+			mu.Lock()
+			order = append(order, "onTickEnd")
+			firstTick <- append([]string(nil), order...)
+			mu.Unlock()
 		}
 	})
 	srv.OnTickStart(func(tick uint64) {
@@ -1587,14 +1588,12 @@ func TestTickPhaseOrderWithAsyncAndSession(t *testing.T) {
 	srv.msgQueue <- pendingMsg{kind: msgMessage, sess: &Session{ID: 1}, data: []byte{1}}
 	close(gate)
 
+	var got []string
 	select {
-	case <-done:
+	case got = <-firstTick:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for tick end")
 	}
-	mu.Lock()
-	got := append([]string(nil), order...)
-	mu.Unlock()
 	want := []string{"onTickStart", "completion", "post", "session", "entity", "onTick", "collision", "replication", "onTickEnd"}
 	if len(got) != len(want) {
 		t.Fatalf("order=%v, want %v", got, want)

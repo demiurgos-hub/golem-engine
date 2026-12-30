@@ -108,17 +108,18 @@ type physicsService struct {
 	restoring            bool
 	fault                error
 	onContact            PhysicsContactFunc
+	contactHistory       *physicsContactHistory
 	observe              func(PhysicsFrameMetrics)
 	geometry             map[string]*content.Instance
 	geometryIdentities   map[string]PhysicsGeometryIdentity
 	geometryPending      map[string]PhysicsGeometryPending
 	trajectories         map[int64]*physicsTrajectory
 	trajectoryGeneration uint64
-	// retireEpoch advances whenever MoveToSpace destroys bodies of this world.
+	// retireEpoch advances on space transfers, Worker transfers and replica removal.
 	retireEpoch uint64
-	// retired maps each source body handle a transfer destroyed to the
+	// retired maps each handle a transfer or replica removal destroyed to the
 	// retireEpoch that destruction started. A queued command whose error
-	// consists only of physics3d.StaleHandleErrors for such bodies, and that
+	// consists only of physics3d.StaleHandleErrors for such handles, and that
 	// was queued before that epoch, is dropped instead of faulting. An entry
 	// goes once no queued command predates it (drain), on restore and on stop.
 	retired map[p.Handle]uint64
@@ -132,8 +133,14 @@ type physicsService struct {
 // fails once Run has started, when space 0 already has a world, or when the
 // world already serves another space. The server closes it on shutdown. Legacy
 // collision backends may coexist for other entities.
-// Space(id).SetPhysicsWorld configures other spaces.
+// Space(id).SetPhysicsWorld configures other spaces. Partitioned Workers
+// require a world implementing physics3d.AssemblyWorld for replica projection,
+// placement checks and migration of connected bodies.
 func (s *Server) SetPhysicsWorld(world p.World) error {
+	if s.Partitioned() && s.worker == nil {
+		return ErrPartitioned
+	}
+
 	return s.setPhysicsWorld(0, world)
 }
 
@@ -146,8 +153,21 @@ func (s *Server) setPhysicsWorld(space SpaceID, world p.World) error {
 	if s.life != lifecycleCreated || s.runtime(space).phys() != nil {
 		return errors.New("golem: configure physics once before Run")
 	}
+	if s.Partitioned() {
+		if s.worker == nil {
+			return ErrPartitioned
+		}
+		if err := s.worker.validateBackend(world); err != nil {
+			return err
+		}
+	}
 	if owner, shared := s.serviceOwner(space, world, physicsWorldOf); shared {
 		return fmt.Errorf("golem: physics world already serves space %d", owner)
+	}
+	if s.Partitioned() {
+		if fixtures, ok := world.(interface{ EnableWorkerHingePivots() }); ok {
+			fixtures.EnableWorkerHingePivots()
+		}
 	}
 	rt := s.ensureRuntime(space)
 	rt.physics = &physicsService{server: s, space: rt, world: world, agents: make(map[int64]*physicsAttachment), bodies: make(map[p.BodyHandle]int64)}
@@ -300,14 +320,52 @@ func (s *Server) foreignPhysicsBody(ps *physicsService, body p.BodyHandle) error
 }
 
 // DetachPhysics destroys an attachment and its owned body. It is idempotent.
+// Remove explicit group links first. On partitioned Workers, release any
+// physical joints too. Deleting the entity still cleans up its attachment.
 // During accepted-frame callbacks of the entity's space it queues removal for
-// the next tick. It returns an error wrapping physics3d.ErrBusy during a space
+// the next tick, skipped if the body is replaced or becomes grouped.
+// It returns an error wrapping physics3d.ErrBusy during a space
 // transfer (SpaceTransfer.RebuildPhysics and MoveShapes).
 func (s *Server) DetachPhysics(id int64) error {
 	if err := s.transferBusy("DetachPhysics"); err != nil {
 		return err
 	}
-	return s.runtimeOf(id).phys().detachEntity(id)
+	ps := s.runtimeOf(id).phys()
+	if ps == nil || ps.agents[id] == nil {
+		return nil
+	}
+	if err := s.checkIndividualPhysicsChange(id); err != nil {
+		return err
+	}
+	return ps.detachEntity(id)
+}
+
+// Ordinary games may reset jointed parts individually until they opt into
+// explicit groups. An explicit link can be reached through another body.
+func (s *Server) checkIndividualPhysicsChange(id int64) error {
+	w := s.worker
+	if w == nil {
+		return nil
+	}
+	if w.transferring || w.outgoing[id] != nil {
+		return ErrWorkerBusy
+	}
+	if !s.Partitioned() && len(w.groups) == 0 {
+		return nil
+	}
+	component, err := w.resolveGroup(id, nil)
+	if err != nil {
+		return err
+	}
+	if s.Partitioned() && component.grouped() {
+		return ErrAuthorityGroup
+	}
+	for _, m := range component.members {
+		if w.groups[m.id] != nil {
+			return ErrAuthorityGroup
+		}
+	}
+	return nil
 }
 
 func (ps *physicsService) detachEntity(id int64) error {
@@ -318,6 +376,12 @@ func (ps *physicsService) detachEntity(id int64) error {
 		body := ps.agents[id].body
 		return ps.queue(func(p.World) error {
 			if a := ps.agents[id]; a != nil && a.body == body {
+				if err := ps.server.checkIndividualPhysicsChange(id); err != nil {
+					if errors.Is(err, ErrAuthorityGroup) || errors.Is(err, ErrAuthority) || errors.Is(err, ErrWorkerBusy) {
+						return nil
+					}
+					return err
+				}
 				return ps.detach(id, p.Deleted)
 			}
 			return nil
@@ -384,6 +448,9 @@ func (s *Server) SetPhysicsControllerVelocity(id int64, velocity p.Vec3) error {
 
 // TeleportPhysics sets the gameplay anchor, preserving the body-local anchor
 // transform. It synchronizes query visibility and entity bindings together.
+// Explicit groups and partitioned jointed bodies require Worker.Teleport on
+// the lead. Ordinary servers may still reset ungrouped jointed parts directly.
+// Box3D wakes enabled movable bodies after successful placement.
 // The complete solid volume must pass zero-penetration placement admission.
 // Call before a frame, never from accepted-frame callbacks; queue a Server.Post
 // callback there instead. The next navigation pass revalidates actual support.
@@ -395,6 +462,7 @@ func (s *Server) TeleportPhysics(id int64, anchor p.Pose) error {
 // tolerance. This explicit teleport checks final placement, cancels active timed
 // intent, and does not sweep intervening space. ExternalPose movement should use
 // StartPhysicsTrajectory. Rejection changes neither body/entity poses nor intent.
+// The same group restrictions as TeleportPhysics apply.
 func (s *Server) TeleportPhysicsWithPolicy(id int64, anchor p.Pose, policy PhysicsPlacementPolicy) error {
 	ps := s.runtimeOf(id).phys()
 	if err := ps.mutable(); err != nil {
@@ -407,6 +475,9 @@ func (s *Server) TeleportPhysicsWithPolicy(id int64, anchor p.Pose, policy Physi
 	if !anchor.Valid() {
 		return p.ErrInvalid
 	}
+	if err := s.checkIndividualPhysicsChange(id); err != nil {
+		return err
+	}
 	pose := anchor.Compose(a.localAnchor.Inverse())
 	if err := ps.world.Synchronize(); err != nil {
 		return err
@@ -414,7 +485,17 @@ func (s *Server) TeleportPhysicsWithPolicy(id int64, anchor p.Pose, policy Physi
 	if err := ps.validatePlacement(a.body, pose, policy); err != nil {
 		return err
 	}
-	if err := ps.world.SetPose(a.body, pose); err != nil {
+	return ps.commitTeleportBody(id, a, pose)
+}
+
+func (ps *physicsService) commitTeleportBody(id int64, a *physicsAttachment, pose p.Pose) error {
+	set := ps.world.SetPose
+	if world, ok := ps.world.(interface {
+		TeleportBody(p.BodyHandle, p.Pose) error
+	}); ok {
+		set = world.TeleportBody
+	}
+	if err := set(a.body, pose); err != nil {
 		return err
 	}
 	if err := ps.world.Synchronize(); err != nil {
@@ -453,6 +534,10 @@ func (ps *physicsService) validatePlacement(body p.BodyHandle, pose p.Pose, poli
 
 // OnPhysicsContact registers space 0's accepted-frame and terminal shutdown
 // callback. Call at startup. Shutdown callbacks cannot queue further commands.
+// On partitioned servers, register on each Worker. An overlap continued by
+// a replacement body reports Stay with the new collider handles. An unmatched
+// handoff reports a zero-force Exit with the last observed (retired) pair.
+// A pair is delivered once per Worker even when both owners are local.
 func (s *Server) OnPhysicsContact(fn PhysicsContactFunc) error {
 	return s.space0.physics.setContactCallback(fn)
 }
@@ -462,6 +547,11 @@ func (ps *physicsService) setContactCallback(fn PhysicsContactFunc) error {
 		return err
 	}
 	ps.onContact = fn
+	if fn == nil {
+		ps.contactHistory = nil
+	} else if ps.server.Partitioned() && ps.contactHistory == nil {
+		ps.contactHistory = newPhysicsContactHistory()
+	}
 	return nil
 }
 
@@ -484,14 +574,12 @@ func (ps *physicsService) setFrameObserver(fn func(PhysicsFrameMetrics)) error {
 // QueuePhysicsCommand schedules a command on space 0's world for the next tick's
 // input boundary. The queue is bounded by PostQueueCapacity and never executes
 // recursively. It is tick-owned; use Server.Post when submitting from another
-// goroutine. A command error faults the space (Run ends), except a
-// *physics3d.StaleHandleError naming a body that MoveToSpace removed from this
-// world after the command was queued: that command addressed a moved body and
-// is dropped. Any other error, including a stale handle the transfer did not
-// retire, an ErrStale without a handle, or such a stale handle joined with
-// another failure (errors.Join, several %w), still faults. Collider and joint
-// handles destroyed with a moved body are not recognized: a command that fails
-// on one of those alone still faults.
+// goroutine. A command error faults the space and ends Run unless it consists
+// entirely of *physics3d.StaleHandleErrors for handles retired by a transfer
+// or replica removal after this command was queued. Such a command is dropped.
+// MoveToSpace retires body handles. Worker transfers and replica removals also
+// retire destroyed collider, joint and private shape handles. An unrelated
+// stale handle, a bare ErrStale or any additional failure still faults.
 func (s *Server) QueuePhysicsCommand(command PhysicsCommand) error {
 	return s.space0.physics.queue(command)
 }
@@ -734,6 +822,9 @@ func (ps *physicsService) step(dt float64) (stepErr error) {
 	if err := n.validateFrame(f); err != nil {
 		return err
 	}
+	if ps.contactHistory != nil && len(ps.contactHistory.pending) != 0 {
+		ps.restoreRestingContacts()
+	}
 	ps.stepping = true
 	defer func() { ps.stepping, ps.dispatching = false, false }()
 	solveStarted := NavigationNow()
@@ -821,9 +912,7 @@ func (ps *physicsService) step(dt float64) (stepErr error) {
 	if f != nil {
 		n.commitResults(f, accepted)
 	}
-	if ps.onContact != nil && len(result.Events) > 0 {
-		ps.onContact(append([]p.ContactEvent(nil), result.Events...))
-	}
+	ps.dispatchPhysicsContacts(&result)
 	return nil
 }
 
@@ -861,16 +950,19 @@ func (ps *physicsService) stop() {
 	ps.trajectories = nil
 	ps.geometry, ps.geometryIdentities, ps.geometryPending = nil, nil, nil
 	if world, ok := ps.world.(p.ShutdownWorld); ok {
+		var revision uint64
+		if ps.contactHistory != nil && len(ps.contactHistory.pending) > 0 {
+			revision = ps.world.Metrics().Revision
+		}
 		events, err := world.CloseWithEvents()
 		if err != nil {
 			ps.fault = err
 		}
-		if ps.onContact != nil && len(events) != 0 {
-			ps.onContact(append([]p.ContactEvent(nil), events...))
-		}
+		ps.dispatchPhysicsContacts(&p.FrameResult{ID: ps.server.tick, Revision: revision, Events: events})
 	} else if err := ps.world.Close(); err != nil {
 		ps.fault = err
 	}
+	ps.contactHistory = nil
 }
 
 func validPhysicsState(state p.BodyState) bool {

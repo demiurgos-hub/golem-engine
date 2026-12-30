@@ -200,6 +200,9 @@ func (s *Server) eventualChangeForSession(sessionID int64, ch eventualStateChang
 	if s.viewForSession(sessionID, e) == authoritativeView {
 		return ch, true
 	}
+	if r, ok := e.(*replica); ok && r.suppressPublic {
+		return eventualStateChange{}, false
+	}
 	if ch.full {
 		return eventualStateChange{id: ch.id, full: true, public: true}, true
 	}
@@ -234,6 +237,17 @@ func (s *Server) streamDeltaForSession(sessionID, entityID int64, authDelta []by
 			return nil, false, nil
 		}
 		return wrapped, true, nil
+	}
+	if r, ok := e.(*replica); ok {
+		if r.suppressPublic {
+			publicCache[entityID] = nil
+			return nil, false, nil
+		}
+		if r.incremental {
+			wrapped := s.listener.Wrap(r.sample.publicDelta)
+			publicCache[entityID] = wrapped
+			return wrapped, true, nil
+		}
 	}
 	scoped := e.(registry.OwnerScopedEntity)
 	deltaEnt, ok := e.(registry.ReplicationDeltaEntity)
@@ -338,7 +352,9 @@ func (s *Server) appendOwnershipRefreshFrames(
 		}
 		cache := fullFrameCache{authoritative: authCache, public: publicCache}
 		if ref.clearOwner == sessionID {
-			s.clearEventualEntity(sessionID, entityID)
+			if t := s.eventualTrackers[sessionID]; t != nil {
+				t.refreshEntity(entityID)
+			}
 			frame, err := s.wrappedFullForView(e, publicView, &cache)
 			if err != nil {
 				return streamFrames, fmt.Errorf("ownership clear public full for entity %d: %w", entityID, err)
@@ -349,7 +365,9 @@ func (s *Server) appendOwnershipRefreshFrames(
 		// have moved on off the tick goroutine since the refresh was taken, and
 		// that later change queued its own refresh for the next pass.
 		if ref.newOwner == sessionID && ref.newOwner != 0 && s.sessionOwnsEntity(sessionID, entityID) {
-			s.clearEventualEntity(sessionID, entityID)
+			if t := s.eventualTrackers[sessionID]; t != nil {
+				t.refreshEntity(entityID)
+			}
 			frame, _, err := s.wrappedFullForRecipient(e, sessionID, authoritativeView, &cache)
 			if err != nil {
 				return streamFrames, fmt.Errorf("ownership grant full for entity %d: %w", entityID, err)

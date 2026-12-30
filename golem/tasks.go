@@ -124,6 +124,7 @@ const (
 	lifecycleRunning
 	lifecycleStopping
 	lifecycleStopped
+	lifecycleRestoring // partitioned parent only, returns to created before Run
 )
 
 const (
@@ -157,6 +158,10 @@ type taskCompletion struct {
 // Pipeline counters are exposed by TaskStats / Server.TaskStats
 // (PostsAccepted, PostsExecuted, PostsRejectedFull, QueuedPosts).
 func (s *Server) Post(fn func(*Server)) error {
+	if s.Partitioned() && s.worker == nil {
+		return ErrPartitioned
+	}
+
 	if fn == nil {
 		return errors.New("golem: Post requires non-nil callback")
 	}
@@ -217,6 +222,10 @@ func (s *Server) Post(fn func(*Server)) error {
 // executed). Rejected submissions never open the gate and are not counted as
 // accepted.
 func (s *Server) SubmitTask(ctx context.Context, work func(context.Context) error, complete func(*Server, error)) error {
+	if s.Partitioned() && s.worker == nil {
+		return ErrPartitioned
+	}
+
 	if ctx == nil {
 		return errors.New("golem: SubmitTask requires non-nil context")
 	}
@@ -411,6 +420,11 @@ func (s *Server) markLifecycleStopping() {
 	s.lifeMu.Lock()
 	if s.life == lifecycleRunning {
 		s.life = lifecycleStopping
+		s.messagesStopped.Store(true)
+		if s.gateway != nil && s.gateway.root == s && s.gateway.snapshots.stop != nil {
+			close(s.gateway.snapshots.stop)
+			s.failSnapshotRequestsLocked()
+		}
 	}
 	s.lifeMu.Unlock()
 }
@@ -420,6 +434,15 @@ func (s *Server) markLifecycleStopping() {
 // and panic paths via defer.
 func (s *Server) finalizeLifecycle() {
 	s.markLifecycleStopping()
+	if s.gateway != nil && s.gateway.root == s {
+		s.gateway.snapshots.writers.Wait()
+	}
+	if !s.Partitioned() && s.worker != nil {
+		clear(s.worker.outgoing)
+		s.worker.teleports = nil
+		s.worker.teleportCount = 0
+	}
+	s.discardWorkerMessages()
 	if s.runCancel != nil {
 		s.runCancel()
 	}

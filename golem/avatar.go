@@ -8,7 +8,7 @@ import (
 // the entity / FOI. Entity IDs from the server counter are always positive.
 const avatarSpawnPending int64 = -1
 
-// AvatarOptions configures optional FOI assignment when spawning a session avatar.
+// AvatarOptions configures spawning or binding an avatar. Space must match an existing entity.
 type AvatarOptions struct {
 	// FOIRadius is the interest radius centred on the avatar entity.
 	// When > 0, SpawnAvatar assigns FOI (requires CellSize > 0). When 0, no FOI
@@ -33,10 +33,18 @@ func (s *Server) SpawnAvatar(sess *Session, e Entity, opts AvatarOptions) error 
 	if sess == nil {
 		return fmt.Errorf("golem: SpawnAvatar requires a non-nil session")
 	}
+	if err := s.checkFOI(opts.FOIRadius, opts.FOIMargin); err != nil {
+		return err
+	}
 	if opts.FOIRadius < 0 {
 		return fmt.Errorf("golem: SpawnAvatar FOIRadius must be >= 0")
 	}
 
+	if s.Partitioned() {
+		if r := s.worker.localSessions[sess.ID]; r != nil && r.move != nil {
+			return ErrWorkerBusy
+		}
+	}
 	if err := s.reserveAvatarSlot(sess.ID); err != nil {
 		return err
 	}
@@ -222,18 +230,6 @@ func (s *Server) clearAvatarByEntity(entityID int64) {
 	}
 }
 
-// takeAvatarBySession removes and returns the avatar entity ID for sessionID.
-func (s *Server) takeAvatarBySession(sessionID int64) (entityID int64, ok bool) {
-	s.avatarMu.Lock()
-	defer s.avatarMu.Unlock()
-	entityID, ok = s.sessionAvatar[sessionID]
-	if !ok || entityID == avatarSpawnPending {
-		return 0, false
-	}
-	s.unlinkAvatarLocked(sessionID, entityID)
-	return entityID, true
-}
-
 // unlinkAvatarLocked removes only matching live indexes. Caller holds avatarMu;
 // pending reservations are owned by reserve/releaseAvatarReservation.
 func (s *Server) unlinkAvatarLocked(sessionID, entityID int64) {
@@ -242,6 +238,7 @@ func (s *Server) unlinkAvatarLocked(sessionID, entityID int64) {
 	}
 	if id, ok := s.sessionAvatar[sessionID]; ok && id == entityID {
 		delete(s.sessionAvatar, sessionID)
+		delete(s.retainedAvatar, sessionID)
 	}
 	if sid, ok := s.avatarSession[entityID]; ok && sid == sessionID {
 		delete(s.avatarSession, entityID)
@@ -249,17 +246,28 @@ func (s *Server) unlinkAvatarLocked(sessionID, entityID int64) {
 }
 
 // cleanupAvatarOnDisconnect runs after the user OnDisconnect hook: RemoveFOI,
-// then delete any avatar still bound to the session (including a replacement
+// then retain a bound avatar or delete a spawned one (including a replacement
 // spawned inside the callback) and clear indexes. Lock order: interestMu
-// (via RemoveFOI) before avatarMu (via takeAvatarBySession). Does not hold
+// before avatarMu. Does not hold
 // either mutex across registry hooks.
 func (s *Server) cleanupAvatarOnDisconnect(sessionID int64) {
 	if s.interest != nil {
 		s.removeFOI(sessionID, false)
 	}
 
-	entityID, had := s.takeAvatarBySession(sessionID)
-	if had {
+	s.interestMu.Lock()
+	s.avatarMu.Lock()
+	retained := s.retainedAvatar[sessionID]
+	entityID := s.sessionAvatar[sessionID]
+	if entityID > 0 {
+		s.unlinkAvatarLocked(sessionID, entityID)
+		if retained {
+			s.releaseAvatarOwnerLocked(sessionID, entityID)
+		}
+	}
+	s.avatarMu.Unlock()
+	s.interestMu.Unlock()
+	if entityID > 0 && !retained {
 		// Canonical teardown also removes provider colliders before OnRemove.
 		s.DeleteEntity(entityID)
 	}

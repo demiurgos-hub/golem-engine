@@ -16,11 +16,13 @@ const UpstreamCommit = "2a00e926a8d92ae1d57a2e425aadebc4610b0ed5"
 var nextWorld atomic.Uint64
 
 type shape struct {
-	desc   p.ShapeDesc
-	refs   int
-	cooked *CookedShape
+	desc    p.ShapeDesc
+	refs    int
+	private bool // transferred geometry is reclaimed with its last collider
+	cooked  *CookedShape
 }
 type body struct {
+	joints    map[p.JointHandle]p.BodyHandle
 	id        b.BodyID
 	desc      p.BodyDesc
 	committed p.BodyState
@@ -30,10 +32,14 @@ type body struct {
 	frozen    bool
 	support   p.CharacterSupport
 	fallSpeed float32
+	// A projected anchor survives topology edits until the next accepted frame.
+	projectedPivot bool
 	// reach bounds every enabled collider from the body origin; reachKnown is
 	// cleared whenever a collider is added, removed, reshaped or toggled.
 	reach      float32
 	reachKnown bool
+	// Last accepted frame preceding an explicit pose or geometry edit.
+	contactEdit uint64
 }
 type forceCommand struct{ force, point p.Vec3 }
 type collider struct {
@@ -46,6 +52,7 @@ type joint struct {
 	desc p.JointDesc
 }
 type World struct {
+	parked          map[p.Handle]bool
 	id              uint64
 	backend         b.WorldID
 	config          p.Config
@@ -75,13 +82,17 @@ type World struct {
 	stats           p.Metrics
 	tracker         p.ContactTracker
 	pendingTracker  *p.ContactTracker
-	policyContacts  map[p.ContactPair]struct{}
+	policyContacts  map[p.ContactPair]contactPolicy
+	pendingPolicy   map[p.ContactPair]contactPolicy
 	sensorReplay    stationarySensorReplay
 	cleanup         []p.ContactEvent
 	restoring       bool
 	materials       map[uint64]p.Material
 	materialKeys    map[p.Material]uint64
 	nextMaterial    uint64
+
+	workerHingePivots bool
+	workerResting     map[p.ContactPair]p.ContactEvent
 }
 
 // New creates an isolated physics world with validated simulation settings.
@@ -144,7 +155,7 @@ func pp(v b.Pos) p.Vec3       { return p.Vec3{X: v.X, Y: v.Y, Z: v.Z} }
 func bt(v p.Pose) b.Transform { return b.Transform{P: bv(v.Position), Q: bq(v.Rotation)} }
 func (w *World) findBody(h p.BodyHandle) (*body, error) {
 	v := w.bodyForHandle(h)
-	if v == nil {
+	if v == nil || w.parked[p.Handle(h)] {
 		return nil, staleHandle(p.Handle(h))
 	}
 	return v, nil
@@ -187,7 +198,7 @@ func (w *World) DestroyShape(h p.ShapeHandle) error {
 		return err
 	}
 	v, ok := w.shapes[h]
-	if !ok {
+	if !ok || w.parked[p.Handle(h)] {
 		return staleHandle(p.Handle(h))
 	}
 	if v.refs != 0 {
@@ -258,7 +269,7 @@ func (w *World) CreateBody(d p.BodyDesc) (p.BodyHandle, error) {
 }
 func (w *World) bodyState(h p.BodyHandle, v *body) p.BodyState {
 	pose := p.Pose{Position: pp(v.id.GetPosition()), Rotation: pq(v.id.GetRotation())}
-	return p.BodyState{Handle: h, ID: v.desc.ID, Owner: v.desc.Owner, Mode: v.desc.Mode, Pose: pose, Anchor: pose.Compose(v.desc.Anchor), LinearVelocity: pv(v.id.GetLinearVelocity()), AngularVelocity: pv(v.id.GetAngularVelocity()), CenterOfMass: pp(v.id.GetWorldCenter()), Mass: v.id.GetMass(), Enabled: v.id.IsEnabled(), Awake: v.id.IsAwake(), Support: v.support}
+	return p.BodyState{Handle: h, ID: v.desc.ID, Owner: v.desc.Owner, Mode: v.desc.Mode, Pose: pose, Anchor: w.gameplayAnchor(h, v, pose), LinearVelocity: pv(v.id.GetLinearVelocity()), AngularVelocity: pv(v.id.GetAngularVelocity()), CenterOfMass: pp(v.id.GetWorldCenter()), Mass: v.id.GetMass(), Enabled: v.id.IsEnabled(), Awake: v.id.IsAwake(), Support: v.support}
 }
 
 // Body returns the last committed state while a frame awaits acceptance.
@@ -279,11 +290,9 @@ func (w *World) DestroyBody(h p.BodyHandle, reason p.CleanupReason) error {
 	if err != nil {
 		return err
 	}
-	for j, x := range w.joints {
-		if x.desc.A == h || x.desc.B == h {
-			if err := w.DestroyJoint(j); err != nil {
-				return err
-			}
+	for j := range v.joints {
+		if err := w.DestroyJoint(j); err != nil {
+			return err
 		}
 	}
 	for _, c := range append([]p.ColliderHandle(nil), v.colliders...) {
@@ -305,6 +314,16 @@ func (w *World) DestroyBody(h p.BodyHandle, reason p.CleanupReason) error {
 
 // SetPose stages an explicit pose change. Call Synchronize before queries.
 func (w *World) SetPose(h p.BodyHandle, pose p.Pose) error {
+	return w.setPose(h, pose, false)
+}
+
+// TeleportBody stages an admitted teleport and wakes an enabled movable body
+// so it can settle against its new surroundings. Synchronize before queries.
+func (w *World) TeleportBody(h p.BodyHandle, pose p.Pose) error {
+	return w.setPose(h, pose, true)
+}
+
+func (w *World) setPose(h p.BodyHandle, pose p.Pose, teleport bool) error {
 	if err := w.guard(); err != nil {
 		return err
 	}
@@ -324,7 +343,13 @@ func (w *World) SetPose(h p.BodyHandle, pose p.Pose) error {
 		}
 	}
 	v.id.SetTransform(bp(pose.Position), bq(pose.Rotation))
-	w.changedPose(h, v)
+	v.contactEdit = w.lastFrame
+	if teleport && v.desc.Enabled && v.desc.Mode != p.Static {
+		v.id.SetAwake(true)
+		w.changedBody(h)
+	} else {
+		w.changedPose(h, v)
+	}
 	return nil
 }
 
@@ -484,6 +509,8 @@ func (w *World) CloseWithEvents() ([]p.ContactEvent, error) {
 	w.handleBindings = nil
 	w.pending, w.cleanup = nil, nil
 	w.pendingTracker = nil
+	w.policyContacts, w.pendingPolicy = nil, nil
+	w.workerResting = nil
 	w.sensorReplay = stationarySensorReplay{}
 	w.tracker = p.ContactTracker{}
 	w.materials, w.materialKeys = nil, nil

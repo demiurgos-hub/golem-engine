@@ -563,3 +563,65 @@ func TestAdminRejectsBrowserRequests(t *testing.T) {
 		}
 	}
 }
+
+type locatedProbe struct {
+	probe
+	x float32
+}
+
+func (p *locatedProbe) Position() (float32, float32) { return p.x, 0 }
+
+func TestAdminPartitionStats(t *testing.T) {
+	srv, err := golem.NewPartitionedServer(golem.ServerConfig{TickRate: 60, CellSize: 2}, golem.PartitionConfig{
+		Bounds: golem.Bounds{Min: golem.Point{X: -10, Y: -10}, Max: golem.Point{X: 10, Y: 10}},
+		Sites:  []golem.Point{{X: -5}, {X: 5}}, WorkerFOI: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workers := srv.Workers()
+	entities := []*locatedProbe{{x: -1}, {x: 1}}
+	var visible [2]atomic.Bool
+	for i, w := range workers {
+		if err := w.CreateEntity(entities[i]); err != nil {
+			t.Fatal(err)
+		}
+		w.OnTickStart(func(uint64) {
+			_, ok := w.Replica(entities[1-i].EntityID())
+			visible[i].Store(ok)
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+	waitFor(t, "mutual replicas", func() bool { return visible[0].Load() && visible[1].Load() })
+	for _, w := range workers {
+		if err := w.Post(func(*golem.Server) {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "posts", func() bool {
+		return workers[0].TaskStats().PostsExecuted == 1 && workers[1].TaskStats().PostsExecuted == 1
+	})
+	admin, _ := newTestAdmin(t, AdminOptions{Token: testToken}, srv)
+	admin.ready.Store(true)
+	info := serveAdmin(t, admin, http.MethodGet, "/info", testToken)
+	if info.status != http.StatusOK || info.body["tick_rate"] != float64(60) {
+		t.Fatalf("/info = %s", info.raw)
+	}
+	stats := serveAdmin(t, admin, http.MethodGet, "/stats", testToken)
+	if stats.status != http.StatusOK || stats.body["entities"] != float64(2) || stats.body["sessions"] != float64(0) {
+		t.Fatalf("/stats = %s", stats.raw)
+	}
+	if stats.body["tasks"].(map[string]any)["posts_executed"] != float64(2) ||
+		stats.body["replication"].(map[string]any)["last_tick"] == float64(0) ||
+		stats.body["tick"].(map[string]any)["tick"] == float64(0) {
+		t.Fatalf("missing Worker counters: %s", stats.raw)
+	}
+}

@@ -62,7 +62,8 @@ const msgQueueCap = 4096
 // maxSessionReservations bounds the session requests and sessions that can
 // hold a lifecycle reservation at once: one per request from admission until
 // the tick delivers its disconnect or abandoned upgrade. Requests beyond it
-// get HTTP 503 before OnUpgrade, so the lifecycle events waiting in the
+// get HTTP 503 before OnUpgrade. Partitioned servers multiply the budget by
+// their Worker count, so the lifecycle events waiting in the
 // overflow stay bounded (two per reservation) even while the tick stalls.
 const maxSessionReservations = 16384
 
@@ -86,6 +87,18 @@ const (
 
 // ServerConfig holds configuration for the game server.
 type ServerConfig struct {
+	// DedicatedWorkerCores asks Linux to reserve one physical core per tick
+	// loop within this process. Use one Server per process. Other threads
+	// share the remaining cores. Allow at least one Go execution slot for
+	// background work in addition to the Workers. If the background mask
+	// could cause Go to reduce GOMAXPROCS, Run logs why and uses ordinary
+	// scheduling. To fix parallelism, launch with an explicit GOMAXPROCS
+	// or GODEBUG=updatemaxprocs=0. Placement is off by default.
+	DedicatedWorkerCores bool
+	// WorkerCPUs enables dedicated cores with explicit logical CPU IDs in
+	// Worker order. Each must belong to a different allowed physical core.
+	// Leave empty for automatic selection with DedicatedWorkerCores.
+	WorkerCPUs        []int
 	TickRate          int                // ticks per second (default: 20)
 	Addr              string             // listen address (e.g. ":8080" or ":4433"); enables integrated networking when set
 	Path              string             // transport endpoint path (default: "/ws" or "/wt")
@@ -123,7 +136,8 @@ type ServerConfig struct {
 	StateUpdateLane         StateUpdateLane // incremental entity update transport lane (default: datagram)
 	// LogReplicationStats emits a log line about once per second with batched
 	// state-update counts, wire message counts, and registry delta flush size
-	// for the most recently completed tick (reliable stream vs datagrams).
+	// for the latest replication pass (reliable stream vs datagrams). A
+	// partitioned Server logs one combined report and one listener backlog.
 	// The environment variable GOLEM_LOG_REPLICATION_STATS=1 (or "true", case
 	// insensitive) also turns this on for quick debugging without recompiling.
 	LogReplicationStats bool
@@ -140,7 +154,7 @@ type ServerConfig struct {
 	// and the Go client turn it into ServerTick and an estimate of the
 	// current server tick, for example to draw the progress of an action
 	// whose start tick the game replicates. Clients that predate it skip the
-	// frame.
+	// frame. WireTick reads this clock across all Workers.
 	SendServerTicks bool
 	// WorldSnapshotExclude lists world data names omitted from the connect
 	// snapshot. Entries remain in Server.World; callers own on-demand delivery
@@ -186,6 +200,10 @@ type ServerConfig struct {
 	// without it. It costs one copy of every reused state in memory. Off by
 	// default.
 	ReuseSnapshotRecords bool
+
+	// SnapshotCaptureTimeout bounds live preparation and capture with game
+	// hooks, independent of Worker progress. Zero selects ten seconds.
+	SnapshotCaptureTimeout time.Duration
 }
 
 // TickFunc is the signature for the user's per-tick game logic callback.
@@ -220,6 +238,8 @@ const eventualFeedbackRetainCap = 16384
 // Server runs the core game loop and, when Addr is configured, an integrated
 // transport server for client connections.
 type Server struct {
+	gateway              *Gateway
+	worker               *Worker
 	idCounter            int64 // atomically incremented; 0 is reserved as "unassigned"
 	reg                  *registry.Registry
 	World                *world.Store
@@ -242,38 +262,10 @@ type Server struct {
 	spaceAnnouncing      map[int64]SpaceID            // old announced space of planned, unsent transitions (interestMu)
 	foiOrphanKnown       map[int64]map[int64]uint64   // RemoveFOI known sets: entity ID → revision (interestMu)
 	closedSessions       map[int64]struct{}           // sessions cleaned up on disconnect that the listener may still list (interestMu)
-	space0               spaceRuntime                 // space 0's services; always present
-	spaces               map[SpaceID]*spaceRuntime    // non-zero spaces with services (tick-owned)
-	spaceOrder           []*spaceRuntime              // spaces' runtimes in ascending ID order
-	spacedScratch        []registry.SpacedEntity      // per-phase collision entity snapshot
-	contactScratch       []collision.Contact          // merged 2D contacts of several spaces
-	contactScratch3D     []collision3d.Contact        // merged 3D contacts of several spaces
-	navigation           *navigationService           // alias of space0.navigation
-	physics              *physicsService              // alias of space0.physics
-	contactEventsEnabled bool
-	triggerPairs         map[[2]int64]struct{}
-	solidPairs           map[[2]int64]struct{}
-	tick                 uint64
-	tickStats            tickStatsRecorder // off-thread TickStats record (written by the tick goroutine)
-	onTickStart          []func(tick uint64)
-	onTickEnd            []func(tick uint64, wall time.Duration)
-	onTick               TickFunc
-	onUpdates            UpdateFunc
-	replicationObservers replicationObservers
-	observerRemoved      []RemovedEntity
-	onContact            ContactFunc
-	onContact3D          Contact3DFunc
-	removalSerializer    RemovalSerializer
-	removalAppender      func([]byte, int64, uint64) []byte
-	onConnect            func(*Session)
-	onMessage            func(*Session, []byte)
-	onDatagram           func(*Session, []byte)
-	onReliableUnordered  func(*Session, []byte)
-	onReliableOrdered    func(*Session, []byte)
-	onDisconnect         func(*Session)
-	onUpgradeAbandoned   func(data any)
-	upgradeHooked        bool // OnUpgrade set: undelivered connects count as abandoned upgrades
-	msgQueue             chan pendingMsg
+	workerSimulation
+	onUpgradeAbandoned func(data any)
+	upgradeHooked      bool // OnUpgrade set: undelivered connects count as abandoned upgrades
+	msgQueue           chan pendingMsg
 	// msgMu orders enqueue and take. Lifecycle events that find msgQueue full
 	// wait in msgOverflow instead of being dropped; while it holds any, every
 	// later event goes there too (or is dropped, if not lifecycle), so the
@@ -367,9 +359,11 @@ type Server struct {
 
 	// Avatar indexes (session ↔ entity). Protected by avatarMu; never hold
 	// avatarMu while calling registry hooks or interest AssignFOI/RemoveFOI.
-	avatarMu      sync.Mutex
-	sessionAvatar map[int64]int64 // sessionID → entityID (or avatarSpawnPending)
-	avatarSession map[int64]int64 // entityID → sessionID
+	avatarMu       sync.Mutex
+	sessionAvatar  map[int64]int64 // sessionID → entityID (or avatarSpawnPending)
+	avatarSession  map[int64]int64 // entityID → sessionID
+	retainedAvatar map[int64]bool  // session ID, retain on disconnect
+	exitAvatarView map[int64]bool  // interestMu, send exits even without another FOI
 
 	// announceMu orders space-dependent sends with space transitions: a
 	// transition holds it for writing while it queues its frames and clears
@@ -426,14 +420,15 @@ type Server struct {
 	// call Post) and before starting the listener and tick loop.
 	preRunCaptureMu sync.RWMutex
 	life            lifecycleState
+	messagesStopped atomic.Bool // root lifeMu publishes stopping to independent Worker inboxes
 	postQueue       chan func(*Server)
 	completionQueue chan taskCompletion
-	// snapshotRequests holds SaveSnapshotOnTick requests accepted while
-	// running; guarded by lifeMu, drained by drainSnapshotRequests after each
-	// tick's replication and failed by finalizeLifecycle.
+	// snapshotRequests holds queued captures under lifeMu. The ordinary loop
+	// drains plain requests directly. Mesh and hooked captures have a coordinator.
 	// snapshotRequestsQueued is set under lifeMu after an append and cleared
 	// whenever the list is taken or failed, so a tick without requests does
 	// not take lifeMu.
+	snapshotRestore        func(snapshot.Blocks) (func(), error)
 	snapshotRequests       []snapshotRequest
 	snapshotRequestsQueued atomic.Bool
 	// snapshotRecords is the record cache of entity snapshot captures; nil
@@ -471,7 +466,7 @@ type ReplicationStats struct {
 	DatagramWirePayloads  int
 }
 
-// NewServer creates a game server with the given configuration.
+// newRuntime prepares a scoped simulation context.
 // The internal Listener is always created so Handler() works regardless of
 // whether Addr is set. When Addr is set, Run also starts the built-in
 // transport server; otherwise only the tick loop runs and the game
@@ -480,7 +475,8 @@ type ReplicationStats struct {
 // on connect are deferred to the interest system.
 // Session lifecycle hooks (OnConnect, OnMessage, OnDisconnect) are queued
 // from connection goroutines and dispatched on the tick goroutine.
-func NewServer(cfg ServerConfig) *Server {
+func newRuntime(cfg ServerConfig) *Server {
+	cfg.WorkerCPUs = slices.Clone(cfg.WorkerCPUs)
 	if cfg.TickRate <= 0 {
 		cfg.TickRate = 20
 	}
@@ -503,6 +499,8 @@ func NewServer(cfg ServerConfig) *Server {
 		asyncPreferCompletion: true,
 		sessionAvatar:         make(map[int64]int64),
 		avatarSession:         make(map[int64]int64),
+		retainedAvatar:        make(map[int64]bool),
+		exitAvatarView:        make(map[int64]bool),
 		visibility:            visibility.NewManager(),
 		broadcastKnown:        make(map[int64]map[int64]struct{}),
 		sessionSpaceExplicit:  make(map[int64]SpaceID),
@@ -520,46 +518,18 @@ func NewServer(cfg ServerConfig) *Server {
 	if cfg.ReuseSnapshotRecords {
 		s.snapshotRecords = &snapshot.RecordCache{}
 	}
-	s.listener = golemnet.NewListener(s.reg, golemnet.Config{
-		Addr:                            cfg.Addr,
-		Path:                            cfg.Path,
-		Transport:                       cfg.Transport,
-		TLSCertFile:                     cfg.TLSCertFile,
-		TLSKeyFile:                      cfg.TLSKeyFile,
-		DevSelfSignedCert:               cfg.DevSelfSignedCert,
-		TLSReloadInterval:               cfg.TLSReloadInterval,
-		WebTransportAllowedOrigins:      cfg.WebTransportAllowedOrigins,
-		WebTransportAllowSameHostOrigin: cfg.WebTransportAllowSameHostOrigin,
-		WebTransportSocketCount:         cfg.WebTransportSocketCount,
-		StaticDir:                       cfg.StaticDir,
-		MapDir:                          cfg.MapDir,
-	})
-	s.listener.SetDefaultEntityWrapper(WrapEntityUpdate)
-	if s.interest != nil {
-		s.listener.SetInterestEnabled(true)
-	} else {
-		// Broadcast mode: recipient-aware connect snapshots exclude grouped
-		// entities from non-members using a point-in-time Allows selection.
-		// Known state is seeded only after every entity frame succeeds.
-		s.listener.SetEntitySnapshotFunc(s.entitySnapshotForSession)
-		s.listener.SetEntitySnapshotCompleteFunc(s.commitBroadcastSnapshotKnown)
-	}
-	s.listener.SetWorldSnapshotFunc(s.worldSnapshotFrames)
-	// Wire listener session-event hooks to enqueue methods so that user
-	// callbacks always fire on the tick goroutine rather than the connection
-	// goroutine. OnConnect/OnMessage/OnDisconnect on Server only store the
-	// user callback; they never touch the listener.
-	s.listener.OnConnect(s.enqueueConnect)
-	s.listener.OnMessage(s.enqueueMessage)
-	s.listener.OnDatagram(s.enqueueDatagram)
-	s.listener.OnReliableUnordered(s.enqueueReliableUnordered)
-	s.listener.OnReliableOrdered(s.enqueueReliableOrdered)
-	s.listener.OnBorrowedEventualStateFeedback(s.enqueueEventualStateFeedback)
-	s.listener.OnSpaceAck(s.enqueueSpaceAck)
-	s.listener.OnEntityResync(s.enqueueEntityResync)
-	s.listener.OnDisconnect(s.enqueueDisconnect)
-	s.listener.OnUpgradeAbandoned(s.enqueueUpgradeAbandoned)
-	s.listener.SetSessionAdmission(s.admitSession)
+	return s
+}
+
+// NewServer creates a single Worker with a private Gateway and unbounded region.
+// Set Addr to serve the integrated endpoint, or mount Handler externally.
+// CellSize > 0 enables interest management. Gameplay callbacks run on the tick.
+func NewServer(cfg ServerConfig) *Server {
+	s := newRuntime(cfg)
+	s.worker = &Worker{Server: s}
+	s.gateway = &Gateway{root: s, workers: []*Worker{s.worker}}
+	s.gateway.snapshots.stop = make(chan struct{})
+	s.gateway.attach(nil)
 	return s
 }
 
@@ -594,6 +564,9 @@ func validateStateUpdateLane(cfg ServerConfig) {
 // nextID atomically increments the entity ID counter and returns the new value.
 // IDs start at 1; 0 is reserved as the sentinel for "not yet assigned".
 func (s *Server) nextID() int64 {
+	if s.Partitioned() {
+		s = s.gateway.root
+	}
 	return atomic.AddInt64(&s.idCounter, 1)
 }
 
@@ -609,6 +582,9 @@ func (s *Server) ReserveEntityID() int64 {
 // reserved ID will be n+1. Call this during server initialisation when
 // loading persisted state so that new entities never collide with existing ones.
 func (s *Server) SetEntityIDCounter(n int64) {
+	if s.Partitioned() {
+		s = s.gateway.root
+	}
 	atomic.StoreInt64(&s.idCounter, n)
 }
 
@@ -647,6 +623,9 @@ func (s *Server) CreateEntity(e Entity, owner ...int64) error {
 // CreateEntityIn is CreateEntity with the entity placed in space. EntitySpace
 // reports the space as soon as the entity is registered, including in OnSpawn.
 func (s *Server) CreateEntityIn(space SpaceID, e Entity, owner ...int64) error {
+	if s.Partitioned() {
+		return s.CreateEntityWithSetupIn(space, e, nil, owner...)
+	}
 	if len(owner) > 1 {
 		return fmt.Errorf("golem: CreateEntity expects 0 or 1 owner session ID, got %d", len(owner))
 	}
@@ -690,8 +669,28 @@ func (s *Server) CreateEntityIn(space SpaceID, e Entity, owner ...int64) error {
 // callbacks of the entity's space deletion is deferred to the next tick's input
 // boundary. Inside SpaceTransfer.RebuildPhysics, which must not call Server
 // APIs, deletion is deferred until MoveToSpace has finished (on the same tick),
-// so the transfer stays atomic.
+// so the transfer stays atomic. During Worker handoff notifications a member
+// is removed on the destination after all arrival hooks have finished.
+// Partitioned audiences remain available to OnRemove until it returns or
+// another entity claims the ID, whichever comes first.
 func (s *Server) DeleteEntity(id int64) {
+	s.requireLocal()
+	var lifetime uint64
+	if s.Partitioned() {
+		a := s.gateway.authority(id)
+		if a.transit != nil && a.transit.lane.source == s.worker.id {
+			s.worker.cancelMember(id, a)
+			return
+		}
+		if a.worker != s.worker {
+			return
+		}
+		if tx := s.worker.notifying; tx != nil && tx.exclude[id] {
+			tx.deletions = append(tx.deletions, memberIdentity{id: id, lifetime: a.lifetime})
+			return
+		}
+		lifetime = a.lifetime
+	}
 	if s.transferring {
 		s.transferDeletes = append(s.transferDeletes, id)
 		return
@@ -729,15 +728,33 @@ func (s *Server) DeleteEntity(id int64) {
 		}
 		s.interestMu.Unlock()
 	}
+	if s.Partitioned() {
+		defer s.gateway.audiences.retire(id, lifetime)
+		s.worker.forget(id)
+	} else if s.worker != nil && s.worker.paths != nil {
+		delete(s.worker.paths, id)
+	}
+	if s.worker != nil && s.worker.groups != nil {
+		s.worker.removeGroupMember(id)
+	}
 	s.reg.DeleteEntity(id)
 	ps.clearPendingDelete(id)
 }
 
 // Get returns the entity with the given ID, or (nil, false) if not found.
-func (s *Server) Get(id int64) (Entity, bool) { return s.reg.Get(id) }
+func (s *Server) Get(id int64) (Entity, bool) {
+	s.requireLocal()
+	e, ok := s.reg.Get(id)
+	if _, remote := e.(*replica); remote || ok && s.Partitioned() && s.gateway.authority(id).moving() {
+		return nil, false
+	}
+	return e, ok
+}
 
 // Owner returns the session ID that owns the entity, if any.
 func (s *Server) Owner(entityID int64) (sessionID int64, owned bool) {
+	s.requireLocal()
+
 	return s.reg.Owner(entityID)
 }
 
@@ -746,7 +763,8 @@ func (s *Server) Owner(entityID int64) (sessionID int64, owned bool) {
 // clears ownership. Ownership transfer does not transfer avatar identity:
 // session↔avatar indexes from SpawnAvatar are unchanged. Re-bind avatars
 // explicitly with SpawnAvatar after disconnect cleanup (or after DeleteEntity)
-// rather than via SetOwner.
+// rather than via SetOwner. In partitioned games, a change also invalidates
+// queued player commands, even if the same session later regains ownership.
 //
 // Concurrent SetOwner calls are serialized under interestMu (lock order:
 // interestMu before the registry mutex). Owner lookup, registry mutation, and
@@ -775,9 +793,22 @@ func (s *Server) Owner(entityID int64) (sessionID int64, owned bool) {
 // stamped with the bumped revision therefore always fail that re-check, while
 // bytes serialized before the bump are older than the refresh. Keep the order.
 func (s *Server) SetOwner(entityID, sessionID int64) bool {
+	s.requireLocal()
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 
+	return s.setOwnerLocked(entityID, sessionID)
+}
+
+func (s *Server) setOwnerLocked(entityID, sessionID int64) bool {
+	var control *playerControl
+	if s.Partitioned() {
+		a := s.gateway.authority(entityID)
+		if a.worker != s.worker {
+			return false
+		}
+		control = a.control
+	}
 	e, exists := s.reg.Get(entityID)
 	if !exists {
 		return false
@@ -794,6 +825,11 @@ func (s *Server) SetOwner(entityID, sessionID int64) bool {
 	if !s.reg.SetOwner(entityID, sessionID) {
 		return false
 	}
+	if control != nil {
+		if _, published := s.reg.PublishedSpace(entityID); published {
+			control.set(sessionID)
+		}
+	}
 	if bumper, ok := e.(registry.StateRevisionBumper); ok {
 		bumper.BumpStateRevision()
 	}
@@ -804,22 +840,47 @@ func (s *Server) SetOwner(entityID, sessionID int64) bool {
 }
 
 // All returns a snapshot of every registered entity.
-func (s *Server) All() []Entity { return s.reg.All() }
+func (s *Server) All() []Entity {
+	s.requireLocal()
+	all := s.reg.All()
+	if s.Partitioned() {
+		all = slices.DeleteFunc(all, func(e Entity) bool { _, remote := e.(*replica); return remote })
+	}
+	return all
+}
 
 // OwnedEntity verifies that entityID is owned by expectedOwner and returns the
 // entity under a single registry read lock.
 func (s *Server) OwnedEntity(entityID, expectedOwner int64) (Entity, bool) {
-	return s.reg.OwnedEntity(entityID, expectedOwner)
+	s.requireLocal()
+	e, ok := s.reg.OwnedEntity(entityID, expectedOwner)
+	if _, remote := e.(*replica); remote || ok && s.Partitioned() && !s.gateway.authority(entityID).ownedBy(s.worker) {
+		return nil, false
+	}
+	return e, ok
 }
 
 // Len returns the number of registered entities.
-func (s *Server) Len() int { return s.reg.Len() }
+func (s *Server) Len() int {
+	s.requireLocal()
+	if s.Partitioned() {
+		return len(s.All())
+	}
+	return s.reg.Len()
+}
 
 // SnapshotAll returns a full-state serialized update for every live entity.
-func (s *Server) SnapshotAll() ([][]byte, error) { return s.reg.SnapshotAll() }
+func (s *Server) SnapshotAll() ([][]byte, error) {
+	if s.Partitioned() {
+		return nil, ErrPartitioned
+	}
+	return s.reg.SnapshotAll()
+}
 
 // OnTick registers the game logic callback invoked once per tick.
 func (s *Server) OnTick(fn TickFunc) {
+	s.requireLocal()
+
 	s.onTick = fn
 }
 
@@ -828,6 +889,8 @@ func (s *Server) OnTick(fn TickFunc) {
 // Runs on the tick goroutine, so runtime/trace regions and pprof.Do labels
 // nest cleanly with work done in OnTick and OnTickEnd.
 func (s *Server) OnTickStart(fn func(tick uint64)) {
+	s.requireLocal()
+
 	s.onTickStart = append(s.onTickStart, fn)
 }
 
@@ -836,13 +899,19 @@ func (s *Server) OnTickStart(fn func(tick uint64)) {
 // Use it to record per-tick latency histograms or close trace regions opened
 // in OnTickStart.
 func (s *Server) OnTickEnd(fn func(tick uint64, wall time.Duration)) {
+	s.requireLocal()
+
 	s.onTickEnd = append(s.onTickEnd, fn)
 }
 
-// Tick returns the current tick counter. The counter is 1-based and is
+// Tick returns the local simulation tick counter. The counter is 1-based and is
 // incremented at the start of each tick before OnTickStart fires.
-// Safe to read from OnTick, OnTickStart, and OnTickEnd.
-func (s *Server) Tick() uint64 { return s.tick }
+// Safe to read from OnTick, OnTickStart, and OnTickEnd. Use WireTick for
+// client-facing timestamps shared across Workers.
+func (s *Server) Tick() uint64 {
+	s.requireLocal()
+	return s.tick
+}
 
 // TickStats is a point-in-time view of the tick loop's timing, returned by
 // Server.TickStats.
@@ -903,9 +972,26 @@ func (r *tickStatsRecorder) record(tick uint64, wall time.Duration, budget time.
 // TickStats returns the tick loop's latest timing. It is safe to call from any
 // goroutine at any time, including before Run and after it returns, and costs
 // a few atomic loads; the fields are read individually, so a concurrent tick
-// may make them describe adjacent ticks. Unlike Tick, which is only safe on
+// may make them describe adjacent ticks. Partitioned parents report the
+// minimum completed tick, maximum durations and summed overrun count.
+// Unlike Tick, which is only safe on
 // the tick goroutine, this is the off-thread path for monitoring endpoints.
 func (s *Server) TickStats() TickStats {
+	if s.Partitioned() && s.worker == nil {
+		var combined TickStats
+		for i, w := range s.gateway.workers {
+			current := w.TickStats()
+			if i == 0 {
+				combined = current
+				continue
+			}
+			combined.Tick = min(combined.Tick, current.Tick)
+			combined.MaxDuration = max(combined.MaxDuration, current.MaxDuration)
+			combined.LastDuration = max(combined.LastDuration, current.LastDuration)
+			combined.Overruns += current.Overruns
+		}
+		return combined
+	}
 	rate := s.config.TickRate
 	var budget time.Duration
 	if rate > 0 {
@@ -942,6 +1028,8 @@ func (s *Server) WebTransportSocketStats() []quic.ServerSocketStats {
 // The callback may retain its batch across ticks. Replacing entries in the
 // batch does not change delivery. Treat the payload bytes as read-only.
 func (s *Server) OnUpdates(fn UpdateFunc) {
+	s.requireLocal()
+
 	s.onUpdates = fn
 }
 
@@ -950,11 +1038,29 @@ func (s *Server) SessionCount() int {
 	if s == nil || s.listener == nil {
 		return 0
 	}
-	return len(s.listener.SessionIDs())
+	return len(s.sessionIDs())
 }
 
-// ReplicationStats returns counts from the most recently completed replication pass.
+// ReplicationStats returns the latest completed replication counts. It is
+// safe to call from any goroutine. A partitioned parent sums independently
+// sampled Worker passes and reports the lowest completed tick, including
+// zero for a Worker that has yet to finish its first pass.
 func (s *Server) ReplicationStats() ReplicationStats {
+	if s.Partitioned() && s.worker == nil {
+		var total ReplicationStats
+		for i, w := range s.gateway.workers {
+			r := w.ReplicationStats()
+			if i == 0 || r.LastTick < total.LastTick {
+				total.LastTick = r.LastTick
+			}
+			total.DeltasFlushed += r.DeltasFlushed
+			total.StreamBatchedFrames += r.StreamBatchedFrames
+			total.StreamWireMsgs += r.StreamWireMsgs
+			total.DatagramBatchedFrames += r.DatagramBatchedFrames
+			total.DatagramWirePayloads += r.DatagramWirePayloads
+		}
+		return total
+	}
 	s.replStatsMu.Lock()
 	defer s.replStatsMu.Unlock()
 	return ReplicationStats{
@@ -970,6 +1076,8 @@ func (s *Server) ReplicationStats() ReplicationStats {
 // SetRemovalSerializer registers the function used to serialize EntityRemoved
 // messages and clears any previous appender. Pass the generated synced.MarshalEntityRemoved.
 func (s *Server) SetRemovalSerializer(fn RemovalSerializer) {
+	s.requireLocal()
+
 	s.removalSerializer = fn
 	s.removalAppender = nil
 }
@@ -977,6 +1085,8 @@ func (s *Server) SetRemovalSerializer(fn RemovalSerializer) {
 // SetRemovalAppender registers a generated EntityRemoved serializer that can
 // append directly to a stream batch. Passing nil clears the serializer.
 func (s *Server) SetRemovalAppender(fn func([]byte, int64, uint64) []byte) {
+	s.requireLocal()
+
 	if fn == nil {
 		s.SetRemovalSerializer(nil)
 		return
@@ -997,8 +1107,11 @@ func (s *Server) SetRemovalAppender(fn func([]byte, int64, uint64) []byte) {
 // Call before Run or on the tick goroutine (not enforced). Panics when b
 // already serves another space, as its backend or bound to its layer helper:
 // each space needs its own backend. A typed nil (such as a nil backend
-// pointer) is treated as nil.
+// pointer) is treated as nil. For partitioned games, Run rejects backends
+// without capture and placement support. Installing one during Run panics.
 func (s *Server) SetCollisionBackend(b collision.Backend) {
+	s.requireLocal()
+
 	if nilService(b) {
 		b = nil
 	}
@@ -1013,7 +1126,13 @@ func (s *Server) SetCollisionBackend(b collision.Backend) {
 // SetCollisionBackend, shapes the game registers itself move only through
 // SpaceTransfer.MoveShapes. Panics when b already serves another space, as its
 // backend or bound to its layer helper. A typed nil is treated as nil.
+// Partitioned games require shape capture, placement checks and
+// CaptureRetirement(id int64) func(). Cleanup must remove only the captured
+// registration. Add and Set replace it, while Update preserves it. Run rejects
+// incompatible backends and installing one during Run panics.
 func (s *Server) SetCollision3DBackend(b collision3d.Backend) {
+	s.requireLocal()
+
 	if nilService(b) {
 		b = nil
 	}
@@ -1041,6 +1160,8 @@ func (s *Server) CollisionBackend3D() collision3d.Backend {
 // including this callback and per-entity contact events; move entities with
 // Server.Post instead.
 func (s *Server) OnContact(fn ContactFunc) {
+	s.requireLocal()
+
 	s.onContact = fn
 }
 
@@ -1048,6 +1169,8 @@ func (s *Server) OnContact(fn ContactFunc) {
 // least one contact was detected. Like OnContact, it cannot move entities
 // between spaces directly; use Server.Post.
 func (s *Server) OnContact3D(fn Contact3DFunc) {
+	s.requireLocal()
+
 	s.onContact3D = fn
 }
 
@@ -1096,6 +1219,9 @@ func (s *Server) MapFileHandler(dir string) http.Handler {
 // OnUpgradeAbandoned, so state the hook acquired, such as a character loaded
 // for the player, can always be released. Call it before Run.
 func (s *Server) OnUpgrade(fn func(*http.Request) (any, error)) {
+	if s.Partitioned() {
+		s = s.gateway.root
+	}
 	s.upgradeHooked = fn != nil
 	s.listener.OnUpgrade(fn)
 }
@@ -1121,6 +1247,9 @@ func (s *Server) OnUpgrade(fn func(*http.Request) (any, error)) {
 // Sessions that did reach OnConnect get no OnDisconnect at shutdown, as
 // before. Call it before Run.
 func (s *Server) OnUpgradeAbandoned(fn func(data any)) {
+	if s.Partitioned() {
+		s = s.gateway.root
+	}
 	s.onUpgradeAbandoned = fn
 }
 
@@ -1148,6 +1277,8 @@ func (s *Server) SetWebSocketCheckOrigin(fn func(*http.Request) bool) {
 // world-state snapshot. The hook fires on the tick goroutine, so it is safe
 // to call CreateEntity and other Server methods directly.
 func (s *Server) OnConnect(fn func(*Session)) {
+	s.requireLocal()
+
 	s.onConnect = fn
 }
 
@@ -1155,24 +1286,32 @@ func (s *Server) OnConnect(fn func(*Session)) {
 // The hook fires on the tick goroutine, so it is safe to call CreateEntity,
 // DeleteEntity, and other Server methods directly.
 func (s *Server) OnMessage(fn func(*Session, []byte)) {
+	s.requireLocal()
+
 	s.onMessage = fn
 }
 
 // OnDatagram registers a hook called when a client sends an unreliable datagram.
 // The hook fires on the tick goroutine, so it is safe to call Server methods directly.
 func (s *Server) OnDatagram(fn func(*Session, []byte)) {
+	s.requireLocal()
+
 	s.onDatagram = fn
 }
 
 // OnReliableUnordered registers a hook called when a client sends a reliable unordered datagram.
 // The hook fires on the tick goroutine, so it is safe to call Server methods directly.
 func (s *Server) OnReliableUnordered(fn func(*Session, []byte)) {
+	s.requireLocal()
+
 	s.onReliableUnordered = fn
 }
 
 // OnReliableOrdered registers a hook called when a client sends a reliable ordered datagram.
 // The hook fires on the tick goroutine, so it is safe to call Server methods directly.
 func (s *Server) OnReliableOrdered(fn func(*Session, []byte)) {
+	s.requireLocal()
+
 	s.onReliableOrdered = fn
 }
 
@@ -1185,6 +1324,8 @@ func (s *Server) OnReliableOrdered(fn func(*Session, []byte)) {
 // disconnect. It is safe to call DeleteEntity and other Server methods from the
 // hook. Disconnect events from the listener always carry a non-nil *Session.
 func (s *Server) OnDisconnect(fn func(*Session)) {
+	s.requireLocal()
+
 	s.onDisconnect = fn
 }
 
@@ -1197,14 +1338,30 @@ func (s *Server) Send(sessionID int64, data []byte) error {
 }
 
 // Broadcast sends a set of binary messages to every connected session.
-// No-op when no clients are connected.
+// On a Worker it reaches only that Worker's sessions.
 func (s *Server) Broadcast(data [][]byte) error {
+	if s.Partitioned() && s.worker != nil {
+		frames := make([][]byte, len(data))
+		for i, raw := range data {
+			frames[i] = s.listener.Wrap(raw)
+		}
+		for _, id := range s.sessionIDs() {
+			if err := s.listener.SendBatch(id, frames); err != nil && !isDisconnectedSessionSend(err) {
+				return err
+			}
+		}
+		return nil
+	}
 	return s.listener.Broadcast(data)
 }
 
 // BroadcastEvent sends a pre-wrapped server event frame to every connected
-// session without applying the entity messageWrapper.
+// session without applying the entity messageWrapper. On a Worker it
+// reaches only that Worker's sessions.
 func (s *Server) BroadcastEvent(data []byte) error {
+	if s.Partitioned() && s.worker != nil {
+		return s.listener.SendRawTo(s.sessionIDs(), data)
+	}
 	return s.listener.BroadcastRaw(data)
 }
 
@@ -1220,8 +1377,20 @@ func (s *Server) BroadcastEvent(data []byte) error {
 // in flight when the client switches; the client then drops it, also on the
 // reliable lanes (see EventDelivery). Use EventStream for events that must
 // arrive whatever space the session is in.
+//
+// During a Worker tick, a stream event for a local session is queued in
+// order immediately. Its writer may wake at tick end with the state batch.
+// Datagram acknowledgements and other Workers do not wait for this tick.
 func (s *Server) SendServerEvent(sessionID int64, delivery EventDelivery, event []byte) error {
 	if delivery == EventStream {
+		if w := s.worker; w != nil && w.partition != nil {
+			w.sessionMu.Lock()
+			if w.collectEvents && w.localSessions[sessionID] != nil {
+				defer w.sessionMu.Unlock()
+				return w.eventWakes.SendStreamServerEvent(s.listener, sessionID, event)
+			}
+			w.sessionMu.Unlock()
+		}
 		return s.listener.SendStreamServerEvent(sessionID, event)
 	}
 	return s.listener.SendEvent(sessionID, delivery, event, WrapServerEvent(event))
@@ -1229,8 +1398,12 @@ func (s *Server) SendServerEvent(sessionID int64, delivery EventDelivery, event 
 
 // BroadcastServerEvent sends one marshalled ServerEvent to every connected
 // session on the chosen delivery lane, with the same stream fallback and
-// space-switch ordering as SendServerEvent.
+// space-switch ordering as SendServerEvent. On a Worker it reaches only
+// that Worker's sessions.
 func (s *Server) BroadcastServerEvent(delivery EventDelivery, event []byte) error {
+	if s.Partitioned() && s.worker != nil {
+		return s.listener.SendEventTo(s.sessionIDs(), delivery, event, WrapServerEvent(event))
+	}
 	return s.listener.BroadcastEvent(delivery, event, WrapServerEvent(event))
 }
 
@@ -1240,8 +1413,12 @@ func (s *Server) SendUnreliable(sessionID int64, data []byte) error {
 }
 
 // BroadcastUnreliable sends one lossy datagram to every datagram-capable
-// session. A pure WebSocket server returns ErrUnreliableNotSupported.
+// session in this Server's or Worker's scope. A pure WebSocket server
+// returns ErrUnreliableNotSupported.
 func (s *Server) BroadcastUnreliable(data []byte) error {
+	if s.Partitioned() && s.worker != nil {
+		return s.listener.SendUnreliableTo(s.sessionIDs(), data)
+	}
 	return s.listener.BroadcastUnreliable(data)
 }
 
@@ -1251,9 +1428,12 @@ func (s *Server) SendReliableUnordered(sessionID int64, data []byte) error {
 }
 
 // BroadcastReliableUnordered sends one reliable unordered datagram to every
-// datagram-capable session. A pure WebSocket server returns
-// ErrReliableDatagramsNotSupported.
+// datagram-capable session in this Server's or Worker's scope. A pure
+// WebSocket server returns ErrReliableDatagramsNotSupported.
 func (s *Server) BroadcastReliableUnordered(data []byte) error {
+	if s.Partitioned() && s.worker != nil {
+		return s.listener.SendReliableUnorderedTo(s.sessionIDs(), data)
+	}
 	return s.listener.BroadcastReliableUnordered(data)
 }
 
@@ -1263,9 +1443,12 @@ func (s *Server) SendReliableOrdered(sessionID int64, data []byte) error {
 }
 
 // BroadcastReliableOrdered sends one reliable ordered datagram to every
-// datagram-capable session. A pure WebSocket server returns
-// ErrReliableDatagramsNotSupported.
+// datagram-capable session in this Server's or Worker's scope. A pure
+// WebSocket server returns ErrReliableDatagramsNotSupported.
 func (s *Server) BroadcastReliableOrdered(data []byte) error {
+	if s.Partitioned() && s.worker != nil {
+		return s.listener.SendReliableOrderedTo(s.sessionIDs(), data)
+	}
 	return s.listener.BroadcastReliableOrdered(data)
 }
 
@@ -1314,19 +1497,30 @@ func (s *Server) WaitReady(ctx context.Context) error {
 	return s.listener.WaitReady(ctx)
 }
 
-// SessionsKnowing returns the IDs of all sessions that currently have
+// SessionsKnowing returns the sorted IDs of all sessions that currently have
 // entityID in their actual replication known set. In interest mode this is the
 // FOI known set; in broadcast mode it is the broadcast known set seeded by
 // successful connect snapshots and updated by replication decisions. It never
 // consults raw visibility-group membership — a session that just joined a
 // group is not returned until the next replication pass queues full state.
-// Safe to call concurrently with AssignFOI / RemoveFOI / visibility APIs /
-// SpawnAvatar; guarded by interestMu.
+// On a partitioned Server or any Worker the audience spans all Workers.
+// Handoffs preserve the previous decision until the destination commits its
+// first diff. OnRemove can still address that audience until it returns
+// or the ID is claimed for a new lifetime.
+// The returned slice belongs to the caller. Safe to call concurrently.
 func (s *Server) SessionsKnowing(entityID int64) []int64 {
 	if s.interest != nil {
-		s.interestMu.Lock()
-		result := s.interest.AppendSessionsKnowing(nil, entityID)
-		s.interestMu.Unlock()
+		var result []int64
+		if s.Partitioned() {
+			result = s.gateway.audiences.sessions(entityID)
+		} else {
+			if !s.interest.MayHaveSlot(entityID) {
+				return nil
+			}
+			s.interestMu.Lock()
+			result = s.interest.AppendSessionsKnowing(nil, entityID)
+			s.interestMu.Unlock()
+		}
 		if len(result) == 0 {
 			return nil
 		}
@@ -1337,7 +1531,7 @@ func (s *Server) SessionsKnowing(entityID int64) []int64 {
 		slices.Sort(result)
 		return result
 	}
-	allSessions := s.listener.SessionIDs()
+	allSessions := s.sessionIDs()
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 	var result []int64
@@ -1356,6 +1550,8 @@ func (s *Server) SessionsKnowing(entityID int64) []int64 {
 // effect on the next pass (via known-set enter/stay), and does not revoke
 // frames already selected or queued.
 func (s *Server) JoinVisibilityGroup(sessionID int64, group string) {
+	s.requireLocal()
+
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 	s.visibility.JoinGroup(sessionID, group)
@@ -1366,6 +1562,8 @@ func (s *Server) JoinVisibilityGroup(sessionID int64, group string) {
 // A leave after a replication/snapshot decision takes effect on the next pass
 // (known recipients get EntityRemoved when no longer allowed).
 func (s *Server) LeaveVisibilityGroup(sessionID int64, group string) {
+	s.requireLocal()
+
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 	s.visibility.LeaveGroup(sessionID, group)
@@ -1380,6 +1578,8 @@ func (s *Server) LeaveVisibilityGroup(sessionID int64, group string) {
 // retroactively revoked. Assign a replacement's group after reusing an ID,
 // even if the group name is unchanged.
 func (s *Server) SetEntityVisibilityGroup(entityID int64, group string) {
+	s.requireLocal()
+
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 	delete(s.retiredGroups, entityID)
@@ -1394,6 +1594,9 @@ func (s *Server) SetEntityVisibilityGroup(entityID int64, group string) {
 // enabled (CellSize <= 0).
 // Concurrency-safe with other Server FOI APIs via interestMu.
 func (s *Server) AssignFOI(sessionID, entityID int64, radius, margin float64) {
+	if err := s.checkFOI(radius, margin); err != nil {
+		panic(err)
+	}
 	if s.interest == nil {
 		panic("golem: AssignFOI called but interest management is not enabled (CellSize <= 0)")
 	}
@@ -1422,6 +1625,8 @@ func (s *Server) AssignFOI(sessionID, entityID int64, radius, margin float64) {
 // Panics if interest management is not enabled.
 // Concurrency-safe with other Server FOI APIs via interestMu.
 func (s *Server) RemoveFOI(sessionID int64) {
+	s.requireLocal()
+
 	s.removeFOI(sessionID, true)
 }
 
@@ -1433,7 +1638,7 @@ func (s *Server) removeFOI(sessionID int64, keepOrphans bool) {
 		panic("golem: RemoveFOI called but interest management is not enabled (CellSize <= 0)")
 	}
 	s.interestMu.Lock()
-	known := s.interest.RemoveFOI(sessionID)
+	known := s.detachViewLocked(sessionID)
 	pending := s.switchPendingLocked(sessionID)
 	if keepOrphans && len(known) > 0 {
 		s.keepFOIOrphansLocked(sessionID, known)
@@ -1442,6 +1647,18 @@ func (s *Server) removeFOI(sessionID int64, keepOrphans bool) {
 	if pending {
 		s.holdSessionEvents(sessionID)
 	}
+}
+
+// Caller holds interestMu. Each caller chooses when the client should
+// forget the detached view and whether to hold events for a space change.
+func (s *Server) detachViewLocked(sessionID int64) map[int64]struct{} {
+	known := s.interest.RemoveFOI(sessionID)
+	if s.Partitioned() {
+		previous := s.worker.restoreKnown[sessionID]
+		delete(s.worker.restoreKnown, sessionID)
+		s.worker.removeAudience(sessionID, known, previous)
+	}
+	return known
 }
 
 // keepFOIOrphansLocked remembers the entities a session knew when its FOI was
@@ -1454,7 +1671,9 @@ func (s *Server) keepFOIOrphansLocked(sessionID int64, known map[int64]struct{})
 		s.foiOrphanKnown[sessionID] = orphans
 	}
 	for id := range known {
-		orphans[id] = 0
+		if _, recorded := orphans[id]; !recorded {
+			orphans[id] = 0
+		}
 	}
 }
 
@@ -1531,6 +1750,8 @@ func (s *Server) hasFOI(sessionID int64) bool {
 // Reliable frames are capped at 256 KiB; oversized embedded maps should
 // use map_url instead of tile_data.
 //
+// On a Worker only that Worker's sessions receive the push, including
+// assigned sessions awaiting the Worker's OnConnect callback.
 // Sessions whose announced space defines name in its own store
 // (Space(id).World()) keep that space's value and are skipped; use
 // Space(id).PushWorldData for them. Recipient selection and the enqueue are
@@ -1554,6 +1775,9 @@ func (s *Server) PushWorldData(name string) error {
 			s.testHookWorldPushSelected()
 		}
 		return s.listener.SendRawTo(recipients, frame)
+	}
+	if s.Partitioned() && s.worker != nil {
+		return s.listener.SendRawTo(s.worker.assignedSessionIDs(true), frame)
 	}
 	return s.listener.BroadcastRaw(frame)
 }
@@ -1709,7 +1933,11 @@ func (s *Server) enqueue(m pendingMsg) {
 func (s *Server) admitSession() (func(), bool) {
 	s.msgMu.Lock()
 	defer s.msgMu.Unlock()
-	if s.sessionReservations >= maxSessionReservations {
+	limit := maxSessionReservations
+	if s.Partitioned() {
+		limit *= len(s.gateway.workers)
+	}
+	if s.sessionReservations >= limit {
 		return nil, false
 	}
 	s.sessionReservations++
@@ -1717,6 +1945,9 @@ func (s *Server) admitSession() (func(), bool) {
 }
 
 func (s *Server) releaseSessionReservation() {
+	if s.Partitioned() {
+		s = s.gateway.root
+	}
 	s.msgMu.Lock()
 	if s.sessionReservations > 0 {
 		s.sessionReservations--
@@ -1950,6 +2181,9 @@ func (s *Server) drainMessages() {
 		s.msgPending = nil
 		s.doneWithBatch(batch)
 	}
+	if s.Partitioned() {
+		s.worker.drainRoutes()
+	}
 	s.applyEventualFeedbackInbox()
 	s.applySpaceAcks()
 	s.drainPreparedSpaceChanges()
@@ -1959,6 +2193,9 @@ func (s *Server) drainMessages() {
 func (s *Server) dispatchSessionEvent(m pendingMsg) {
 	switch m.kind {
 	case msgConnect:
+		if s.Partitioned() {
+			s.worker.routeSession(s.gateway.route(m.sess.ID))
+		}
 		if s.onConnect != nil {
 			s.onConnect(m.sess)
 		}
@@ -1992,12 +2229,15 @@ func (s *Server) dispatchSessionEvent(m pendingMsg) {
 			s.onDisconnect(m.sess)
 		}
 		// Avatar remains readable during onDisconnect; clean up after.
-		// Reaps any avatar still bound to the session, including a
-		// replacement spawned inside the user callback.
+		// Reap spawned avatars and release retained bindings, including
+		// any replacement made by the disconnect hook.
 		s.cleanupAvatarOnDisconnect(m.sess.ID)
 		s.cleanupVisibilityOnDisconnect(m.sess.ID)
 	case msgUpgradeAbandoned:
 		s.releaseSessionReservation()
+		if s.Partitioned() {
+			s = s.gateway.root
+		}
 		if s.onUpgradeAbandoned != nil {
 			s.onUpgradeAbandoned(m.upgradeData)
 		}
@@ -2040,6 +2280,9 @@ func (s *Server) dispatchSessionEvent(m pendingMsg) {
 // Blocks until the internal context is cancelled or the loop fails.
 // Returns ctx.Err() on clean shutdown.
 func (s *Server) Run(ctx context.Context) error {
+	if s.Partitioned() && s.worker != nil {
+		return ErrPartitioned
+	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	s.lifeMu.Lock()
 	if s.life != lifecycleCreated {
@@ -2047,16 +2290,28 @@ func (s *Server) Run(ctx context.Context) error {
 		cancel()
 		return ErrServerAlreadyRun
 	}
+	if s.Partitioned() {
+		if err := s.gateway.validateWorkers(); err != nil {
+			s.lifeMu.Unlock()
+			cancel()
+			return err
+		}
+	}
 	s.runCancel = cancel
 	s.startTaskPool(runCtx)
 	// Deferred first so it runs last: after CloseSessions has waited for every
 	// connection handler, no session event can follow.
 	defer s.finishSessionEvents()
-	defer s.listener.CloseSessions()
+	if s.Partitioned() {
+		defer s.gateway.shutdown()
+	} else {
+		defer s.listener.CloseSessions()
+	}
 	// Already-done caller contexts must not briefly expose lifecycleRunning:
 	// context.AfterFunc schedules asynchronously when ctx is already cancelled.
 	if err := ctx.Err(); err != nil {
 		s.life = lifecycleStopping
+		s.messagesStopped.Store(true)
 		s.lifeMu.Unlock()
 		defer s.finalizeLifecycle()
 		return err
@@ -2080,6 +2335,12 @@ func (s *Server) Run(ctx context.Context) error {
 		cancel()
 	})
 	defer stopAfter()
+	if s.config.LogReplicationStats {
+		log.Print("golem: LogReplicationStats enabled (1 Hz; GOLEM_LOG_REPLICATION_STATS=1 or ServerConfig.LogReplicationStats)")
+		var logger sync.WaitGroup
+		logger.Go(func() { s.replicationStatsLoop(runCtx) })
+		defer logger.Wait() // finalizeLifecycle cancels runCtx first, even on tick errors.
+	}
 	defer s.finalizeLifecycle()
 
 	if s.config.Addr != "" {
@@ -2093,7 +2354,7 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 		}()
 
-		loopErr := s.runLoop(runCtx)
+		loopErr := s.runSimulations(runCtx)
 		s.markLifecycleStopping()
 		cancel()
 		lErr := <-listenerErr
@@ -2103,7 +2364,7 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		return mapRunErr(loopErr, ctx)
 	}
-	return mapRunErr(s.runLoop(runCtx), ctx)
+	return mapRunErr(s.runSimulations(runCtx), ctx)
 }
 
 // envLogReplicationStats reports whether the process environment requests
@@ -2123,10 +2384,6 @@ func (s *Server) runLoop(ctx context.Context) error {
 	defer ticker.Stop()
 
 	dt := interval.Seconds()
-	if s.config.LogReplicationStats {
-		log.Print("golem: LogReplicationStats enabled (1 Hz; GOLEM_LOG_REPLICATION_STATS=1 or ServerConfig.LogReplicationStats)")
-		go s.replicationStatsLoop(ctx)
-	}
 
 	for {
 		select {
@@ -2143,51 +2400,10 @@ func (s *Server) runLoop(ctx context.Context) error {
 // runTick runs one tick: callbacks, simulation, replication and snapshot
 // requests, then records the tick's wall time.
 func (s *Server) runTick(dt float64, interval time.Duration) error {
-	s.tick++
-	s.beginServerTick()
-	start := time.Now()
-	for _, fn := range s.onTickStart {
-		fn(s.tick)
+	if s.worker == nil {
+		return ErrPartitioned
 	}
-	if err := s.drainPhysics(); err != nil {
-		return err
-	}
-
-	s.drainAsyncCallbacks()
-	s.drainMessages()
-	s.prepareNavigation()
-
-	s.reg.TickAll(dt)
-
-	if s.onTick != nil {
-		s.onTick(dt, s)
-	}
-	if err := s.stepSpaces(dt); err != nil {
-		return err
-	}
-
-	s.stepCollision(dt)
-
-	s.reconcileNavigation()
-	if s.interest != nil {
-		if err := s.runInterestTick(); err != nil {
-			return err
-		}
-	} else {
-		if err := s.runBroadcastTick(); err != nil {
-			return err
-		}
-	}
-
-	s.sendServerTickHeartbeats()
-	s.drainSnapshotRequests()
-
-	wall := time.Since(start)
-	s.tickStats.record(s.tick, wall, interval, s.config.TickRate)
-	for _, fn := range s.onTickEnd {
-		fn(s.tick, wall)
-	}
-	return nil
+	return s.worker.step(dt, interval)
 }
 
 // runBroadcastTick replicates entities when interest management is not enabled.
@@ -2209,7 +2425,7 @@ func (s *Server) runBroadcastTick() error {
 	defer s.publishReplicationFrame(result)
 	deltasFlushed := len(result.Deltas)
 	live := s.reg.All()
-	sessionIDs := s.listener.SessionIDs()
+	sessionIDs := s.sessionIDs()
 	resyncs := s.takeEntityResyncs()
 
 	s.interestMu.Lock()
@@ -2292,7 +2508,7 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 	if s.onUpdates != nil {
 		s.publishUpdates(updates)
 	}
-	sessionIDs := s.listener.SessionIDs()
+	sessionIDs := s.sessionIDs()
 	if !s.usesDatagramStateUpdates() {
 		// Preserve transport-neutral frame validation even when the recipient
 		// snapshot is empty or every snapshotted session disconnects.
@@ -2369,6 +2585,9 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 			streamMsgs += sent.streamWireMsgs
 		}
 		tracker := s.eventualTracker(sessionID)
+		for _, id := range result.SpawnIDs {
+			tracker.refreshEntity(id)
+		}
 		var sendStats eventualStateSendStats
 		var err error
 		if !tracker.hasDirty() {
@@ -2378,6 +2597,9 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 				tracker.markDirtyChange(ch)
 			}
 			sendStats, err = s.sendEventualState(sessionID, tracker, eventualCache)
+		}
+		if err == nil {
+			err = tracker.sendRefreshMarker(&sendStats)
 		}
 		if err != nil {
 			return err
@@ -2404,7 +2626,7 @@ func (s *Server) runBroadcastTickFiltered(result registry.FlushResult, deltasFlu
 	}
 	tick.entityResyncs = resyncs
 	// Capture before the callback so a disconnected recipient can lose known state.
-	sessionIDs := s.listener.SessionIDs()
+	sessionIDs := s.sessionIDs()
 	if err := s.prepareEventualFrames(tick, sessionIDs); err != nil {
 		return err
 	}
@@ -2701,6 +2923,14 @@ func (s *Server) snapshotInterestDiffs(in map[int64]*interest.Diff) map[int64]*i
 	return s.tickDiffs
 }
 
+// The diff helper can take over this critical section for a large stream pass.
+func (s *Server) endInterestPass(diffs map[int64]*interest.Diff) {
+	if s.Partitioned() {
+		s.worker.prepareAudiences(diffs)
+	}
+	s.interestMu.Unlock()
+}
+
 // runInterestTick performs per-session interest-filtered sends.
 func (s *Server) runInterestTick() error {
 	// Registered first so it runs last, after the replication observers.
@@ -2711,25 +2941,66 @@ func (s *Server) runInterestTick() error {
 
 	s.interestMu.Lock()
 	s.interest.UpdateGrid(s.reg)
+	if s.Partitioned() {
+		// Also finish partial submissions and the parallel stream path,
+		// which bypasses finishInterestPass and only defers stayed deltas.
+		defer s.worker.commitAudienceEnters()
+		s.worker.resetReusedIDs()
+		for sid, known := range s.worker.restoreKnown {
+			s.worker.filterArrival(sid, known)
+			s.interest.RestoreKnown(sid, known)
+		}
+	}
 	var allow func(sessionID, entityID int64) bool
 	if s.visibility.HasGroupedEntities() {
 		allow = s.visibility.Allows
 	}
 	spacesActive := s.spacesActiveLocked()
-	hasOrphans := len(s.foiOrphanKnown) > 0
-	if !spacesActive && !hasOrphans {
+	hasOrphans := len(s.foiOrphanKnown) > 0 || s.Partitioned() && len(s.worker.restoreKnown) > 0
+	if !spacesActive && (!hasOrphans || s.onlyWorkerArrivals()) {
 		ownershipPending := s.snapshotOwnershipRefreshLocked()
 		needStayedIDs := len(ownershipPending) > 0 || len(resyncs) > 0
 		if s.usesDatagramStateUpdates() && (s.onUpdates != nil || s.listener.HasWebSocketSessions()) {
 			needStayedIDs = true
 		}
 		s.diffArena.NeedStayedIDs = needStayedIDs
-		s.interest.ComputeDiffsInto(&s.diffArena, allow)
-		s.interestMu.Unlock()
-		return s.deliverInterestArenaTick(ownershipPending, resyncs)
+		var pass *workerDiffPass
+		if w := s.worker; w != nil && w.partition != nil && allow == nil &&
+			!s.usesDatagramStateUpdates() && s.onUpdates == nil && !s.hasReplicationObservers() &&
+			len(w.ordered) >= 256 && s.reg.AllDirectReporters() {
+			pass = &w.diffPass
+			pass.slots = s.interest.SlotCapacity()
+			pass.ready.Add(1)
+			go w.computeStreamDiff(hasOrphans)
+		} else {
+			s.interest.ComputeDiffsInto(&s.diffArena, allow)
+			if hasOrphans {
+				pass = &s.worker.diffPass
+				pass.slots = s.interest.SlotCapacity()
+				pass.arrivals = s.reconcileArrivalsLocked()
+			}
+			s.endInterestPass(nil)
+		}
+		return s.deliverInterestArenaTick(ownershipPending, resyncs, pass)
 	}
 
 	computed := s.interest.ComputeDiffsFiltered(allow)
+	// A displaced player must forget the old view even in a lobby with no FOI.
+	for sid := range s.exitAvatarView {
+		if computed[sid] == nil {
+			computed[sid] = &interest.Diff{Space: s.fallbackSessionSpaceLocked(sid)}
+		}
+		delete(s.exitAvatarView, sid)
+	}
+	if s.Partitioned() {
+		for sid := range s.worker.restoreKnown {
+			if d := computed[sid]; d != nil {
+				d.Entered, _ = s.appendArrivalLocked(d.Entered[:0], sid)
+				d.Stayed = nil
+			}
+			delete(s.worker.restoreKnown, sid)
+		}
+	}
 	// Plans are made with the known-set decisions so the announced space and
 	// the known set change together.
 	var spacePlans map[int64]sessionSpacePlan
@@ -2740,7 +3011,7 @@ func (s *Server) runInterestTick() error {
 	// Sessions with an FOI again exit what they kept from a removed FOI.
 	orphanRevisions := s.takeFOIOrphansLocked(diffs)
 	ownershipPending := s.snapshotOwnershipRefreshLocked()
-	s.interestMu.Unlock()
+	s.endInterestPass(diffs)
 	// Before onUpdates can send events: switching sessions hold their events
 	// until their transition frames are queued.
 	s.beginSpaceTransitionEvents(spacePlans)
@@ -2756,7 +3027,7 @@ func (s *Server) runInterestTick() error {
 	}
 	tick.entityResyncs = resyncs
 	s.publishFilteredUpdates(result)
-	sessionIDs := s.listener.SessionIDs()
+	sessionIDs := s.sessionIDs()
 	if err := s.prepareEventualFrames(tick, sessionIDs); err != nil {
 		return err
 	}
@@ -2805,6 +3076,9 @@ func (s *Server) runInterestTick() error {
 // finishInterestPass runs only after successful delivery. The stream arena
 // can flush deltas straight to slots without populating result.Deltas.
 func (s *Server) finishInterestPass(result *registry.FlushResult, total eventualStateSendStats, deltasFlushed int) {
+	if s.Partitioned() {
+		s.worker.commitAudienceEnters() // before replication observers
+	}
 	s.recordOrphanRemovals(result)
 	s.cleanupVisibilityForRemovals(result.Removals)
 	s.storeReplicationSnapshot(total.streamBatchedFrames, total.streamWireMsgs, total.datagramBatchedFrames, total.datagramWirePayloads, deltasFlushed)
@@ -2812,8 +3086,7 @@ func (s *Server) finishInterestPass(result *registry.FlushResult, total eventual
 
 // prepareDeltaSlots starts a new stream pass. Default wrapping needs the
 // tables before flushing, custom wrapping fills them after building frames.
-func (s *Server) prepareDeltaSlots() (int, uint32, []registry.SlotDeltaHot, []registry.SlotDeltaOwner) {
-	slotCap := s.interest.SlotCapacity()
+func (s *Server) prepareDeltaSlots(slotCap int) (uint32, []registry.SlotDeltaHot, []registry.SlotDeltaOwner) {
 	if len(s.slotHot) < slotCap {
 		s.spawnGen = make([]uint32, slotCap)
 		s.slotHot = make([]registry.SlotDeltaHot, slotCap)
@@ -2825,7 +3098,7 @@ func (s *Server) prepareDeltaSlots() (int, uint32, []registry.SlotDeltaHot, []re
 		s.deltaTickGen = 1
 	}
 	clear(s.slotHot)
-	return slotCap, s.deltaTickGen, s.slotHot, s.slotOwner
+	return s.deltaTickGen, s.slotHot, s.slotOwner
 }
 
 // prepareCompactDeltaSlots advances the compact slot generation counter and
@@ -2854,7 +3127,7 @@ func (s *Server) prepareCompactDeltaSlots() (int, uint32, []registry.SlotCompact
 // and WebTransport sessions enqueue pointer-free SlabFrame descriptors via
 // batched StreamWakes without per-session buffer allocations, map lookups, or
 // redundant byte copies.
-func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
+func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}, arrivals map[int64]map[int64]uint64) error {
 	slab := s.acquireTickSlab()
 	defer slab.Release()
 
@@ -2922,6 +3195,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		}
 	}
 
+	s.prepareReplicaCompacts(slab, tickGen)
 	hasSpawns := len(result.SpawnIDs) > 0
 	hasStayedSpawns := false
 	if hasSpawns {
@@ -2949,7 +3223,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		}
 	}
 
-	entries := s.listener.AppendSessionEntries(s.sessionEntries[:0])
+	entries := s.appendSessions(s.sessionEntries[:0])
 	s.sessionEntries = entries
 
 	tick := &replicationTick{
@@ -3025,38 +3299,43 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 
 		isWT := entry.Transport == golemnet.TransportWebTransport
 		var tracker *eventualStateTracker
+		var outstanding *outstandingMaskIndex
 		if isWT {
 			tracker = s.eventualTracker(sid)
 		}
 
+		fStart := len(slabFrames)
+		pendingChanges = pendingChanges[:0]
+		pendingBytes := 0
+		var compactReplicas replicaVolume
+
 		// Zero-copy pointer-free SlabFrame fast path for steady-state WebTransport
 		// sessions with only stayed compact deltas and no requeued loss state.
 		if isWT && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd &&
-			!hasOwnership && !hasResyncs && !hasStayedSpawns && !tracker.hasDirty() {
+			!hasOwnership && !hasResyncs && !hasStayedSpawns && !tracker.hasDirty() && !tracker.receiptNeeded {
 			if len(stayedSlots) == 0 {
 				continue
 			}
-			fStart := len(slabFrames)
+			outstanding = s.outstandingMasks(tracker)
 			if cap(slabFrames)-fStart < len(stayedSlots) {
 				slabFrames = slices.Grow(slabFrames, len(stayedSlots))
 			}
 			dstFrames := slabFrames[fStart : fStart+len(stayedSlots)]
-			pendingChanges = pendingChanges[:0]
 			nFrames := 0
-			pendingBytes := 0
 			needGeneral := false
-			for _, slot := range stayedSlots {
+			for i, slot := range stayedSlots {
 				sh := &slotHot[slot]
 				if sh.Gen != tickGen {
 					continue
 				}
 				flags := sh.AuthLenFlags
-				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 {
-					needGeneral = true
-					break
-				}
 				fLen := int(flags & registry.SlotDeltaLenMask)
-				if pendingBytes > 0 && pendingBytes+fLen > maxDatagramPayload {
+				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 ||
+					outstanding.mask(sh.ID)&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) ||
+					pendingBytes+fLen > maxDatagramPayload {
+					// Keep the unpublished prefix. This path has no visibility or
+					// ownership changes to reconcile before packing the suffix.
+					stayedSlots = stayedSlots[i:]
 					needGeneral = true
 					break
 				}
@@ -3064,12 +3343,15 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				nFrames++
 				pendingChanges = append(pendingChanges, eventualStateChange{id: sh.ID, mask: sh.Mask})
 				pendingBytes += fLen
+				if flags&replicaSlot != 0 {
+					compactReplicas.add(fLen)
+				}
 			}
+			slabFrames = slabFrames[:fStart+nFrames]
 			if !needGeneral {
 				if nFrames == 0 {
 					continue
 				}
-				slabFrames = slabFrames[:fStart+nFrames]
 				token := s.nextEventualStateToken()
 				owner := takeSlabRef()
 				if err := wakes.SendEventualSlabPrevalidated(entry.Session, token, slab.buf, slabFrames[fStart:len(slabFrames)], owner, now); err != nil {
@@ -3079,6 +3361,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 					return err
 				}
 				tracker.markSent(token, pendingChanges)
+				s.commitCompact(compactReplicas, 0)
 				total.datagramBatchedFrames += nFrames
 				total.datagramWirePayloads++
 				continue
@@ -3090,11 +3373,16 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		// packet-loss retries, oversized/custom fallbacks, and racing WS clients.
 		clear(streamFrames)
 		streamFrames = streamFrames[:0]
+		var streamReplicas replicaStreamBatch
 
 		if span.EnterStart < span.EnterEnd {
 			for _, id := range arena.Entered[span.EnterStart:span.EnterEnd] {
 				if isWT {
-					tracker.clearEntity(id)
+					if _, retained := arrivals[sid][id]; retained {
+						tracker.refreshEntity(id)
+					} else {
+						tracker.clearEntity(id)
+					}
 				}
 				data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 				if err != nil {
@@ -3102,6 +3390,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 				if ok {
 					streamFrames = append(streamFrames, data)
+					streamReplicas.record(s, id, replicaInitial, len(data))
 				}
 			}
 		}
@@ -3111,12 +3400,16 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				if spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
 						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
+							if isWT {
+								tracker.refreshEntity(id)
+							}
 							data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 							if err != nil {
 								return err
 							}
 							if ok {
 								streamFrames = append(streamFrames, data)
+								streamReplicas.record(s, id, replicaAuthority, len(data))
 							}
 							break
 						}
@@ -3138,6 +3431,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 				if ok {
 					streamFrames = append(streamFrames, data)
+					streamReplicas.record(s, sh.ID, 0, len(data))
 				}
 			}
 		}
@@ -3147,7 +3441,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				if isWT {
 					tracker.clearEntity(id)
 				}
-				data, err := s.wrappedExit(tick, id, replicationFOI)
+				data, err := s.wrappedExitWithFallback(tick, id, replicationFOI, arrivals[sid])
 				if err != nil {
 					return err
 				}
@@ -3164,7 +3458,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		}
 		if hasResyncs && isWT {
 			var err error
-			streamFrames, err = s.appendEntityResyncFrames(sid, resyncs[sid], arena.Stayed[span.StayStart:span.StayEnd], tick, streamFrames)
+			streamFrames, err = s.appendEntityResyncFrames(sid, resyncs[sid], arena.Stayed[span.StayStart:span.StayEnd], tick, streamFrames, &streamReplicas)
 			if err != nil {
 				return err
 			}
@@ -3182,6 +3476,10 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 				return err
 			}
+			if span.EnterStart < span.EnterEnd {
+				s.audienceSpawnsQueued(sid)
+			}
+			streamReplicas.commit(s)
 			total.streamBatchedFrames += len(streamFrames)
 			total.streamWireMsgs += chunks
 		}
@@ -3204,6 +3502,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 			}
 			sent, err := s.sendEventualState(sid, tracker, &s.eventualCache)
+			if err == nil {
+				err = tracker.sendRefreshMarker(&sent)
+			}
 			total.add(sent)
 			if err != nil {
 				return err
@@ -3213,12 +3514,13 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 
 		// Pack stayed compact datagrams (including multi-datagram, owner-diff,
 		// and fallback frames) directly into slabFrames.
+		if outstanding == nil && len(stayedSlots) != 0 {
+			outstanding = s.outstandingMasks(tracker)
+		}
 		clear(fallbackStreamFrames)
 		fallbackStreamFrames = fallbackStreamFrames[:0]
-		pendingChanges = pendingChanges[:0]
-		fStart := len(slabFrames)
-		pendingBytes := 0
 		disconnected := false
+		streamReplicas = replicaStreamBatch{}
 
 		flushDatagram := func() error {
 			if len(pendingChanges) == 0 {
@@ -3234,6 +3536,8 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				return err
 			}
 			tracker.markSent(token, pendingChanges)
+			s.commitCompact(compactReplicas, 0)
+			compactReplicas = replicaVolume{}
 			total.datagramBatchedFrames += len(pendingChanges)
 			total.datagramWirePayloads++
 			pendingChanges = pendingChanges[:0]
@@ -3248,7 +3552,8 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 			flags := sh.AuthLenFlags
-			if flags&registry.SlotCompactFallback == 0 {
+			overlap := outstanding.mask(sh.ID)
+			if flags&registry.SlotCompactFallback == 0 && overlap&^sh.Mask == 0 && !tracker.needsStream(sh.ID, sh.Mask) {
 				var sf golemnet.SlabFrame
 				var ch eventualStateChange
 				if flags&registry.SlotCompactHasOwnerDiff == 0 {
@@ -3275,15 +3580,22 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				slabFrames = append(slabFrames, sf)
 				pendingChanges = append(pendingChanges, ch)
 				pendingBytes += int(sf.Len)
+				if flags&replicaSlot != 0 {
+					compactReplicas.add(int(sf.Len))
+				}
 				continue
 			}
 
-			// Fallback slot (oversized compact record, non-direct, or custom entity).
-			baseCh := eventualStateChange{id: sh.ID, mask: sh.Mask, full: sh.Mask == 0}
-			ch, send := s.eventualChangeForSession(sid, baseCh)
+			// Non-direct, oversized or liable to overtake an earlier change.
+			ch, send := s.compactSlotChangeForSession(sid, sh, &slotOwner[slot])
 			if !send {
 				continue
 			}
+			original := ch.mask
+			if !ch.full {
+				ch.mask |= overlap
+			}
+			ch.stream = tracker.needsStream(ch.id, ch.mask)
 			frame, live, err := s.eventualCache.frame(s, ch)
 			if err != nil {
 				return err
@@ -3298,6 +3610,10 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 			if !frame.fitsDatagram {
+				tracker.streamed(ch)
+				if frame.replica != 0 {
+					streamReplicas.add(frame.replica, len(frame.stream))
+				}
 				fallbackStreamFrames = append(fallbackStreamFrames, frame.stream)
 				continue
 			}
@@ -3312,8 +3628,12 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			start := len(slab.buf)
 			slab.buf = golemnet.AppendCompactStateDatagramFrame(slab.buf, frame.datagram)
 			slabFrames = append(slabFrames, golemnet.SlabFrame{Off: uint32(start), Len: uint32(len(slab.buf) - start)})
+			ch.mask &= original // Repeated fields are still tracked by their original token.
 			pendingChanges = append(pendingChanges, ch)
 			pendingBytes += frame.payloadLen
+			if frame.replica != 0 {
+				compactReplicas.add(frame.payloadLen)
+			}
 		}
 		if disconnected {
 			continue
@@ -3335,8 +3655,12 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 				return err
 			}
+			streamReplicas.commit(s)
 			total.streamBatchedFrames += len(fallbackStreamFrames)
 			total.streamWireMsgs += chunks
+		}
+		if err := tracker.sendRefreshMarker(&total); err != nil {
+			return err
 		}
 	}
 
@@ -3363,6 +3687,13 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 	e, ok := s.reg.Get(entityID)
 	if !ok {
 		return nil, false, nil
+	}
+	if r, ok := e.(*replica); ok {
+		data := r.sample.full
+		if r.incremental {
+			data = r.sample.delta
+		}
+		return s.streamDeltaForSession(sid, entityID, data, authCache, publicCache)
 	}
 	view := s.viewForSession(sid, e)
 	if view == authoritativeView {
@@ -3418,14 +3749,17 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 // deliverInterestArenaTick flushes dirty entities into a refcounted contiguous
 // slab and delivers single-space diffs from s.diffArena with zero steady-state
 // heap allocations on both reliable stream and eventual datagram lanes.
-func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}) error {
+func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRefresh, resyncs map[int64]map[int64]struct{}, diff *workerDiffPass) error {
 	defer s.diffArena.Reset()
+	if diff != nil {
+		defer diff.ready.Wait() // also protect the arena if a custom encoder panics
+	}
 	useDatagrams := s.usesDatagramStateUpdates()
 	// A WebSocket can join after the diff. If it contains only slots, stay
 	// on the compact path, which also handles late stream recipients. The
 	// ordinary path requires Stayed IDs for every existing recipient.
 	if useDatagrams && s.onUpdates == nil && (!s.diffArena.NeedStayedIDs || !s.listener.HasWebSocketSessions()) {
-		return s.deliverInterestDatagramArenaTick(ownershipPending, resyncs)
+		return s.deliverInterestDatagramArenaTick(ownershipPending, resyncs, diff.takeArrivals())
 	}
 	canPoolSlab := s.onUpdates == nil && !useDatagrams
 	var slab *tickSlab
@@ -3451,7 +3785,13 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	)
 	directSlots := defaultWrap && !useDatagrams
 	if directSlots {
-		slotCap, tickGen, slotHot, slotOwner = s.prepareDeltaSlots()
+		if diff != nil {
+			// Only the diff helper may read the manager before the join.
+			slotCap = diff.slots
+		} else {
+			slotCap = s.interest.SlotCapacity()
+		}
+		tickGen, slotHot, slotOwner = s.prepareDeltaSlots(slotCap)
 	}
 
 	var (
@@ -3462,6 +3802,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		&s.flushResult, slab.buf, wrapField, populateDeltas,
 		slotHot, slotOwner, s.flushedMeta[:0],
 	)
+	arrivals := diff.takeArrivals()
 	if err != nil {
 		s.flushResult.Reset()
 		s.flushedMeta = s.flushedMeta[:0]
@@ -3520,7 +3861,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			eventualCache:      &s.eventualCache,
 			entityResyncs:      resyncs,
 		}
-		entries := s.listener.AppendSessionEntries(s.sessionEntries[:0])
+		entries := s.appendSessions(s.sessionEntries[:0])
 		s.sessionEntries = entries
 		hasWT := false
 		for i := range entries {
@@ -3557,7 +3898,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				Stayed:  arena.Stayed[span.StayStart:span.StayEnd],
 				Exited:  arena.Exited[span.ExitStart:span.ExitEnd],
 			}
-			sent, disconnected, err := s.deliverReplicationDiff(sid, entries[i].Transport, diff, tick, ownershipPending, replicationFOI, sessionSpacePlan{})
+			plan := sessionSpacePlan{orphanRevisions: arrivals[sid]}
+			sent, disconnected, err := s.deliverReplicationDiff(sid, entries[i].Transport, diff, tick, ownershipPending, replicationFOI, plan)
 			total.add(sent)
 			if err != nil {
 				return err
@@ -3573,7 +3915,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	// Stream-lane fast path: index any remaining flushed deltas into dense slot
 	// tables so delivery avoids hash maps, registry locks, and redundant marshaling.
 	if !directSlots {
-		slotCap, tickGen, slotHot, slotOwner = s.prepareDeltaSlots()
+		slotCap = s.interest.SlotCapacity()
+		tickGen, slotHot, slotOwner = s.prepareDeltaSlots(slotCap)
 	}
 	slabBuf := slab.buf
 	if !defaultWrap {
@@ -3611,6 +3954,9 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			}
 		}
 	}
+	// Mark retained slots requiring a full refresh. Other recipients
+	// can still use the single-chunk path.
+	replicaReasons := s.markReplicaStreamSlots()
 	hasStayedSpawns := false
 	if hasSpawns {
 		spawnGen := s.spawnGen
@@ -3618,13 +3964,14 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			if slot, ok := s.interest.LookupSlot(id); ok {
 				if !s.interest.IsFreshThisTick(slot) {
 					spawnGen[slot] = tickGen
+					slotHot[slot].AuthLenFlags |= refreshedSlot
 					hasStayedSpawns = true
 				}
 			}
 		}
 	}
 
-	entries := s.listener.AppendSessionEntries(s.sessionEntries[:0])
+	entries := s.appendSessions(s.sessionEntries[:0])
 	s.sessionEntries = entries
 
 	tick := &replicationTick{replicationScratch: scratch}
@@ -3634,8 +3981,18 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	arena := &s.diffArena
 	sessions := arena.Sessions
 	hasOwnership := len(ownershipPending) > 0
-	var wakes golemnet.StreamWakes
-	defer wakes.Flush()
+	var localWakes golemnet.StreamWakes
+	wakes := &localWakes
+	if s.Partitioned() {
+		wakes = &s.worker.streamWakes
+	} else {
+		defer localWakes.Flush()
+	}
+	var pass *workerStreamPass
+	if s.Partitioned() && canPoolSlab && defaultWrap && !populateDeltas && !s.config.SendServerTicks &&
+		len(entries) >= 256 && s.reg.AllDirectReporters() {
+		pass = &s.worker.streamPass
+	}
 	checkStamp := s.config.SendServerTicks
 	spawnGen := s.spawnGen
 	var total eventualStateSendStats
@@ -3680,7 +4037,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		}
 
 		// Zero-copy pointer-free SlabFrame fast path for steady-state sessions
-		// with only stayed deltas.
+		// with only stayed updates.
 		if defaultWrap && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd && !hasOwnership {
 			if len(stayedSlots) == 0 {
 				continue
@@ -3689,20 +4046,25 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 			// A conservative size bound proves the entire batch fits one write.
 			// The top bits redirect owner-only or mixed deltas to the general
 			// recipient-aware path, as do spawns and larger batches.
-			if maxSize := golemnet.SingleChunkFrameBudget(len(stayedSlots)); !hasStayedSpawns && maxSize > 0 {
+			if maxSize := golemnet.SingleChunkFrameBudget(len(stayedSlots)); maxSize > 0 {
 				if cap(slabFrames)-fStart < len(stayedSlots) {
 					slabFrames = slices.Grow(slabFrames, len(stayedSlots))
 				}
 				dst := slabFrames[fStart : fStart+len(stayedSlots)]
 				nFrames := 0
+				var replicas replicaStreamChunk
 				for _, slot := range stayedSlots {
 					sh := slotHot[slot]
-					if sh.AuthLenFlags > maxSize {
+					size := sh.AuthLenFlags &^ replicaSlot
+					if size > maxSize {
 						nFrames = -1
 						break
 					}
-					if sh.AuthLenFlags != 0 {
-						dst[nFrames] = golemnet.SlabFrame{Off: sh.AuthOff, Len: sh.AuthLenFlags}
+					if size != 0 {
+						if sh.AuthLenFlags&replicaSlot != 0 {
+							replicas.add(replicaReasons[slot], size)
+						}
+						dst[nFrames] = golemnet.SlabFrame{Off: sh.AuthOff, Len: size}
 						nFrames++
 					}
 				}
@@ -3716,12 +4078,21 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 						retainedUsed++
 						owner = slab
 					}
+					if pass != nil {
+						pass.add(slab, entry.Session, fStart, len(slabFrames)).replicas = replicas
+						continue
+					}
 					batch := slabFrames[fStart:len(slabFrames)]
 					if err := wakes.SendSlabBatchPrevalidated(entry.Session, slabBuf, batch, owner, checkStamp); err != nil {
 						if isDisconnectedSessionSend(err) {
 							continue
 						}
 						return err
+					}
+					if replicas.deltaBytes != 0 || replicas.fullBytes != 0 {
+						var accepted replicaStreamBatch
+						accepted.addChunk(&replicas)
+						accepted.commit(s)
 					}
 					total.streamBatchedFrames += nFrames
 					total.streamWireMsgs++
@@ -3732,6 +4103,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 
 		clear(streamFrames)
 		streamFrames = streamFrames[:0]
+		var streamReplicas replicaStreamBatch
 
 		if span.EnterStart < span.EnterEnd {
 			for _, id := range arena.Entered[span.EnterStart:span.EnterEnd] {
@@ -3741,6 +4113,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				}
 				if ok {
 					streamFrames = append(streamFrames, data)
+					streamReplicas.record(s, id, replicaInitial, len(data))
 				}
 			}
 		}
@@ -3748,8 +4121,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		if len(stayedSlots) > 0 {
 			for _, slot := range stayedSlots {
 				sh := &slotHot[slot]
-				if sh.AuthLenFlags != 0 {
-					flags := sh.AuthLenFlags
+				if flags := sh.AuthLenFlags &^ (refreshedSlot | replicaSlot); flags != 0 {
+					before := len(streamFrames)
 					if defaultWrap {
 						if flags&registry.SlotDeltaHasOwnerDiff == 0 {
 							fLen := flags & registry.SlotDeltaLenMask
@@ -3771,6 +4144,10 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 							streamFrames = append(streamFrames, scratch.wrappedPublicDelta[so.ID])
 						}
 					}
+					if sh.AuthLenFlags&replicaSlot != 0 && len(streamFrames) > before {
+						size := len(streamFrames[before])
+						streamReplicas.add(replicaReasons[slot], size)
+					}
 				}
 				if hasStayedSpawns && spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
@@ -3781,6 +4158,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 							}
 							if ok {
 								streamFrames = append(streamFrames, data)
+								streamReplicas.record(s, id, replicaAuthority, len(data))
 							}
 							break
 						}
@@ -3791,7 +4169,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 
 		if span.ExitStart < span.ExitEnd {
 			for _, id := range arena.Exited[span.ExitStart:span.ExitEnd] {
-				data, err := s.wrappedExit(tick, id, replicationFOI)
+				data, err := s.wrappedExitWithFallback(tick, id, replicationFOI, arrivals[sid])
 				if err != nil {
 					return err
 				}
@@ -3817,18 +4195,28 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				retainedUsed++
 				owner = slab
 			}
-			if err := entry.Session.SendBatchOwnedPrevalidated(streamFrames, owner); err != nil {
+			if err := wakes.SendBatchOwnedPrevalidated(entry.Session, streamFrames, owner); err != nil {
 				if isDisconnectedSessionSend(err) {
 					continue
 				}
 				return err
 			}
+			if span.EnterStart < span.EnterEnd {
+				s.audienceSpawnsQueued(sid)
+			}
+			streamReplicas.commit(s)
 			total.streamBatchedFrames += len(streamFrames)
 			total.streamWireMsgs += chunks
 		}
 	}
 
-	s.finishInterestPass(&result, total, deltasFlushed)
+	if pass != nil && len(pass.jobs) != 0 {
+		s.recordOrphanRemovals(&result)
+		s.cleanupVisibilityForRemovals(result.Removals)
+		pass.stats, pass.flushed = total, deltasFlushed
+	} else {
+		s.finishInterestPass(&result, total, deltasFlushed)
+	}
 	return nil
 }
 
@@ -3870,13 +4258,9 @@ func (s *Server) storeReplicationSnapshot(streamBatched, streamWireMsgs, datagra
 }
 
 func (s *Server) logReplicationStatsLine() {
-	s.replStatsMu.Lock()
-	lastTick := s.replLastTick
-	df := s.replDeltasFlushed
-	sb, sm, db, dm := s.replStreamBatched, s.replStreamMsgs, s.replDatagramBatched, s.replDatagramMsgs
-	s.replStatsMu.Unlock()
+	r := s.ReplicationStats()
 	log.Printf("golem: replication last_tick=%d flushed_entity_deltas=%d stream{batched_frames=%d wire_msgs=%d} datagram{batched_frames=%d wire_payloads=%d}",
-		lastTick, df, sb, sm, db, dm)
+		r.LastTick, r.DeltasFlushed, r.StreamBatchedFrames, r.StreamWireMsgs, r.DatagramBatchedFrames, r.DatagramWirePayloads)
 	log.Printf("golem: net outbound backlog %s", s.listener.OutboundBacklogForLog(time.Now()))
 }
 

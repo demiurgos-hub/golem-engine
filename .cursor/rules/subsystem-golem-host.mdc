@@ -1,10 +1,19 @@
 ---
-description: golem/host — optional process, sidecar HTTP, browser SPA, admin listener and deploy-contract (RunGame) hosting helpers.
-globs: golem/host/**/*.go
+description: golem/host — optional process, sidecar HTTP, browser SPA, admin listener, combined replication statistics, deploy-contract (RunGame) hosting helpers and partitioned parent snapshots, Worker stall detection, in-transit authority counts and game blocks.
+globs:
+  - golem/host/**/*.go
+  - golem/worker_health.go
+  - codegen/go_server_host_test.go
 alwaysApply: false
 ---
 
 # `golem/host`
+
+Keep `WaitReady` transport-scoped. The admin readiness and snapshot gates use `WorkerHealth` without waiting for a tick. `WorkerStallTimeout` defaults to ten seconds on meshes. List stalled sites in `stalled_workers` and all sites in `/stats`. Preserve `/live` and recover automatically after a successful tick. Run the game's block commit before `AfterRestore`.
+
+Use the partitioned parent for RunGame, restore, periodic saves, admin snapshots and final saves. Reject scoped Workers and enabled Inspector configuration before restore. Use AuthoritativeCount for startup and shutdown logging. Live custom saves use parent CaptureSnapshotOnTick outside the Worker loops. Each Worker contributes a local tick. Endpoint and listener ownership stays on the parent Server.
+
+Admin `/stats` reads session and tick summaries and `ReplicationStats()` from the parent. The parent aggregates counts and reports the minimum completed replication tick. Read AuthoritativeCount from the shared directory so suspended groups count once. Sum task counters from Worker views. Do not call local-only methods such as `Len` on a partitioned parent.
 
 **Hosting helpers:** `Run` is optional scaffolding for binaries that run a `golem.Server` plus a caller-owned sidecar `net/http.Server`. It owns signal cancellation, `Server.WaitReady`, first-error propagation, graceful sidecar shutdown, and HTTP TLS cert/key pair validation. The sidecar listener is bound before `/ready` turns true; a bind failure is a component exit, never a ready server without a sidecar. It must not own app policy such as DB setup, auth, route definitions, gameplay systems, collision/nav configuration, or entity spawning.
 

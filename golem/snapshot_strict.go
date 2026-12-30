@@ -3,7 +3,6 @@ package golem
 import (
 	"errors"
 	"fmt"
-	"sync/atomic"
 
 	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 )
@@ -20,8 +19,14 @@ import (
 // path. Server binding and schema colliders are installed after all records pass
 // preflight. Hosts rebuild other transient dependencies after success and before
 // accepting clients or starting Run. Physics-configured servers must instead use
-// paired physics checkpoints. The legacy LoadSnapshot contract is unchanged.
+// paired physics checkpoints. On a partitioned parent this commits all
+// Worker registries together and re-establishes the saved explicit links.
+// OnSnapshotRestore validates game blocks before publication and commits last.
 func (s *Server) LoadSnapshotStrict(path, fingerprint string, restore func(snapshot.Record) (Entity, error)) error {
+	if s.Partitioned() {
+		return s.loadPartitionSnapshot(path, fingerprint, restore, true)
+	}
+
 	s.lifeMu.Lock()
 	created := s.life == lifecycleCreated
 	s.lifeMu.Unlock()
@@ -37,11 +42,26 @@ func (s *Server) LoadSnapshotStrict(path, fingerprint string, restore func(snaps
 	if err := s.entitySetupAllowed(); err != nil {
 		return err
 	}
-	records, err := snapshot.Load(path, fingerprint)
+	data, err := readSnapshotFile(path)
 	if err != nil {
 		return err
 	}
-	return s.restoreSnapshotRecordsStrict(records, restore)
+	return s.restoreStrictBytes(data, fingerprint, restore, false)
+}
+
+func (s *Server) restoreStrictBytes(data []byte, fingerprint string, restore func(snapshot.Record) (Entity, error), content bool) error {
+	records, _, commit, err := s.decodeSnapshot(data, fingerprint)
+	if err != nil {
+		return err
+	}
+	if err := s.restoreSnapshotRecordsStrict(records, restore); err != nil {
+		if content {
+			return fmt.Errorf("content snapshot: %w", err)
+		}
+		return err
+	}
+	commit()
+	return nil
 }
 
 func (s *Server) restoreSnapshotRecordsStrict(records []snapshot.Record, restore func(snapshot.Record) (Entity, error)) (err error) {
@@ -100,11 +120,6 @@ func (s *Server) restoreSnapshotRecordsStrict(records []snapshot.Record, restore
 		return err
 	}
 	committed = true
-	for {
-		current := atomic.LoadInt64(&s.idCounter)
-		if current >= maxID || atomic.CompareAndSwapInt64(&s.idCounter, current, maxID) {
-			break
-		}
-	}
+	s.gateway.advanceEntityCounter(maxID)
 	return nil
 }

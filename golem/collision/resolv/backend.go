@@ -2,6 +2,7 @@ package collisionresolv
 
 import (
 	"math"
+	"sync"
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"github.com/demiurgos-hub/golem-engine/golem/collision/internal/querygeom"
@@ -16,6 +17,7 @@ type entry struct {
 	layer     uint32
 	mask      uint32
 	trigger   bool
+	proxy     bool
 }
 
 // ResolvBackend implements collision.Backend using solarlune/resolv for
@@ -36,6 +38,19 @@ func New() *ResolvBackend {
 // Add registers a collision shape for the given entity.
 // Unrecognised shape types are silently ignored.
 func (b *ResolvBackend) Add(entityID int64, shape collision.Shape, layer, mask uint32, trigger bool) {
+	rs := makeShape(shape)
+	if rs != nil {
+		b.entries[entityID] = entry{id: entityID, shape: rs, origShape: shape, layer: layer, mask: mask, trigger: trigger}
+	}
+}
+
+// Resolv assigns process-wide IDs in both constructors. Simulation and
+// intersection tests remain independent across Workers.
+var shapeConstruction sync.Mutex
+
+func makeShape(shape collision.Shape) resolv.IShape {
+	shapeConstruction.Lock()
+	defer shapeConstruction.Unlock()
 	var rs resolv.IShape
 	switch s := shape.(type) {
 	case collision.Circle:
@@ -49,10 +64,30 @@ func (b *ResolvBackend) Add(entityID int64, shape collision.Shape, layer, mask u
 			hw, hh,
 			-hw, hh,
 		})
-	default:
-		return
 	}
-	b.entries[entityID] = entry{id: entityID, shape: rs, origShape: shape, layer: layer, mask: mask, trigger: trigger}
+	return rs
+}
+
+// LandingTest captures a shape and its filtering for a teleport query.
+func (b *ResolvBackend) LandingTest(id int64) func(collision.Backend, float64, float64, float64) bool {
+	e, ok := b.entries[id]
+	if !ok || e.trigger {
+		return nil
+	}
+	shape, layer, mask := e.origShape, e.layer, e.mask
+	return func(dst collision.Backend, x, y, tolerance float64) bool {
+		d, ok := dst.(*ResolvBackend)
+		if !ok {
+			return false
+		}
+		return d.canPlace(shape, layer, mask, x, y, tolerance, map[int64]bool{id: true}, nil)
+	}
+}
+
+// ShapeFor returns the portable registration for this body's next simulation.
+func (b *ResolvBackend) ShapeFor(id int64) (collision.Shape, uint32, uint32, bool, bool) {
+	e, ok := b.entries[id]
+	return e.origShape, e.layer, e.mask, e.trigger, ok
 }
 
 // Remove unregisters the collision shape for the given entity.

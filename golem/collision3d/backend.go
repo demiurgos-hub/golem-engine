@@ -3,6 +3,7 @@ package collision3d
 import "math"
 
 type entry struct {
+	serial  uint64
 	id      int64
 	shape   Shape
 	layer   uint32
@@ -15,6 +16,7 @@ type entry struct {
 // It tests registered shapes pairwise, so it is intended as an MVP backend for
 // modest collider counts and as a correctness target for future broadphases.
 type SimpleBackend struct {
+	serial  uint64
 	entries map[int64]entry
 }
 
@@ -30,11 +32,101 @@ func (b *SimpleBackend) Add(entityID int64, shape Shape, layer, mask uint32, tri
 	}
 	e := b.entries[entityID]
 	e.id = entityID
+	b.serial++
+	e.serial = b.serial
 	e.shape = shape
 	e.layer = layer
 	e.mask = mask
 	e.trigger = trigger
 	b.entries[entityID] = e
+}
+
+// LandingTest captures the current shape and filtering for a teleport query.
+func (b *SimpleBackend) LandingTest(id int64) func(Backend, Vec3, float64) bool {
+	e, ok := b.entries[id]
+	if !ok || e.trigger {
+		return nil
+	}
+	return func(dst Backend, pos Vec3, tolerance float64) bool {
+		d, ok := dst.(*SimpleBackend)
+		if !ok {
+			return false
+		}
+		return d.canPlace(e, pos, tolerance, nil, nil, nil)
+	}
+}
+
+// CanPlace checks a proposed solid registration against external geometry,
+// excluding the moving group's members and their local prediction copies.
+func (b *SimpleBackend) CanPlace(shape Shape, layer, mask uint32, pos Vec3, tolerance float64, exclude map[int64]bool) bool {
+	return b.canPlace(entry{shape: shape, layer: layer, mask: mask}, pos, tolerance, exclude, nil, nil)
+}
+
+// Overlaps records the geometry and penetration of an earlier placement.
+type Overlaps map[int64]struct {
+	Shape Shape
+	Depth float64
+}
+
+// CaptureOverlaps exports ordinary crossing evidence on the source tick.
+func (b *SimpleBackend) CaptureOverlaps(id int64, pos Vec3) Overlaps {
+	e, ok := b.entries[id]
+	if !ok || e.trigger {
+		return nil
+	}
+	var result Overlaps
+	for other, v := range b.entries {
+		if other == id || v.trigger || v.mask&e.layer == 0 || e.mask&v.layer == 0 {
+			continue
+		}
+		if _, depth, hit := overlap(e.shape, pos, v.shape, v.pos); hit && depth > 0 {
+			if result == nil {
+				result = make(Overlaps)
+			}
+			result[other] = struct {
+				Shape Shape
+				Depth float64
+			}{v.shape, depth}
+		}
+	}
+	return result
+}
+
+// CanTransfer permits only contacts present in the exported evidence.
+func (b *SimpleBackend) CanTransfer(prior Overlaps, id int64, shape Shape, layer, mask uint32, pos Vec3, exclude map[int64]bool, sameEntity func(int64) bool) bool {
+	return b.canPlace(entry{id: id, shape: shape, layer: layer, mask: mask}, pos, 0, exclude, prior, sameEntity)
+}
+
+func (b *SimpleBackend) canPlace(e entry, pos Vec3, tolerance float64, exclude map[int64]bool, prior Overlaps, sameEntity func(int64) bool) bool {
+	for other, v := range b.entries {
+		if (exclude == nil && other == e.id) || exclude[other] || v.trigger || v.mask&e.layer == 0 || e.mask&v.layer == 0 {
+			continue
+		}
+		if _, depth, hit := overlap(e.shape, pos, v.shape, v.pos); hit && depth > tolerance {
+			if old, ok := prior[other]; ok && old.Shape == v.shape && depth <= old.Depth && (sameEntity == nil || sameEntity(other)) {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
+// ShapeFor returns this body's registration without sharing mutable backend state.
+func (b *SimpleBackend) ShapeFor(id int64) (Shape, uint32, uint32, bool, bool) {
+	e, ok := b.entries[id]
+	return e.shape, e.layer, e.mask, e.trigger, ok
+}
+
+// CaptureRetirement returns a tick-local cleanup that removes only the
+// current registration. Add and Set replace its identity. Update preserves it.
+func (b *SimpleBackend) CaptureRetirement(id int64) func() {
+	serial := b.entries[id].serial
+	return func() {
+		if b.entries[id].serial == serial {
+			b.Remove(id)
+		}
+	}
 }
 
 // Remove unregisters entityID.
@@ -48,6 +140,8 @@ func (b *SimpleBackend) Set(entityID int64, shape Shape, layer, mask uint32, tri
 	if !ok || shape == nil {
 		return
 	}
+	b.serial++
+	e.serial = b.serial
 	e.shape = shape
 	e.layer = layer
 	e.mask = mask

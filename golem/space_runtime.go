@@ -211,6 +211,7 @@ func (s *Server) mustBackendUnshared(op, what string, space SpaceID, b any, back
 	if b == nil {
 		return
 	}
+	s.checkLiveBackend(b)
 	s.mustUnshared(op, what, space, b, backendOf)
 	if owner, shared := s.serviceOwner(space, b, helperBackendOf); shared {
 		panic(fmt.Sprintf("golem: %s: %s for space %d is bound to the collision layers of space %d; each space needs its own", op, what, space, owner))
@@ -631,6 +632,9 @@ func (s *Server) stepCollision2D(dt float64) {
 		if rt.collision == nil || rt.physicsAttached(e.EntityID()) {
 			return
 		}
+		if _, remote := e.(*replica); remote {
+			return
+		}
 		x, y := e.Position()
 		rt.collision.Update(e.EntityID(), float64(x), float64(y))
 	}
@@ -640,6 +644,11 @@ func (s *Server) stepCollision2D(dt float64) {
 		// Without spaces: the plain list, as before spaces existed.
 		for _, e := range all {
 			if s.space0.physicsAttached(e.EntityID()) {
+				continue
+			}
+			// A replica's physical origin can differ from its network
+			// position (for example a door rotating about its hinge).
+			if _, remote := e.(*replica); remote {
 				continue
 			}
 			x, y := e.Position()
@@ -662,6 +671,7 @@ func (s *Server) stepCollision2D(dt float64) {
 			if pw, ok := e.(registry.PositionWriter); ok {
 				pw.SetPosition(float32(x), float32(y))
 			}
+			readBackRotation2D(b, e, id)
 		})
 		merged = mergeContacts(merged, &s.contactScratch, &copied, contacts)
 	}
@@ -669,11 +679,13 @@ func (s *Server) stepCollision2D(dt float64) {
 	for _, rt := range s.spaceOrder {
 		step(rt)
 	}
-	if s.onContact != nil && len(merged) > 0 {
-		s.onContact(merged)
+	if s.Partitioned() {
+		merged = slices.DeleteFunc(merged, func(c collision.Contact) bool { return s.worker.replicaPair(c.A, c.B) })
 	}
 	if s.contactEventsEnabled {
 		s.dispatchContactEvents(merged)
+	} else if s.onContact != nil && len(merged) > 0 {
+		s.onContact(merged)
 	}
 }
 
@@ -724,6 +736,9 @@ func (s *Server) stepCollision3D(dt float64) {
 	step(&s.space0)
 	for _, rt := range s.spaceOrder {
 		step(rt)
+	}
+	if s.Partitioned() {
+		merged = slices.DeleteFunc(merged, func(c collision3d.Contact) bool { return s.worker.replicaPair(c.A, c.B) })
 	}
 	if s.onContact3D != nil && len(merged) > 0 {
 		s.onContact3D(merged)

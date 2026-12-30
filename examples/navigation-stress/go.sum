@@ -14,8 +14,8 @@ github.com/demiurgos-hub/golem-engine/golem/nav/navmesh v0.1.1 h1:LcxtRu3WuDle3Y
 github.com/demiurgos-hub/golem-engine/golem/nav/navmesh v0.1.1/go.mod h1:rziD8XcU6XZWXDAa4Da09DCfeDXvyi4BMGNyDDHvmkA=
 github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.1 h1:OEjRR+rPYdGLCOLxcxRcWfGMMXmNKD+3ZoI8iR4uSAs=
 github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.1/go.mod h1:Vnnl1SF/NuxFkGLc+xk2CejQxgTdR+25N8IUCeXNaUY=
-github.com/demiurgos-hub/navmesh-go v0.1.1 h1:58BjmG86nSj6P60woiCrxEynPvQDaKU668v07P+Wjlw=
-github.com/demiurgos-hub/navmesh-go v0.1.1/go.mod h1:AEAHRZLsr8qwXzT2Nof1Z5CeEnEQZzAsEdvSIO7COKc=
+github.com/demiurgos-hub/navmesh-go v0.1.2-0.20261225110718-d2b7db80c898 h1:8g8y8A7o8Zlw294vHfjySwL1mXgPT5bHoNYB2ymT7zw=
+github.com/demiurgos-hub/navmesh-go v0.1.2-0.20261225110718-d2b7db80c898/go.mod h1:AEAHRZLsr8qwXzT2Nof1Z5CeEnEQZzAsEdvSIO7COKc=
 github.com/demiurgos-hub/quic-go v0.66.0-golem.2 h1:eQcGgDW1TJlX7/rLmMb5yePhJgHF1rGDtXMbyAXDYBQ=
 github.com/demiurgos-hub/quic-go v0.66.0-golem.2/go.mod h1:iLgF5p7B/gjI1J9yFKzmaW6++NiwcVwM6y3m7LqhcqM=
 github.com/demiurgos-hub/webtransport-go v0.14.0-golem.1 h1:GkwLsqpzyu4v2C0DKWLDa6XIak1I1BHABwl0w+vlfUA=

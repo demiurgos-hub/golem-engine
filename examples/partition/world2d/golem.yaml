@@ -1,0 +1,14 @@
+entity_schema: schemas/entities
+command_schema: schemas/commands
+simulation:
+  dimensions: 2
+proto:
+  package: walkers
+  out: generated/entities.proto
+integrations:
+  go-server:
+    out: generated
+    package: generated
+  go-client:
+    out: client
+    package: client

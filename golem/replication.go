@@ -230,6 +230,11 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 	ownerScopedDeltas := tick.ownerScopedDeltas
 	datagramCapable := s.usesDatagramStateUpdates() && transport == golemnet.TransportWebTransport
 	sessionDatagrams := datagramCapable && !plan.gated
+	var tracker *eventualStateTracker
+	if datagramCapable {
+		tracker = s.eventualTracker(sessionID)
+	}
+	var streamReplicas replicaStreamBatch
 	var (
 		streamFrames         = scratch.streamFrames[:0]
 		eventualDirty        = scratch.eventualDirty[:0]
@@ -245,7 +250,11 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 
 	for _, id := range diff.Entered {
 		if datagramCapable {
-			s.clearEventualEntity(sessionID, id)
+			if _, retained := plan.orphanRevisions[id]; retained {
+				tracker.refreshEntity(id)
+			} else {
+				tracker.clearEntity(id)
+			}
 		}
 		data, ok, err := s.wrappedFullForSession(sessionID, id, spawnData, wrappedFull, wrappedPublicFull)
 		if err != nil {
@@ -255,6 +264,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 			continue
 		}
 		streamFrames = append(streamFrames, data)
+		streamReplicas.record(s, id, replicaInitial, len(data))
 	}
 
 	for _, id := range diff.Stayed {
@@ -278,6 +288,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 				}
 				if send {
 					streamFrames = append(streamFrames, data)
+					streamReplicas.record(s, id, 0, len(data))
 					if datagramCapable {
 						if ch, ok := eventualChanges[id]; ok {
 							if sch, ok := s.eventualChangeForSession(sessionID, ch); ok {
@@ -290,12 +301,16 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 		}
 		if len(spawnData) > 0 {
 			if _, ok := spawnData[id]; ok {
+				if datagramCapable {
+					tracker.refreshEntity(id)
+				}
 				data, ok, err := s.wrappedFullForSession(sessionID, id, spawnData, wrappedFull, wrappedPublicFull)
 				if err != nil {
 					return stats, false, err
 				}
 				if ok {
 					streamFrames = append(streamFrames, data)
+					streamReplicas.record(s, id, replicaAuthority, len(data))
 				}
 			}
 		}
@@ -317,7 +332,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 		return stats, false, err
 	}
 	if datagramCapable {
-		streamFrames, err = s.appendEntityResyncFrames(sessionID, tick.entityResyncs[sessionID], diff.Stayed, tick, streamFrames)
+		streamFrames, err = s.appendEntityResyncFrames(sessionID, tick.entityResyncs[sessionID], diff.Stayed, tick, streamFrames, &streamReplicas)
 		if err != nil {
 			return stats, false, err
 		}
@@ -332,9 +347,16 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 			return stats, false, err
 		}
 		stats.add(sent)
+		if len(diff.Entered) != 0 {
+			s.audienceSpawnsQueued(sessionID)
+		}
+		streamReplicas.commit(s)
 	}
 	if sessionDatagrams {
 		sent, err := s.sendSessionEventualState(sessionID, eventualDirty, eventualDirectFrames, tick.eventualCache)
+		if err == nil {
+			err = tracker.sendRefreshMarker(&sent)
+		}
 		if err != nil {
 			// Broadcast historically absorbs disconnected eventual sends; interest
 			// propagates errors that survive the eventual sender's own handling.
@@ -420,7 +442,7 @@ func (s *Server) sendReplicationStream(sessionID int64, transport golemnet.Trans
 			return stats, err
 		}
 	}
-	if err := s.listener.SendBatch(sessionID, frames); err != nil {
+	if err := s.listener.SendReplicationBatch(sessionID, frames); err != nil {
 		return stats, err
 	}
 	if order == countAfterSend {

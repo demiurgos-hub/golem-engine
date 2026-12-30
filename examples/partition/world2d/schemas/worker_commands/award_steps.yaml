@@ -1,0 +1,4 @@
+worker_command: AwardSteps
+target: entity
+fields:
+  steps: uint32

@@ -156,6 +156,7 @@ import (
 
 	"github.com/demiurgos-hub/golem-engine/golem"
 	"github.com/demiurgos-hub/golem-engine/golem/host"
+	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 	"hostconsumer/basic2d/generated"
 )
 
@@ -251,6 +252,111 @@ func (g *game) stop(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Host did not return")
+	}
+}
+
+func TestPartitionedHostSnapshots(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, host.SnapshotFileName)
+	t.Setenv(host.EnvHTTPAddr, "")
+	t.Setenv(host.EnvAdminToken, "")
+	t.Setenv(host.EnvSnapshotDir, dir)
+	t.Setenv(host.EnvSnapshotInterval, "30ms")
+	t.Setenv("GOLEM_INSPECTOR_HUB_URL", "")
+	for pass := 0; pass < 2; pass++ {
+		addr := freeAddr(t)
+		t.Setenv(host.EnvAdminAddr, addr)
+		cfg := golem.PartitionConfig{Bounds: golem.Bounds{Min: golem.Point{X: -20, Y: -20}, Max: golem.Point{X: 20, Y: 20}}, Sites: []golem.Point{{X: -10}, {X: 10}}, WorkerFOI: 4}
+		if pass == 1 {
+			cfg.Sites = []golem.Point{{X: 10}, {X: -10}, {}}
+		}
+		srv, err := golem.NewPartitionedServer(golem.ServerConfig{TickRate: 80, CellSize: 2}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt := generated.NewRuntime(srv)
+		if rt.Commands != nil || rt.Events != nil {
+			t.Fatal("gameplay bound to parent")
+		}
+		ws := srv.Workers()
+		var restoredGame bool
+		srv.OnSnapshotRestore(func(blocks snapshot.Blocks) (func(), error) {
+			if string(blocks["clock"]) != "saved" {
+				return nil, errors.New("missing clock")
+			}
+			return func() { restoredGame = true }, nil
+		})
+		ws[0].OnSnapshotCapture(func(c *golem.SnapshotCapture) error {
+			return c.PutBlock("clock", []byte("saved"))
+		})
+		for _, w := range ws {
+			if generated.NewWorkerRuntime(w).Commands == nil {
+				t.Fatal("missing local router")
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() {
+			done <- rt.Host(ctx, generated.HostOptions{AfterRestore: func(restored bool) error {
+				if restored != (pass == 1) || restoredGame != restored {
+					return errors.New("wrong startup state")
+				}
+				if !restored {
+					if err := ws[0].CreateEntity(generated.NewSyncedMarker(-8, 0, 10, 1)); err != nil {
+						return err
+					}
+					if err := ws[0].CreateEntity(generated.NewSyncedMarker(8, 0, 20, 2)); err != nil {
+						return err
+					}
+					return ws[0].SetAuthorityGroup(1, 2)
+				}
+				e, ok := ws[1].Get(2)
+				lead, grouped := ws[1].AuthorityGroup(2)
+				if !ok || !grouped || lead != 1 || e.(*generated.SyncedMarker).Score() != 42 {
+					return errors.New("missing regrouped state")
+				}
+				return nil
+			}})
+		}()
+		for {
+			_, err := os.Stat(path)
+			if status, _ := getJSON(t, http.MethodGet, "http://"+addr+"/ready"); status == 200 && err == nil {
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("Host stopped: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if id, data, err := rt.CaptureSnapshotOnTickWithID(ctx); err != nil || id == 0 || len(data) == 0 {
+			t.Fatal("live capture", id, err)
+		}
+		if status, _ := getJSON(t, http.MethodPost, "http://"+addr+"/snapshot"); status != 200 {
+			t.Fatal(status)
+		}
+		if pass == 0 {
+			applied := make(chan struct{})
+			if err := ws[0].Post(func(local *golem.Server) {
+				e, _ := local.Get(2)
+				e.(*generated.SyncedMarker).SetScore(42)
+				close(applied)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-applied:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

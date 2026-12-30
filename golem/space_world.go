@@ -52,7 +52,8 @@ func (sp *Space) World() *world.Store {
 // Sessions in other spaces receive nothing. Recipient selection and the
 // enqueue are atomic with space transitions, so the push is ordered with them
 // from any goroutine: a session switching into this space gets the value
-// either inside its transition or after it.
+// either inside its transition or after it. On a partitioned Worker the
+// push includes assigned sessions still awaiting OnConnect in space zero.
 func (sp *Space) PushWorldData(name string) error {
 	store := sp.srv.spaceWorld(sp.id)
 	if store == nil {
@@ -69,6 +70,10 @@ func (sp *Space) PushWorldData(name string) error {
 	frame := WrapWorldUpdate(data)
 	sp.srv.announceMu.RLock()
 	defer sp.srv.announceMu.RUnlock()
+	if sp.srv.Partitioned() {
+		// Partitioned Workers only support space zero.
+		return sp.srv.listener.SendRawTo(sp.srv.worker.assignedSessionIDs(true), frame)
+	}
 	return sp.srv.listener.SendRawTo(sp.Sessions(), frame)
 }
 
@@ -120,7 +125,7 @@ func (s *Server) spacesOverridingWorld(name string) map[SpaceID]struct{} {
 // sessionsOutsideSpaces lists the connected sessions whose announced space is
 // not in spaces.
 func (s *Server) sessionsOutsideSpaces(spaces map[SpaceID]struct{}) []int64 {
-	all := s.listener.SessionIDs()
+	all := s.sessionIDs()
 	s.interestMu.Lock()
 	defer s.interestMu.Unlock()
 	out := all[:0]

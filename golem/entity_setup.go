@@ -40,6 +40,9 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 	if len(owner) > 1 {
 		return fmt.Errorf("golem: CreateEntityWithSetup expects 0 or 1 owner session ID, got %d", len(owner))
 	}
+	if s.Partitioned() && (s.worker == nil || space != 0) {
+		return ErrPartitioned
+	}
 	if nilSetupEntity(e) {
 		return errors.New("golem: CreateEntityWithSetup requires a non-nil entity")
 	}
@@ -53,6 +56,23 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 		}
 		setter.SetEntityID(s.nextID())
 	}
+	var claim authority
+	committed := false
+	if s.Partitioned() {
+		id := e.EntityID()
+		if err = s.worker.claim(id); err != nil {
+			return err
+		}
+		claim = s.gateway.authority(id)
+		s.gateway.audiences.claim(id, claim.lifetime)
+		defer func() {
+			// A rollback or spawn callback can release and reuse the ID.
+			if !committed {
+				s.gateway.audiences.retire(id, claim.lifetime)
+				s.gateway.owners.CompareAndDelete(id, claim)
+			}
+		}()
+	}
 	if binder, ok := e.(ServerBinder); ok {
 		binder.BindServer(s)
 	}
@@ -60,7 +80,6 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 		return err
 	}
 	id := e.EntityID()
-	committed := false
 	var rollback func() error
 	defer func() {
 		if !committed {
@@ -81,6 +100,12 @@ func (s *Server) CreateEntityWithSetupIn(space SpaceID, e Entity, setup EntitySe
 		return err
 	}
 	committed = true
+	if s.Partitioned() {
+		s.interestMu.Lock()
+		ownerID, _ := s.reg.Owner(id)
+		claim.control.set(ownerID)
+		s.interestMu.Unlock()
+	}
 	registry.NotifySpawn(e)
 	return nil
 }

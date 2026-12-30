@@ -46,7 +46,7 @@ func (w *World) SetMotionPolicy(h p.BodyHandle, policy p.MotionPolicy) error {
 			return err
 		}
 	}
-	contacts, err := w.policyContactCandidates(h)
+	contacts, err := w.policyContactCandidates(func(body p.BodyHandle) bool { return body == h })
 	if err != nil {
 		return err
 	}
@@ -89,12 +89,7 @@ func (w *World) SetMotionPolicy(h p.BodyHandle, policy p.MotionPolicy) error {
 	if d.Controller.Enabled && policy.Velocity == p.VelocityRetain {
 		v.fallSpeed = d.LinearVelocity.Y
 	}
-	if len(contacts) > 0 && w.policyContacts == nil {
-		w.policyContacts = map[p.ContactPair]struct{}{}
-	}
-	for _, pair := range contacts {
-		w.policyContacts[pair] = struct{}{}
-	}
+	w.preserveContacts(contacts, motionPolicyContact)
 	w.changedBody(h)
 	// A type change can wake or release bodies in contact with this one.
 	w.dirtyAll = true

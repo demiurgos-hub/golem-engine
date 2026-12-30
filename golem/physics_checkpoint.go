@@ -201,6 +201,10 @@ func (s *Server) checkpointRuntimes() ([]*spaceRuntime, error) {
 // is checked for queued commands, open frames and restoration before anything
 // is captured. Entities of service-less spaces are captured with their space.
 func (s *Server) CapturePhysicsCheckpoint(options PhysicsCheckpointOptions) (PhysicsCheckpoint, error) {
+	if s.Partitioned() {
+		return PhysicsCheckpoint{}, ErrPartitioned
+	}
+
 	runtimes, err := s.checkpointRuntimes()
 	if err != nil {
 		return PhysicsCheckpoint{}, err
@@ -694,6 +698,10 @@ type physicsSpaceRestore struct {
 // space without physics, gets the same configuration error as
 // CapturePhysicsCheckpoint; ErrBusy reports only a busy or closed service.
 func (s *Server) RestorePhysicsCheckpoint(c PhysicsCheckpoint, options PhysicsRestoreOptions) (err error) {
+	if s.Partitioned() {
+		return ErrPartitioned
+	}
+
 	runtimes, err := s.checkpointRuntimes()
 	if err != nil {
 		return err
@@ -932,11 +940,13 @@ func (s *Server) RestorePhysicsCheckpoint(c PhysicsCheckpoint, options PhysicsRe
 	s.closedSessions = make(map[int64]struct{})
 	// Preparations made for the replaced world report ok=false on the next
 	// drain; their sessions' lanes are refreshed then.
+	clear(s.exitAvatarView)
 	s.failSpacePreparesLocked()
 	s.interestMu.Unlock()
 	s.avatarMu.Lock()
 	s.sessionAvatar = map[int64]int64{}
 	s.avatarSession = map[int64]int64{}
+	clear(s.retainedAvatar)
 	s.avatarMu.Unlock()
 	s.eventualTrackers = nil
 	s.eventualDirtyTrackers = nil

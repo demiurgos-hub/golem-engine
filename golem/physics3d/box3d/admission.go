@@ -3,6 +3,7 @@ package box3d
 import (
 	"fmt"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
+	"slices"
 )
 
 func (w *World) admissionHits(q p.Query) ([]p.Hit, error) {
@@ -97,6 +98,12 @@ func (w *World) shapeProjectionClear(shape p.ShapeDesc, pose p.Pose, delta p.Vec
 // It does not move the body or apply forces. maxPenetration is a query policy,
 // independent of solver contact slop; overflow or unsupported geometry is an error.
 func (w *World) ValidatePlacement(handle p.BodyHandle, pose p.Pose, maxPenetration float32) (bool, error) {
+	return w.ValidateAssemblyPlacement(handle, pose, maxPenetration, nil)
+}
+
+// ValidateAssemblyPlacement tests all solid leaves, excluding only the supplied
+// generational body handles and the body being placed.
+func (w *World) ValidateAssemblyPlacement(handle p.BodyHandle, pose p.Pose, maxPenetration float32, exclude []p.BodyHandle) (bool, error) {
 	if err := w.queryReady(); err != nil {
 		return false, err
 	}
@@ -115,12 +122,15 @@ func (w *World) ValidatePlacement(handle p.BodyHandle, pose p.Pose, maxPenetrati
 			return false, err
 		}
 	}
+	if !slices.Contains(exclude, handle) {
+		exclude = append(slices.Clip(exclude), handle)
+	}
 	for _, h := range v.colliders {
 		c := w.colliders[h]
 		if !c.desc.Enabled || !c.desc.Roles.Solid {
 			continue
 		}
-		filter := p.QueryFilter{Mask: ^uint64(0), PhysicalFilter: &c.desc.Filter, RequireSolid: true, IncludeNonQuery: true, Sensors: p.IncludeSensors, ExcludeBodies: []p.BodyHandle{handle}}
+		filter := p.QueryFilter{Mask: ^uint64(0), PhysicalFilter: &c.desc.Filter, RequireSolid: true, IncludeNonQuery: true, Sensors: p.IncludeSensors, ExcludeBodies: exclude}
 		ok, e := w.shapePlacementClear(w.shapes[c.desc.Shape].desc, pose.Compose(c.desc.LocalPose), filter, maxPenetration)
 		if e != nil || !ok {
 			return ok, e
