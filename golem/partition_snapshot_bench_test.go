@@ -321,7 +321,42 @@ func BenchmarkWorkerContinuations(b *testing.B) {
 				b.Fatal(err)
 			}
 			ws := s.Workers()
-			for _, w := range ws {
+			type timings struct {
+				arrival                                   bool
+				ticks, overruns                           int
+				first, last                               time.Time
+				work, transit, install, callbacks, engine []time.Duration
+			}
+			observed := make([]timings, len(ws))
+			for i, w := range ws {
+				d := &observed[i]
+				w.observeMigration = func(m *migration, transit, install time.Duration) {
+					d.arrival = true
+					d.transit = append(d.transit, transit)
+					d.install = append(d.install, install)
+					d.callbacks = append(d.callbacks, m.callbacks)
+				}
+				w.OnTickEnd(func(tick uint64, elapsed time.Duration) {
+					if tick < 2 {
+						return
+					}
+					if d.ticks == 0 {
+						d.first = time.Now()
+					}
+					d.last = time.Now()
+					d.ticks++
+					if elapsed > 20*time.Millisecond {
+						d.overruns++
+					}
+					if d.arrival {
+						d.work = append(d.work, elapsed)
+						d.engine = append(d.engine, elapsed-d.callbacks[len(d.callbacks)-1])
+						d.arrival = false
+					} else if i == 2 {
+						d.work = append(d.work, elapsed)
+					}
+				})
+
 				w.SetRemovalSerializer(func(int64, uint64) ([]byte, error) { return []byte("gone"), nil })
 			}
 			if kind == "teleport" {
@@ -340,7 +375,7 @@ func BenchmarkWorkerContinuations(b *testing.B) {
 				}
 			})
 			go func() { done <- s.Run(ctx) }()
-			defer func() { cancel(); <-done }()
+			defer cancel()
 			<-ready
 			results := make(chan time.Duration, 1)
 			samples := make([]time.Duration, 0, b.N)
@@ -376,7 +411,38 @@ func BenchmarkWorkerContinuations(b *testing.B) {
 				}
 			}
 			b.StopTimer()
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				b.Fatal(err)
+			}
 			reportDurations(b, "latency", samples)
+			var all timings
+			var elapsed time.Duration
+			for _, d := range observed[:2] {
+				all.ticks += d.ticks
+				all.overruns += d.overruns
+				elapsed += d.last.Sub(d.first)
+				all.work = append(all.work, d.work...)
+				all.transit = append(all.transit, d.transit...)
+				all.install = append(all.install, d.install...)
+				all.callbacks = append(all.callbacks, d.callbacks...)
+				all.engine = append(all.engine, d.engine...)
+			}
+			if len(all.work) != b.N {
+				b.Fatalf("observed %d of %d arrival ticks", len(all.work), b.N)
+			}
+			reportDurations(b, "arrival", all.work)
+			reportDurations(b, "engine", all.engine)
+			reportDurations(b, "callbacks", all.callbacks)
+			reportDurations(b, "transit", all.transit)
+			reportDurations(b, "install", all.install)
+			reportDurations(b, "idle-peer", observed[2].work)
+			b.ReportMetric(float64(all.overruns), "overruns")
+			b.ReportMetric(float64(all.ticks), "ticks")
+			b.ReportMetric(float64(len(all.work)), "completed")
+			if elapsed > 0 {
+				b.ReportMetric(float64(all.ticks-2)/elapsed.Seconds(), "Hz")
+			}
 		})
 	}
 }

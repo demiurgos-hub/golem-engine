@@ -32,10 +32,13 @@ func BenchmarkWorkerHandoffPressure(b *testing.B) {
 			ctx, cancel := context.WithCancel(b.Context())
 			defer cancel()
 			var latency [3][]time.Duration
-			var wall, overhead, install, transit []time.Duration
-			dst.observeMigration = func(_ *migration, travel, cost time.Duration) {
+			var wall, overhead, install, transit, callbacks, engine []time.Duration
+			var callbackTime time.Duration
+			dst.observeMigration = func(m *migration, travel, cost time.Duration) {
 				transit = append(transit, travel)
 				install = append(install, cost)
+				callbacks = append(callbacks, m.callbacks)
+				callbackTime += m.callbacks
 			}
 
 			var first, last time.Time
@@ -98,11 +101,13 @@ func BenchmarkWorkerHandoffPressure(b *testing.B) {
 					}
 					wall = append(wall, elapsed)
 					overhead = append(overhead, elapsed-work)
+					engine = append(engine, elapsed-work-callbackTime)
 					peak = max(peak, dst.Stats().Pending)
 					if elapsed > 20*time.Millisecond {
 						overruns++
 					}
 				}
+				callbackTime = 0
 				if completed == 3*b.N {
 					select {
 					case finished <- struct{}{}:
@@ -138,6 +143,8 @@ func BenchmarkWorkerHandoffPressure(b *testing.B) {
 			reportDurations(b, "install", install)
 			reportDurations(b, "dst-tick", wall)
 			reportDurations(b, "dst-extra", overhead)
+			reportDurations(b, "callbacks", callbacks)
+			reportDurations(b, "dst-engine", engine)
 			b.ReportMetric(float64(missing), "unresolved")
 			if missing != 0 {
 				b.Errorf("%d missing completions", missing)
