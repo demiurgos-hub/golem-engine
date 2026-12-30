@@ -20,8 +20,8 @@ github.com/demiurgos-hub/golem-engine/golem/nav v0.4.1 h1:7uSQyaaLsKlmfP5VvmRubL
 github.com/demiurgos-hub/golem-engine/golem/nav v0.4.1/go.mod h1:5IYkLyK2Zkjb1nCwDnobSimNpPJ7XymjIe6PgpUXdE4=
 github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.2-0.20261228153449-2f5e8c0bdd25 h1:wUG7PtMpFegrFAdEWKTlQIc4ww41sqiMa9ySCou812k=
 github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.2-0.20261228153449-2f5e8c0bdd25/go.mod h1:Vnnl1SF/NuxFkGLc+xk2CejQxgTdR+25N8IUCeXNaUY=
-github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d v0.1.2-0.20261230170335-2be3639c1f44 h1:IWy3qTg1QW+hd/JVLyCh3n90LrnTxlBfCGQ3Kh3Xz7Q=
-github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d v0.1.2-0.20261230170335-2be3639c1f44/go.mod h1:L0ijO85/Ueg3V4T2/Ra+K9VgiWnaolXLYUVIcvpB7xw=
+github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d v0.1.2-0.20261230172949-09621119b8da h1:Y4JWYD6r9cBKp3ckObzHHIglXr0fyQAJRZFWNF+HDys=
+github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d v0.1.2-0.20261230172949-09621119b8da/go.mod h1:L0ijO85/Ueg3V4T2/Ra+K9VgiWnaolXLYUVIcvpB7xw=
 github.com/demiurgos-hub/quic-go v0.66.0-golem.2 h1:eQcGgDW1TJlX7/rLmMb5yePhJgHF1rGDtXMbyAXDYBQ=
 github.com/demiurgos-hub/quic-go v0.66.0-golem.2/go.mod h1:iLgF5p7B/gjI1J9yFKzmaW6++NiwcVwM6y3m7LqhcqM=
 github.com/demiurgos-hub/webtransport-go v0.14.0-golem.1 h1:GkwLsqpzyu4v2C0DKWLDa6XIak1I1BHABwl0w+vlfUA=

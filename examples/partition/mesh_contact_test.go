@@ -14,6 +14,23 @@ import (
 	box "github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d"
 )
 
+func gravityRegions(t *testing.T, s *golem.Server, source *golem.Worker) *box.World {
+	t.Helper()
+	cfg := p.DefaultConfig()
+	cfg.TickRate = 50
+	var world *box.World
+	for _, w := range s.Workers() {
+		solid.NewWorkerRuntime(w)
+		local, err := box.New(cfg)
+		check(t, err)
+		check(t, w.SetPhysicsWorld(local))
+		if w == source {
+			world = local
+		}
+	}
+	return world
+}
+
 // Both terrain seeds previously exhausted the rotational interval budget
 // after just one refused crossing, when the returned box started tumbling.
 func TestBox3DRefusedMeshCrossing(t *testing.T) {
@@ -21,18 +38,7 @@ func TestBox3DRefusedMeshCrossing(t *testing.T) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			s := newRegions(t, golem.ServerConfig{})
 			a, b := s.Workers()[0], s.Workers()[1]
-			cfg := p.DefaultConfig()
-			cfg.TickRate = 50
-			var world *box.World
-			for _, w := range s.Workers() {
-				solid.NewWorkerRuntime(w)
-				local, err := box.New(cfg)
-				check(t, err)
-				check(t, w.SetPhysicsWorld(local))
-				if w == a {
-					world = local
-				}
-			}
+			world := gravityRegions(t, s, a)
 			r := rand.New(rand.NewSource(seed))
 			ground, err := world.CreateBody(p.DefaultBody(p.Static))
 			check(t, err)
@@ -92,6 +98,90 @@ func TestBox3DRefusedMeshCrossing(t *testing.T) {
 			})
 			if err = s.Run(ctx); !errors.Is(err, context.Canceled) || ticks != 150 || returns == 0 {
 				t.Fatalf("tick %d, %d returns: %v", ticks, returns, err)
+			}
+		})
+	}
+}
+
+// Hold the destination inside admission for 25 source ticks. The platform
+// must keep turning beneath the parked body regardless of the eventual result.
+func TestBox3DTransferOnRotatingPlatform(t *testing.T) {
+	for _, refuse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refuse=%t", refuse), func(t *testing.T) {
+			s := newRegions(t, golem.ServerConfig{})
+			src, dst := s.Workers()[1], s.Workers()[2]
+			world := gravityRegions(t, s, src)
+			deck, err := world.CreateBody(p.DefaultBody(p.Kinematic))
+			check(t, err)
+			shape, err := world.CreateShape(p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: 5, Y: 1, Z: 5}})
+			check(t, err)
+			c := p.DefaultCollider(deck, shape)
+			c.LocalPose.Position.Y = -1
+			_, err = world.CreateCollider(c)
+			check(t, err)
+			d := p.DefaultBody(p.FreeDynamic)
+			d.Owner = 1
+			d.Pose.Position = p.Vec3{X: .41864115, Y: .8}
+			body, err := world.CreateBody(d)
+			check(t, err)
+			shape, err = world.CreateShape(p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: .5, Y: .5, Z: .5}})
+			check(t, err)
+			_, err = world.CreateCollider(p.DefaultCollider(body, shape))
+			check(t, err)
+			check(t, src.CreateEntity(solid.NewSyncedWalker(d.Pose.Position.X, d.Pose.Position.Y, 0, 0, 0, 1)))
+			check(t, src.AttachPhysics(1, body, golem.PhysicsAttachmentConfig{}))
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			wantOwner, wantErr := dst, error(nil)
+			if refuse {
+				wantOwner, wantErr = src, golem.ErrWorkerBusy
+			}
+			release := make(chan struct{})
+			dst.AdmitTransfer(func(_ int64, _ golem.Point) error {
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return wantErr
+			})
+			done := func(owner *golem.Worker, e golem.Entity, err error) {
+				if e == nil || owner != wantOwner || !errors.Is(err, wantErr) {
+					t.Errorf("unexpected transfer result on Worker %d: %v", owner.ID(), err)
+				}
+				cancel()
+			}
+			src.OnTick(func(_ float64, w *golem.Worker) {
+				switch w.Tick() {
+				case 60:
+					if err := w.QueuePhysicsCommand(func(v p.World) error {
+						speed := float32(1.9107636)
+						return v.SetVelocity(deck, p.Vec3{X: speed, Y: .2 * speed}, p.Vec3{X: .1 * speed, Y: speed, Z: .1 * speed})
+					}); err != nil {
+						t.Error(err)
+					}
+				case 61:
+					target := golem.TeleportTarget{Position: p.Vec3{X: 70, Y: 1}}
+					if err := w.TeleportOnTick(1, target, done); err != nil {
+						t.Error(err)
+						cancel()
+					}
+				}
+			})
+			parked := 0
+			src.OnTickEnd(func(tick uint64, _ time.Duration) {
+				if tick > 61 && tick <= 86 {
+					if _, err := world.Body(body); errors.Is(err, p.ErrStale) {
+						parked++
+					}
+				}
+				if tick == 86 {
+					close(release)
+				}
+			})
+			if err = s.Run(ctx); !errors.Is(err, context.Canceled) || parked != 25 {
+				t.Fatalf("parked for %d ticks: %v", parked, err)
 			}
 		})
 	}
