@@ -19,16 +19,15 @@ type WorkerBackend interface {
 	// absent registration returns nil, nil. Projection errors are diagnostic
 	// and must not prevent replication of the entity's network state.
 	ProjectBody(id int64) (Projection, error)
-	// PrepareTransfer stages all registered members and connected helpers.
-	// An absent or incompatible destination is allowed only for an empty
-	// physical set. A local teleport passes the receiver as destination.
-	PrepareTransfer(dst Backend, move Transfer) (TransferStage, error)
+	// PrepareLocal stages an in-place teleport in this backend. Cross-Worker
+	// moves always use MigrationBackend.ExportMigration and MigrationImage.Stage.
+	PrepareLocal(move Transfer) (TransferStage, error)
 }
 
 // TransferSourceFactory is an optional destination capability for entities
 // entering a region with schema colliders for the first time. The returned
 // empty backend is private to one transfer. Its registrations are staged
-// with PrepareTransfer like existing bodies, without handle remapping.
+// as independent migration images without handle remapping.
 type TransferSourceFactory interface {
 	NewTransferSource() WorkerBackend
 }
@@ -59,7 +58,7 @@ type TransferMember struct {
 	ReplaceReplica bool
 }
 
-// Transfer is borrowed during PrepareTransfer. Members are in stable order.
+// Transfer describes the requested landing. Members are in stable order.
 // Rotate by Angle radians then add Translation for unattached helpers.
 // Ordinary migrations have an identity transform and may retain existing
 // solid overlaps. Teleports always use MaxPenetration alone.
@@ -92,8 +91,8 @@ func (m Transfer) Validate() error {
 	return nil
 }
 
-// TransferStage remains private to the transaction. Validate runs before
-// departure. Commit is infallible and must not invoke game code. Rollback
+// TransferStage remains private to the destination. Validate runs before
+// publication. Commit is infallible and must not invoke game code. Rollback
 // discards unpublished resources on rejection. After runs after publication
 // and may notify the game about replacement handles. All hooks are optional.
 type TransferStage struct {
