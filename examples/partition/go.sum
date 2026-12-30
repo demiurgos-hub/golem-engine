@@ -6,8 +6,8 @@ github.com/coder/websocket v1.8.14 h1:9L0p0iKiNOibykf283eHkKUHHrpG7f65OE3BhhO7v9
 github.com/coder/websocket v1.8.14/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
 github.com/demiurgos-hub/box3d-go v0.1.0 h1:09CjGXLq85NXlBxocxyeX1u6zx10B1e+xsXsFH31EVM=
 github.com/demiurgos-hub/box3d-go v0.1.0/go.mod h1:FYU/8s+MYQ4nzdOn/Tf+4Lia781L8HTXIsZWFoYiqUk=
-github.com/demiurgos-hub/golem-engine v0.4.2-0.20261230100058-b022938d591b h1:U1sU1D3aDqm4o+kksgScDs78Og9lX8RWc9f5gBdQtJs=
-github.com/demiurgos-hub/golem-engine v0.4.2-0.20261230100058-b022938d591b/go.mod h1:LNysJL8g5a8hVTDlpJu/dS43EStn8UxTqZ9+A9ax604=
+github.com/demiurgos-hub/golem-engine v0.4.2-0.20261230110659-b01419974302 h1:Qey8bl39e8N9RjbwusYawMJMzVylj+CiN0cvwkx0t+g=
+github.com/demiurgos-hub/golem-engine v0.4.2-0.20261230110659-b01419974302/go.mod h1:LNysJL8g5a8hVTDlpJu/dS43EStn8UxTqZ9+A9ax604=
 github.com/demiurgos-hub/golem-engine/golem/collision v0.4.2-0.20261228204540-aa48237ab0d1 h1:/sKIKLAP69ije8wtS0XqpyMPzXhbRg28JD76DM7pWMc=
 github.com/demiurgos-hub/golem-engine/golem/collision v0.4.2-0.20261228204540-aa48237ab0d1/go.mod h1:hXRsmSn8GeDFzsPqCEE5meFLruEPLecBKIm5qTgCOrI=
 github.com/demiurgos-hub/golem-engine/golem/collision/cp v0.4.2-0.20261228204651-d90b041637ed h1:EB5tpFENuZS/pZXvUxxZOu3SxYrIaqUFGFNA0uWwEcE=
