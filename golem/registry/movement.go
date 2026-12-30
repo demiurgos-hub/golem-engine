@@ -2,9 +2,16 @@ package registry
 
 import (
 	"encoding/binary"
+
 	"github.com/demiurgos-hub/golem-engine/golem/pb"
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
+
+// Only a concrete direct reporter can opt into this method. The ordinary
+// compact interface remains sufficient for wrappers and older bindings.
+type movementFlusher interface {
+	Golem_AppendMovementFlush([]byte, *DirtyHandle) ([]byte, uint64, uint64, error)
+}
 
 // MovementTimer is implemented by generated entities with a movement_sample.
 // A zero mask requests full state. The revision fences concurrent writes.

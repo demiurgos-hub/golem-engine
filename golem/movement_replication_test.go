@@ -1,0 +1,150 @@
+package golem
+
+import (
+	"encoding/binary"
+	"testing"
+
+	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
+	"github.com/demiurgos-hub/golem-engine/internal/netwire"
+)
+
+type timedMover struct {
+	*parityDirect
+	tick uint64
+}
+
+func (e *timedMover) Golem_DirectFlushSelf() any { return e }
+func (e *timedMover) Golem_AppendMovementFlush(dst []byte, h *DirtyHandle) ([]byte, uint64, uint64, error) {
+	dst, mask, err := e.parityDirect.Golem_AppendCompactFlushUpdate(dst, h)
+	tick, _ := e.Golem_MovementTime(mask)
+	return dst, mask, tick, err
+}
+
+func (e *timedMover) Golem_MovementTime(mask uint64) (uint64, uint64) {
+	if mask != 0 && mask&1 == 0 {
+		return 0, e.revision
+	}
+	return e.tick, e.revision
+}
+
+type wrappedMover struct{ *timedMover }
+
+func TestMovementDelivery(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		s, legacy, _, legacyID := replicationTestPeerWith(t, ServerConfig{TickRate: 60, CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram, SendMovementSamples: true})
+		timed, _, sid := dialReplicationQuery(t, s, "?golem_movement=1")
+		if !s.config.SendServerTicks || !s.listener.SessionMovementSamples(sid) || s.listener.SessionMovementSamples(legacyID) {
+			t.Fatal("negotiation")
+		}
+		e := &timedMover{parityDirect: &parityDirect{parityEntity: &parityEntity{}}}
+		e.id = 1
+		var entity Entity = e
+		if wrapped {
+			entity = &wrappedMover{e}
+		}
+		if err := s.CreateEntity(entity); err != nil {
+			t.Fatal(err)
+		}
+		s.AssignFOI(sid, 1, 10, 1)
+		s.AssignFOI(legacyID, 1, 10, 1)
+		step := func(tick uint64) {
+			s.tick = tick
+			s.beginServerTick()
+			s.movementBatch = s.MovementTick()
+			if err := s.runInterestTick(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		step(40)
+		check := func(tick uint32, age uint16, mask byte) uint64 {
+			pkt, err := netwire.DecodePacket(receiveReplicationDatagram(t, timed))
+			if err != nil {
+				t.Fatal(err)
+			}
+			frames, low, ok := netwire.SplitMovementBatch(pkt.Payload)
+			rec, rest, got, valid := netwire.NextMovementRecord(frames, true)
+			if !ok || low != tick || !valid || len(rest) != 0 || got != age || len(rec) < 3 || rec[2] != mask {
+				t.Fatalf("tick %d age %d mask %d: %x", tick, age, mask, pkt.Payload)
+			}
+			return pkt.StateToken
+		}
+		e.tick = 41
+		e.change(1)
+		step(41)
+		token := check(41, 1, 1)
+		old, err := netwire.DecodePacket(receiveReplicationDatagram(t, legacy))
+		if err != nil || int(binary.BigEndian.Uint32(old.Payload)) != len(old.Payload)-4 {
+			t.Fatalf("legacy: %x %v", old.Payload, err)
+		}
+		// Lose movement, then publish an unrelated field. Its newer revision
+		// must not retime the old movement when the tracker joins the masks.
+		s.enqueueEventualStateFeedback(&Session{ID: sid}, []golemnet.EventualStateDelivery{{Token: token, Delivered: false}})
+		s.applyEventualFeedbackInbox()
+		e.change(2)
+		step(44)
+		check(44, 4, 3)
+		// Two writes coalesce. A still outstanding unrelated bit travels too.
+		e.tick = 45
+		e.change(1)
+		e.tick = 46
+		e.change(1)
+		step(47)
+		check(47, 2, 3)
+		if (e.flushes != 0) == wrapped {
+			t.Fatal("wrapper bypassed")
+		}
+	}
+}
+
+func TestMovementReplicaTime(t *testing.T) {
+	s := NewServer(ServerConfig{SendMovementSamples: true})
+	s.movementBatch = 120
+	v := &sample{movementTick: 105, mask: 1, compact: []byte{1, 1, 1}, full: []byte("baseline")}
+	r := &replica{sample: v, incremental: true}
+	if f := r.eventualFrame(s, eventualStateChange{mask: 1}); !f.fitsDatagram || f.age != 16 {
+		t.Fatal(f)
+	}
+	if f := r.eventualFrame(s, eventualStateChange{mask: 3}); f.fitsDatagram || len(f.stream) == 0 {
+		t.Fatal(f)
+	}
+}
+
+func TestMovementAcrossWorkers(t *testing.T) {
+	parent, err := NewPartitionedServer(ServerConfig{CellSize: 8, SendMovementSamples: true, StateUpdateLane: StateUpdateLaneDatagram}, threeRegions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := parent.Workers()[0], parent.Workers()[1]
+	for _, w := range parent.Workers() {
+		w.SetRemovalSerializer(func(int64, uint64) ([]byte, error) { return []byte{1}, nil })
+	}
+	e := &timedMover{parityDirect: &parityDirect{parityEntity: &parityEntity{}}}
+	e.id, e.x, e.revision = 1, -51, 1
+	if err := a.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	parent.tick = 8
+	parent.beginServerTick()
+	driveWorker(t, a)
+	driveWorker(t, b)
+	e.tick = a.MovementTick()
+	e.change(1)
+	driveWorker(t, a)
+	parent.tick = 12
+	parent.beginServerTick()
+	driveWorker(t, b)
+	r := b.replicas[e.id]
+	if r == nil || r.sample.movementTick != 8 {
+		t.Fatalf("missing source tick: %+v", r)
+	}
+	if f := r.eventualFrame(b.Server, eventualStateChange{mask: 1}); !f.fitsDatagram || f.age != 5 {
+		t.Fatalf("delayed projection: %+v", f)
+	}
+	e.x = -49
+	driveWorker(t, a)
+	driveWorker(t, b)
+	transferred, ok := b.Get(e.id)
+	if !ok || transferred != e || e.tick != 8 {
+		t.Fatal("movement time lost crossing boundary")
+	}
+}

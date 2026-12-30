@@ -72,11 +72,16 @@ func startReplicationListener(t testing.TB, s *Server) {
 
 func dialReplicationPeer(t testing.TB, s *Server) (*webtransport.Session, io.Reader, int64) {
 	t.Helper()
+	return dialReplicationQuery(t, s, "")
+}
+
+func dialReplicationQuery(t testing.TB, s *Server, query string) (*webtransport.Session, io.Reader, int64) {
+	t.Helper()
 	readyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	dialer := &webtransport.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	t.Cleanup(func() { _ = dialer.Close() })
-	_, peer, err := dialer.Dial(readyCtx, "https://"+s.config.Addr+"/wt", nil)
+	_, peer, err := dialer.Dial(readyCtx, "https://"+s.config.Addr+"/wt"+query, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
