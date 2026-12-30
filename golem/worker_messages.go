@@ -196,7 +196,7 @@ func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) erro
 		var a authority
 		if dst == nil {
 			a = w.messageAuthority(msg.key.id)
-			if a.worker == nil && a.transit == nil || a.lifetime != msg.key.lifetime {
+			if !a.exists() || a.lifetime != msg.key.lifetime {
 				return w.rejectMessage(ErrAuthority)
 			}
 			dst = a.worker
@@ -208,7 +208,7 @@ func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) erro
 		var err error
 		if msg.command != nil {
 			handler := dst
-			if a.transit != nil {
+			if a.moving() && a.transit.status() != returning {
 				handler = a.transit.destination
 			}
 			_, err = handler.commandHandler(msg, nil)

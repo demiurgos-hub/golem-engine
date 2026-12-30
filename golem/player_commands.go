@@ -100,12 +100,16 @@ func (q *playerSequence) blocked(w *Worker, cmd playerInput, a authority) bool {
 	if q.ordered == 0 {
 		return false
 	}
-	if a.worker == nil && a.transit == nil || a.worker == w {
+	if !a.exists() || a.worker == w {
 		return true
 	}
 	// Consecutive orders for one lifetime share its inbox FIFO. Other
 	// targets on the same Worker can join the run, even across lanes.
-	return cmd.key != q.last && w.messageAuthority(q.last.id).worker != a.worker
+	if cmd.key == q.last {
+		return false
+	}
+	previous := w.messageAuthority(q.last.id)
+	return previous.lifetime != q.last.lifetime || !previous.ownedBy(a.worker)
 }
 
 type playerFailure struct {
@@ -237,7 +241,7 @@ func (s *Server) RoutePlayerCommand(senderID, entityID int64, command any, lane 
 			a = q.local
 		} else {
 			a = w.messageAuthority(entityID)
-			if a.worker == nil && a.transit == nil {
+			if !a.exists() {
 				return nil
 			}
 		}
@@ -277,7 +281,7 @@ func (w *Worker) startPlayerCommand(r *sessionRoute, cmd playerInput, a authorit
 	if a.worker == w {
 		return cmd.execute(w, a)
 	}
-	if a.worker == nil && a.transit == nil || a.lifetime != cmd.key.lifetime || a.control.grant.Load() != cmd.grant {
+	if !a.exists() || a.lifetime != cmd.key.lifetime || a.control.grant.Load() != cmd.grant {
 		return nil
 	}
 	q := &r.commands

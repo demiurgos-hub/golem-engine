@@ -3,6 +3,7 @@ package golem
 import (
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
@@ -45,9 +46,11 @@ func (w *Worker) parkServices(m *migration, d *transferPayload, fence *authority
 	}
 	m.data = d // Retain original lifetimes if a subsequent park fails.
 	if w.depart != nil {
+		start := time.Now()
 		for _, k := range tx.members {
 			w.depart(k.entity, tx.dst.id)
 		}
+		w.recordCallbacks(time.Since(start))
 	}
 	if park.planar.Suspend != nil {
 		if err = park.planar.Suspend(); err != nil {

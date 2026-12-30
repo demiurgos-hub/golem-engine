@@ -251,6 +251,9 @@ func TestWorkerRepliesConcurrentMigration(t *testing.T) {
 	})
 	var wg sync.WaitGroup
 	start, sent := make(chan struct{}), make(chan struct{})
+	// Admit one request before racing. Otherwise the scheduler may run
+	// every attempt during one suspension, when ErrAuthority is correct.
+	first := make(chan struct{})
 	var accepted, completed int
 	wg.Go(func() {
 		defer close(sent)
@@ -266,6 +269,9 @@ func TestWorkerRepliesConcurrentMigration(t *testing.T) {
 				}
 				completed++
 			})
+			if i == 0 {
+				close(first)
+			}
 			if err == nil {
 				accepted++
 			} else if !errors.Is(err, ErrAuthority) {
@@ -288,6 +294,7 @@ func TestWorkerRepliesConcurrentMigration(t *testing.T) {
 		}
 	})
 	close(start)
+	<-first
 	for range 24 {
 		moveMessageEntity(t, a, b, 1, 0)
 		moveMessageEntity(t, b, a, 1, -95)

@@ -37,7 +37,7 @@ func (w *Worker) MoveSessionToEntity(sessionID, entityID int64, done SessionMove
 		return ErrWorkerUnavailable
 	}
 	a := w.gateway.authority(entityID)
-	if a.lifetime == 0 {
+	if !a.exists() {
 		return ErrAuthority
 	}
 	return w.moveUnbound(sessionID, a.worker, workerMessageKey{entityID, a.lifetime}, done)
@@ -177,8 +177,7 @@ func (w *Worker) settleSessions(shutdown bool) {
 				continue
 			}
 			if m.recalled && !shutdown {
-				w.counters.recalled.Add(1)
-				w.handoffStats.Recalled++
+				w.recordRecall()
 			}
 		case landed:
 		// The destination resumed the original route before resolving.
@@ -195,15 +194,12 @@ func (w *Worker) settleSessions(shutdown bool) {
 		w.gateway.moving.Add(-1)
 		m.loginDestination(nil)
 		if shutdown && state != landed {
-			w.counters.canceled.Add(1)
-			w.handoffStats.Canceled++
+			w.recordCancellation()
 		}
 		if state != landed && !shutdown {
 			start := time.Now()
 			s.complete(w, err)
-			d := time.Since(start)
-			w.handoffStats.Callbacks += d
-			w.counters.callbacks.Add(int64(d))
+			w.recordCallbacks(time.Since(start))
 		}
 	}
 	clear(batch[len(keep):])

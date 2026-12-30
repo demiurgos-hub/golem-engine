@@ -13,7 +13,9 @@ type HandoffStats struct {
 	Batches                   uint64
 	Processing, MaxProcessing time.Duration
 	// QueueTime is admission to suspension. TransitTime ends at claim.
-	// Installation excludes remapping, arrival and completion callbacks.
+	// Installation and Restoration exclude gameplay callbacks. Rejected
+	// counts failed entity handoffs, Recalled counts withdrawn offers and
+	// Refused counts admission capacity failures on this destination.
 	QueueTime, TransitTime, Installation, Restoration, Settlement, Callbacks time.Duration
 	Installed, Restored, SessionMoves, Rejected, Recalled, Canceled          uint64
 	Queued, InTransit, PeakPending                                           int
@@ -26,8 +28,7 @@ type HandoffStats struct {
 func (w *Worker) TakeHandoffStats() HandoffStats {
 	stats := w.handoffStats
 	q := &w.arrivals
-	stats.InTransit = int(q.detached.Load())
-	stats.Queued = max(0, int(q.reserved.Load()+q.logins.Load())-stats.InTransit)
+	stats.Queued, stats.InTransit = q.depth()
 	stats.PeakPending = int(q.intervalPeak.Swap(int32(stats.Queued + stats.InTransit)))
 	stats.Refused = q.intervalRefused.Swap(0)
 	w.handoffStats = HandoffStats{}
@@ -41,11 +42,11 @@ func (w *Worker) recordArrival(m *migration, claim time.Time, elapsed time.Durat
 	h.QueueTime += q
 	h.TransitTime += transit
 	h.Installation += install
-	h.Callbacks += m.callbacks
+	w.recordCallbacks(m.callbacks)
 	c.queue.Add(int64(q))
 	c.transit.Add(int64(transit))
 	c.install.Add(int64(install))
-	c.callbacks.Add(int64(m.callbacks))
+
 	if err == nil {
 		h.Installed++
 		if m.login != nil {
@@ -55,5 +56,38 @@ func (w *Worker) recordArrival(m *migration, claim time.Time, elapsed time.Durat
 	}
 	if w.observeMigration != nil {
 		w.observeMigration(m, transit, install)
+	}
+}
+
+func (q *migrationQueue) depth() (queued, transit int) {
+	depth := int(q.reserved.Load() + q.logins.Load())
+	transit = int(q.detached.Load())
+	return max(0, depth-transit), transit
+}
+
+func (w *Worker) recordCallbacks(d time.Duration) {
+	w.handoffStats.Callbacks += d
+	w.counters.callbacks.Add(int64(d))
+}
+
+func (w *Worker) recordRecall() {
+	w.counters.recalled.Add(1)
+	w.handoffStats.Recalled++
+}
+
+func (w *Worker) recordCancellation() {
+	w.counters.canceled.Add(1)
+	w.handoffStats.Canceled++
+}
+
+func (w *Worker) recordCompletion(d time.Duration) {
+	h, c := &w.handoffStats, &w.counters
+	h.Completed++
+	h.Latency += d
+	h.MaxLatency = max(h.MaxLatency, d)
+	c.transfers.Add(1)
+	c.latency.Store(int64(d))
+	if int64(d) > c.longest.Load() {
+		c.longest.Store(int64(d))
 	}
 }

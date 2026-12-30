@@ -76,6 +76,11 @@ func (w *Worker) drainTeleports() {
 			err = ErrAuthority
 		}
 		w.teleportCount--
+		if w.fault != nil {
+			return
+		}
+		start := time.Now()
 		r.done(w, e, err)
+		w.recordCallbacks(time.Since(start))
 	}
 }

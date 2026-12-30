@@ -224,6 +224,7 @@ func (h *handoff) reject(to WorkerID, err error) {
 		w.counters.reason.Store(&reason)
 	}
 	w.counters.rejected.Add(1)
+	w.handoffStats.Rejected++
 	if now := time.Now(); !now.Before(w.nextRejectLog) {
 		w.nextRejectLog = now.Add(time.Second)
 		log.Printf("golem: Worker %d rejected handoff of %s", w.id, reason)

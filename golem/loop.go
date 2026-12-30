@@ -745,7 +745,7 @@ func (s *Server) DeleteEntity(id int64) {
 func (s *Server) Get(id int64) (Entity, bool) {
 	s.requireLocal()
 	e, ok := s.reg.Get(id)
-	if _, remote := e.(*replica); remote || ok && s.Partitioned() && s.gateway.authority(id).transit != nil {
+	if _, remote := e.(*replica); remote || ok && s.Partitioned() && s.gateway.authority(id).moving() {
 		return nil, false
 	}
 	return e, ok
@@ -854,7 +854,7 @@ func (s *Server) All() []Entity {
 func (s *Server) OwnedEntity(entityID, expectedOwner int64) (Entity, bool) {
 	s.requireLocal()
 	e, ok := s.reg.OwnedEntity(entityID, expectedOwner)
-	if _, remote := e.(*replica); remote || ok && s.Partitioned() && s.gateway.authority(entityID).worker != s.worker {
+	if _, remote := e.(*replica); remote || ok && s.Partitioned() && !s.gateway.authority(entityID).ownedBy(s.worker) {
 		return nil, false
 	}
 	return e, ok

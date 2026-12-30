@@ -148,16 +148,15 @@ func (w *Worker) Stats() WorkerStats {
 		reason = *last
 	}
 	q := &w.arrivals
-	depth := int(q.reserved.Load() + q.logins.Load())
-	transit := int(q.detached.Load())
+	queued, transit := q.depth()
 	return WorkerStats{
-		Queued: max(0, depth-transit), InTransit: transit, PeakPending: int(q.peak.Load()), Refused: q.refused.Load(),
+		Queued: queued, InTransit: transit, PeakPending: int(q.peak.Load()), Refused: q.refused.Load(),
 		Recalled: c.recalled.Load(), Canceled: c.canceled.Load(), SessionMoves: c.moved.Load(),
 		QueueTime: time.Duration(c.queue.Load()), TransitTime: time.Duration(c.transit.Load()), Installation: time.Duration(c.install.Load()), Restoration: time.Duration(c.restore.Load()), Settlement: time.Duration(c.settle.Load()), Callbacks: time.Duration(c.callbacks.Load()),
 		LastRejection: reason,
 		Transfers:     c.transfers.Load(), Rejected: c.rejected.Load(),
 		Updates: c.updates.Load(), Coalesced: c.coalesced.Load(), Retries: c.retries.Load(),
-		Pending:     depth,
+		Pending:     queued + transit,
 		LastHandoff: time.Duration(c.latency.Load()), MaxHandoff: time.Duration(c.longest.Load()),
 	}
 }
@@ -575,7 +574,7 @@ func (w *Worker) AuthorityGeneration(id int64) uint64 {
 		v, _ := w.reg.Incarnation(id)
 		return v
 	}
-	if a := w.gateway.authority(id); a.worker == w {
+	if a := w.gateway.authority(id); a.ownedBy(w) {
 		return a.generation
 	}
 	return 0

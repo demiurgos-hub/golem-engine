@@ -267,7 +267,10 @@ func (w *Worker) land(m *migration) error {
 			return ErrAuthority
 		}
 		if w.admission != nil {
-			if err := w.admission(k.id, k.point()); err != nil {
+			start := time.Now()
+			err := w.admission(k.id, k.point())
+			m.callbacks += time.Since(start)
+			if err != nil {
 				return err
 			}
 		}
@@ -287,15 +290,6 @@ func (w *Worker) land(m *migration) error {
 			m.entity.complete(w.fault)
 		}
 		return nil
-	}
-	c := &m.entity.source.counters
-	c.transfers.Add(1)
-	elapsed := int64(time.Since(m.started))
-	c.latency.Store(elapsed)
-	for old := c.longest.Load(); elapsed > old; old = c.longest.Load() {
-		if c.longest.CompareAndSwap(old, elapsed) {
-			break
-		}
 	}
 	h := m.entity
 	if h.tickResult != nil {
@@ -450,7 +444,7 @@ func (w *Worker) returnUnparked(m *migration, err error) {
 			w.returned(k.entity, tx.dst.id, err)
 		}
 		w.notifying = nil
-		m.callbacks += time.Since(start)
+		w.recordCallbacks(time.Since(start))
 	}
 	w.applyMemberDeletes(tx)
 }
@@ -488,11 +482,11 @@ func (w *Worker) settleEntities(shutdown bool) {
 		}
 		w.arrivals.current.Store(m.id)
 		start := time.Now()
+		priorCallbacks := m.callbacks
 		switch state {
 		case queued:
 			dst.arrivals.withdraw(m)
-			w.counters.canceled.Add(1)
-			w.handoffStats.Canceled++
+			w.recordCancellation()
 			h.release()
 			if shutdown && h.tickResult == nil {
 				h.complete(ErrServerNotRunning)
@@ -511,21 +505,16 @@ func (w *Worker) settleEntities(shutdown bool) {
 			if len(m.data.projected) > 0 {
 				w.syncMigration()
 			}
-			d := m.finished.Sub(h.start)
-			w.handoffStats.Completed++
-			w.handoffStats.Latency += d
-			w.handoffStats.MaxLatency = max(w.handoffStats.MaxLatency, d)
-
+			w.recordCompletion(m.finished.Sub(m.started))
 			if h.tickResult != nil {
 				w.teleportCount--
 			}
 		case returning:
 			err := m.failure
 			if m.recalled {
-				w.counters.recalled.Add(1)
-				w.handoffStats.Recalled++
+				w.recordRecall()
 			} else {
-				w.handoffStats.Rejected++
+				h.reject(dst.id, err)
 			}
 			if !m.suspended.IsZero() {
 				w.finishPark(m, true)
@@ -539,7 +528,6 @@ func (w *Worker) settleEntities(shutdown bool) {
 			} else if shutdown {
 				err = ErrServerNotRunning
 			} else {
-				h.reject(dst.id, err)
 				w.rememberRefusal(m)
 			}
 			if (!shutdown && w.fault == nil) || h.tickResult == nil {
@@ -560,6 +548,9 @@ func (w *Worker) settleEntities(shutdown bool) {
 		w.arrivals.current.Store(0)
 		elapsed := time.Since(start)
 		if state == returning {
+			callbacks := m.callbacks - priorCallbacks
+			w.recordCallbacks(callbacks)
+			elapsed -= callbacks
 			w.handoffStats.Restoration += elapsed
 			w.counters.restore.Add(int64(elapsed))
 		} else {

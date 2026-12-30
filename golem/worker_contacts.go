@@ -38,7 +38,7 @@ func (s *Server) contactIdentity(id int64) (contactIdentity, bool) {
 	a := s.gateway.authority(id)
 	// A peer may delete and reuse the ID after this tick received its
 	// samples. An older generation of the same lifetime is still valid.
-	if r := s.worker.replicas[id]; r != nil && (a.worker == nil && a.transit == nil || a.lifetime > r.sample.Generation) {
+	if r := s.worker.replicas[id]; r != nil && (!a.exists() || a.lifetime > r.sample.Generation) {
 		return contactIdentity{}, false
 	}
 	return contactIdentity{id, a.lifetime}, true

@@ -49,3 +49,8 @@ func (g *Gateway) publishAuthority(changes []authorityChange) {
 		g.owners.Store(c.id, c.next)
 	}
 }
+
+// A lifetime remains addressable while its authority is between Workers.
+func (a authority) exists() bool           { return a.lifetime != 0 }
+func (a authority) moving() bool           { return a.transit != nil }
+func (a authority) ownedBy(w *Worker) bool { return a.worker != nil && a.worker == w }
