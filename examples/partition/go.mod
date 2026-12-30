@@ -3,12 +3,12 @@ module github.com/demiurgos-hub/golem-engine/examples/partition
 go 1.27.1
 
 require (
-	github.com/demiurgos-hub/golem-engine v0.4.2-0.20261230110659-b01419974302
-	github.com/demiurgos-hub/golem-engine/golem/collision v0.4.2-0.20261228204540-aa48237ab0d1
-	github.com/demiurgos-hub/golem-engine/golem/collision/cp v0.4.2-0.20261228204651-d90b041637ed
-	github.com/demiurgos-hub/golem-engine/golem/collision/resolv v0.4.2-0.20261228204651-d90b041637ed
+	github.com/demiurgos-hub/golem-engine v0.4.2-0.20261230123122-920adae9d530
+	github.com/demiurgos-hub/golem-engine/golem/collision v0.4.2-0.20261230123122-920adae9d530
+	github.com/demiurgos-hub/golem-engine/golem/collision/cp v0.4.2-0.20261230123122-920adae9d530
+	github.com/demiurgos-hub/golem-engine/golem/collision/resolv v0.4.2-0.20261230123122-920adae9d530
 	github.com/demiurgos-hub/golem-engine/golem/physics3d v0.1.2-0.20261228153449-2f5e8c0bdd25
-	github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d v0.1.2-0.20261228204034-8746b46974a7
+	github.com/demiurgos-hub/golem-engine/golem/physics3d/box3d v0.1.2-0.20261230123122-920adae9d530
 	github.com/jakecoffman/cp/v2 v2.4.0
 )
 

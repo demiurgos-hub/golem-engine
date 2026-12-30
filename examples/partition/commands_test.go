@@ -44,7 +44,7 @@ func TestGeneratedLapDuringGroupHandoff(t *testing.T) {
 			lap <- cmd
 		})
 	}
-	start.OnDeparture(func(e golem.Entity, _ golem.WorkerID) {
+	start.OnTransferSuspend(func(e golem.Entity, _ golem.WorkerID) {
 		if e.EntityID() != lead {
 			return
 		}

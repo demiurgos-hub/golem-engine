@@ -34,7 +34,8 @@ func driveAssembly(t *testing.T, s *golem.Server, flip p.Quat, remaps *int, remo
 	left, far := workers[0], workers[2]
 	var departures, arrivals int
 	for _, w := range workers {
-		w.OnDeparture(func(golem.Entity, golem.WorkerID) {
+		w.OnTransferReturn(func(golem.Entity, golem.WorkerID, error) { checkAssembly(t, w); departures-- })
+		w.OnTransferSuspend(func(golem.Entity, golem.WorkerID) {
 			checkAssembly(t, w)
 			departures++
 		})

@@ -161,7 +161,7 @@ func exerciseClients(t *testing.T, kind c.TransportKind, grantAtArrival bool) {
 			}
 			connected <- sess.ID
 		})
-		w.OnDeparture(func(e golem.Entity, _ golem.WorkerID) {
+		w.OnTransferSuspend(func(e golem.Entity, _ golem.WorkerID) {
 			if e.EntityID() == leaderID {
 				notify(w, followerID, "depart")
 			}
