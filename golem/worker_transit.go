@@ -2,12 +2,19 @@ package golem
 
 import (
 	"errors"
+	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"slices"
 )
 
 // All data below changes hands at publish and again on return. The source
 // retains only its queue entry and service parking records until settlement.
 type transferPayload struct {
+	detector         []detectorRecord
+	planar           collision.MigrationImage
+	registered       map[int64]bool
+	layers           bool
+	witnesses        map[int64]contactIdentity
+	projected        []*sample
 	assembly         *assemblyImage
 	contacts         *physicsContactHistory
 	routes           []routeIntent
@@ -24,24 +31,6 @@ type traveler struct {
 	avatar      *sessionView
 	retained    bool
 	publication *publication
-}
-
-// Only the unconverted adapters still need synchronous service preparation.
-func (w *Worker) canSuspend(h *handoff) bool {
-	if h.component.physical && w.physics == nil || w.backend2D() != nil || w.space0.collision3D != nil || w.space0.layers3D != nil {
-		return false
-	}
-	for _, k := range h.component.members {
-		e, _ := w.Get(k.id)
-		if _, ok := e.(ColliderProvider); ok {
-			return false
-		}
-		if _, ok := e.(ColliderProvider3D); ok {
-			return false
-		}
-
-	}
-	return true
 }
 
 func (w *Worker) publishDepartures() {
@@ -103,17 +92,15 @@ func (w *Worker) suspend(m *migration) error {
 		s.physical = nil
 		frozen[i] = s
 	}
-	if err := w.parkServices(m, data); err != nil {
-		return err
-	}
 	w.transferring = true
 	w.notifying = tx
 	defer w.finishTransfer()
 	defer func() { w.notifying = nil }()
-	if w.depart != nil {
-		for _, k := range tx.members {
-			w.depart(k.entity, tx.dst.id)
+	if err := w.parkServices(m, data); err != nil {
+		for _, del := range tx.deletions {
+			w.transferDeletes = append(w.transferDeletes, del.id)
 		}
+		return err
 	}
 	m.data = data
 	if len(w.triggerPairs)+len(w.solidPairs) > 0 {
@@ -274,6 +261,7 @@ func (w *Worker) land(m *migration) error {
 		return err
 	}
 	w.install(m, stages, nil, false)
+	m.entity.source.counters.transfers.Add(1)
 	h := m.entity
 	if h.tickResult != nil {
 		e := w.teleportEntity(h)
@@ -394,6 +382,24 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 		}
 	}
 	w.notifying = nil
+	if refusal == nil && (data.assembly != nil || data.planar != nil || data.detector != nil) {
+		for _, k := range tx.members {
+			if k.entity.IsGlobal() || tx.src.seesLanding(k.point()) {
+				a := w.gateway.authority(k.id)
+				if a.worker == w && a.lifetime == k.lifetime {
+					s, err := w.capture(k.entity, a.generation, nil)
+					if err != nil {
+						w.fault = err
+					} else {
+						// Settlement seeds collision coverage before the next publication.
+						// A later sample from the very same tick must supersede this one.
+						s.Sequence = 0
+						data.projected = append(data.projected, s)
+					}
+				}
+			}
+		}
+	}
 	for _, d := range tx.deletions {
 		if a := w.gateway.authority(d.id); a.worker == w && a.lifetime == d.lifetime {
 			w.DeleteEntity(d.id)
@@ -428,7 +434,15 @@ func (w *Worker) settleEntities(shutdown bool) {
 			}
 		case landed:
 			w.finishPark(m, false)
-			w.counters.transfers.Add(1)
+			for _, s := range m.data.projected {
+				a := w.gateway.authority(s.ID)
+				if a.generation == s.Generation {
+					if err := w.acceptSample(s, a.revoked); err != nil {
+						w.fault = err
+					}
+				}
+			}
+
 			d := m.finished.Sub(h.start)
 			w.handoffStats.Completed++
 			w.handoffStats.Latency += d

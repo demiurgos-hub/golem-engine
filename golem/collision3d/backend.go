@@ -58,28 +58,49 @@ func (b *SimpleBackend) CanPlace(shape Shape, layer, mask uint32, pos Vec3, tole
 	return b.canPlace(entry{shape: shape, layer: layer, mask: mask}, pos, tolerance, exclude, nil, nil)
 }
 
-// CanTransfer allows an ordinary crossing to retain an existing solid overlap
-// with the same participant. New or deeper overlaps block placement. The
-// optional sameEntity callback can reject matches across different lifetimes.
-func (b *SimpleBackend) CanTransfer(src *SimpleBackend, id int64, shape Shape, layer, mask uint32, pos Vec3, exclude map[int64]bool, sameEntity func(int64) bool) bool {
-	return b.canPlace(entry{id: id, shape: shape, layer: layer, mask: mask}, pos, 0, exclude, src, sameEntity)
+// Overlaps records the geometry and penetration of an earlier placement.
+type Overlaps map[int64]struct {
+	Shape Shape
+	Depth float64
 }
 
-func (b *SimpleBackend) canPlace(e entry, pos Vec3, tolerance float64, exclude map[int64]bool, src *SimpleBackend, sameEntity func(int64) bool) bool {
+// CaptureOverlaps exports ordinary crossing evidence on the source tick.
+func (b *SimpleBackend) CaptureOverlaps(id int64, pos Vec3) Overlaps {
+	e, ok := b.entries[id]
+	if !ok || e.trigger {
+		return nil
+	}
+	var result Overlaps
+	for other, v := range b.entries {
+		if other == id || v.trigger || v.mask&e.layer == 0 || e.mask&v.layer == 0 {
+			continue
+		}
+		if _, depth, hit := overlap(e.shape, pos, v.shape, v.pos); hit && depth > 0 {
+			if result == nil {
+				result = make(Overlaps)
+			}
+			result[other] = struct {
+				Shape Shape
+				Depth float64
+			}{v.shape, depth}
+		}
+	}
+	return result
+}
+
+// CanTransfer permits only contacts present in the exported evidence.
+func (b *SimpleBackend) CanTransfer(prior Overlaps, id int64, shape Shape, layer, mask uint32, pos Vec3, exclude map[int64]bool, sameEntity func(int64) bool) bool {
+	return b.canPlace(entry{id: id, shape: shape, layer: layer, mask: mask}, pos, 0, exclude, prior, sameEntity)
+}
+
+func (b *SimpleBackend) canPlace(e entry, pos Vec3, tolerance float64, exclude map[int64]bool, prior Overlaps, sameEntity func(int64) bool) bool {
 	for other, v := range b.entries {
 		if (exclude == nil && other == e.id) || exclude[other] || v.trigger || v.mask&e.layer == 0 || e.mask&v.layer == 0 {
 			continue
 		}
 		if _, depth, hit := overlap(e.shape, pos, v.shape, v.pos); hit && depth > tolerance {
-			if src != nil && (sameEntity == nil || sameEntity(other)) {
-				moving, registered := src.entries[e.id]
-				prev, found := src.entries[other]
-				if registered && found && prev.shape == v.shape && moving.shape == e.shape &&
-					!prev.trigger && !moving.trigger && prev.mask&moving.layer != 0 && moving.mask&prev.layer != 0 {
-					if _, prior, touching := overlap(moving.shape, pos, prev.shape, prev.pos); touching && depth <= prior {
-						continue
-					}
-				}
+			if old, ok := prior[other]; ok && old.Shape == v.shape && depth <= old.Depth && (sameEntity == nil || sameEntity(other)) {
+				continue
 			}
 			return false
 		}

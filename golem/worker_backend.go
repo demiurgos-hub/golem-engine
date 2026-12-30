@@ -16,15 +16,12 @@ func (w *Worker) validateBackend(backend any) error {
 	}
 	switch backend.(type) {
 	case collision.Backend:
-		if _, ok := backend.(collision.WorkerBackend); !ok {
-			return missing("2D assembly transfer (WorkerComponent, WorkerPose, ProjectBody and PrepareTransfer). Legacy CaptureBody, ShapeFor or LandingTest alone are insufficient")
+		if _, ok := backend.(collision.MigrationBackend); !ok {
+			return missing("2D assembly transfer (WorkerComponent, WorkerPose, ProjectBody, PrepareTransfer and ExportMigration). Legacy CaptureBody, ShapeFor or LandingTest alone are insufficient")
 		}
 	case collision3d.Backend:
-		if _, ok := backend.(interface {
-			ShapeFor(int64) (collision3d.Shape, uint32, uint32, bool, bool)
-			LandingTest(int64) func(collision3d.Backend, collision3d.Vec3, float64) bool
-		}); !ok {
-			return missing("3D shape capture and placement checks (ShapeFor and LandingTest)")
+		if _, ok := backend.(workerDetector); !ok {
+			return missing("3D shape capture and placement checks (ShapeFor, CaptureOverlaps, CanPlace and CanTransfer)")
 		}
 	case p.World:
 		if _, ok := backend.(p.PlacementValidator); !ok {

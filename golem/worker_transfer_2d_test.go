@@ -58,6 +58,15 @@ func (b *planarTestBackend) ProjectBody(int64) (collision.Projection, error) {
 		return nil
 	}, nil
 }
+func (b *planarTestBackend) ExportMigration(_ []collision.TransferMember, observe func(int64)) (collision.MigrationImage, collision.Parking, error) {
+	if observe != nil {
+		observe(2)
+	}
+	return b, collision.Parking{}, nil
+}
+func (b *planarTestBackend) Stage(dst collision.Backend, m collision.Transfer) (collision.TransferStage, error) {
+	return b.PrepareTransfer(dst, m)
+}
 func (b *planarTestBackend) PrepareTransfer(_ collision.Backend, m collision.Transfer) (collision.TransferStage, error) {
 	b.move = m
 	if b.prepareErr != nil {

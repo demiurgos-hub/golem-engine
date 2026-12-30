@@ -462,12 +462,12 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		w.collectEvents = true
 		w.sessionMu.Unlock()
 		defer w.finishEventWakes()
+		w.settleEntities(false)
 		if err := w.receiveReplicas(); err != nil {
 			return err
 		}
 	}
 	if w.partition != nil {
-		w.settleEntities(false)
 		w.settleSessions(false)
 		w.drainArrivals(interval)
 	}

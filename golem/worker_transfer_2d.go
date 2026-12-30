@@ -96,9 +96,65 @@ func prepareTransfer2D(tx *workerTransfer) (transferStage, error) {
 		}
 		return transferStage{}, src.validateBackend(from)
 	}
+	d := &transferPayload{tx: tx}
+	if src != dst {
+		if _, err := d.exportPlanar(); err != nil {
+			return transferStage{}, err
+		}
+		b = nil
+	}
+	return d.stagePlanar(b)
+}
+
+func (d *transferPayload) exportPlanar() (collision.Parking, error) {
+	tx := d.tx
+	w := tx.src
+	var empty collision.Parking
+	b := w.backend2D()
+	if b == nil {
+		return empty, nil
+	}
+	backend, ok := b.(collision.MigrationBackend)
+	if !ok {
+		return empty, w.validateBackend(b)
+	}
+	d.layers = w.space0.layers != nil
+	members := make([]collision.TransferMember, len(tx.members))
+	for i, k := range tx.members {
+		members[i].ID = k.id
+		if provider, ok := k.entity.(ColliderProvider); ok {
+			if d.layers {
+				_, name, _ := provider.Collider()
+				if _, err := w.layerFilter2D(name); err != nil {
+					return empty, err
+				}
+			}
+			proj, err := backend.ProjectBody(k.id)
+			if err != nil {
+				return empty, err
+			}
+			if proj != nil {
+				if d.registered == nil {
+					d.registered = make(map[int64]bool)
+				}
+				d.registered[k.id] = true
+			}
+		}
+	}
+	image, park, err := backend.ExportMigration(members, d.observe)
+	d.planar = image
+	return park, err
+}
+
+func (d *transferPayload) stagePlanar(b collision.WorkerBackend) (transferStage, error) {
+	tx := d.tx
+	src, dst := tx.src, tx.dst
+	if b == nil && d.planar == nil && !d.layers && dst.space0.layers == nil {
+		return transferStage{}, nil
+	}
 	move := collision.Transfer{Members: make([]collision.TransferMember, len(tx.members)), Teleport: tx.teleport, MaxPenetration: float64(tx.placement.MaxPenetration)}
 	if !tx.teleport {
-		move.SameEntity = tx.sameEntity
+		move.SameEntity = d.sameEntity
 	}
 	if tx.teleport {
 		q := tx.transform.Rotation
@@ -108,6 +164,9 @@ func prepareTransfer2D(tx *workerTransfer) (transferStage, error) {
 			for _, m := range tx.members {
 				if _, schema := m.entity.(ColliderProvider); schema && dst.space0.layers != nil {
 					return transferStage{}, fmt.Errorf("golem: nonplanar rotation of 2D body %d: %w", m.id, p.ErrUnsupported)
+				}
+				if d.planar != nil {
+					return transferStage{}, p.ErrUnsupported
 				}
 				if b != nil {
 					if projection, err := b.ProjectBody(m.id); err != nil || projection != nil {
@@ -120,13 +179,18 @@ func prepareTransfer2D(tx *workerTransfer) (transferStage, error) {
 		move.Angle = math.Remainder(2*math.Atan2(float64(q.Z), float64(q.W)), 2*math.Pi)
 		move.Translation = collision.Vec2{X: float64(tx.transform.Position.X), Y: float64(tx.transform.Position.Y)}
 	}
-	additions, err := tx.planarMembers(b, move.Members)
+	additions, err := d.planarMembers(b, move.Members)
 	if err != nil {
 		return transferStage{}, err
 	}
 	var stage transferStage
-	if b != nil {
-		existing, err := b.PrepareTransfer(dst.backend2D(), move)
+	if b != nil || d.planar != nil {
+		var existing collision.TransferStage
+		if b != nil {
+			existing, err = b.PrepareTransfer(dst.backend2D(), move)
+		} else {
+			existing, err = d.planar.Stage(dst.backend2D(), move)
+		}
 		if err != nil {
 			return transferStage{}, fmt.Errorf("golem: 2D transfer from Worker %d (%T) to Worker %d (%T): %w", src.id, b, dst.id, dst.backend2D(), err)
 		}
@@ -148,7 +212,8 @@ func prepareTransfer2D(tx *workerTransfer) (transferStage, error) {
 
 // A region without layers may have direct registrations or no backend at
 // all. Only synthesize a schema collider when no source registration exists.
-func (tx *workerTransfer) planarMembers(b collision.WorkerBackend, members []collision.TransferMember) (collision.WorkerBackend, error) {
+func (d *transferPayload) planarMembers(b collision.WorkerBackend, members []collision.TransferMember) (collision.WorkerBackend, error) {
+	tx := d.tx
 	src, dst := tx.src, tx.dst
 	var additions collision.WorkerBackend
 	for i, m := range tx.members {
@@ -159,25 +224,13 @@ func (tx *workerTransfer) planarMembers(b collision.WorkerBackend, members []col
 			member.ReplaceReplica = sameService(dst.backend2D(), r.local.projectionBackend)
 		}
 		provider, schema := m.entity.(ColliderProvider)
-		if !schema || src.space0.layers == nil && dst.space0.layers == nil {
+		if !schema || !d.layers && dst.space0.layers == nil {
 			continue
 		}
 		shape, name, trigger := provider.Collider()
-		if src.space0.layers != nil {
-			if _, err := src.layerFilter2D(name); err != nil {
-				return nil, err
-			}
-		}
-		exists := src == dst
-		if !exists && b != nil {
-			project, err := b.ProjectBody(m.id)
-			if err != nil {
-				return nil, fmt.Errorf("golem: Worker %d cannot inspect 2D registration for entity %d: %w", src.id, m.id, err)
-			}
-			exists = project != nil
-		}
-		if exists && src.space0.layers == nil {
-			continue // Keep a direct registration's own filter.
+		exists := src == dst || d.registered[m.id]
+		if exists && !d.layers && src != dst {
+			continue
 		}
 		filter, err := dst.layerFilter2D(name)
 		if err != nil {

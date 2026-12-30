@@ -466,7 +466,8 @@ func TestAuthorityGroupRigidLanding(t *testing.T) {
 	b.Update(99, 104.75, 2, 1)
 	target = TeleportTarget{Position: p.Vec3{X: 100, Y: 2, Z: 1}, Rotation: p.Identity().Rotation}
 	calls := 0
-	src.OnDeparture(func(Entity, WorkerID) { calls++ })
+	src.OnTransferSuspend(func(Entity, WorkerID) { calls++ })
+	src.OnTransferReturn(func(Entity, WorkerID, error) { calls-- })
 	jump := func() error {
 		result := src.Teleport(1, target)
 		acceptGroup(t, dst)
@@ -542,24 +543,18 @@ func TestAuthorityGroupTopologyAndRollback(t *testing.T) {
 	}
 	connected = true
 	var events string
-	src.OnDeparture(func(Entity, WorkerID) { events += "D" })
-	transfer2D.prepare = func(tx *workerTransfer) (transferStage, error) {
-		if len(tx.members) != 4 || !tx.exclude[1] || !tx.exclude[4] || tx.transform.Position.X != 193 {
-			t.Fatal("invalid stage inputs", tx)
-		}
+	src.OnTransferSuspend(func(Entity, WorkerID) { events += "D" })
+	src.OnTransferReturn(func(Entity, WorkerID, error) { events += "R" })
+	dst.AdmitTransfer(func(id int64, q Point) error {
 		events += "a"
-		return transferStage{rollback: func() error { events += "A"; return nil }, commit: func() { events += "X" }}, nil
-	}
-	transfer3D.prepare = func(*workerTransfer) (transferStage, error) {
-		events += "b"
-		return transferStage{rollback: func() error { events += "B"; return nil }}, nil
-	}
-	prepareContactTransfer = func(*workerTransfer) (transferStage, error) {
-		return transferStage{validate: func() error { return p.ErrBusy }}, nil
-	}
+		if id == 4 {
+			return p.ErrBusy
+		}
+		return nil
+	})
 	pending = src.Teleport(3, target)
 	acceptGroup(t, dst)
-	if !errors.Is(<-pending, p.ErrBusy) || events != "abBA" || len(src.outgoing) != 0 || src.Len() != 5 || dst.Len() != 0 {
+	if !errors.Is(<-pending, p.ErrBusy) || events != "DDDDaaaaRRRR" || len(src.outgoing) != 0 || src.Len() != 5 || dst.Len() != 0 {
 		t.Fatal("failed rollback", events)
 	}
 	src.DeleteEntity(4)

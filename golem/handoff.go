@@ -190,7 +190,7 @@ func (h *handoff) resolve() error {
 
 func (h *handoff) offer(to WorkerID) error {
 	src := h.source
-	if src.canSuspend(h) {
+	{
 		dst := src.gateway.workers[to]
 		if len(src.departures) >= maxTransfers || !dst.arrivals.reserve() {
 			return ErrWorkerBusy
@@ -207,18 +207,6 @@ func (h *handoff) offer(to WorkerID) error {
 			src.outgoing[k.id] = h
 		}
 		return nil
-	}
-	// The receiver cannot examine the source's reservations until it claims
-	// the source slot. One queue admission reserves the entire component.
-	select {
-	case src.gateway.workers[to].transfers <- h:
-		for _, m := range h.component.members {
-			src.outgoing[m.id] = h
-		}
-		return nil
-	default:
-		h.reject(to, ErrWorkerBusy)
-		return ErrWorkerBusy
 	}
 }
 

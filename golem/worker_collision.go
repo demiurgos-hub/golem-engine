@@ -1,36 +1,156 @@
 package golem
 
 import (
-	"errors"
 	"fmt"
-
 	"github.com/demiurgos-hub/golem-engine/golem/collision3d"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
-// A stale replica must not authorize penetration of a replacement entity
-// that happens to have the same ID and shape.
-func (tx *workerTransfer) sameEntity(id int64) bool {
-	a, left := tx.src.contactIdentity(id)
-	b, right := tx.dst.contactIdentity(id)
-	return left && right && a == b
+type workerDetector interface {
+	collision3d.Backend
+	ShapeFor(int64) (collision3d.Shape, uint32, uint32, bool, bool)
+	CaptureOverlaps(int64, collision3d.Vec3) collision3d.Overlaps
+	CanTransfer(collision3d.Overlaps, int64, collision3d.Shape, uint32, uint32, collision3d.Vec3, map[int64]bool, func(int64) bool) bool
+	CanPlace(collision3d.Shape, uint32, uint32, collision3d.Vec3, float64, map[int64]bool) bool
+}
+type detectorRecord struct {
+	shape           collision3d.Shape
+	name            string
+	layer, mask     uint32
+	trigger, schema bool
+	prior           collision3d.Overlaps
 }
 
-// The legacy detector is independent of the physics3d world. Its boxes are
-// axis-aligned and its shapes have no body handles or orientation channel.
-func prepareLegacyCollision(tx *workerTransfer) (transferStage, error) {
-	src := tx.src
-	if src.space0.collision3D == nil && src.space0.layers3D == nil && tx.dst.space0.layers3D == nil {
+func (d *transferPayload) observe(id int64) {
+	key, ok := d.tx.src.contactIdentity(id)
+	if !ok {
+		return
+	}
+	if d.witnesses == nil {
+		d.witnesses = make(map[int64]contactIdentity)
+	}
+	d.witnesses[id] = key
+}
+func (d *transferPayload) sameEntity(id int64) bool {
+	prior, ok := d.witnesses[id]
+	now, live := d.tx.dst.contactIdentity(id)
+	return ok && live && prior == now
+}
+
+func (w *Worker) detector() collision3d.Backend {
+	if b := w.space0.collision3D; b != nil {
+		return b
+	}
+	if l := w.space0.layers3D; l != nil {
+		return l.Backend()
+	}
+	return nil
+}
+func detectorPosition(m transferMember) collision3d.Vec3 {
+	v := m.to.Position
+	return collision3d.Vec3{X: float64(v.X), Y: float64(v.Y), Z: float64(v.Z)}
+}
+
+func (d *transferPayload) exportDetectors() ([]func(), error) {
+	tx := d.tx
+	w := tx.src
+	from := w.detector()
+	if from == nil {
+		return nil, nil
+	}
+	var retire []func()
+	d.detector = make([]detectorRecord, len(tx.members))
+	for i, k := range tx.members {
+		r := &d.detector[i]
+		legacy, err := w.planColliderAdd(&w.space0, k.entity)
+		if err != nil {
+			return nil, err
+		}
+		if legacy.add3D {
+			r.shape, r.name, r.trigger, r.schema = legacy.shape3D, legacy.layer3D, legacy.trig3D, true
+		} else if b, ok := from.(interface {
+			ShapeFor(int64) (CollisionShape3D, uint32, uint32, bool, bool)
+		}); ok {
+			r.shape, r.layer, r.mask, r.trigger, _ = b.ShapeFor(k.id)
+		}
+		if r.shape == nil {
+			continue
+		}
+		if !tx.teleport {
+			b, ok := from.(workerDetector)
+			if !ok {
+				return nil, p.ErrUnsupported
+			}
+			r.prior = b.CaptureOverlaps(k.id, detectorPosition(k))
+			for id := range r.prior {
+				d.observe(id)
+			}
+		}
+		retire = append(retire, func() { from.Remove(k.id) })
+	}
+	return retire, nil
+}
+
+func (d *transferPayload) stageDetectors() (transferStage, error) {
+	tx := d.tx
+	dst := tx.dst
+	if d.detector == nil && dst.space0.layers3D == nil {
 		return transferStage{}, nil
 	}
 	var moves []func()
-	for _, m := range tx.members {
-		legacy, err := src.planColliderAdd(&src.space0, m.entity)
-		if err != nil {
-			return transferStage{}, err
+	for i, k := range tx.members {
+		var r detectorRecord
+		if d.detector != nil {
+			r = d.detector[i]
 		}
-		if err := tx.prepareDetector(m, legacy, &moves); err != nil {
-			return transferStage{}, err
+		if !r.schema && dst.space0.layers3D != nil {
+			if provider, ok := k.entity.(ColliderProvider3D); ok {
+				r.shape, r.name, r.trigger = provider.Collider3D()
+				r.schema = true
+			}
+		}
+		if r.shape == nil {
+			continue
+		}
+		to := dst.detector()
+		if r.schema {
+			l := dst.space0.layers3D
+			if l == nil || !l.Bound() {
+				return transferStage{}, p.ErrUnsupported
+			}
+			var ok bool
+			r.layer, r.mask, ok = l.Lookup(r.name)
+			if !ok {
+				return transferStage{}, p.ErrUnsupported
+			}
+			to = l.Backend()
+		}
+		if to == nil {
+			return transferStage{}, p.ErrUnsupported
+		}
+		pos := detectorPosition(k)
+		if !r.trigger {
+			var clear bool
+			if b, ok := to.(workerDetector); ok && !tx.teleport {
+				clear = b.CanTransfer(r.prior, k.id, r.shape, r.layer, r.mask, pos, tx.exclude, d.sameEntity)
+			} else if b, ok := to.(interface {
+				CanPlace(CollisionShape3D, uint32, uint32, collision3d.Vec3, float64, map[int64]bool) bool
+			}); ok {
+				clear = b.CanPlace(r.shape, r.layer, r.mask, pos, float64(tx.placement.MaxPenetration), tx.exclude)
+			} else if b, ok := to.(interface {
+				LandingTest(int64) func(collision3d.Backend, collision3d.Vec3, float64) bool
+			}); ok && tx.src == dst && len(tx.members) == 1 {
+				probe := b.LandingTest(k.id)
+				clear = probe == nil || probe(to, pos, float64(tx.placement.MaxPenetration))
+			} else {
+				return transferStage{}, p.ErrUnsupported
+			}
+			if !clear {
+				return transferStage{}, fmt.Errorf("golem: obstructed 3D landing for entity %d", k.id)
+			}
+		}
+		if tx.src != dst {
+			moves = append(moves, func() { to.Add(k.id, r.shape, r.layer, r.mask, r.trigger); to.Update(k.id, pos.X, pos.Y, pos.Z) })
 		}
 	}
 	return transferStage{commit: func() {
@@ -40,73 +160,10 @@ func prepareLegacyCollision(tx *workerTransfer) (transferStage, error) {
 	}}, nil
 }
 
-func (tx *workerTransfer) prepareDetector(m transferMember, legacy colliderAdd, moves *[]func()) error {
-	src, dst := &tx.src.space0, &tx.dst.space0
-	id := m.id
-	shape, trigger := legacy.shape3D, legacy.trig3D
-	var layer, mask uint32
-	from, to := src.collision3D, dst.collision3D
-	if !legacy.add3D && src.layers3D == nil && dst.layers3D != nil {
-		if provider, ok := m.entity.(ColliderProvider3D); ok {
-			shape, legacy.layer3D, trigger = provider.Collider3D()
-			legacy.add3D = true
-		}
+func prepareLegacyCollision(tx *workerTransfer) (transferStage, error) {
+	d := &transferPayload{tx: tx}
+	if _, err := d.exportDetectors(); err != nil {
+		return transferStage{}, err
 	}
-	if legacy.add3D {
-		if !dst.layers3D.Bound() {
-			return p.ErrUnsupported
-		}
-		var ok bool
-		layer, mask, ok = dst.layers3D.Lookup(legacy.layer3D)
-		if !ok {
-			return p.ErrUnsupported
-		}
-		if src.layers3D != nil {
-			from = src.layers3D.Backend()
-		}
-		to = dst.layers3D.Backend()
-	} else if b, ok := from.(interface {
-		ShapeFor(int64) (CollisionShape3D, uint32, uint32, bool, bool)
-	}); ok {
-		shape, layer, mask, trigger, _ = b.ShapeFor(id)
-	}
-	if shape == nil {
-		return nil
-	}
-	if to == nil {
-		return p.ErrUnsupported
-	}
-	if !trigger {
-		pos := collision3d.Vec3{X: float64(m.to.Position.X), Y: float64(m.to.Position.Y), Z: float64(m.to.Position.Z)}
-		origin, _ := from.(*collision3d.SimpleBackend)
-		if b, ok := to.(*collision3d.SimpleBackend); ok && !tx.teleport && origin != nil {
-			if !b.CanTransfer(origin, id, shape, layer, mask, pos, tx.exclude, tx.sameEntity) {
-				return fmt.Errorf("golem: obstructed 3D crossing for entity %d", id)
-			}
-		} else if b, ok := to.(interface {
-			CanPlace(CollisionShape3D, uint32, uint32, collision3d.Vec3, float64, map[int64]bool) bool
-		}); ok {
-			if !b.CanPlace(shape, layer, mask, pos, float64(tx.placement.MaxPenetration), tx.exclude) {
-				return fmt.Errorf("golem: obstructed 3D landing for entity %d", id)
-			}
-		} else if b, ok := from.(interface {
-			LandingTest(int64) func(collision3d.Backend, collision3d.Vec3, float64) bool
-		}); ok && len(tx.members) == 1 {
-			if test := b.LandingTest(id); test != nil && !test(to, pos, float64(tx.placement.MaxPenetration)) {
-				return errors.New("golem: obstructed 3D teleport")
-			}
-		} else {
-			return p.ErrUnsupported
-		}
-	}
-	if src != dst {
-		*moves = append(*moves, func() {
-			if from != nil {
-				from.Remove(id)
-			}
-			to.Add(id, shape, layer, mask, trigger)
-			to.Update(id, float64(m.to.Position.X), float64(m.to.Position.Y), float64(m.to.Position.Z))
-		})
-	}
-	return nil
+	return d.stageDetectors()
 }

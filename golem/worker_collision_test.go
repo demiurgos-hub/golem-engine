@@ -42,19 +42,20 @@ func TestWorkerDetectorRetainsOnlyExistingOverlaps(t *testing.T) {
 	}
 	pos := collision3d.Vec3{X: .25}
 	ids := map[int64]bool{1: true}
-	if !b.CanTransfer(a, 1, shape, 1, 1, pos, ids, nil) || b.CanPlace(shape, 1, 1, pos, 0, ids) {
+	prior := a.CaptureOverlaps(1, pos)
+	if !b.CanTransfer(prior, 1, shape, 1, 1, pos, ids, nil) || b.CanPlace(shape, 1, 1, pos, 0, ids) {
 		t.Fatal("an existing overlap should permit crossing, but block teleportation")
 	}
-	if b.CanTransfer(a, 1, shape, 1, 1, pos, ids, func(int64) bool { return false }) {
+	if b.CanTransfer(prior, 1, shape, 1, 1, pos, ids, func(int64) bool { return false }) {
 		t.Fatal("an ID reused for a different lifetime inherited the overlap")
 	}
 	b.Update(2, .125, 0, 0)
-	if b.CanTransfer(a, 1, shape, 1, 1, pos, ids, nil) {
+	if b.CanTransfer(prior, 1, shape, 1, 1, pos, ids, nil) {
 		t.Fatal("a deeper overlap did not block placement")
 	}
 	b.Update(2, 0, 0, 0)
 	b.Add(3, shape, 1, 1, false)
-	if b.CanTransfer(a, 1, shape, 1, 1, pos, ids, nil) {
+	if b.CanTransfer(prior, 1, shape, 1, 1, pos, ids, nil) {
 		t.Fatal("new external obstruction did not block placement")
 	}
 }

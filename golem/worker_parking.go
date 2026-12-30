@@ -2,12 +2,15 @@ package golem
 
 import (
 	"errors"
+	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 	"slices"
 )
 
 // Service handles and borrowed routes never leave the source Worker.
 type parkedServices struct {
+	planar     collision.Parking
+	detector   []func()
 	bodies     []*physicsAttachment
 	actions    map[int64]*physicsTrajectory
 	navigation []*navigationAgent
@@ -27,9 +30,38 @@ func (w *Worker) parkServices(m *migration, d *transferPayload) error {
 	}
 	d.assembly = a
 	var park parkedServices
+	park.detector, err = d.exportDetectors()
+	if err != nil {
+		return err
+	}
+	park.planar, err = d.exportPlanar()
+	if err != nil {
+		return err
+	}
+	if w.depart != nil {
+		for _, k := range tx.members {
+			w.depart(k.entity, tx.dst.id)
+		}
+	}
+	var suspended bool
+	defer func() {
+		if !suspended && w.returned != nil {
+			for _, k := range tx.members {
+				w.returned(k.entity, tx.dst.id, err)
+			}
+		}
+	}()
+	if park.planar.Suspend != nil {
+		if err = park.planar.Suspend(); err != nil {
+			return err
+		}
+	}
 	if a != nil {
 		ps := w.physics
-		if err := ps.world.(assemblyParkingWorld).ParkAssembly(a.from); err != nil {
+		if err = ps.world.(assemblyParkingWorld).ParkAssembly(a.from); err != nil {
+			if park.planar.Resume != nil {
+				park.planar.Resume()
+			}
 			return err
 		}
 		park.actions = make(map[int64]*physicsTrajectory)
@@ -47,6 +79,7 @@ func (w *Worker) parkServices(m *migration, d *transferPayload) error {
 		ps.retireAssemblyChildren(a.from)
 		ps.retireEpoch++
 	}
+	suspended = true
 	if ps := w.physics; ps != nil && ps.contactHistory != nil {
 		d.contacts = newPhysicsContactHistory()
 		tx.shiftPhysicsContacts(ps.contactHistory, d.contacts)
@@ -64,7 +97,7 @@ func (w *Worker) parkServices(m *migration, d *transferPayload) error {
 			d.routes = append(d.routes, routeIntent{id: k.id, path: path})
 		}
 	}
-	if a != nil || len(park.navigation) > 0 {
+	if a != nil || len(park.navigation) > 0 || park.planar.Retire != nil || len(park.detector) > 0 {
 		if w.parked == nil {
 			w.parked = make(map[uint64]parkedServices)
 		}
@@ -77,6 +110,18 @@ func (w *Worker) finishPark(m *migration, resume bool) {
 	d := m.data
 	park := w.parked[m.id]
 	delete(w.parked, m.id)
+	if resume {
+		if park.planar.Resume != nil {
+			park.planar.Resume()
+		}
+	} else {
+		if park.planar.Retire != nil {
+			park.planar.Retire()
+		}
+		for _, retire := range park.detector {
+			retire()
+		}
+	}
 	if a := d.assembly; a != nil {
 		ps := w.physics
 		if err := ps.world.(assemblyParkingWorld).ResumeAssembly(a.from); err != nil {
@@ -121,9 +166,23 @@ func (w *Worker) finishPark(m *migration, resume bool) {
 
 func (d *transferPayload) stageServices() (transferStages, error) {
 	var stages transferStages
-	assembly, err := d.assembly.stage(d.tx)
+	detector, err := d.stageDetectors()
 	if err != nil {
 		return nil, err
+	}
+	if detector.commit != nil {
+		stages = append(stages, detector)
+	}
+	planar, err := d.stagePlanar(nil)
+	if err != nil {
+		return nil, errors.Join(err, stages.rollback())
+	}
+	if planar.commit != nil || planar.validate != nil {
+		stages = append(stages, planar)
+	}
+	assembly, err := d.assembly.stage(d.tx)
+	if err != nil {
+		return nil, errors.Join(err, stages.rollback())
 	}
 	if assembly.commit != nil {
 		stages = append(stages, assembly)
