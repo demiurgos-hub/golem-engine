@@ -65,6 +65,15 @@ func TestMovementTrace(t *testing.T) {
 			if m.Push(MovementSample{TimeMs: n(1), X: n(2)}) {
 				t.Fatal(line)
 			}
+		case "frames":
+			for i := range int(n(2)) {
+				ms := c.Advance(n(1) + float64(i)*1000/120)
+				p, ok := m.Sample(ms)
+				want := n(3) + float64(i)*n(4)
+				if !ok || !(math.Abs(p.X-want) < 1e-8) {
+					t.Fatalf("%s frame %d at %g: got %g, want %g", line, i, ms, p.X, want)
+				}
+			}
 		case "sample":
 			p, ok := m.Sample(n(1))
 			if !ok {

@@ -80,7 +80,9 @@ func (c *PlaybackClock) Apply(m *MovementInterpolator, s MovementSample, baselin
 		fresh = s.TimeMs > prev.TimeMs
 		interval := c.interval()
 		if prev.TimeMs == 0 {
-			m.seed(*prev, s.TimeMs-interval, true)
+			// Retime the stationary pose in place so a late first step can
+			// still correct against the last rendered frame.
+			prev.TimeMs = s.TimeMs - interval
 		} else if s.TimeMs-prev.TimeMs > max(170, 3*interval+1) && m.idleRestart(s, interval) {
 			m.seed(*prev, s.TimeMs-interval, false)
 		}

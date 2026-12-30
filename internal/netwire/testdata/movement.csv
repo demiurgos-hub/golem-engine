@@ -171,3 +171,72 @@ clock,50
 apply,1000,10,0,1000,70,10
 apply,1200,12,0,1200,70,10
 sample,1100,11,0
+# frames,first estimated server ms,number of 120 Hz frames,first X,X per frame
+# 20 Hz at 6 units/s. The 1100 report is lost. Render through prediction and recovery.
+reset
+clock,50
+apply,1000,0,0,1004,70,6
+apply,1050,0.3,0,1057,70,6
+frames,1070,11,0,0.05
+apply,1150,0.9,0,1158,70,6
+frames,1161.6666666666667,6,0.55,0.05
+apply,1200,1.2,0,1207,70,6
+frames,1211.6666666666667,4,0.85,0.05
+# 60 Hz derived velocity. Lose three reports and receive a later pair out of order.
+reset
+clock,16.666666666666668
+apply,2000,0,0,2002,70
+apply,2016.6666666666667,0.1,0,2020,70
+apply,2033.3333333333333,0.2,0,2037,70
+frames,2070,5,0,0.05
+apply,2100,0.6,0,2104,70
+frames,2111.6666666666665,3,0.25,0.05
+apply,2133.3333333333335,0.8,0,2135,70
+reject,2116.6666666666665,0.7
+frames,2136.6666666666665,6,0.4,0.05
+# Two moderately late reports grow the buffer gradually while movement continues.
+reset
+clock,50
+apply,1000,0,0,1005,70,6
+apply,1050,0.3,0,1065,70,6
+frames,1070,6,0,0.05
+apply,1100,0.6,0,1117,75,6
+frames,1120,5,0.295,0.045
+advance,1700,1630
+# Consecutive position and facing repairs preserve the frame and converge.
+reset
+push,0,0,6,0,1
+push,50,0.3,6,0,1
+sample,25,0.15,0
+push,50,0.32,0,0.6,0.8
+sample,25,0.15,0
+push,50,0.28,0,-0.6,0.8
+sample,25,0.15,0
+sample,450,0.28,-0.6
+# An untimed spawn is already on screen when the first 20 Hz report arrives 45 ms late.
+reset
+clock,50
+apply,0,0,1,1000,70
+advance,1045,975
+sample,975,0,0
+apply,1000,0.3,0,1045,70,6
+sample,975,0,0
+sample,1000,0.2317653007823287,0
+# The same transition for a 60 Hz mover.
+reset
+clock,16.666666666666668
+apply,0,0,1,1000,70
+advance,1060,990
+sample,990,0,0
+apply,1000,0.1,0,1060,70,6
+sample,990,0,0
+sample,1000,0.07904049272120367,0
+# A 20 Hz mover on the first server tick can have a stationary seed before time zero.
+reset
+clock,50
+apply,0,0,1,0,70
+advance,61.66666666666667,-8.333333333333334
+sample,-8.333333333333334,0,0
+apply,16.666666666666668,0.3,0,61.66666666666667,70,6
+sample,-8.333333333333334,0,0
+sample,16.666666666666668,0.2317653007823287,0

@@ -57,6 +57,15 @@ foreach (var line in File.ReadLines("movement.csv"))
         case "reject":
             if (m.Push(new MovementSample { TimeMs = N(1), X = N(2) })) throw new Exception(line);
             break;
+        case "frames":
+            for (int i = 0; i < N(2); i++)
+            {
+                double ms = c.Advance(N(1) + i * 1000.0 / 120);
+                double want = N(3) + i * N(4);
+                if (!m.Sample(ms, out var pose) || !(Math.Abs(pose.X - want) < 1e-8))
+                    throw new Exception(line + " frame " + i + " got " + pose.X + " want " + want);
+            }
+            break;
         case "sample":
             if (!m.Sample(N(1), out var s)) throw new Exception(line);
             Check(s.X, 2); Check(s.QZ, 3);

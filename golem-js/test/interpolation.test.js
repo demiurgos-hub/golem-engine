@@ -28,6 +28,12 @@ test("shared movement and playback trace", () => {
         })));
         break;
       case "reject": assert.equal(m.push(Object.assign(new MovementSample(), {timeMs:+time, x:+x})), false); break;
+      case "frames":
+        for (let i = 0; i < +x; i++) {
+          assert.ok(m.sample(c.advance(+time + i * 1000 / 120), out));
+          near(out.x, +v + i * +z);
+        }
+        break;
       case "sample": assert.ok(m.sample(+time, out)); near(out.x,x); near(out.qz,v);
         if (z !== undefined) [out.y,out.z,out.qx,out.qy,out.qw].forEach((a,i) => near(a,[z,w,...extra][i]));
         break;

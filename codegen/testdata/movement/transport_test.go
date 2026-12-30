@@ -274,7 +274,10 @@ func TestMovementPlaybackThroughHandoff(t *testing.T) {
 		}
 		return tick * 1000 / 60
 	}
-	lastMs := clock.Advance(serverMs())
+	lastServerMs := serverMs()
+	lastMs := clock.Advance(lastServerMs)
+	lastX := -2.0
+	var movingMs, irregularMs float64
 	var lastTick uint64
 	var left, right, between, stopped bool
 	for {
@@ -299,18 +302,31 @@ func TestMovementPlaybackThroughHandoff(t *testing.T) {
 				t.Fatal("jump at insertion", before, after, u)
 			}
 		case <-render.C:
-			ms := clock.Advance(serverMs())
+			now := serverMs()
+			ms := clock.Advance(now)
 			pose, ok := h.Sample(ms)
 			if !ok || ms < lastMs || math.IsNaN(pose.X) || pose.X < -2.01 || pose.X > 2.4 {
 				t.Fatal("invalid render", ms, pose)
 			}
-			lastMs = ms
+			// Compare travel to elapsed server time, independent of the playback
+			// clock. Exclude starts, stops and long pauses in the test scheduler.
+			if dt := now - lastServerMs; dt > 0 && dt <= 50 && math.Abs(lastX) < 1.75 {
+				movingMs += dt
+				want := 7.5 * dt / 1000
+				if dx := pose.X - lastX; dx < want/4 || dx > 2*want {
+					irregularMs += dt
+				}
+			}
+			lastMs, lastServerMs, lastX = ms, now, pose.X
 			left = left || pose.X > -1.9 && pose.X < -0.5
 			right = right || pose.X > 0.5 && pose.X < 1.9
 			between = between || math.Abs(pose.X) < 0.4 && math.Abs(pose.X*8-math.Round(pose.X*8)) > 0.001
 			if stopped && math.Abs(pose.X-2) < 1e-5 {
 				if !arrived.Load() || !left || !between || !right {
 					t.Fatal("missing rendered crossing", arrived.Load(), left, between, right)
+				}
+				if movingMs < 100 || irregularMs > movingMs/3 {
+					t.Fatalf("uneven handoff playback: %.1f ms stalled or jumping in %.1f ms of travel", irregularMs, movingMs)
 				}
 				return
 			}

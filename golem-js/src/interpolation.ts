@@ -148,7 +148,8 @@ export class MovementInterpolator {
     }
     const prev = this.count ? this.at(this.count - 1) : undefined;
     const fresh = !prev || s.timeMs > prev.timeMs;
-    if (prev?.timeMs === 0) this.seed(prev, s.timeMs - interval, true);
+    // Keep the rendered frame for correction if the first timed step is late.
+    if (prev?.timeMs === 0) prev.timeMs = s.timeMs - interval;
     else if (prev && s.timeMs - prev.timeMs > Math.max(170, 3 * interval + 1) && this.idleRestart(s, interval))
       this.seed(prev, s.timeMs - interval, false);
     if (!this.insert(s)) return false;

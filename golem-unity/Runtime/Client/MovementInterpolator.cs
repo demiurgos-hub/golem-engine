@@ -139,10 +139,11 @@ namespace GolemEngine.Unity
             bool fresh = true;
             if (_count > 0)
             {
-                var prev = At(_count - 1);
+                ref var prev = ref At(_count - 1);
                 fresh = s.TimeMs > prev.TimeMs;
                 double interval = clock.Interval;
-                if (prev.TimeMs == 0) Seed(prev, s.TimeMs - interval, true);
+                // Keep the rendered frame for correction if the first timed step is late.
+                if (prev.TimeMs == 0) prev.TimeMs = s.TimeMs - interval;
                 else if (s.TimeMs - prev.TimeMs > Math.Max(170, 3 * interval + 1) && IdleRestart(s, interval))
                     Seed(prev, s.TimeMs - interval, false);
             }
