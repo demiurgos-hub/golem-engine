@@ -67,7 +67,7 @@ func TestPartitionGroupAudienceAndCommands(t *testing.T) {
 			got[e.EntityID()] = append(got[e.EntityID()], cmd)
 			return nil, nil
 		})
-		w.OnDeparture(func(Entity, WorkerID) { check() })
+		w.OnTransferSuspend(func(Entity, WorkerID) { check() })
 		w.OnArrival(func(e Entity, _ WorkerID) {
 			check()
 			send(e.EntityID())

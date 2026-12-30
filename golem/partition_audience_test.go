@@ -179,7 +179,7 @@ func TestPartitionAudienceRapidHandoff(t *testing.T) {
 				}
 			}
 			for _, w := range root.Workers() {
-				w.OnDeparture(func(Entity, WorkerID) { event(w, "departure") })
+				w.OnTransferSuspend(func(Entity, WorkerID) { event(w, "departure") })
 				w.OnArrival(func(Entity, WorkerID) { event(w, "arrival") })
 			}
 			c.OnMessage(func(_ *Session, data []byte) { event(c, string(data)) })

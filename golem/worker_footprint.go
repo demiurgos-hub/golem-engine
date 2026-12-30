@@ -157,7 +157,7 @@ func (tx *workerTransfer) moveFootprint() {
 		return
 	}
 	for _, m := range tx.members {
-		delete(tx.src.footprint.pending, m.id)
+		delete(tx.dst.footprint.pending, m.id)
 		if m.id != tx.lead {
 			q := m.point()
 			if owner, ok := tx.dst.partition.Locate(q); ok && owner != tx.dst.id {
@@ -165,8 +165,6 @@ func (tx *workerTransfer) moveFootprint() {
 			}
 		}
 	}
-	if tx.src != tx.dst {
-		tx.src.publishFootprint()
-	}
+
 	tx.dst.publishFootprint()
 }

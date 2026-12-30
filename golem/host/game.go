@@ -358,14 +358,7 @@ func (g *game) realtimeHandler() http.Handler {
 
 // Restore and final save run with all Workers quiescent.
 func (g *game) entityCount() int {
-	if !g.srv.Partitioned() {
-		return g.srv.Len()
-	}
-	total := 0
-	for _, w := range g.srv.Workers() {
-		total += w.Len()
-	}
-	return total
+	return g.srv.AuthoritativeCount()
 }
 
 // makeSnapshotDir is snapshot.MkdirAll; tests replace it to see it used.

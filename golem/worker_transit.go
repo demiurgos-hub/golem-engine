@@ -4,6 +4,7 @@ import (
 	"errors"
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"slices"
+	"time"
 )
 
 // All data below changes hands at publish and again on return. The source
@@ -61,7 +62,7 @@ func (w *Worker) suspend(m *migration) error {
 	if err := w.checkSpaceMutable("suspend"); err != nil {
 		return err
 	}
-	if err := h.validate(w); err != nil {
+	if err := h.validate(); err != nil {
 		return err
 	}
 	for _, key := range h.component.members {
@@ -203,21 +204,14 @@ func (w *Worker) attachMail(m *migration, changes []authorityChange) {
 		out.mu.Lock()
 		// New admissions may have reached the new inbox before this lock.
 		// Insert the captured prefix ahead of them, retaining its reservations.
-		var newer map[workerMessageKey][]*workerMessage
+		newer := make(map[workerMessageKey][]*workerMessage)
 		for _, msg := range m.mail {
-			if suffix, ok := out.pending[msg.key]; ok {
-				if _, seen := newer[msg.key]; !seen {
-					if newer == nil {
-						newer = make(map[workerMessageKey][]*workerMessage)
-					}
-					newer[msg.key] = suffix
+			if _, seen := newer[msg.key]; !seen {
+				suffix, exists := out.pending[msg.key]
+				newer[msg.key] = suffix
+				if exists {
 					out.pending[msg.key] = nil
 				}
-			} else {
-				if newer == nil {
-					newer = make(map[workerMessageKey][]*workerMessage)
-				}
-				newer[msg.key] = nil
 			}
 			out.appendLocked(msg)
 		}
@@ -238,6 +232,7 @@ func (w *Worker) land(m *migration) error {
 	if err := w.checkSpaceMutable("landing"); err != nil {
 		return err
 	}
+	m.policy = w.admissionRevision.Load()
 	w.transferring = true
 	defer w.finishTransfer()
 	for _, k := range tx.members {
@@ -269,7 +264,9 @@ func (w *Worker) land(m *migration) error {
 		if e == nil {
 			err = ErrAuthority
 		}
+		start := time.Now()
 		h.tickResult.done(w, e, err)
+		m.callbacks += time.Since(start)
 	} else {
 		h.complete(nil)
 	}
@@ -371,6 +368,7 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 	}
 	w.transferring = false
 	if !shutdown {
+		start := time.Now()
 		stages.after()
 		for _, k := range tx.members {
 			if refusal == nil && w.arrive != nil {
@@ -380,6 +378,7 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 				w.returned(k.entity, m.destination.id, refusal)
 			}
 		}
+		m.callbacks += time.Since(start)
 	}
 	w.notifying = nil
 	if refusal == nil && (data.assembly != nil || data.planar != nil || data.detector != nil) {
@@ -422,12 +421,19 @@ func (w *Worker) settleEntities(shutdown bool) {
 			dst.arrivals.recall(m, ErrWorkerUnavailable)
 			state = m.status()
 		}
+		if state == claimed || state == offered {
+			keep = append(keep, m)
+			continue
+		}
+		start := time.Now()
 		switch state {
 		case queued:
 			if !h.canceled.Load() && !shutdown {
 				keep = append(keep, m)
 				continue
 			}
+			w.counters.canceled.Add(1)
+			w.handoffStats.Canceled++
 			h.release()
 			if shutdown && h.tickResult == nil {
 				h.complete(ErrServerNotRunning)
@@ -454,6 +460,12 @@ func (w *Worker) settleEntities(shutdown bool) {
 			}
 		case returning:
 			err := m.failure
+			if m.recalled {
+				w.counters.recalled.Add(1)
+				w.handoffStats.Recalled++
+			} else {
+				w.handoffStats.Rejected++
+			}
 			if !m.suspended.IsZero() {
 				w.finishPark(m, true)
 				w.install(m, nil, err, shutdown)
@@ -467,9 +479,11 @@ func (w *Worker) settleEntities(shutdown bool) {
 				if h.target == nil && !errors.Is(err, ErrWorkerUnavailable) {
 					if e, ok := w.Get(h.id); ok {
 						if w.blocked == nil {
-							w.blocked = make(map[int64]Point)
+							w.blocked = make(map[int64]refusedCrossing)
 						}
-						w.blocked[h.id] = entityPoint(e)
+						// A stationary obstruction may disappear without moving the lead.
+						// Reprobe at most once per second unless placement or policy changes.
+						w.blocked[h.id] = refusedCrossing{entityPoint(e), dst.id, m.policy, w.tick + uint64(w.config.TickRate)}
 					}
 				}
 			}
@@ -484,6 +498,14 @@ func (w *Worker) settleEntities(shutdown bool) {
 			w.settleIncident(dst)
 		}
 		dst.arrivals.release(m)
+		elapsed := time.Since(start)
+		if state == returning {
+			w.handoffStats.Restoration += elapsed
+			w.counters.restore.Add(int64(elapsed))
+		} else {
+			w.handoffStats.Settlement += elapsed
+			w.counters.settle.Add(int64(elapsed))
+		}
 	}
 	clear(batch[len(keep):])
 	w.departures = append(keep, w.departures...)

@@ -236,11 +236,12 @@ func (a *adminServer) stallTimeout() time.Duration {
 }
 
 type adminWorkerHealth struct {
-	ID      golem.WorkerID `json:"id"`
-	Tick    uint64         `json:"tick"`
-	Last    string         `json:"last_tick_completed,omitempty"`
-	AgeMs   float64        `json:"age_ms"`
-	Stalled bool           `json:"stalled"`
+	ActiveMigration uint64         `json:"active_migration,omitempty"`
+	ID              golem.WorkerID `json:"id"`
+	Tick            uint64         `json:"tick"`
+	Last            string         `json:"last_tick_completed,omitempty"`
+	AgeMs           float64        `json:"age_ms"`
+	Stalled         bool           `json:"stalled"`
 }
 
 func (a *adminServer) workerHealth(stalledOnly bool) []adminWorkerHealth {
@@ -249,7 +250,7 @@ func (a *adminServer) workerHealth(stalledOnly bool) []adminWorkerHealth {
 		if stalledOnly && !h.Stalled {
 			continue
 		}
-		v := adminWorkerHealth{ID: h.ID, Tick: h.Tick, AgeMs: durationMs(h.Elapsed), Stalled: h.Stalled}
+		v := adminWorkerHealth{ActiveMigration: h.ActiveMigration, ID: h.ID, Tick: h.Tick, AgeMs: durationMs(h.Elapsed), Stalled: h.Stalled}
 		if h.Tick != 0 {
 			v.Last = h.LastTickCompleted.UTC().Format(time.RFC3339Nano)
 		}
@@ -526,12 +527,12 @@ func (a *adminServer) handleStats(w http.ResponseWriter) {
 	} else {
 		stats.addLocal(a.server)
 	}
+	stats.Entities = a.server.AuthoritativeCount()
 	writeAdminJSON(w, http.StatusOK, stats)
 }
 
-// Len excludes remote replicas. A transfer can occur between samples.
 func (s *adminStatsResponse) addLocal(srv *golem.Server) {
-	s.Entities += srv.Len()
+
 	t := srv.TaskStats()
 	s.Tasks.QueuedTasks += t.QueuedTasks
 	s.Tasks.RunningTasks += t.RunningTasks

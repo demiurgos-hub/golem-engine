@@ -93,7 +93,7 @@ func TestPlayerCommandsLocalAuthorityAcrossHandoffs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a.OnDeparture(func(e Entity, _ WorkerID) {
+	a.OnTransferSuspend(func(e Entity, _ WorkerID) {
 		if e == avatar {
 			send(a, 1, "departure")
 			send(a, 2, "pet")

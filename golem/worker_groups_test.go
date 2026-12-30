@@ -17,10 +17,6 @@ func acceptGroup(t *testing.T, w *Worker) {
 	for _, src := range w.gateway.workers {
 		src.publishDepartures()
 	}
-	for len(w.transfers) > 0 {
-		w.pending[<-w.transfers] = true
-	}
-	w.acceptPending()
 	w.drainArrivals(1000000000)
 	for _, src := range w.gateway.workers {
 		src.settleEntities(false)
@@ -46,7 +42,7 @@ func TestAuthorityGroupDeleteDuringHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			passenger, _ := src.Get(2)
-			src.OnDeparture(func(e Entity, _ WorkerID) {
+			src.OnTransferSuspend(func(e Entity, _ WorkerID) {
 				if phase == "departure" && e.EntityID() == 1 {
 					src.DeleteEntity(2)
 				}
@@ -345,7 +341,7 @@ func TestAuthorityGroupSessionHandoff(t *testing.T) {
 			}
 		}
 	}
-	src.OnDeparture(func(e Entity, to WorkerID) { check(src, dst); events = append(events, -e.EntityID()) })
+	src.OnTransferSuspend(func(e Entity, to WorkerID) { check(src, dst); events = append(events, -e.EntityID()) })
 	dst.OnArrival(func(e Entity, from WorkerID) { check(dst, src); events = append(events, e.EntityID()) })
 	result := src.Teleport(2, TeleportTarget{Position: p.Vec3{X: 100}})
 	if int(dst.arrivals.reserved.Load()) != 1 || len(src.outgoing) != 2 {

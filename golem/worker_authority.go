@@ -33,7 +33,7 @@ func (w *Worker) nextAuthority(id int64, old authority, landing Point) authority
 	}}
 }
 
-// publishAuthority runs with both execution slots held. No other writer can
+// Only the active owner or the exclusive claimant publishes. No other writer can
 // delete or transfer these IDs. Until the single Store(true), even readers
 // seeing a staged directory entry still resolve the old owner. Collapsing
 // the entries afterwards keeps later lookups independent of transfer history.

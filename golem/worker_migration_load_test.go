@@ -81,7 +81,7 @@ func TestMigrationTransferUnderLoad(t *testing.T) {
 					t.Fatalf("calls=%v pending=%d stats=%+v", calls, dst.Stats().Pending, stats)
 				}
 				if maxWall != tc.destination || dst.TakeHandoffStats() != (HandoffStats{}) {
-					t.Errorf("incorrect wait accounting, max tick %v: %+v", maxWall, stats)
+					t.Errorf("unexpected tick work, max tick %v: %+v", maxWall, stats)
 				}
 				if tc.source <= 21*time.Millisecond && latest > 180*time.Millisecond {
 					t.Errorf("late completion %v", latest)
@@ -233,7 +233,7 @@ func TestMigrationSlowCompletionReleasesSource(t *testing.T) {
 			if src.Tick() == 2 {
 				err := src.MoveSession(7, 1, func(w *Worker, _ *Session, err error) {
 					if w != dst || err != nil {
-						t.Error("expected priority arrival", err)
+						t.Error("unexpected arrival", err)
 					}
 					calls++
 					before := src.progress.tick.Load()
@@ -250,7 +250,7 @@ func TestMigrationSlowCompletionReleasesSource(t *testing.T) {
 		})
 		runScheduledWorkers(t, ws, 400*time.Millisecond)
 		if calls != 1 {
-			t.Error("source yield exceeded grace period", calls)
+			t.Error("missing completion", calls)
 		}
 
 	})

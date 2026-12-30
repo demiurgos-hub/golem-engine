@@ -86,7 +86,7 @@ func TestPendingCallbacksShutdown(t *testing.T) {
 		}
 	}
 	s.gateway.shutdown()
-	if len(a.outgoing) != 0 || a.teleportCount != 0 || len(a.teleports) != 0 || s.gateway.moving.Load() != 0 || len(b.transfers) != 0 {
+	if len(a.outgoing) != 0 || a.teleportCount != 0 || len(a.teleports) != 0 || s.gateway.moving.Load() != 0 || b.arrivals.reserved.Load() != 0 {
 		t.Error("shutdown leaked a reservation")
 	}
 	data, err := s.CaptureSnapshot("fp")
@@ -136,7 +136,7 @@ func TestCanceledTeleportsReleaseDestination(t *testing.T) {
 		ws := scheduledWorkers(t, 2)
 		a, b := ws[0], ws[1]
 		target := TeleportTarget{Position: p.Vec3{X: 100}}
-		count := cap(b.transfers)
+		count := maxTransfers
 		var failed, landed int
 		a.OnTick(func(float64, *Worker) {
 			// Every destination tick overlaps the source. Fill the queue with

@@ -26,8 +26,7 @@ type physicalComponent struct {
 	jointed, anchored bool
 }
 
-// workerTransfer and its live entities are borrowed only while both execution
-// slots are held. A local teleport has src == dst. The exclusion set includes
+// workerTransfer is exclusively owned by one tick. The exclusion set includes
 // every member, including those represented by a proxy on the destination.
 type workerTransfer struct {
 	src, dst  *Worker

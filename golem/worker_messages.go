@@ -188,7 +188,7 @@ func (w *Worker) queueEntityMessage(id int64, lifetime uint64, apply func(*Worke
 }
 
 // fixed is nil for entity routing. The old owner's inbox lock orders admission
-// with takeMovedMessages. If publication won the race, retry the same lifetime.
+// with transit publication. If publication won the race, retry the same lifetime.
 func (w *Worker) enqueueMessageForWorker(msg *workerMessage, fixed *Worker) error {
 	sender := w.messaging()
 	for range 128 {
@@ -289,64 +289,6 @@ func containsMovingKey[V any](keys map[workerMessageKey]V, members []memberIdent
 		}
 	}
 	return false
-}
-
-// Both simulation gates are held. No other operation takes two inbox locks.
-// The directory already reflects the entire transfer, so this also picks up
-// every moving group member. Arrival hooks may have enqueued newer commands
-// on the destination already. Those must stay behind the transferred prefix.
-func (w *Worker) takeMovedMessages(src *Worker, members []memberIdentity) {
-	in := src.messages.Load()
-	if in == nil || src == w {
-		return
-	}
-	if q := in.replies.Load(); q != nil {
-		w.takeMovedReplies(q, members)
-	}
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	if !containsMovingKey(in.pending, members) {
-		return
-	}
-	out := w.messaging()
-	out.mu.Lock()
-	defer out.mu.Unlock()
-	keep := in.order[:0]
-	for _, key := range in.order {
-		if key.lifetime == 0 {
-			keep = append(keep, key)
-			continue
-		}
-		a := w.gateway.authority(key.id)
-		if a.worker != w || a.lifetime != key.lifetime {
-			keep = append(keep, key)
-			continue
-		}
-		older := in.pending[key]
-		delete(in.pending, key)
-		if out.pending == nil {
-			out.pending = make(map[workerMessageKey][]*workerMessage)
-		}
-		if _, ok := out.pending[key]; !ok {
-			out.order = append(out.order, key)
-		}
-		out.pending[key] = append(older, out.pending[key]...)
-		if in.players != 0 {
-			for _, msg := range older {
-				if msg.playerInput() {
-					in.players--
-					out.players++
-				}
-			}
-		}
-		in.count -= len(older)
-		out.count += len(older)
-		in.stats.forwarded.Add(uint64(len(older)))
-	}
-	in.order = keep
-	out.peak = max(out.peak, out.count)
-	in.ready.Store(in.count > 0)
-	out.ready.Store(out.count > 0)
 }
 
 // Take a bounded snapshot before invoking any callback. New sends, even to a

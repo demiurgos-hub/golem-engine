@@ -207,12 +207,7 @@ func (id workerReplyID) complete(result any, err error) {
 	}
 }
 
-// Both execution gates are held after authority publication. Move the
-// polling responsibility even for requests still waiting on another Worker.
-// Like command prefixes these retain their original reservation.
-func (w *Worker) takeMovedReplies(in *workerReplies, members []memberIdentity) {
-	w.importReplies(w.detachReplies(in, members, nil))
-}
+// Polling follows the source lifetime. Keep reservations at the sender.
 func (w *Worker) detachReplies(in *workerReplies, members []memberIdentity, m *migration) []*workerReply {
 	// Even a currently empty queue can have its first admission underway.
 	// The lock pairs with the sender's authority check before publication.
@@ -226,7 +221,7 @@ func (w *Worker) detachReplies(in *workerReplies, members []memberIdentity, m *m
 	for _, r := range in.local {
 		if r.source.lifetime != 0 {
 			a := w.messageAuthority(r.source.id)
-			if (m == nil && a.worker == w || m != nil && a.transit == m) && a.lifetime == r.source.lifetime {
+			if a.transit == m && a.lifetime == r.source.lifetime {
 				in.releaseSource(r.source)
 				moved = append(moved, r)
 				continue

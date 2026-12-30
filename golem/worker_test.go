@@ -199,7 +199,7 @@ func TestPartitionBoundedQueues(t *testing.T) {
 	if v, ok := b.Replica(1); !ok || v.Position.X != -54 || a.Stats().Coalesced == 0 {
 		t.Fatal("failed to restore newest state")
 	}
-	for i := 0; i < cap(b.transfers); i++ {
+	for i := 0; i < maxTransfers; i++ {
 		if !b.arrivals.reserve() {
 			t.Fatal("queue full")
 		}

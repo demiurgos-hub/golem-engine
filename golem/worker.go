@@ -59,60 +59,56 @@ type workerSimulation struct {
 // this Worker. Use the parent Server for Run, endpoint and lifecycle operations.
 type Worker struct {
 	*Server
-	progress        workerProgress
-	arrivals        migrationQueue
-	relocations     []*migration
-	departures      []*migration
-	parked          map[uint64]parkedServices
-	incident        int // snapshots.boundary
-	blocked         map[int64]Point
-	returned        func(Entity, WorkerID, error)
-	schedule        workerSchedule
-	snapshotPrepare func(SnapshotInfo) (bool, error)
-	snapshotCapture func(*SnapshotCapture) error
-	scratch         []Entity
-	replicaBuf      []byte
-	id              WorkerID
-	partition       *Partitioner
-	reach           interest.Reach
-	footprint       footprintState
-	// Only disjoint pairs may wait for a contended transfer.
-	gate           executionSlot
-	pair           atomic.Pointer[transferTurn]
-	contenders     sourceContenders
-	sessionMu      sync.RWMutex // admission and tick-owned session membership
-	admitting      map[int64]struct{}
-	audience       *audiencePass
-	localSessions  map[int64]*sessionRoute
-	ordered        []golemnet.SessionEntry
-	inbox          replicaTransport
-	outboxes       []replicaOutbox
-	replicas       map[int64]*replica
-	published      map[int64]*publication
-	transfers      chan *handoff
-	pending        map[*handoff]bool
-	teleports      []*handoff
-	teleportCount  int
-	outgoing       map[int64]*handoff
-	notifying      *workerTransfer
-	groups         map[int64]*authorityGroup
-	paths          map[int64]*NavAgent
-	contactIndex   map[contactIdentity][]contactPair
-	restoreKnown   map[int64]map[int64]struct{}
-	admission      func(int64, Point) error
-	fault          error
-	messages       atomic.Pointer[workerMessaging]
-	players        playerCommandRouter
-	arrive, depart func(Entity, WorkerID)
-	counters       workerCounters
-	nextRejectLog  time.Time    // source execution slot
-	handoffStats   HandoffStats // protected by gate, sampled on the tick
-	replicaStats   ReplicaStats
-	streamWakes    golemnet.StreamWakes
-	streamPass     workerStreamPass
-	diffPass       workerDiffPass
-	eventWakes     golemnet.StreamWakes // sessionMu
-	collectEvents  bool
+	progress          workerProgress
+	arrivals          migrationQueue
+	relocations       []*migration
+	departures        []*migration
+	parked            map[uint64]parkedServices
+	incident          int // snapshots.boundary
+	blocked           map[int64]refusedCrossing
+	admissionRevision atomic.Uint64
+	returned          func(Entity, WorkerID, error)
+
+	snapshotPrepare  func(SnapshotInfo) (bool, error)
+	snapshotCapture  func(*SnapshotCapture) error
+	scratch          []Entity
+	replicaBuf       []byte
+	id               WorkerID
+	partition        *Partitioner
+	reach            interest.Reach
+	footprint        footprintState
+	sessionMu        sync.RWMutex // admission and tick-owned session membership
+	admitting        map[int64]struct{}
+	audience         *audiencePass
+	localSessions    map[int64]*sessionRoute
+	ordered          []golemnet.SessionEntry
+	inbox            replicaTransport
+	outboxes         []replicaOutbox
+	replicas         map[int64]*replica
+	published        map[int64]*publication
+	teleports        []*handoff
+	teleportCount    int
+	outgoing         map[int64]*handoff
+	notifying        *workerTransfer
+	groups           map[int64]*authorityGroup
+	paths            map[int64]*NavAgent
+	contactIndex     map[contactIdentity][]contactPair
+	restoreKnown     map[int64]map[int64]struct{}
+	admission        func(int64, Point) error
+	fault            error
+	messages         atomic.Pointer[workerMessaging]
+	players          playerCommandRouter
+	arrive, depart   func(Entity, WorkerID)
+	counters         workerCounters
+	nextRejectLog    time.Time                                      // owned by the source tick
+	observeMigration func(*migration, time.Duration, time.Duration) // optional benchmark observer on destination
+	handoffStats     HandoffStats                                   // sampled on the tick
+	replicaStats     ReplicaStats
+	streamWakes      golemnet.StreamWakes
+	streamPass       workerStreamPass
+	diffPass         workerDiffPass
+	eventWakes       golemnet.StreamWakes // sessionMu
+	collectEvents    bool
 
 	readyMu sync.Mutex
 	notices []routeNotice // readyMu, producers and the tick exchange batches
@@ -123,14 +119,20 @@ type Worker struct {
 // LastRejection describes the latest failed handoff attempt, or is empty
 // before any rejection. It includes the entity ID and destination Worker.
 type WorkerStats struct {
-	MaxHandoff                                       time.Duration
-	Transfers, Rejected, Updates, Coalesced, Retries uint64
-	Pending                                          int
-	LastHandoff                                      time.Duration
-	LastRejection                                    string
+	// Incoming reservations include queued and suspended groups and sessions.
+	Queued, InTransit, PeakPending                                           int
+	Refused, Recalled, Canceled, SessionMoves                                uint64
+	QueueTime, TransitTime, Installation, Restoration, Settlement, Callbacks time.Duration
+	MaxHandoff                                                               time.Duration
+	Transfers, Rejected, Updates, Coalesced, Retries                         uint64
+	Pending                                                                  int
+	LastHandoff                                                              time.Duration
+	LastRejection                                                            string
 }
 type workerCounters struct {
-	waiting                                          atomic.Int64
+	recalled, canceled, moved                           atomic.Uint64
+	queue, transit, install, restore, settle, callbacks atomic.Int64
+
 	transfers, rejected, updates, coalesced, retries atomic.Uint64
 	latency, longest                                 atomic.Int64
 	reason                                           atomic.Pointer[string]
@@ -143,11 +145,17 @@ func (w *Worker) Stats() WorkerStats {
 	if last := c.reason.Load(); last != nil {
 		reason = *last
 	}
+	q := &w.arrivals
+	depth := int(q.reserved.Load() + q.logins.Load())
+	transit := int(q.detached.Load())
 	return WorkerStats{
+		Queued: max(0, depth-transit), InTransit: transit, PeakPending: int(q.peak.Load()), Refused: q.refused.Load(),
+		Recalled: c.recalled.Load(), Canceled: c.canceled.Load(), SessionMoves: c.moved.Load(),
+		QueueTime: time.Duration(c.queue.Load()), TransitTime: time.Duration(c.transit.Load()), Installation: time.Duration(c.install.Load()), Restoration: time.Duration(c.restore.Load()), Settlement: time.Duration(c.settle.Load()), Callbacks: time.Duration(c.callbacks.Load()),
 		LastRejection: reason,
 		Transfers:     c.transfers.Load(), Rejected: c.rejected.Load(),
 		Updates: c.updates.Load(), Coalesced: c.coalesced.Load(), Retries: c.retries.Load(),
-		Pending:     len(w.transfers) + int(c.waiting.Load()),
+		Pending:     depth,
 		LastHandoff: time.Duration(c.latency.Load()), MaxHandoff: time.Duration(c.longest.Load()),
 	}
 }
@@ -166,6 +174,23 @@ func (s *Server) Partitioned() bool {
 	return s != nil && s.gateway != nil && s.gateway.partition != nil
 }
 
+// AuthoritativeCount counts each entity lifetime once, including suspended
+// groups. On a partitioned parent it samples the shared authority directory.
+func (s *Server) AuthoritativeCount() int {
+	if !s.Partitioned() {
+		return s.Len()
+	}
+	n := 0
+	s.gateway.owners.Range(func(key, _ any) bool {
+		a := s.gateway.authority(key.(int64))
+		if a.lifetime != 0 && (s.worker == nil || a.worker == s.worker || a.transit != nil && a.transit.lane.source == s.worker.id) {
+			n++
+		}
+		return true
+	})
+	return n
+}
+
 // Partitioner returns the immutable authority layout.
 func (s *Server) Partitioner() *Partitioner { return s.gateway.partition }
 
@@ -177,12 +202,6 @@ func (w *Worker) OnTick(fn func(float64, *Worker)) {
 	}
 	w.Server.OnTick(func(dt float64, _ *Server) { fn(dt, w) })
 }
-
-// OnDeparture registers cleanup of local indexes at a committed handoff.
-// Every member still belongs to the source during these notifications.
-// Do not mutate transferred entities, attachments, or backend topology.
-// Deleting a member queues its removal after all destination arrival hooks.
-func (w *Worker) OnDeparture(fn func(Entity, WorkerID)) { w.depart = fn }
 
 // OnTransferSuspend runs on the source immediately before suspension. Treat
 // the group as read-only. Pair local cleanup with OnTransferReturn.
@@ -219,14 +238,13 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 		local.gateway = g
 		local.World = s.World
 		w := &Worker{Server: local, id: WorkerID(id), partition: p,
-			gate:          make(executionSlot, 1),
+
 			audience:      new(audiencePass),
 			streamWakes:   golemnet.StreamWakes{UntilFlush: true},
 			localSessions: make(map[int64]*sessionRoute), inbox: newReplicaQueue(),
 			outboxes: make([]replicaOutbox, len(p.regions)),
 			replicas: make(map[int64]*replica), published: make(map[int64]*publication),
-			transfers:    make(chan *handoff, 1024),
-			pending:      make(map[*handoff]bool),
+
 			outgoing:     make(map[int64]*handoff),
 			paths:        make(map[int64]*NavAgent),
 			restoreKnown: make(map[int64]map[int64]struct{}),
@@ -372,37 +390,16 @@ func (s *Server) runSimulations(ctx context.Context) error {
 }
 
 func (w *Worker) run(ctx context.Context) error {
-	w.schedule.stop = ctx.Done()
-	defer w.finishTransferTurn()
 	interval := time.Second / time.Duration(w.config.TickRate)
-	// Spread initial ticks across one period to avoid simultaneous network
-	// bursts. Keep accepting handoffs during startup, even at low tick rates.
+	// Spread initial ticks across one period to avoid simultaneous network bursts.
 	phase := min(interval, 50*time.Millisecond) * time.Duration(w.id) / time.Duration(len(w.gateway.workers))
 	deadline := time.Now().Add(interval + phase)
 	ticker := time.NewTimer(time.Until(deadline))
 	defer ticker.Stop()
-	retry := time.NewTicker(max(time.Nanosecond, interval/3))
-	defer retry.Stop()
 	for {
-		var offers <-chan *handoff
-		if len(w.pending) < cap(w.transfers) {
-			offers = w.transfers
-		}
 		select {
-		case <-retry.C:
-			if len(w.pending) > 0 {
-				w.lockExecutionSlot()
-				w.acceptPending()
-				w.gate.Unlock()
-			}
 		case <-ctx.Done():
 			return ctx.Err()
-		case h := <-offers:
-			w.lockExecutionSlot()
-			w.pending[h] = true
-			w.counters.waiting.Store(int64(len(w.pending)))
-			w.acceptPending()
-			w.gate.Unlock()
 		case <-ticker.C:
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -412,20 +409,8 @@ func (w *Worker) run(ctx context.Context) error {
 			if lag := time.Since(deadline); lag >= interval {
 				deadline = deadline.Add(lag / interval * interval)
 			}
-			w.lockExecutionSlot()
-			// A continuously overdue timer competes with the offer channel.
-			// Admit the queued prefix before retrying so a priority turn can
-			// also serve the teleports submitted alongside session moves.
-			if n := min(len(w.transfers), cap(w.transfers)-len(w.pending)); n > 0 {
-				for range n {
-					w.pending[<-w.transfers] = true
-				}
-				w.counters.waiting.Store(int64(len(w.pending)))
-			}
-			w.acceptPending()
 			err := w.step(interval.Seconds(), interval)
-			w.gate.Unlock()
-			deadline = deadline.Add(w.schedule.advance(w.id, interval, deadline))
+			deadline = deadline.Add(interval)
 			ticker.Reset(time.Until(deadline))
 			if err != nil {
 				return err
@@ -474,9 +459,6 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	if len(w.teleports) > 0 {
 		w.drainTeleports()
 	}
-	if len(w.pending) > 0 {
-		w.acceptHandoffs(true)
-	}
 	for _, fn := range s.onTickStart {
 		fn(s.tick)
 	}
@@ -485,10 +467,6 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	}
 
 	s.drainAsyncCallbacks()
-	if w.partition != nil {
-
-		w.finishTransferTurn()
-	}
 	s.drainMessages()
 	w.drainRequests()
 	s.prepareNavigation()

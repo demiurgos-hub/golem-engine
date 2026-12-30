@@ -74,21 +74,11 @@ func (s *Server) contactEndpoints(key contactPair) (Entity, Entity, contactSides
 }
 
 func stageContactTransfer(tx *workerTransfer) (transferStage, error) {
-	src, dst := tx.src, tx.dst
-	planar := src != dst && len(src.triggerPairs)+len(src.solidPairs) > 0
-	physical := src.physics != nil && src.physics.contactHistory != nil
-	if !planar && !physical {
+	ps := tx.dst.physics
+	if ps == nil || ps.contactHistory == nil {
 		return transferStage{}, nil
 	}
-	return transferStage{commit: func() {
-		if planar {
-			tx.detachContacts(dst.triggerPairs, dst.solidPairs)
-			dst.contactIndex = nil
-		}
-		if physical {
-			tx.movePhysicsContacts()
-		}
-	}}, nil
+	return transferStage{commit: func() { tx.shiftPhysicsContacts(ps.contactHistory, ps.contactHistory) }}, nil
 }
 
 // Index at most once between steps, and only if a handoff needs it. A batch

@@ -35,16 +35,7 @@ func newPhysicsContactHistory() *physicsContactHistory {
 	}
 }
 
-// A receiver owns its entire map. Move it only on commit while both Workers
-// are quiescent. Another transfer may precede the first destination frame.
-func (tx *workerTransfer) movePhysicsContacts() {
-	src := tx.src.physics.contactHistory
-	var dst *physicsContactHistory
-	if tx.dst.physics != nil {
-		dst = tx.dst.physics.contactHistory
-	}
-	tx.shiftPhysicsContacts(src, dst)
-}
+// Move the entire history of each receiver at its ownership boundary.
 func (tx *workerTransfer) shiftPhysicsContacts(src, dst *physicsContactHistory) {
 	for _, m := range tx.members {
 		receiver := contactIdentity{m.id, m.lifetime}

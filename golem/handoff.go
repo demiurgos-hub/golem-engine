@@ -1,7 +1,6 @@
 package golem
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"log"
@@ -29,7 +28,6 @@ type TeleportTarget struct {
 }
 
 type handoff struct {
-	migration  *migration
 	id         int64
 	source     *Worker
 	component  authorityComponent
@@ -38,7 +36,7 @@ type handoff struct {
 	tickResult *teleportResult
 	start      time.Time
 	canceled   atomic.Bool // source deleted a member and owns completion
-	retry      transferRetry
+
 }
 
 func (h *handoff) complete(err error) {
@@ -63,8 +61,8 @@ func targetPoint(e Entity, t TeleportTarget) Point {
 // Teleport moves a lead and its complete authority group on the authoritative
 // Worker tick. Placement and admission must succeed for every member. Read
 // the single completion asynchronously. Never wait from a tick callback.
-// The destination retries between ticks. Repeated contention can delay its
-// next tick by up to two periods (capped at 100 ms) per priority attempt.
+// Remote moves suspend after replication. The destination installs the
+// group at the beginning of a tick. Rejections resume on the source.
 func (w *Worker) Teleport(id int64, t TeleportTarget) <-chan error {
 	result := make(chan error, 1)
 	h := &handoff{id: id, source: w, target: &t, result: result, start: time.Now()}
@@ -123,7 +121,7 @@ func (w *Worker) requestTeleport(h *handoff) error {
 			h.queueTeleportResult(nil)
 			return nil
 		}
-		h.complete(w.adopt(h))
+		h.complete(w.teleportLocal(h))
 		return nil
 	}
 	return h.offer(dest)
@@ -137,9 +135,16 @@ func setTarget(e Entity, t TeleportTarget) {
 	}
 }
 
+type refusedCrossing struct {
+	point       Point
+	destination WorkerID
+	revision    uint64
+	retryAfter  uint64
+}
+
 func (w *Worker) offerCrossing(id int64, to WorkerID) {
 	if q, ok := w.blocked[id]; ok {
-		if e, live := w.Get(id); live && q == entityPoint(e) {
+		if e, live := w.Get(id); live && q.destination == to && q.revision == w.gateway.workers[to].admissionRevision.Load() && w.tick < q.retryAfter && q.point == entityPoint(e) {
 			return
 		}
 		delete(w.blocked, id)
@@ -190,181 +195,32 @@ func (h *handoff) resolve() error {
 
 func (h *handoff) offer(to WorkerID) error {
 	src := h.source
-	{
-		dst := src.gateway.workers[to]
-		if len(src.departures) >= maxTransfers || !dst.arrivals.reserve() {
-			return ErrWorkerBusy
-		}
-		kind := crossingMove
-		if h.target != nil {
-			kind = teleportMove
-		}
-		m := src.newMigration(dst, kind)
-		m.entity = h
-		h.migration = m
-		src.departures = append(src.departures, m)
-		for _, k := range h.component.members {
-			src.outgoing[k.id] = h
-		}
-		return nil
+	dst := src.gateway.workers[to]
+	if len(src.departures) >= maxTransfers {
+		dst.arrivals.refuse()
+		return ErrWorkerBusy
 	}
+	if !dst.arrivals.reserve() {
+		return ErrWorkerBusy
+	}
+	kind := crossingMove
+	if h.target != nil {
+		kind = teleportMove
+	}
+	m := src.newMigration(dst, kind)
+	m.entity = h
+	m.started = h.start
+	src.departures = append(src.departures, m)
+	for _, k := range h.component.members {
+		src.outgoing[k.id] = h
+	}
+	return nil
 }
 
 func (h *handoff) release() {
 	for _, m := range h.component.members {
 		if h.source.outgoing[m.id] == h {
 			delete(h.source.outgoing, m.id)
-		}
-	}
-}
-
-func (w *Worker) acceptPending() {
-	w.acceptHandoffs(false)
-	w.finishTransferTurn()
-}
-
-func (w *Worker) removePendingHandoff(h *handoff) {
-	delete(w.pending, h)
-	w.counters.waiting.Store(int64(len(w.pending)))
-}
-
-func (w *Worker) acceptHandoffs(onTick bool) {
-	if len(w.pending) == 0 {
-		return
-	}
-	start := time.Now()
-	defer func() {
-		elapsed := time.Since(start)
-		w.handoffStats.Batches++
-		w.handoffStats.Processing += elapsed
-		w.handoffStats.MaxProcessing = max(w.handoffStats.MaxProcessing, elapsed)
-	}()
-	var batch []*handoff
-	for h := range w.pending {
-		// The source can cancel while every destination tick overlaps it.
-		// Dropping the queue entry needs no access to its reservations.
-		if h.canceled.Load() {
-			w.removePendingHandoff(h)
-			continue
-		}
-		if (h.tickResult != nil) == onTick {
-			if batch == nil {
-				batch = make([]*handoff, 0, len(w.pending))
-			}
-			batch = append(batch, h)
-		}
-	}
-	slices.SortFunc(batch, func(a, b *handoff) int {
-		if a.source.id != b.source.id {
-			return cmp.Compare(a.source.id, b.source.id)
-		}
-		return cmp.Compare(a.id, b.id)
-	})
-	phase := betweenTicks
-	if onTick {
-		phase = tickTeleport
-	}
-	for len(batch) != 0 {
-		src := batch[0].source
-		n := 1
-		for n < len(batch) && batch[n].source == src {
-			n++
-		}
-		w.acceptFrom(src, batch[:n], phase)
-		batch = batch[n:]
-	}
-}
-
-func (w *Worker) acceptFrom(src *Worker, batch []*handoff, phase transferPhase) {
-	// Reuse the consumed prefix. A slow completion must not consume the
-	// source's entire grace period before its other offers have been tried.
-	landed := batch[:0]
-	onTick := phase == tickTeleport
-	for _, h := range batch {
-		if !src.gate.TryLock() {
-			// A previous landing callback may have overlapped the deletion
-			// of a follower. The lead's lifetime alone cannot detect that.
-			if h.canceled.Load() {
-				w.removePendingHandoff(h)
-				continue
-			}
-			// This is a scheduling hint only. The authoritative cut check
-			// below still runs under both gates, including after a wait.
-			c := w.gateway.snapshots.active.Load()
-			if c != nil && (c.progress[w.id].Load() == snapshotFrozen) != (c.progress[src.id].Load() == snapshotFrozen) {
-				if onTick {
-					w.deferredSlot(src)
-				}
-				w.counters.retries.Add(1)
-				continue
-			}
-			if !w.waitForTransfer(src, &h.retry, phase) {
-				if onTick && !h.canceled.Load() && w.gateway.authority(h.id).lifetime == h.tickResult.lifetime {
-					w.missedSlot(src)
-				}
-				w.counters.retries.Add(1)
-				continue
-			}
-		}
-		// Both gates are held. Crossing the capture boundary would omit or
-		// duplicate the entire group. Leave the offer and its reservations intact.
-		if c := w.gateway.snapshots.active.Load(); c != nil && src.outgoing[h.id] == h && c.parts[w.id].captured != c.parts[src.id].captured {
-			if onTick {
-				w.deferredSlot(src)
-			}
-			src.gate.Unlock()
-			w.counters.retries.Add(1)
-			continue
-		}
-		w.removePendingHandoff(h)
-		if src.outgoing[h.id] == h {
-			err := w.adopt(h)
-			// A rejected callback retains its source reservation until the
-			// source can run the callback on its own tick.
-			if h.tickResult == nil || err == nil {
-				h.release()
-			}
-			if err != nil {
-				h.reject(w.id, err)
-				// A rejected ordinary crossing can leave even a lone avatar
-				// beyond its region for many retries.
-				if h.target == nil && !h.component.grouped() {
-					if e, ok := src.Get(h.id); ok {
-						src.footprint.include(h.id, entityPoint(e))
-						src.publishFootprint()
-					}
-				}
-			} else {
-				w.takeMovedMessages(src, h.component.members)
-				src.counters.transfers.Add(1)
-				elapsed := int64(time.Since(h.start))
-				src.handoffStats.Completed++
-				src.handoffStats.Latency += time.Duration(elapsed)
-				src.handoffStats.MaxLatency = max(src.handoffStats.MaxLatency, time.Duration(elapsed))
-				src.counters.latency.Store(elapsed)
-				src.counters.longest.Store(max(elapsed, src.counters.longest.Load()))
-			}
-			if h.tickResult != nil && err == nil {
-				if e := w.teleportEntity(h); e != nil {
-					src.teleportCount--
-					landed = append(landed, h)
-					src.gate.Unlock()
-					continue
-				}
-				// Arrival hooks can delete the lead before adoption returns.
-				err = ErrAuthority
-			}
-			h.complete(err)
-		}
-		src.gate.Unlock()
-	}
-	for _, h := range landed {
-		// Earlier arrivals or completions can delete a later lead and
-		// immediately reuse its ID on this same destination tick.
-		if e := w.teleportEntity(h); e != nil {
-			h.tickResult.done(w, e, nil)
-		} else {
-			h.tickResult.done(w, nil, ErrAuthority)
 		}
 	}
 }
@@ -378,31 +234,9 @@ func mustAdopt(err error) {
 // AdmitTransfer installs the destination's terrain/streaming coverage check.
 // It runs once per proposed member on the destination tick before any mutation.
 // The check must not change the entities or their services.
-func (w *Worker) AdmitTransfer(fn func(int64, Point) error) { w.admission = fn }
-
-func (w *Worker) moveSession(src *Worker, id int64) {
-	src.avatarMu.Lock()
-	sid, ok := src.avatarSession[id]
-	retained := src.retainedAvatar[sid]
-	if ok {
-		src.unlinkAvatarLocked(sid, id)
-	}
-	src.avatarMu.Unlock()
-	if !ok {
-		return
-	}
-	w.avatarMu.Lock()
-	w.sessionAvatar[sid] = id
-	w.avatarSession[id] = sid
-	if retained {
-		w.retainedAvatar[sid] = true
-	}
-	w.avatarMu.Unlock()
-	w.transferSession(src, sid)
-}
-
-func (w *Worker) transferSession(src *Worker, sid int64) {
-	w.installSession(src.detachSession(sid))
+func (w *Worker) AdmitTransfer(fn func(int64, Point) error) {
+	w.admission = fn
+	w.admissionRevision.Add(1)
 }
 
 // onlyWorkerArrivals is called with interestMu held. Ordinary RemoveFOI

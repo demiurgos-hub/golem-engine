@@ -44,7 +44,7 @@ type partitionCapture struct {
 }
 
 type workerSnapshot struct {
-	captured bool // only read or written under this Worker's gate
+	captured bool // only read or written on this Worker's tick
 	records  []snapshot.Record
 	links    []snapshot.AuthorityLink
 }

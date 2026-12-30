@@ -31,7 +31,7 @@ func (w *Worker) trackSubscription(sub inheritedSubscription) {
 }
 
 // Capture the part of a moving group's surroundings beyond the destination's
-// normal border. Both execution slots are held. Borrow only immutable samples
+// normal border. The source exports only immutable samples
 // for third-party entities, never another owner's registry or physics state.
 func (tx *workerTransfer) captureSurroundings() ([]*sample, error) {
 	src, dst := tx.src, tx.dst

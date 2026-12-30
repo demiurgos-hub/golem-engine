@@ -78,10 +78,6 @@ func person(id int64, x float64) *walkingEntity {
 
 func driveWorker(t *testing.T, w *Worker) {
 	t.Helper()
-	for len(w.transfers) > 0 {
-		w.pending[<-w.transfers] = true
-	}
-	w.acceptPending()
 	if err := w.step(.05, 50*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}

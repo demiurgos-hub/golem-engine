@@ -39,6 +39,7 @@ type migrationLane struct {
 // queued and only the claimant can finish a claimed transfer. A reserved
 // source entry doubles as the settlement slot, even if its queue is full.
 type migration struct {
+	policy                       uint64
 	entity                       *handoff
 	mail                         []*workerMessage // synchronized by the original inbox
 	replies                      []*workerReply
@@ -50,6 +51,8 @@ type migration struct {
 	state                        atomic.Uint32
 	started, suspended, finished time.Time
 	failure                      error
+	callbacks                    time.Duration
+	recalled                     bool
 	login                        *sessionMove
 }
 
@@ -66,14 +69,16 @@ func (m *migration) resolve(err error) {
 // Only ready lanes participate in the round robin. The mutex protects queue
 // metadata, never a simulation step, service operation or callback.
 type migrationQueue struct {
-	mu       sync.Mutex
-	lanes    map[migrationLane][]*migration
-	ready    []migrationLane
-	reserved atomic.Int32
-	detached atomic.Int32
-	peak     atomic.Int32
-	refused  atomic.Uint64
-	current  atomic.Uint64
+	mu                   sync.Mutex
+	lanes                map[migrationLane][]*migration
+	ready                []migrationLane
+	reserved             atomic.Int32
+	logins, intervalPeak atomic.Int32
+	intervalRefused      atomic.Uint64
+	detached             atomic.Int32
+	peak                 atomic.Int32
+	refused              atomic.Uint64
+	current              atomic.Uint64
 }
 
 func reserveCount(count *atomic.Int32, limit int32) bool {
@@ -89,15 +94,35 @@ func reserveCount(count *atomic.Int32, limit int32) bool {
 }
 func (q *migrationQueue) reserve() bool {
 	if !reserveCount(&q.reserved, maxTransfers) {
-		q.refused.Add(1)
+		q.refuse()
 		return false
 	}
-	for n, peak := q.reserved.Load(), q.peak.Load(); n > peak; peak = q.peak.Load() {
-		if q.peak.CompareAndSwap(peak, n) {
-			break
+	q.observeDepth()
+	return true
+}
+func (q *migrationQueue) refuse() { q.refused.Add(1); q.intervalRefused.Add(1) }
+func (q *migrationQueue) observeDepth() {
+	n := q.reserved.Load() + q.logins.Load()
+	for _, v := range []*atomic.Int32{&q.peak, &q.intervalPeak} {
+		for peak := v.Load(); n > peak; peak = v.Load() {
+			if v.CompareAndSwap(peak, n) {
+				break
+			}
 		}
 	}
-	return true
+}
+func (m *migration) loginDestination(dst *Worker) {
+	if m.destination == dst {
+		return
+	}
+	if m.destination != nil {
+		m.destination.arrivals.logins.Add(-1)
+	}
+	m.destination = dst
+	if dst != nil {
+		dst.arrivals.logins.Add(1)
+		dst.arrivals.observeDepth()
+	}
 }
 
 func (q *migrationQueue) publish(m *migration) {
@@ -144,6 +169,7 @@ func (q *migrationQueue) recall(m *migration, err error) bool {
 	if !m.state.CompareAndSwap(uint32(offered), uint32(returning)) {
 		return false
 	}
+	m.recalled = true
 	m.failure, m.finished = err, time.Now()
 	lane := m.lane
 	group := q.lanes[lane]

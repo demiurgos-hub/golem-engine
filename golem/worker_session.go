@@ -70,7 +70,8 @@ func (w *Worker) moveUnbound(sid int64, dst *Worker, key workerMessageKey, done 
 		return ErrWorkerBusy
 	}
 	r.move = &sessionMove{source: w, destination: dst, route: r, epoch: r.epoch, target: key, done: done}
-	m := w.newMigration(dst, loginMove)
+	m := w.newMigration(nil, loginMove)
+	m.loginDestination(dst)
 	m.login = r.move
 	w.relocations = append(w.relocations, m)
 	return nil
@@ -111,7 +112,7 @@ func (w *Worker) publishSessions() {
 		if !reserveCount(&dst.arrivals.detached, maxDetached) {
 			continue
 		}
-		m.destination = dst
+		m.loginDestination(dst)
 		s.view = w.detachSession(s.route.session.ID)
 		dst.arrivals.publish(m)
 	}
@@ -159,6 +160,7 @@ func (w *Worker) settleSessions(shutdown bool) {
 		}
 		m.state.Store(uint32(settled))
 		w.gateway.moving.Add(-1)
+		m.loginDestination(nil)
 		if state != landed && !shutdown {
 			s.complete(w, err)
 		}
@@ -196,7 +198,9 @@ func (w *Worker) receiveSession(m *migration) error {
 		return ErrWorkerUnavailable
 	}
 	w.installSession(s.view)
+	start := time.Now()
 	s.complete(w, nil)
+	m.callbacks += time.Since(start)
 	return nil
 }
 
@@ -220,6 +224,7 @@ func (w *Worker) drainArrivals(period time.Duration) {
 			return
 		}
 		w.arrivals.current.Store(m.id)
+		claim := time.Now()
 		var err error
 		if m.login != nil {
 			err = w.receiveSession(m)
@@ -227,6 +232,8 @@ func (w *Worker) drainArrivals(period time.Duration) {
 			err = w.land(m)
 		}
 		w.arrivals.current.Store(0)
+		elapsed := time.Since(claim)
+		w.recordArrival(m, claim, elapsed, err)
 		m.resolve(err)
 		processed = true
 		if time.Since(start) >= period/4 {
