@@ -168,8 +168,8 @@ func BenchmarkMovementReplication(b *testing.B) {
 	}
 }
 
-// BenchmarkMovementPartitionStream isolates the clock's existing effect on
-// parallel submission. It reports the time to publish and drain the same 256
+// BenchmarkMovementPartitionStream compares parallel submission with
+// stream stamps enabled and disabled. It reports the time to publish and drain the same 256
 // stream sessions, with no transport goroutines or simulated network latency.
 func BenchmarkMovementPartitionStream(b *testing.B) {
 	for _, clock := range []bool{false, true} {

@@ -1,0 +1,68 @@
+"""Build a standalone Linux benchmark with bindings baked by the engine being measured."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+MODULE = "github.com/demiurgos-hub/golem-engine"
+
+
+def build(root, mode, output, work):
+    def run(*args, cwd=work):
+        subprocess.run(args, cwd=cwd, check=True, env={**os.environ, "GOWORK": "off"})
+
+    run("go", "build", "-o", work / "bake", "./cmd/golem-bake", cwd=root)
+    (work / "go.mod").write_text(
+        f"module movementbench\ngo 1.25.4\nrequire {MODULE} v0.0.0\n"
+        + "".join(f"replace {MODULE}{suffix} => {json.dumps(str(root) + suffix)}\n"
+                  for suffix in ("", "/golem/collision", "/golem/nav", "/golem/physics3d"))
+    )
+    (work / "golem.yaml").write_text("""entity_schema: entities
+simulation: {dimensions: 3}
+proto: {package: movementbench, out: entities.proto}
+integrations:
+  go-server: {out: server, package: server}
+""")
+    timed = mode in ("timed", "mixed")
+    (work / "entities").mkdir()
+    (work / "entities/mover.yaml").write_text(
+        "entity: Mover\n" + ("movement_sample: [yaw]\n" if timed else "")
+        + "vars:\n" + "".join(f"  {field}: {{type: float, tag: {i}}}\n"
+                              for i, field in enumerate(("a", "b", "c", "d", "yaw"), 1))
+    )
+    run(work / "bake")
+    (work / "server/generated_test.go").write_text((HERE / "generated_test.go").read_text())
+    flags = {"clock": mode != "off", "timed": timed, "mixed": mode == "mixed"}
+    config = "package server\n" + f'import "{MODULE}/golem"\n'
+    config += "".join(f"const {k} = {str(v).lower()}\n" for k, v in flags.items())
+    config += f"const header = {34 if timed else 30}\n"
+    configure = "cfg.SendMovementSamples=true" if timed else ""
+    config += "func configure(cfg *golem.ServerConfig) { " + configure + " }\n"
+    (work / "server/config_test.go").write_text(config)
+    overlay = {}
+    for package, file in (("golem", "driver.go"), ("golem/net", "session.go")):
+        source = (HERE / file).read_text()
+        if not (root / "golem/net/movement.go").exists():
+            if timed:
+                raise ValueError("timed modes require movement support")
+            source = "".join(line for line in source.splitlines(True)
+                             if "s.movementBatch" not in line and "s.movement =" not in line)
+        (work / file).write_text(source)
+        overlay[str(root / package / "movement_overlay.go")] = str(work / file)
+    (work / "overlay.json").write_text(json.dumps({"Replace": overlay}))
+    run("go", "mod", "tidy")
+    run("go", "test", "-overlay=overlay.json", "-c", "-o", output, "./server")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("engine", type=Path)
+    parser.add_argument("mode", choices=("off", "clock", "timed", "mixed"))
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as temp:
+        build(args.engine.resolve(), args.mode, args.output.resolve(), Path(temp))
