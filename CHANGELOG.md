@@ -53,6 +53,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- WebTransport interest replication skips rebuilding the unacknowledged field index when a client has no visible deltas. Pending retries and reliable refreshes still run on quiet ticks.
 - **Breaking for custom partitioned 3D detectors.** Add `CaptureRetirement(id int64) func()`. The returned function removes only the registration it captured. Replace the registration identity on `Add` or `Set` and preserve it on `Update`. The built-in SimpleBackend implements this contract. Ordinary collision backends are unchanged.
 - Groups finish game-controlled navigation traversals on their current Worker. Cross-Worker teleports return `ErrWorkerBusy` while a member is traversing. Finish the action or stop navigation before retrying.
 - After an automatic crossing is refused, moving entities retry after at least 250 ms and stationary entities after one second, rounded up to simulation ticks. A different destination or admission policy allows an earlier attempt. A recalled crossing waits for the stalled destination to complete a tick.

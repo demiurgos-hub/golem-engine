@@ -3200,7 +3200,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		}
 	}
 
-	s.prepareReplicaCompacts(slab, tickGen)
+	if deltasFlushed != 0 {
+		s.prepareReplicaCompacts(slab, tickGen)
+	}
 	hasSpawns := len(result.SpawnIDs) > 0
 	hasStayedSpawns := false
 	if hasSpawns {
@@ -3299,6 +3301,17 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		stayedSlots := span.StayedDirect
 		if stayedSlots == nil && span.StayStart < span.StayEnd {
 			stayedSlots = arena.StayedSlots[span.StayStart:span.StayEnd]
+		}
+
+		// Spawns need the full view. For deltas, skip the quiet prefix before
+		// indexing in-flight packets, including when only other views changed.
+		spawnSlots := stayedSlots
+		if deltasFlushed == 0 {
+			stayedSlots = nil
+		} else {
+			for len(stayedSlots) != 0 && slotHot[stayedSlots[0]].Gen != tickGen {
+				stayedSlots = stayedSlots[1:]
+			}
 		}
 
 		isWT := entry.Transport == golemnet.TransportWebTransport
@@ -3423,8 +3436,8 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			}
 		}
 
-		if hasStayedSpawns && len(stayedSlots) > 0 {
-			for _, slot := range stayedSlots {
+		if hasStayedSpawns && len(spawnSlots) > 0 {
+			for _, slot := range spawnSlots {
 				if spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
 						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
