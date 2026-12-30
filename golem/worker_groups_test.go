@@ -269,10 +269,11 @@ func TestAuthorityGroupNavigationRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	events := 0
-	src.OnDeparture(func(Entity, WorkerID) { events++ })
+	src.OnTransferSuspend(func(Entity, WorkerID) { events++ })
+	src.OnTransferReturn(func(Entity, WorkerID, error) { events++ })
 	result := src.Teleport(1, TeleportTarget{Position: p.Vec3{X: 100}})
 	acceptGroup(t, dst)
-	if err := <-result; err == nil || events != 0 {
+	if err := <-result; err == nil || events != 4 {
 		t.Fatal("failed to reject unsupported member")
 	}
 	for _, id := range []int64{1, 2} {

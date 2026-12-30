@@ -102,11 +102,12 @@ type assemblySupportWorld interface {
 }
 
 type physicsAssemblyStage struct {
-	tx                                  *workerTransfer
-	from, to                            p.AssemblyHandles
-	bindings                            []assemblyBinding
-	sourceRevision, destinationRevision uint64
-	initialGeneration, generation       uint64
+	payload                       *assemblyImage
+	tx                            *workerTransfer
+	from, to                      p.AssemblyHandles
+	bindings                      []assemblyBinding
+	destinationRevision           uint64
+	initialGeneration, generation uint64
 }
 
 func assemblyBackend(w *Worker) (p.AssemblyWorld, error) {
@@ -130,63 +131,78 @@ func assemblyBackend(w *Worker) (p.AssemblyWorld, error) {
 	return backend, nil
 }
 
-func preparePhysicsAssembly(tx *workerTransfer) (transferStage, error) {
-	src, dst := tx.src.physics, tx.dst.physics
+type assemblyParkingWorld interface {
+	ParkAssembly(p.AssemblyHandles) error
+	ResumeAssembly(p.AssemblyHandles) error
+}
+
+type assemblyImage struct {
+	image    p.Assembly
+	from     p.AssemblyHandles
+	members  map[p.BodyHandle]transferMember
+	agents   map[int64]*physicsAttachment
+	actions  map[int64]*physicsTrajectory
+	grounded map[p.BodyHandle]bool
+}
+
+func exportAssembly(tx *workerTransfer) (*assemblyImage, error) {
+	src := tx.src.physics
 	if src == nil {
-		return transferStage{}, nil
+		return nil, nil
 	}
 	var roots []p.BodyHandle
 	members := make(map[p.BodyHandle]transferMember)
 	for _, m := range tx.members {
 		if a := src.agents[m.id]; a != nil {
 			if _, pending := src.pendingDeletes[m.id]; pending {
-				return transferStage{}, p.ErrBusy
+				return nil, p.ErrBusy
 			}
 			if src.bodies[a.body] != m.id || a.policyGeneration == math.MaxUint64 {
-				return transferStage{}, p.ErrStale
+				return nil, p.ErrStale
 			}
 			roots = append(roots, a.body)
 			members[a.body] = m
 		}
 	}
 	if len(roots) == 0 {
-		return transferStage{}, nil
+		return nil, nil
 	}
 	source, err := assemblyBackend(tx.src)
 	if err != nil {
-		return transferStage{}, err
-	}
-	target, err := assemblyBackend(tx.dst)
-	if err != nil {
-		return transferStage{}, err
-	}
-	if src != dst && sameService(src.world, dst.world) {
-		return transferStage{}, fmt.Errorf("%w: Workers share a physics world", p.ErrInvalid)
+		return nil, err
 	}
 	image, from, err := source.CaptureAssembly(roots)
 	if err != nil {
-		return transferStage{}, err
+		return nil, err
 	}
 	if !matchesAssembly(image, from) || src.retireEpoch == math.MaxUint64 {
-		return transferStage{}, p.ErrInvalid
+		return nil, p.ErrInvalid
 	}
+	a := &assemblyImage{image: image, from: from, members: members, agents: make(map[int64]*physicsAttachment), actions: make(map[int64]*physicsTrajectory), grounded: make(map[p.BodyHandle]bool)}
 	for i, h := range from.Bodies {
 		state, err := src.world.Body(h)
 		if err != nil {
-			return transferStage{}, err
+			return nil, err
 		}
 		if !validPhysicsState(state) || state.Handle != h || src.geometryOwns(h) {
-			return transferStage{}, fmt.Errorf("%w: invalid or leased assembly body %v", p.ErrUnsupported, h)
+			return nil, fmt.Errorf("%w: invalid or leased assembly body %v", p.ErrUnsupported, h)
 		}
 		m, attached := members[h]
 		if id, bound := src.bodies[h]; bound != attached || bound && (id != m.id || state.Anchor != m.from || state.Owner != id) {
-			return transferStage{}, fmt.Errorf("%w: mismatched assembly membership for %v", p.ErrStale, h)
+			return nil, fmt.Errorf("%w: mismatched assembly membership for %v", p.ErrStale, h)
 		}
 		if !attached && state.Owner != 0 && !tx.exclude[state.Owner] {
-			return transferStage{}, fmt.Errorf("%w: foreign helper owner %d", p.ErrUnsupported, state.Owner)
+			return nil, fmt.Errorf("%w: foreign helper owner %d", p.ErrUnsupported, state.Owner)
 		}
-		if attached && src != dst && dst.agents[m.id] != nil {
-			return transferStage{}, p.ErrBusy
+		a.grounded[h] = state.Support.Grounded
+		if attached {
+			prior := *src.agents[m.id]
+			a.agents[m.id] = &prior
+			if tr := src.trajectories[m.id]; tr != nil {
+				action := *tr
+				action.request.Segments = slices.Clone(tr.request.Segments)
+				a.actions[m.id] = &action
+			}
 		}
 		if tx.teleport {
 			transformAssemblyBody(&image.Bodies[i], tx.transform, m.to, attached)
@@ -205,9 +221,36 @@ func preparePhysicsAssembly(tx *workerTransfer) (transferStage, error) {
 		}
 	}
 	if err := image.Validate(); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// Local teleports use the same portable image and retain local handle retirement.
+func preparePhysicsAssembly(tx *workerTransfer) (transferStage, error) {
+	a, err := exportAssembly(tx)
+	if err != nil || a == nil {
 		return transferStage{}, err
 	}
-	stage := &physicsAssemblyStage{tx: tx, from: from, initialGeneration: dst.trajectoryGeneration, generation: dst.trajectoryGeneration}
+	return a.stage(tx)
+}
+
+func (a *assemblyImage) stage(tx *workerTransfer) (transferStage, error) {
+	if a == nil {
+		return transferStage{}, nil
+	}
+	target, err := assemblyBackend(tx.dst)
+	if err != nil {
+		return transferStage{}, err
+	}
+	dst := tx.dst.physics
+	for id := range a.agents {
+		if tx.src != tx.dst && dst.agents[id] != nil {
+			return transferStage{}, p.ErrBusy
+		}
+	}
+	image, from, members := a.image, a.from, a.members
+	stage := &physicsAssemblyStage{tx: tx, from: from, payload: a, initialGeneration: dst.trajectoryGeneration, generation: dst.trajectoryGeneration}
 	stage.to, err = target.ImportAssembly(image)
 	if err != nil {
 		if errors.Is(err, p.ErrFaulted) || dst.world.Metrics().Fault != nil {
@@ -218,7 +261,7 @@ func preparePhysicsAssembly(tx *workerTransfer) (transferStage, error) {
 	if err := stage.admit(target, image, members); err != nil {
 		return transferStage{}, errors.Join(err, stage.rollback())
 	}
-	stage.sourceRevision, stage.destinationRevision = src.world.Metrics().Revision, dst.world.Metrics().Revision
+	stage.destinationRevision = dst.world.Metrics().Revision
 	return transferStage{validate: stage.validate, rollback: stage.rollback, commit: stage.commit, after: stage.after}, nil
 }
 
@@ -275,7 +318,7 @@ func (s *physicsAssemblyStage) helperPlacements(image p.Assembly, members map[p.
 	for i, h := range s.from.Bodies {
 		if m, ok := members[h]; ok {
 			r := root(i)
-			policies[r] = transferPlacement(policies[r], s.tx.src.physics.agents[m.id].config.Placement)
+			policies[r] = transferPlacement(policies[r], s.payload.agents[m.id].config.Placement)
 		}
 	}
 	for i := range policies {
@@ -286,7 +329,7 @@ func (s *physicsAssemblyStage) helperPlacements(image p.Assembly, members map[p.
 
 func (s *physicsAssemblyStage) admit(world p.AssemblyWorld, image p.Assembly, members map[p.BodyHandle]transferMember) error {
 	tx := s.tx
-	src, dst := tx.src.physics, tx.dst.physics
+	dst := tx.dst.physics
 	if !matchesAssembly(image, s.to) {
 		return p.ErrInvalid
 	}
@@ -294,7 +337,7 @@ func (s *physicsAssemblyStage) admit(world p.AssemblyWorld, image p.Assembly, me
 		return err
 	}
 	exclude := slices.Clone(s.to.Bodies)
-	if src == dst {
+	if tx.src == tx.dst {
 		exclude = append(exclude, s.from.Bodies...)
 	}
 	for id := range tx.exclude {
@@ -317,7 +360,7 @@ func (s *physicsAssemblyStage) admit(world p.AssemblyWorld, image p.Assembly, me
 		m, attached := members[s.from.Bodies[i]]
 		if !tx.teleport {
 			if attached {
-				policy = transferPlacement(PhysicsPlacementPolicy{}, src.agents[m.id].config.Placement)
+				policy = transferPlacement(PhysicsPlacementPolicy{}, s.payload.agents[m.id].config.Placement)
 			} else {
 				policy = helpers[i]
 			}
@@ -334,24 +377,20 @@ func (s *physicsAssemblyStage) admit(world p.AssemblyWorld, image p.Assembly, me
 			if !ok {
 				return fmt.Errorf("%w: Worker %d backend %T lacks RefreshAssemblySupport", p.ErrUnsupported, tx.dst.id, world)
 			}
-			previous, err := src.world.Body(s.from.Bodies[i])
-			if err != nil {
-				return err
-			}
 			support, err := probe.RefreshAssemblySupport(h, exclude[len(s.to.Bodies):])
 			if err != nil {
 				return err
 			}
-			if !tx.teleport && previous.Support.Grounded && !support.Grounded {
+			if !tx.teleport && s.payload.grounded[s.from.Bodies[i]] && !support.Grounded {
 				return fmt.Errorf("golem: grounded assembly body %v lacks support on Worker %d", h, tx.dst.id)
 			}
 		}
 		if attached {
-			prior := src.agents[m.id]
+			prior := s.payload.agents[m.id]
 			next := *prior
 			next.body, next.localAnchor = h, d.Anchor
 			next.policyGeneration++
-			previous := src.trajectories[m.id]
+			previous := s.payload.actions[m.id]
 			action, err := s.transferTrajectory(previous, &next, state)
 			if err != nil {
 				return err
@@ -369,7 +408,7 @@ func (s *physicsAssemblyStage) transferTrajectory(old *physicsTrajectory, next *
 	if old == nil {
 		return nil, nil
 	}
-	if old.state.Token.Body != s.tx.src.physics.agents[next.id].body || s.generation == math.MaxUint64 {
+	if old.state.Token.Body != s.payload.agents[next.id].body || s.generation == math.MaxUint64 {
 		return nil, p.ErrStale
 	}
 	action := *old
@@ -411,24 +450,23 @@ func (s *physicsAssemblyStage) transferTrajectory(old *physicsTrajectory, next *
 }
 
 func (s *physicsAssemblyStage) validate() error {
-	src, dst := s.tx.src.physics, s.tx.dst.physics
-	for _, w := range []*Worker{s.tx.src, s.tx.dst} {
-		if _, err := assemblyBackend(w); err != nil {
-			return err
-		}
+	dst := s.tx.dst.physics
+	if _, err := assemblyBackend(s.tx.dst); err != nil {
+		return err
 	}
-	if src.world.Metrics().Revision != s.sourceRevision || dst.world.Metrics().Revision != s.destinationRevision ||
-		dst.trajectoryGeneration != s.initialGeneration {
+	if dst.world.Metrics().Revision != s.destinationRevision || dst.trajectoryGeneration != s.initialGeneration {
 		return p.ErrStale
 	}
-	for _, b := range s.bindings {
-		id := b.prior.id
-		inc, live := s.tx.src.reg.Incarnation(id)
-		if !live || inc != b.prior.incarnation || src.agents[id] != b.prior || src.trajectories[id] != b.previous ||
-			src != dst && dst.agents[id] != nil {
-			return p.ErrStale
+	for _, binding := range s.bindings {
+		id := binding.prior.id
+		if dst.deletePending(id) {
+			return p.ErrBusy
 		}
-		if _, pending := src.pendingDeletes[id]; pending {
+		if s.tx.src == s.tx.dst {
+			if dst.agents[id] == nil || dst.agents[id].body != binding.prior.body {
+				return p.ErrStale
+			}
+		} else if dst.agents[id] != nil {
 			return p.ErrBusy
 		}
 	}
@@ -492,26 +530,33 @@ func (ps *physicsService) retireAssemblyChildren(handles p.AssemblyHandles) {
 	}
 }
 
-func (s *physicsAssemblyStage) commit() {
-	src, dst := s.tx.src.physics, s.tx.dst.physics
-	for _, h := range s.from.Bodies {
+func (w *Worker) retireAssembly(from p.AssemblyHandles) {
+	src := w.physics
+	for _, h := range from.Bodies {
 		if err := src.world.DestroyBody(h, p.Teleported); err != nil {
-			s.tx.src.fault, s.tx.dst.fault = err, err
+			w.fault = err
 			src.space.faultServices(err)
-			dst.space.faultServices(err)
 			return
 		}
 		src.retire(h)
 	}
-	src.retireAssemblyChildren(s.from)
+	src.retireAssemblyChildren(from)
 	if err := synchronizeRetired("Worker assembly transfer", []*physicsService{src}); err != nil {
-		s.tx.src.fault, s.tx.dst.fault = err, err
+		w.fault = err
+	}
+}
+
+func (s *physicsAssemblyStage) commit() {
+	dst := s.tx.dst.physics
+	if s.tx.src == s.tx.dst {
+		s.tx.dst.retireAssembly(s.from)
 	}
 	for _, b := range s.bindings {
 		id := b.prior.id
-		delete(src.bodies, b.prior.body)
-		delete(src.agents, id)
-		delete(src.trajectories, id)
+		if s.tx.src == s.tx.dst {
+			delete(dst.bodies, b.prior.body)
+			delete(dst.trajectories, id)
+		}
 		dst.agents[id], dst.bodies[b.next.body] = b.next, id
 		if b.action != nil {
 			if dst.trajectories == nil {

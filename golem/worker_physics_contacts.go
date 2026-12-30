@@ -43,6 +43,9 @@ func (tx *workerTransfer) movePhysicsContacts() {
 	if tx.dst.physics != nil {
 		dst = tx.dst.physics.contactHistory
 	}
+	tx.shiftPhysicsContacts(src, dst)
+}
+func (tx *workerTransfer) shiftPhysicsContacts(src, dst *physicsContactHistory) {
 	for _, m := range tx.members {
 		receiver := contactIdentity{m.id, m.lifetime}
 		contacts := src.receivers[receiver]

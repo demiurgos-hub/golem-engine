@@ -51,8 +51,7 @@ func TestPartitionSurfaceNavigation(t *testing.T) {
 	if err := a.publish(); err != nil {
 		t.Fatal(err)
 	}
-	b.pending[<-b.transfers] = true
-	b.acceptPending()
+	acceptGroup(t, b)
 	agent := b.navigation.agents[5]
 	if agent == nil || !agent.needsPath || agent.state.Destination != goal || a.navigation.agents[5] != nil {
 		t.Fatal("transfer did not replan on the destination")
@@ -64,8 +63,7 @@ func TestPartitionSurfaceNavigation(t *testing.T) {
 	}
 	jump := func(x float32) error {
 		result := b.Teleport(5, TeleportTarget{Position: p.Vec3{X: x}})
-		c.pending[<-c.transfers] = true
-		c.acceptPending()
+		acceptGroup(t, c)
 		return <-result
 	}
 	if err := jump(90); err == nil || e.position.X != -49 || b.navigation.agents[5] != agent || agent.state.Destination != goal {

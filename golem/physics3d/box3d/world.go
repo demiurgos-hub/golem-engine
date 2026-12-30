@@ -50,6 +50,7 @@ type joint struct {
 	desc p.JointDesc
 }
 type World struct {
+	parked          map[p.Handle]bool
 	id              uint64
 	backend         b.WorldID
 	config          p.Config
@@ -151,7 +152,7 @@ func pp(v b.Pos) p.Vec3       { return p.Vec3{X: v.X, Y: v.Y, Z: v.Z} }
 func bt(v p.Pose) b.Transform { return b.Transform{P: bv(v.Position), Q: bq(v.Rotation)} }
 func (w *World) findBody(h p.BodyHandle) (*body, error) {
 	v := w.bodyForHandle(h)
-	if v == nil {
+	if v == nil || w.parked[p.Handle(h)] {
 		return nil, staleHandle(p.Handle(h))
 	}
 	return v, nil
@@ -194,7 +195,7 @@ func (w *World) DestroyShape(h p.ShapeHandle) error {
 		return err
 	}
 	v, ok := w.shapes[h]
-	if !ok {
+	if !ok || w.parked[p.Handle(h)] {
 		return staleHandle(p.Handle(h))
 	}
 	if v.refs != 0 {

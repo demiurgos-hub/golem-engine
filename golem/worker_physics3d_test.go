@@ -20,6 +20,9 @@ type workerAssemblyWorld struct {
 	projectionError error
 }
 
+func (*workerAssemblyWorld) ParkAssembly(p.AssemblyHandles) error   { return nil }
+func (*workerAssemblyWorld) ResumeAssembly(p.AssemblyHandles) error { return nil }
+
 type oldControllerAssemblyWorld struct {
 	*workerAssemblyWorld
 	p.CharacterControllerReader
@@ -213,7 +216,7 @@ func TestWorkerPhysicsAssemblyAdmissionAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx.src.physics.pendingDeletes = map[int64]uint64{2: 1}
+	tx.dst.physics.pendingDeletes = map[int64]uint64{2: 1}
 	if err = stage.validate(); !errors.Is(err, p.ErrBusy) {
 		t.Fatal(err)
 	}
@@ -221,7 +224,7 @@ func TestWorkerPhysicsAssemblyAdmissionAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	unchanged()
-	tx.src.physics.pendingDeletes = nil
+	tx.dst.physics.pendingDeletes = nil
 	tx.dst = tx.src.gateway.workers[2]
 	if _, err = transfer3D.prepare(tx); !errors.Is(err, p.ErrUnsupported) {
 		t.Fatal("missing destination physics accepted", err)
@@ -253,7 +256,7 @@ func TestWorkerPhysicsHelperPlacement(t *testing.T) {
 			t.Fatal(err)
 		}
 		to.Joints = make([]p.JointHandle, len(image.Joints))
-		stage := physicsAssemblyStage{tx: tx, from: from, to: to}
+		stage := physicsAssemblyStage{tx: tx, from: from, to: to, payload: &assemblyImage{agents: tx.src.physics.agents}}
 		var got []float32
 		dst.landing = func(h p.BodyHandle, tolerance float32, _ []p.BodyHandle) bool {
 			got = append(got, tolerance)
@@ -302,18 +305,25 @@ func TestWorkerPhysicsAssemblyTimedIntent(t *testing.T) {
 	}
 	prior := tx.src.physics.trajectories[1]
 	prior.state.Elapsed = .25
-	stage, err := transfer3D.prepare(tx)
-	if err != nil {
+	if err := tx.src.SetAuthorityGroup(1, 2); err != nil {
 		t.Fatal(err)
 	}
-	if err = stage.validate(); err != nil {
-		t.Fatal(err)
+	// Cross from the original pose using an ordinary move, preserving motion.
+	for _, k := range tx.members {
+		b := tx.src.physics.agents[k.id].body
+		state := src.bodies[b]
+		state.Pose.Position.X += 50
+		state.Anchor.Position.X += 50
+		src.bodies[b] = state
+		k.entity.(*navigationTestEntity).SetPosition3D(state.Anchor.Position.X, 0, 0)
 	}
+	tx.src.offerCrossing(1, tx.dst.id)
+	tx.src.publishDepartures()
 	if tx.dst.physics.trajectories[1] != nil || len(src.destroyed) != 0 {
-		t.Fatal("staging published motion")
+		t.Fatal("suspension destroyed parked bodies or published motion")
 	}
-	stage.commit()
-	stage.after()
+	tx.dst.drainArrivals(50000000)
+	tx.src.settleEntities(false)
 	next := tx.dst.physics.trajectories[1]
 	if len(dst.bodies) != 2 || len(src.bodies) != 0 || tx.src.physics.trajectories[1] != nil ||
 		!next.active() || next.state.Elapsed != .25 || next.state.Token.Body == old.Body ||

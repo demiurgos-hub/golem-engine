@@ -63,6 +63,7 @@ type Worker struct {
 	arrivals        migrationQueue
 	relocations     []*migration
 	departures      []*migration
+	parked          map[uint64]parkedServices
 	incident        int // snapshots.boundary
 	blocked         map[int64]Point
 	returned        func(Entity, WorkerID, error)

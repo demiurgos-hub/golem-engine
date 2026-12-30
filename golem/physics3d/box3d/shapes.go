@@ -142,7 +142,7 @@ func (w *World) DestroyCollider(h p.ColliderHandle, reason p.CleanupReason) erro
 		return err
 	}
 	c, ok := w.colliders[h]
-	if !ok {
+	if !ok || w.parked[p.Handle(h)] {
 		return staleHandle(p.Handle(h))
 	}
 	v := w.bodies[c.desc.Body]
@@ -179,7 +179,7 @@ func (w *World) SetColliderShape(h p.ColliderHandle, shape p.ShapeHandle, local 
 		return err
 	}
 	c, ok := w.colliders[h]
-	if !ok {
+	if !ok || w.parked[p.Handle(h)] {
 		return staleHandle(p.Handle(h))
 	}
 	next, ok := w.shapes[shape]
@@ -241,7 +241,7 @@ func (w *World) SetColliderEnabled(h p.ColliderHandle, enabled bool) error {
 		return err
 	}
 	c, ok := w.colliders[h]
-	if !ok {
+	if !ok || w.parked[p.Handle(h)] {
 		return staleHandle(p.Handle(h))
 	}
 	if c.desc.Enabled == enabled {

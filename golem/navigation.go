@@ -386,7 +386,7 @@ func (s *Server) DetachNavigation(id int64) error {
 	return nil
 }
 
-func (n *navigationService) detach(id int64) {
+func (n *navigationService) parkAgent(id int64) {
 	if n != nil {
 		if a := n.agents[id]; a != nil {
 			n.paths.cancelKey(strconv.FormatInt(id, 10))
@@ -406,10 +406,17 @@ func (n *navigationService) detach(id int64) {
 			if n.rebaseCursor >= len(n.order) {
 				n.rebaseCursor = 0
 			}
-			// Remove the old attachment before user cancellation can attach a replacement.
-			n.cancelTraversal(a, "agent removed")
-			n.releaseRoute(a)
 		}
+	}
+}
+func (n *navigationService) detach(id int64) {
+	if n == nil {
+		return
+	}
+	if a := n.agents[id]; a != nil {
+		n.parkAgent(id)
+		n.cancelTraversal(a, "agent removed")
+		n.releaseRoute(a)
 	}
 }
 

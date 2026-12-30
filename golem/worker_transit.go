@@ -8,6 +8,9 @@ import (
 // All data below changes hands at publish and again on return. The source
 // retains only its queue entry and service parking records until settlement.
 type transferPayload struct {
+	assembly         *assemblyImage
+	contacts         *physicsContactHistory
+	routes           []routeIntent
 	triggers, solids contactPairs
 	tx               *workerTransfer
 	records          []traveler
@@ -25,7 +28,7 @@ type traveler struct {
 
 // Only the unconverted adapters still need synchronous service preparation.
 func (w *Worker) canSuspend(h *handoff) bool {
-	if h.component.physical || w.physics != nil || w.navigation != nil || w.backend2D() != nil || w.space0.collision3D != nil || w.space0.layers3D != nil {
+	if h.component.physical && w.physics == nil || w.backend2D() != nil || w.space0.collision3D != nil || w.space0.layers3D != nil {
 		return false
 	}
 	for _, k := range h.component.members {
@@ -36,9 +39,7 @@ func (w *Worker) canSuspend(h *handoff) bool {
 		if _, ok := e.(ColliderProvider3D); ok {
 			return false
 		}
-		if w.paths[k.id] != nil {
-			return false
-		}
+
 	}
 	return true
 }
@@ -101,6 +102,9 @@ func (w *Worker) suspend(m *migration) error {
 		}
 		s.physical = nil
 		frozen[i] = s
+	}
+	if err := w.parkServices(m, data); err != nil {
+		return err
 	}
 	w.transferring = true
 	w.notifying = tx
@@ -265,9 +269,9 @@ func (w *Worker) land(m *migration) error {
 	if len(w.transferDeletes) != 0 {
 		return ErrAuthority
 	}
-	var stages transferStages
-	if err := stages.validate(); err != nil {
-		return errors.Join(err, stages.rollback())
+	stages, err := data.stageServices()
+	if err != nil {
+		return err
 	}
 	w.install(m, stages, nil, false)
 	h := m.entity
@@ -301,6 +305,9 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 		ids[i] = k.id
 	}
 	stages.commit()
+	if data.contacts != nil && w.physics != nil {
+		tx.shiftPhysicsContacts(data.contacts, w.physics.contactHistory)
+	}
 	for key, sides := range data.triggers {
 		if w.triggerPairs != nil {
 			w.triggerPairs[key] |= sides
@@ -355,6 +362,12 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 	w.publishFootprint()
 	if refusal == nil {
 		tx.applyPoses()
+	} else if w.physics != nil {
+		for _, k := range tx.members {
+			if a := w.physics.agents[k.id]; a != nil {
+				a.incarnation, _ = w.reg.Incarnation(k.id)
+			}
+		}
 	}
 	w.attachMail(m, changes)
 	w.notifying = tx
@@ -414,6 +427,7 @@ func (w *Worker) settleEntities(shutdown bool) {
 				h.complete(ErrServerNotRunning)
 			}
 		case landed:
+			w.finishPark(m, false)
 			w.counters.transfers.Add(1)
 			d := m.finished.Sub(h.start)
 			w.handoffStats.Completed++
@@ -427,6 +441,7 @@ func (w *Worker) settleEntities(shutdown bool) {
 		case returning:
 			err := m.failure
 			if !m.suspended.IsZero() {
+				w.finishPark(m, true)
 				w.install(m, nil, err, shutdown)
 			} else {
 				h.release()
