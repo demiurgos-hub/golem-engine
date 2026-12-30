@@ -6,7 +6,7 @@ import (
 )
 
 // CaptureBody is the legacy single-body installer. Jointed or nonportable
-// bodies require ProjectBody for replicas and PrepareTransfer for migration.
+// bodies require ProjectBody for replicas and ExportMigration for migration.
 func (b *CpBackend) CaptureBody(id int64) (func(collision.Backend), bool) {
 	im, err := b.captureAssembly([]collision.TransferMember{{ID: id}})
 	if err != nil || len(im.bodies) != 1 || len(im.joints) != 0 || transferReady(b.space) != nil ||
@@ -34,7 +34,7 @@ func (b *CpBackend) CaptureBody(id int64) (func(collision.Backend), bool) {
 }
 
 // LandingTest captures an independent physical volume for a single-body
-// placement check. Group operations must use PrepareTransfer.
+// placement check. Group operations must use ExportMigration.
 func (b *CpBackend) LandingTest(id int64) func(collision.Backend, float64, float64, float64) bool {
 	e, ok := b.entries[id]
 	if !ok {

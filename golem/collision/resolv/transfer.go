@@ -137,13 +137,13 @@ func (b *ResolvBackend) ExportMigration(members []collision.TransferMember, obse
 	}, nil
 }
 
-// PrepareTransfer stages a local teleport or a private schema registration.
-func (b *ResolvBackend) PrepareTransfer(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {
+// PrepareLocal stages an in-place teleport without exporting a live backend.
+func (b *ResolvBackend) PrepareLocal(move collision.Transfer) (collision.TransferStage, error) {
 	image, park, err := b.ExportMigration(move.Members, nil)
 	if err != nil || image == nil {
 		return collision.TransferStage{}, err
 	}
-	stage, err := image.(migrationImage).stage(dst, move, b == dst)
+	stage, err := image.(migrationImage).stage(b, move, true)
 	if err != nil {
 		return collision.TransferStage{}, err
 	}

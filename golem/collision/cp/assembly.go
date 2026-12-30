@@ -121,15 +121,14 @@ func (im *sourceImage) unchanged(other sourceImage) bool {
 	return true
 }
 
-// PrepareTransfer stages a local teleport or an import from a private
-// schema staging backend. Live Worker migrations use ExportMigration.
-func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {
+// PrepareLocal stages an in-place teleport without exporting a live backend.
+func (b *CpBackend) PrepareLocal(move collision.Transfer) (collision.TransferStage, error) {
 	image, _, err := b.ExportMigration(move.Members, nil)
 	if err != nil || image == nil {
 		return collision.TransferStage{}, err
 	}
 	im := image.(*sourceImage)
-	stage, err := im.stage(dst, move, b == dst)
+	stage, err := im.stage(b, move, true)
 	if err != nil {
 		return collision.TransferStage{}, err
 	}

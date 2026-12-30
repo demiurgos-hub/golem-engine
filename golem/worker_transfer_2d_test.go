@@ -65,9 +65,9 @@ func (b *planarTestBackend) ExportMigration(_ []collision.TransferMember, observ
 	return b, collision.Parking{}, nil
 }
 func (b *planarTestBackend) Stage(dst collision.Backend, m collision.Transfer) (collision.TransferStage, error) {
-	return b.PrepareTransfer(dst, m)
+	return b.PrepareLocal(m)
 }
-func (b *planarTestBackend) PrepareTransfer(_ collision.Backend, m collision.Transfer) (collision.TransferStage, error) {
+func (b *planarTestBackend) PrepareLocal(m collision.Transfer) (collision.TransferStage, error) {
 	b.move = m
 	if b.prepareErr != nil {
 		return collision.TransferStage{}, b.prepareErr
@@ -154,7 +154,7 @@ func TestWorkerPlanarStage(t *testing.T) {
 	tx := &workerTransfer{src: a, dst: z, teleport: true, placement: PhysicsPlacementPolicy{MaxPenetration: .125},
 		transform: p.Pose{Rotation: planarRotation(math.Pi / 2), Position: p.Vec3{X: 1, Y: 2}},
 		members:   []transferMember{{id: 1, entity: e, to: p.Pose{Position: p.Vec3{X: 11, Y: 22}}}, {id: 2, entity: person(2, -55)}}}
-	stage, err := transfer2D.prepare(tx)
+	stage, err := testPlanarImage(tx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestWorkerPlanarStage(t *testing.T) {
 	if err := stage.rollback(); err != nil || src.trace != "r" {
 		t.Fatal("rollback", err)
 	}
-	stage, err = transfer2D.prepare(tx)
+	stage, err = testPlanarImage(tx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestWorkerPlanarStage(t *testing.T) {
 		t.Fatal(src.trace)
 	}
 	z.SetCollisionLayers(collision.NewLayers().Bind(dst).Define("wall"))
-	if _, err := transfer2D.prepare(tx); !errors.Is(err, p.ErrUnsupported) {
+	if _, err := testPlanarImage(tx); !errors.Is(err, p.ErrUnsupported) {
 		t.Fatal("missing destination layer", err)
 	}
 }
@@ -213,7 +213,7 @@ func TestStageSchemaColliderOnEntry(t *testing.T) {
 		{id: 1, entity: a, to: p.Pose{Position: p.Vec3{X: -49}}},
 		{id: 2, entity: z, to: p.Pose{Position: p.Vec3{X: -48}}},
 	}}
-	stage, err := prepareTransfer2D(tx)
+	stage, err := testPlanarImage(tx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestStageSchemaColliderOnEntry(t *testing.T) {
 	tx.placement.MaxPenetration = .125
 	clear(private.added)
 	private.prepareErr = errors.New("obstructed schema landing")
-	if _, err := prepareTransfer2D(tx); !errors.Is(err, private.prepareErr) || live.trace != "r" {
+	if _, err := testPlanarImage(tx); !errors.Is(err, private.prepareErr) || live.trace != "r" {
 		t.Fatal("missing rollback", err, live.trace)
 	}
 	if len(private.added) != 1 || private.added[1] == nil || !private.move.Members[1].ReplaceReplica ||
@@ -247,7 +247,7 @@ func TestStageSchemaColliderOnEntry(t *testing.T) {
 		t.Fatal("incorrect mixed transfer", private.move)
 	}
 	dst.SetCollisionLayers(collision.NewLayers().Bind(b).Define("wall"))
-	if _, err := prepareTransfer2D(tx); !errors.Is(err, p.ErrUnsupported) {
+	if _, err := testPlanarImage(tx); !errors.Is(err, p.ErrUnsupported) {
 		t.Fatal("missing schema layer", err)
 	}
 }
@@ -289,7 +289,7 @@ func TestPlanarOverlapCannotFollowReusedID(t *testing.T) {
 	gen := dst.AuthorityGeneration(2)
 	src.replicas[2] = &replica{sample: &sample{ReplicaView: ReplicaView{ID: 2, Generation: gen}}}
 	tx := &workerTransfer{src: src, dst: dst, members: []transferMember{{id: 1, entity: e}}}
-	if _, err := prepareTransfer2D(tx); err != nil {
+	if _, err := testPlanarImage(tx); err != nil {
 		t.Fatal(err)
 	}
 	if b.move.SameEntity == nil || !b.move.SameEntity(2) {
@@ -333,15 +333,23 @@ func TestWorkerPlanarLateInstallation(t *testing.T) {
 	w, _, previous, _, _ := planarWorkers(t)
 	legacy := &singleShapeAdapter{newRecordingBackend2D()}
 	NewServer(ServerConfig{}).SetCollisionBackend(legacy)
-	if err := w.validateBackend(legacy); !errors.Is(err, p.ErrUnsupported) || !strings.Contains(err.Error(), "PrepareTransfer") {
+	if err := w.validateBackend(legacy); !errors.Is(err, p.ErrUnsupported) || !strings.Contains(err.Error(), "ExportMigration") {
 		t.Fatal(err)
 	}
 	w.life = lifecycleRunning
 	defer func() {
 		msg := fmt.Sprint(recover())
-		if !strings.Contains(msg, "PrepareTransfer") || w.CollisionBackend() != previous {
+		if !strings.Contains(msg, "ExportMigration") || w.CollisionBackend() != previous {
 			t.Fatal("unsafe late installation", msg)
 		}
 	}()
 	w.SetCollisionBackend(legacy)
+}
+
+func testPlanarImage(tx *workerTransfer) (transferStage, error) {
+	d := &transferPayload{tx: tx}
+	if _, err := d.exportPlanar(); err != nil {
+		return transferStage{}, err
+	}
+	return d.stagePlanar(nil)
 }

@@ -1,6 +1,7 @@
 package collisioncp
 
 import (
+	"fmt"
 	"math"
 	"reflect"
 	"sync"
@@ -19,7 +20,7 @@ func moveIDs(ids ...int64) collision.Transfer {
 }
 func stageMove(t *testing.T, b, d *CpBackend, m collision.Transfer) collision.TransferStage {
 	t.Helper()
-	stage, err := b.PrepareTransfer(d, m)
+	stage, err := b.probeMigration(d, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,12 +106,12 @@ func TestTransferHelperAndHandleRemap(t *testing.T) {
 	m.Members[1].Position = collision.Vec2{X: 10, Y: 2}
 	var got HandleRemap
 	dst.OnTransfer(func(r HandleRemap) { got = r })
-	if _, err := src.PrepareTransfer(dst, moveIDs(1)); err == nil {
+	if _, err := src.probeMigration(dst, moveIDs(1)); err == nil {
 		t.Fatal("split assembly")
 	}
 	dst.Add(7, collision.Circle{R: .1}, 1, 1, false)
 	dst.Update(7, 8.7, 1)
-	if _, err := src.PrepareTransfer(dst, m); err == nil {
+	if _, err := src.probeMigration(dst, m); err == nil {
 		t.Fatal("helper obstruction")
 	}
 	dst.Remove(7)
@@ -242,7 +243,7 @@ func TestTransferPlacementAndRejection(t *testing.T) {
 	}
 	previous := dst.Body(1)
 	static := dst.space.AddShape(cp.NewBox2(dst.space.StaticBody, cp.BB{L: 2.1, R: 3, B: -1, T: 1}, 0))
-	if _, err = src.PrepareTransfer(dst, m); err == nil {
+	if _, err = src.probeMigration(dst, m); err == nil {
 		t.Fatal("missed last member")
 	}
 	if src.Joint(id) == nil || a != src.Body(1) || dst.Body(1) != previous || dst.Body(2) != nil {
@@ -272,7 +273,7 @@ func TestTransferLocalRotatedBoxAndDeferredCircle(t *testing.T) {
 	m := moveIDs(1)
 	m.Teleport = true
 	m.Members[0].Position = collision.Vec2{X: 4}
-	if _, err := b.PrepareTransfer(b, m); err == nil || b.circles.disabled {
+	if _, err := b.probeMigration(b, m); err == nil || b.circles.disabled {
 		t.Fatal("deferred placement")
 	}
 	m.Members[0].Position = collision.Vec2{X: 3}
@@ -283,7 +284,7 @@ func TestTransferLocalRotatedBoxAndDeferredCircle(t *testing.T) {
 	b.Set(1, collision.AABB{W: 4, H: .2}, 1, 1, false)
 	m.Members[0].Position = collision.Vec2{X: 4, Y: 1.9}
 	m.Angle = math.Pi / 2
-	if _, err := b.PrepareTransfer(b, m); err == nil {
+	if _, err := b.probeMigration(b, m); err == nil {
 		t.Fatal("missed circle vs rotated box")
 	}
 	m.MaxPenetration = .31
@@ -321,7 +322,7 @@ func TestTransferRejectsNativeState(t *testing.T) {
 		b, d := New(), New()
 		a, _ := jointFixture(t, b)
 		mutate(b, a)
-		if _, err := b.PrepareTransfer(d, moveIDs(1, 2)); err == nil || b.Body(1) != a || len(d.entries) != 0 {
+		if _, err := b.probeMigration(d, moveIDs(1, 2)); err == nil || b.Body(1) != a || len(d.entries) != 0 {
 			t.Fatal("unsafe transfer", i)
 		}
 	}
@@ -345,7 +346,7 @@ func TestTransferScopesCollisionHandlers(t *testing.T) {
 		t.Fatal("late destination handler for helper missed")
 	}
 	shape.SetCollisionType(78)
-	if _, err := src.PrepareTransfer(New(), moveIDs(1)); err == nil {
+	if _, err := src.probeMigration(New(), moveIDs(1)); err == nil {
 		t.Fatal("source handler for helper missed")
 	}
 }
@@ -391,7 +392,7 @@ func TestTransferRejectsWildcardSeparation(t *testing.T) {
 		called := false
 		b.space.NewWildcardCollisionHandler(77).SeparateFunc = func(*cp.Arbiter, *cp.Space, any) { called = true }
 		b.Step(.01)
-		if _, err := src.PrepareTransfer(dst, m); err == nil || called {
+		if _, err := src.probeMigration(dst, m); err == nil || called {
 			t.Fatal("active wildcard callback not protected")
 		}
 		b.Remove(1)
@@ -469,7 +470,7 @@ func TestConcurrentAssemblyTransfer(t *testing.T) {
 			x, y := jointFixture(t, a)
 			mustJoint(t, a, x, y, JointDesc{Kind: Motor})
 			for range 20 {
-				stage, err := a.PrepareTransfer(b, moveIDs(1, 2))
+				stage, err := a.probeMigration(b, moveIDs(1, 2))
 				if err != nil {
 					t.Error(err)
 					return
@@ -522,4 +523,40 @@ func TestMigrationParking(t *testing.T) {
 			dst.Step(.05)
 		}
 	}
+}
+
+// Exercise the destination against the exported image while retaining
+// the ability to inject source changes before committing the test move.
+func (b *CpBackend) probeMigration(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {
+	if b == dst {
+		return b.PrepareLocal(move)
+	}
+	image, park, err := b.ExportMigration(move.Members, nil)
+	if err != nil || image == nil {
+		return collision.TransferStage{}, err
+	}
+	stage, err := image.Stage(dst, move)
+	if err != nil {
+		return collision.TransferStage{}, err
+	}
+	validate, commit := stage.Validate, stage.Commit
+	stage.Validate = func() error {
+		now, err := b.captureAssembly(move.Members)
+		if err != nil {
+			return err
+		}
+		if !image.(*sourceImage).unchanged(now) {
+			return fmt.Errorf("assembly changed")
+		}
+
+		return validate()
+	}
+	stage.Commit = func() {
+		if err := park.Suspend(); err != nil {
+			panic(err)
+		}
+		commit()
+		park.Retire()
+	}
+	return stage, nil
 }

@@ -21,7 +21,7 @@ func TestCrossingRetainsOnlyExistingOverlaps(t *testing.T) {
 		m := moveIDs(1)
 		reject := func() {
 			t.Helper()
-			if _, err := src.PrepareTransfer(dst, m); err == nil {
+			if _, err := src.probeMigration(dst, m); err == nil {
 				t.Fatal("allowed obstructed landing")
 			}
 		}
@@ -73,7 +73,7 @@ func TestRestingCrossingChecksOtherTerrain(t *testing.T) {
 	dst.space.RemoveShape(wall)
 	m.Teleport = true
 	m.Members[0].Position = collision.Vec2(src.Body(1).Position())
-	if _, err := src.PrepareTransfer(dst, m); err == nil {
+	if _, err := src.probeMigration(dst, m); err == nil {
 		t.Fatal("teleport used resting penetration")
 	}
 	m.MaxPenetration = .05

@@ -17,7 +17,7 @@ func (w *Worker) validateBackend(backend any) error {
 	switch backend.(type) {
 	case collision.Backend:
 		if _, ok := backend.(collision.MigrationBackend); !ok {
-			return missing("2D assembly transfer (WorkerComponent, WorkerPose, ProjectBody, PrepareTransfer and ExportMigration). Legacy CaptureBody, ShapeFor or LandingTest alone are insufficient")
+			return missing("2D assembly transfer (WorkerComponent, WorkerPose, ProjectBody, PrepareLocal and ExportMigration). Legacy CaptureBody, ShapeFor or LandingTest alone are insufficient")
 		}
 	case collision3d.Backend:
 		if _, ok := backend.(workerDetector); !ok {

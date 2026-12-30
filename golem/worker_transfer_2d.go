@@ -96,13 +96,7 @@ func prepareTransfer2D(tx *workerTransfer) (transferStage, error) {
 		}
 		return transferStage{}, src.validateBackend(from)
 	}
-	d := &transferPayload{tx: tx}
-	if src != dst {
-		if _, err := d.exportPlanar(); err != nil {
-			return transferStage{}, err
-		}
-		b = nil
-	}
+	d := &transferPayload{tx: tx, layers: src.space0.layers != nil}
 	return d.stagePlanar(b)
 }
 
@@ -187,7 +181,7 @@ func (d *transferPayload) stagePlanar(b collision.WorkerBackend) (transferStage,
 	if b != nil || d.planar != nil {
 		var existing collision.TransferStage
 		if b != nil {
-			existing, err = b.PrepareTransfer(dst.backend2D(), move)
+			existing, err = b.PrepareLocal(move)
 		} else {
 			existing, err = d.planar.Stage(dst.backend2D(), move)
 		}
@@ -202,7 +196,18 @@ func (d *transferPayload) stagePlanar(b collision.WorkerBackend) (transferStage,
 	// Use the full member list for both stages so each excludes all of the
 	// group's destination replicas. Only the live source has handles to remap.
 	stages := transferStages{stage}
-	added, err := additions.PrepareTransfer(dst.backend2D(), move)
+	factory, ok := additions.(collision.MigrationBackend)
+	if !ok {
+		return transferStage{}, errors.Join(p.ErrUnsupported, stages.rollback())
+	}
+	synthetic, _, err := factory.ExportMigration(move.Members, nil)
+	if err != nil {
+		return transferStage{}, errors.Join(err, stages.rollback())
+	}
+	if synthetic == nil {
+		return transferStage{}, errors.Join(p.ErrInvalid, stages.rollback())
+	}
+	added, err := synthetic.Stage(dst.backend2D(), move)
 	if err != nil {
 		return transferStage{}, errors.Join(fmt.Errorf("golem: Worker %d staging new 2D colliders: %w", dst.id, err), stages.rollback())
 	}

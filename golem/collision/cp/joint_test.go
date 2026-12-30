@@ -159,7 +159,7 @@ func TestPivotReadbackDefaultsToBody(t *testing.T) {
 			if err != nil || !ok || read != body.Position() || cp.Vector(p) != read {
 				t.Fatal("expected body position", body.Position(), read, p, err)
 			}
-			if _, err := b.PrepareTransfer(New(), moveIDs(1)); err == nil {
+			if _, err := b.probeMigration(New(), moveIDs(1)); err == nil {
 				t.Fatal("migrated fixed assembly")
 			}
 		})

@@ -29,10 +29,10 @@ func TestTransferDirectShapes(t *testing.T) {
 	b.Add(3, box, 1, 2, false)
 	b.Update(3, 6, 3)
 	move := collision.Transfer{Members: []collision.TransferMember{{ID: 1}, {ID: 2, ReplaceReplica: true}}}
-	if _, err := a.PrepareTransfer(nil, move); err == nil {
+	if _, err := a.probeMigration(nil, move); err == nil {
 		t.Fatal("missing destination")
 	}
-	if _, err := a.PrepareTransfer(b, move); err == nil {
+	if _, err := a.probeMigration(b, move); err == nil {
 		t.Fatal("missed contained final member")
 	}
 	if len(a.entries) != 2 || len(b.entries) != 2 {
@@ -40,7 +40,7 @@ func TestTransferDirectShapes(t *testing.T) {
 	}
 	b.Update(3, 8.5, 3)
 	move.MaxPenetration = .5
-	stage, err := a.PrepareTransfer(b, move)
+	stage, err := a.probeMigration(b, move)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestTransferDirectShapes(t *testing.T) {
 	move.Members[0].Position = collision.Vec2{X: 8.5, Y: 3}
 	move.Members[1].Position = collision.Vec2{X: 2, Y: 3}
 	move.Members[1].Filter = &collision.LayerFilter{Layer: 4, Mask: 8}
-	stage, err = b.PrepareTransfer(b, move)
+	stage, err = b.probeMigration(b, move)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestCrossingRetainsOnlyExistingOverlaps(t *testing.T) {
 	move := collision.Transfer{Members: []collision.TransferMember{{ID: 1}}}
 	reject := func() {
 		t.Helper()
-		if _, err := src.PrepareTransfer(dst, move); err == nil {
+		if _, err := src.probeMigration(dst, move); err == nil {
 			t.Fatal("allowed obstructed landing")
 		}
 	}
@@ -119,7 +119,7 @@ func TestCrossingRetainsOnlyExistingOverlaps(t *testing.T) {
 	move.SameEntity = func(int64) bool { return false }
 	reject()
 	move.SameEntity = nil
-	stage, err := src.PrepareTransfer(dst, move)
+	stage, err := src.probeMigration(dst, move)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestCrossingRetainsOnlyExistingOverlaps(t *testing.T) {
 	move.Teleport = true
 	reject()
 	move.MaxPenetration = .25
-	if _, err := src.PrepareTransfer(dst, move); err != nil {
+	if _, err := src.probeMigration(dst, move); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -148,7 +148,7 @@ func TestProjectionCannotReplaceLocalShape(t *testing.T) {
 		t.Fatal("overwrote a local shape")
 	}
 	move := collision.Transfer{Members: []collision.TransferMember{{ID: 1, ReplaceReplica: true}}}
-	if _, err := a.PrepareTransfer(b, move); err == nil {
+	if _, err := a.probeMigration(b, move); err == nil {
 		t.Fatal("replaced a non-replica")
 	}
 	if b.entries[1].origShape != (collision.Circle{R: 2}) {
@@ -158,7 +158,7 @@ func TestProjectionCannotReplaceLocalShape(t *testing.T) {
 	if err := proxy(b, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.PrepareTransfer(New(), move); err == nil {
+	if _, err := b.probeMigration(New(), move); err == nil {
 		t.Fatal("promoted a proxy")
 	}
 	b.RemoveProjection(1)
@@ -183,7 +183,7 @@ func TestTransferConcurrentWorkers(t *testing.T) {
 			a.Add(1, collision.Circle{R: 1}, 1, 1, false)
 			a.Add(2, collision.AABB{W: 1, H: 1}, 1, 1, true)
 			for range 30 {
-				stage, err := a.PrepareTransfer(b, collision.Transfer{Members: []collision.TransferMember{{ID: 1}, {ID: 2}}})
+				stage, err := a.probeMigration(b, collision.Transfer{Members: []collision.TransferMember{{ID: 1}, {ID: 2}}})
 				if err != nil {
 					t.Error(err)
 					return
@@ -195,4 +195,36 @@ func TestTransferConcurrentWorkers(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// Exercise the destination against the exported image while retaining
+// the ability to inject source changes before committing the test move.
+func (b *ResolvBackend) probeMigration(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {
+	if b == dst {
+		return b.PrepareLocal(move)
+	}
+	image, park, err := b.ExportMigration(move.Members, nil)
+	if err != nil || image == nil {
+		return collision.TransferStage{}, err
+	}
+	stage, err := image.Stage(dst, move)
+	if err != nil {
+		return collision.TransferStage{}, err
+	}
+	validate, commit := stage.Validate, stage.Commit
+	stage.Validate = func() error {
+		if err := park.Suspend(); err != nil {
+			return err
+		}
+
+		return validate()
+	}
+	stage.Commit = func() {
+		if err := park.Suspend(); err != nil {
+			panic(err)
+		}
+		commit()
+		park.Retire()
+	}
+	return stage, nil
 }
