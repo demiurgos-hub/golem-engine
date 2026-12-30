@@ -258,3 +258,139 @@ func TestMigrationUnclaimedShutdown(t *testing.T) {
 		t.Fatal("failed to restore unclaimed transfer")
 	}
 }
+
+type replaceOnRemoval struct {
+	*walkingEntity
+	replace func()
+}
+
+func (e *replaceOnRemoval) OnRemove() { e.replace() }
+
+func TestMigrationCompletionIgnoresReplacement(t *testing.T) {
+	ws := scheduledWorkers(t, 2)
+	a, b := ws[0], ws[1]
+	replacement := person(1, 100)
+	original := &replaceOnRemoval{person(1, 0), func() {
+		if err := b.CreateEntity(replacement); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if err := a.CreateEntity(original); err != nil {
+		t.Fatal(err)
+	}
+	b.OnArrival(func(e Entity, _ WorkerID) { b.DeleteEntity(e.EntityID()) })
+	calls := 0
+	if err := a.TeleportOnTick(1, TeleportTarget{Position: p.Vec3{X: 100}}, func(w *Worker, e Entity, err error) {
+		calls++
+		if w != b || e != nil || !errors.Is(err, ErrAuthority) {
+			t.Fatal("stale completion", e, err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	driveWorker(t, a)
+	driveWorker(t, b)
+	driveWorker(t, a)
+	if e, _ := b.Get(1); calls != 1 || e != replacement {
+		t.Fatal(calls, e)
+	}
+}
+
+func TestMigrationSessionFollowsOfferedTarget(t *testing.T) {
+	ws := scheduledWorkers(t, 3)
+	a, b, c := ws[0], ws[1], ws[2]
+	bindTestRoute(a, 7)
+	if err := b.CreateEntity(person(1, 100)); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	if err := a.MoveSessionToEntity(7, 1, func(w *Worker, s *Session, err error) {
+		if err != nil || w != c || s.ID != 7 {
+			t.Fatal("wrong session landing", err)
+		}
+		calls++
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.publishSessions()
+	done := b.Teleport(1, TeleportTarget{Position: p.Vec3{X: 200}})
+	b.publishDepartures()
+	a.settleSessions(false)
+	if b.arrivals.claim() != nil || calls != 0 {
+		t.Fatal("stale login still claimable")
+	}
+	driveWorker(t, c)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	driveWorker(t, a)
+	driveWorker(t, c)
+	driveWorker(t, a)
+	if calls != 1 || a.gateway.moving.Load() != 0 || len(c.sessionIDs()) != 1 {
+		t.Fatal(calls)
+	}
+}
+
+type refusingImportWorld struct {
+	*workerAssemblyWorld
+	phase string
+	err   error
+}
+
+func (w *refusingImportWorld) ImportAssembly(image p.Assembly) (p.AssemblyHandles, error) {
+	if w.phase == "import" {
+		return p.AssemblyHandles{}, w.err
+	}
+	return w.workerAssemblyWorld.ImportAssembly(image)
+}
+func (w *refusingImportWorld) DestroyBody(h p.BodyHandle, r p.CleanupReason) error {
+	err := w.workerAssemblyWorld.DestroyBody(h, r)
+	if w.phase == "rollback" {
+		return errors.Join(err, w.err)
+	}
+	return err
+}
+func TestMigrationBackendFaults(t *testing.T) {
+	for _, phase := range []string{"export", "import", "placement", "rollback"} {
+		t.Run(phase, func(t *testing.T) {
+			tx, source, target := workerAssemblyFixture(t)
+			a, b := tx.src, tx.dst
+			if err := a.SetAuthorityGroup(1, 2); err != nil {
+				t.Fatal(err)
+			}
+			fault := errors.New("injected " + phase)
+			b.physics.world = &refusingImportWorld{target, phase, fault}
+			if phase == "export" {
+				source.projectionError = fault
+			}
+			if phase == "placement" || phase == "rollback" {
+				target.landing = func(p.BodyHandle, float32, []p.BodyHandle) bool { return false }
+			}
+			restored := 0
+			a.OnTransferReturn(func(e Entity, _ WorkerID, err error) {
+				if err == nil || a.AuthorityGeneration(e.EntityID()) == 0 {
+					t.Fatal("partial return")
+				}
+				restored++
+			})
+			before := a.physics.agents[1]
+			result := a.Teleport(1, TeleportTarget{})
+			a.publishDepartures()
+			b.drainArrivals(time.Second)
+			a.settleEntities(false)
+			err := <-result
+			if err == nil || phase != "placement" && !errors.Is(err, fault) {
+				t.Fatal(err)
+			}
+			if len(target.bodies) != 0 || len(source.bodies) != 2 || before != a.physics.agents[1] || a.Len() != 2 || b.Len() != 0 || a.incident != 0 || b.incident != 0 {
+				t.Fatal("incomplete restoration")
+			}
+			if (phase == "rollback") != (b.fault != nil) {
+				t.Fatal("wrong fault disposition", b.fault)
+			}
+			if phase == "export" && restored != 0 || phase != "export" && restored != 2 {
+				t.Fatal("return notifications", restored)
+			}
+		})
+	}
+}

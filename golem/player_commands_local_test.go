@@ -100,8 +100,14 @@ func TestPlayerCommandsLocalAuthorityAcrossHandoffs(t *testing.T) {
 		}
 	})
 	avatar.duringMove = func() {
-		if _, ok := b.OwnedEntity(1, 17); !ok || b.AuthorityGeneration(1) != 0 {
+		if _, ok := b.reg.OwnedEntity(1, 17); !ok || b.AuthorityGeneration(1) != 0 {
 			t.Fatal("expected registry installation before publication")
+		}
+		if _, visible := b.Get(1); visible {
+			t.Fatal("staged entity visible through Get")
+		}
+		if _, owned := b.OwnedEntity(1, 17); owned {
+			t.Fatal("staged entity authorized before publication")
 		}
 		send(b, 1, "in transit")
 	}
