@@ -37,10 +37,10 @@ func BenchmarkMeshTraffic(b *testing.B) {
 			for range b.N {
 				ws := scheduledWorkers(b, tc.sites)
 				type measurements struct {
-					latency, work, transit, install []time.Duration
-					first, last                     time.Time
-					over, peak, refused             int
-					done                            time.Duration
+					latency, work, transit, install, callbacks, engine []time.Duration
+					first, last                                        time.Time
+					over, peak, refused                                int
+					done                                               time.Duration
 				}
 				data := make([]measurements, len(ws))
 				var want int
@@ -71,9 +71,12 @@ func BenchmarkMeshTraffic(b *testing.B) {
 					want += tc.waves * len(peers)
 					var spent time.Duration
 					wave := 0
-					w.observeMigration = func(_ *migration, transit, install time.Duration) {
+					var callbackTime time.Duration
+					w.observeMigration = func(m *migration, transit, install time.Duration) {
 						d.transit = append(d.transit, transit)
 						d.install = append(d.install, install)
+						d.callbacks = append(d.callbacks, m.callbacks)
+						callbackTime += m.callbacks
 					}
 					if tc.pattern == "crossing" || tc.pattern == "channel" {
 						w.OnArrival(func(e Entity, from WorkerID) {
@@ -160,6 +163,8 @@ func BenchmarkMeshTraffic(b *testing.B) {
 						}
 						d.last = time.Now()
 						d.work = append(d.work, elapsed-spent)
+						d.engine = append(d.engine, elapsed-spent-callbackTime)
+						callbackTime = 0
 						if elapsed > 20*time.Millisecond {
 							d.over++
 						}
@@ -194,7 +199,7 @@ func BenchmarkMeshTraffic(b *testing.B) {
 						b.Error("missing channel result")
 					}
 				}
-				var latency, work, transit, install []time.Duration
+				var latency, work, transit, install, callbacks, engine []time.Duration
 				var done, elapsed time.Duration
 				var ticks, over, refused, peak, pending int
 				for i, d := range data {
@@ -209,11 +214,13 @@ func BenchmarkMeshTraffic(b *testing.B) {
 						continue
 					}
 					work = append(work, d.work...)
+					callbacks = append(callbacks, d.callbacks...)
+					engine = append(engine, d.engine...)
 					over += d.over
 					ticks += len(d.work) - 1
 					elapsed += d.last.Sub(d.first)
 				}
-				for key, vals := range map[string][]time.Duration{"extra": work, "latency": latency, "transit": transit, "install": install} {
+				for key, vals := range map[string][]time.Duration{"callbacks": callbacks, "engine": engine, "extra": work, "latency": latency, "transit": transit, "install": install} {
 					reportDurations(b, key, vals)
 					if len(vals) > 0 {
 						b.ReportMetric(float64(slices.Max(vals))/1e6, key+"-max-ms")
