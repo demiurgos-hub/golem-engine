@@ -60,6 +60,7 @@ type workerSimulation struct {
 type Worker struct {
 	*Server
 	progress        workerProgress
+	arrivals        migrationQueue
 	schedule        workerSchedule
 	snapshotPrepare func(SnapshotInfo) (bool, error)
 	snapshotCapture func(*SnapshotCapture) error
@@ -532,6 +533,7 @@ func entityPoint(e Entity) Point {
 }
 
 type authority struct {
+	transit              *migration // non-nil replaces worker while this lifetime is suspended
 	worker               *Worker
 	generation, lifetime uint64
 	landing              Point

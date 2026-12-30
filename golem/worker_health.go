@@ -49,6 +49,7 @@ type WorkerHealth struct {
 	LastTickCompleted time.Time
 	Elapsed           time.Duration
 	Stalled           bool
+	ActiveMigration   uint64
 }
 
 // WorkerHealth samples every Worker in site order without acquiring simulation
@@ -58,7 +59,7 @@ func (s *Server) WorkerHealth(timeout time.Duration) []WorkerHealth {
 	out := make([]WorkerHealth, len(ws))
 	for i, w := range ws {
 		tick, last := w.progress.last()
-		h := WorkerHealth{ID: w.id, Tick: tick, LastTickCompleted: last}
+		h := WorkerHealth{ActiveMigration: w.arrivals.current.Load(), ID: w.id, Tick: tick, LastTickCompleted: last}
 		if tick != 0 {
 			h.Elapsed = time.Since(last)
 		} else if start := w.progress.started.Load(); start != 0 {
