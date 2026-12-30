@@ -16,9 +16,14 @@ type HandoffStats struct {
 	Processing, MaxProcessing time.Duration
 
 	// SlotWait covers contended waits for this Worker's own execution slot.
-	// Attempts to acquire a peer's slot never block.
 	SlotWaits             uint64
 	SlotWait, MaxSlotWait time.Duration
+
+	// PriorityWait covers bounded waits for a busy source, including session
+	// moves. PriorityMisses counts waits that ended without acquiring the slot.
+	// On-tick waits are also included in tick wall time.
+	PriorityWaits, PriorityMisses uint64
+	PriorityWait, MaxPriorityWait time.Duration
 }
 
 // TakeHandoffStats returns and resets interval counters on the Worker tick.
@@ -31,10 +36,14 @@ func (w *Worker) TakeHandoffStats() HandoffStats {
 }
 
 func (w *Worker) lockExecutionSlot() {
-	if w.gate.TryLock() {
+	turn := w.pair.Load()
+	if turn == nil && w.gate.TryLock() {
 		return
 	}
 	start := time.Now()
+	if turn != nil && turn.source == w {
+		w.yieldToTransfer(turn)
+	}
 	w.gate.Lock()
 	elapsed := time.Since(start)
 	w.handoffStats.SlotWaits++

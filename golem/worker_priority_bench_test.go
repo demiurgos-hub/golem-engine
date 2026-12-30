@@ -32,7 +32,8 @@ func BenchmarkWorkerHandoffPressure(b *testing.B) {
 			ctx, cancel := context.WithCancel(b.Context())
 			defer cancel()
 			var latency [3][]time.Duration
-			var wall, overhead []time.Duration
+			var wall, overhead, waits []time.Duration
+			var misses uint64
 			var first, last time.Time
 			var work time.Duration
 			var peak, overruns, completed int
@@ -85,7 +86,12 @@ func BenchmarkWorkerHandoffPressure(b *testing.B) {
 				work = time.Since(start)
 			})
 			dst.OnTickEnd(func(tick uint64, elapsed time.Duration) {
+				stats := dst.TakeHandoffStats()
 				if tick > 1 {
+					if stats.PriorityWaits != 0 {
+						waits = append(waits, stats.PriorityWait)
+						misses += stats.PriorityMisses
+					}
 					last = time.Now()
 					if first.IsZero() {
 						first = last
@@ -130,6 +136,9 @@ func BenchmarkWorkerHandoffPressure(b *testing.B) {
 			}
 			reportDurations(b, "dst-tick", wall)
 			reportDurations(b, "dst-extra", overhead)
+			reportDurations(b, "priority-wait", waits)
+			b.ReportMetric(float64(len(waits)), "priority-waits")
+			b.ReportMetric(float64(misses), "priority-misses")
 			b.ReportMetric(float64(missing), "unresolved")
 			b.ReportMetric(float64(peak), "peak-teleports")
 			b.ReportMetric(float64(overruns), "dst-overruns")

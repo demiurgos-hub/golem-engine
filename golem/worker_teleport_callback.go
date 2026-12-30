@@ -10,8 +10,10 @@ import (
 // success on the destination tick, or after rejection on the source tick.
 // The entity is nil if its original lifetime ended. Use the supplied Worker,
 // never mutable state from the submitting Worker. Shutdown discards pending work.
-// Repeated contention can shift the destination's next tick by up to one
-// eighth of a period. The simulation timestep stays fixed.
+// On contention the destination first retries without blocking and may
+// shift its next deadline by up to one eighth of a period. After two busy
+// ticks it can wait for a progressing source for up to two tick periods
+// (capped at 100 ms). This can overrun a tick. The timestep stays fixed.
 func (w *Worker) TeleportOnTick(entityID int64, target TeleportTarget, done func(*Worker, Entity, error)) error {
 	if done == nil {
 		return errors.New("golem: missing teleport callback")

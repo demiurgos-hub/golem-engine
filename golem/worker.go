@@ -69,8 +69,9 @@ type Worker struct {
 	partition       *Partitioner
 	reach           interest.Reach
 	footprint       footprintState
-	// Transfers claim both execution slots between frames. Never wait on a peer.
-	gate           sync.Mutex
+	// Only disjoint pairs may wait for a contended transfer.
+	gate           executionSlot
+	pair           atomic.Pointer[transferTurn]
 	sessionMu      sync.RWMutex // admission and tick-owned session membership
 	admitting      map[int64]struct{}
 	audience       *audiencePass
@@ -202,6 +203,7 @@ func NewPartitionedServer(cfg ServerConfig, c PartitionConfig) (*Server, error) 
 		local.gateway = g
 		local.World = s.World
 		w := &Worker{Server: local, id: WorkerID(id), partition: p,
+			gate:          make(executionSlot, 1),
 			audience:      new(audiencePass),
 			streamWakes:   golemnet.StreamWakes{UntilFlush: true},
 			localSessions: make(map[int64]*sessionRoute), inbox: newReplicaQueue(),
@@ -354,6 +356,8 @@ func (s *Server) runSimulations(ctx context.Context) error {
 }
 
 func (w *Worker) run(ctx context.Context) error {
+	w.schedule.stop = ctx.Done()
+	defer w.finishTransferTurn()
 	interval := time.Second / time.Duration(w.config.TickRate)
 	// Spread initial ticks across one period to avoid simultaneous network
 	// bursts. Keep accepting handoffs during startup, even at low tick rates.
@@ -393,6 +397,15 @@ func (w *Worker) run(ctx context.Context) error {
 				deadline = deadline.Add(lag / interval * interval)
 			}
 			w.lockExecutionSlot()
+			// A continuously overdue timer competes with the offer channel.
+			// Admit the queued prefix before retrying so a priority turn can
+			// also serve the teleports submitted alongside session moves.
+			if n := min(len(w.transfers), cap(w.transfers)-len(w.pending)); n > 0 {
+				for range n {
+					w.pending[<-w.transfers] = true
+				}
+				w.counters.waiting.Store(int64(len(w.pending)))
+			}
 			w.acceptPending()
 			err := w.step(interval.Seconds(), interval)
 			w.gate.Unlock()
@@ -453,6 +466,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	s.drainAsyncCallbacks()
 	if w.partition != nil {
 		w.drainSessionMoves()
+		w.finishTransferTurn()
 	}
 	s.drainMessages()
 	w.drainRequests()

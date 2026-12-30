@@ -1,5 +1,5 @@
 ---
-description: Single-process partitioning with independent Worker ticks, bounded timing adjustments for contended transfers, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion.
+description: Single-process partitioning with independent Worker ticks, bounded priority waits and timing adjustments for contended transfers, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion.
 globs:
   - golem/partition*.go
   - golem/snapshot*.go
@@ -25,6 +25,8 @@ Use `MoveSession` for known sites and `MoveSessionToEntity` for a particular ent
 After consecutive failed attempts to acquire a progressing source's slot, adjust only the destination's next real tick. Use the relative site order to separate reciprocal retries, even for sites of the same parity. Choose the lowest qualifying source deterministically when several contend. Keep the simulation step fixed. Bound the adjustment to one eighth of a period per tick and the total offset to half a period. Use absolute deadlines and coalesce overdue ticks. Stalled sources, stale targets and split snapshot cuts must not drive adjustments. Check the real loops with `TestWorkerContendedCallbacks` and measure tick work separately from spacing and callback latency.
 
 Try each stride in both directions. When advancing a deadline, preserve at least one eighth of the remaining idle time so the destination can also serve as a source. Check one-way and reciprocal moves with `TestWorkerNarrowTransferWindows`, including 19.4 ms of work per 20 ms period.
+
+After two busy attempts on distinct destination ticks, a transfer may wait for a progressing source even when the destination is over budget. Share one such wait per local tick across crossings, teleports and session moves. Reserve disjoint Worker pairs in site order and pass the execution slot directly to a queued waiter. Limit each wait to two periods capped at 100 ms and interrupt it on shutdown. After timeout, wait for new source progress before promoting another offer from that source. Vary retry timing for very long ticks. Allow the source to yield for up to 1 ms for the rest of the batch. Release the source slot before completion callbacks and recheck lifetimes, connection state and snapshot cuts after acquiring it. Check `TestPriorityTransferUnderLoad`, `TestPriorityTransferCycle` and `BenchmarkWorkerHandoffPressure`.
 
 Only `TeleportOnTick` offers wait for a real destination tick. Release the source gate before delivering successful completion and keep failed offers reserved until the source tick. Never let a replacement ID receive an old callback. Worker progress advances after all end hooks return.
 
@@ -60,7 +62,7 @@ Internal messages drain after session input and before navigation. Keep inboxes 
 
 Reserve reply capacity on the originating Worker before exposing a command. Poll cancellation and deadlines on ticks. Move callback responsibility with the source lifetime even when a group member moves before completion. A stale source returns to the sender with ErrWorkerSourceStale and a nil entity. Shutdown releases reservations without running gameplay callbacks. Test real generated callers as well as runtime scheduling.
 
-Measure execution-slot waits and between-tick handoffs outside the main tick timer. Include transfers and callbacks that execute during the tick in its wall time. TakeHandoffStats drains one tick-owned interval. Count latency at the source on successful completion, including queueing and retries. Preserve cumulative Worker.Stats when draining an interval.
+Measure waits for the Worker's own slot and between-tick handoffs outside the main tick timer. Include priority waits, transfers and callbacks that execute during the tick in its wall time. TakeHandoffStats drains one tick-owned interval. Count latency at the source on successful completion, including queueing and retries. Preserve cumulative Worker.Stats when draining an interval.
 
 TakeCommandQueueStats measures inbox pressure under the existing inbox lock. Include transferred prefixes in the destination peak, keep reservations at their original Worker, and begin the next interval at the current depth. Sampling an idle Worker must preserve lazy allocation.
 
@@ -76,7 +78,7 @@ Use `Worker.Replicas` to enumerate current detached public views on the tick. Ke
 
 The Gateway retains pending input, resyncs and disconnects on the session route. Notify its current Worker once per drain. A reassignment changes the route epoch and registers any backlog on the new Worker, even on a quick return to the same Worker. Release the notification lock before locking a session or running a callback. Keep ordered replication entries separate from ready input.
 
-Handoffs are direct, including teleports to non-neighbours without a replica. Reserve control queue capacity, claim the two simulation slots only between frames, and never wait for a busy peer. Prepare destination placement before withdrawal. Move the original Go entity once with no ordinary lifecycle hooks. Do not leave live entity references in the old registry's pending events. Move route ownership, known IDs, group membership and eventual feedback tracking with an avatar. The Gateway keeps the connection and per-session queues. Preserve transfer ordering and client revision floors.
+Handoffs are direct, including teleports to non-neighbours without a replica. Reserve control queue capacity and acquire both simulation slots before adoption. Keep the first attempts nonblocking. Prepare destination placement before withdrawal. Move the original Go entity once with no ordinary lifecycle hooks. Do not leave live entity references in the old registry's pending events. Move route ownership, known IDs, group membership and eventual feedback tracking with an avatar. The Gateway keeps the connection and per-session queues. Preserve transfer ordering and client revision floors.
 
 For stable direct reporters, use the interest grid to identify possible border entities. Publish globals and revisit previous subscriptions for exits even when objects leave the overlap. Invalidate previous replica generations on deletion and adoption. Keep publication state only for current or pending peer subscriptions. Replace the cached generation on adoption.
 

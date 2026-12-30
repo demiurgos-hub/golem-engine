@@ -8,6 +8,9 @@ import (
 // Only the destination loop touches its schedule. A busy peer is sampled
 // once per local tick, even when several kinds of offer come from it.
 type workerSchedule struct {
+	stop         <-chan struct{}
+	waited       uint64
+	timeouts     []transferTimeout
 	misses       []slotMiss
 	adjust       bool
 	peer         WorkerID

@@ -37,6 +37,7 @@ type handoff struct {
 	tickResult *teleportResult
 	start      time.Time
 	canceled   atomic.Bool // source deleted a member and owns completion
+	retry      transferRetry
 }
 
 func (h *handoff) complete(err error) {
@@ -61,6 +62,8 @@ func targetPoint(e Entity, t TeleportTarget) Point {
 // Teleport moves a lead and its complete authority group on the authoritative
 // Worker tick. Placement and admission must succeed for every member. Read
 // the single completion asynchronously. Never wait from a tick callback.
+// The destination retries between ticks. Repeated contention can delay its
+// next tick by up to two periods (capped at 100 ms) per priority attempt.
 func (w *Worker) Teleport(id int64, t TeleportTarget) <-chan error {
 	result := make(chan error, 1)
 	h := &handoff{id: id, source: w, target: &t, result: result, start: time.Now()}
@@ -202,7 +205,10 @@ func (h *handoff) release() {
 	}
 }
 
-func (w *Worker) acceptPending() { w.acceptHandoffs(false) }
+func (w *Worker) acceptPending() {
+	w.acceptHandoffs(false)
+	w.finishTransferTurn()
+}
 
 func (w *Worker) removePendingHandoff(h *handoff) {
 	delete(w.pending, h)
@@ -243,8 +249,6 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 	})
 	for _, h := range batch {
 		src := h.source
-		// Only the two participants rendezvous. A busy peer never blocks a
-		// simulation goroutine, including when both peers cross simultaneously.
 		if !src.gate.TryLock() {
 			// A previous landing callback may have overlapped the deletion
 			// of a follower. The lead's lifetime alone cannot detect that.
@@ -252,18 +256,23 @@ func (w *Worker) acceptHandoffs(onTick bool) {
 				w.removePendingHandoff(h)
 				continue
 			}
-			if onTick && w.gateway.authority(h.id).lifetime == h.tickResult.lifetime {
-				// This is a scheduling hint only. The authoritative cut
-				// check below still runs under both gates.
-				c := w.gateway.snapshots.active.Load()
-				if c == nil || (c.progress[w.id].Load() == snapshotFrozen) == (c.progress[src.id].Load() == snapshotFrozen) {
-					w.missedSlot(src)
-				} else {
+			// This is a scheduling hint only. The authoritative cut check
+			// below still runs under both gates, including after a wait.
+			c := w.gateway.snapshots.active.Load()
+			if c != nil && (c.progress[w.id].Load() == snapshotFrozen) != (c.progress[src.id].Load() == snapshotFrozen) {
+				if onTick {
 					w.deferredSlot(src)
 				}
+				w.counters.retries.Add(1)
+				continue
 			}
-			w.counters.retries.Add(1)
-			continue
+			if !w.waitForTransfer(src, &h.retry) {
+				if onTick && !h.canceled.Load() && w.gateway.authority(h.id).lifetime == h.tickResult.lifetime {
+					w.missedSlot(src)
+				}
+				w.counters.retries.Add(1)
+				continue
+			}
 		}
 		// Both gates are held. Crossing the capture boundary would omit or
 		// duplicate the entire group. Leave the offer and its reservations intact.

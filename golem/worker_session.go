@@ -16,6 +16,7 @@ type sessionMove struct {
 	epoch               uint64
 	target              workerMessageKey
 	done                SessionMoveCallback
+	retry               transferRetry // only the current destination, under its gate
 }
 
 type sessionMoves struct {
@@ -27,8 +28,10 @@ type sessionMoves struct {
 // MoveSession requests relocation of an unbound session from its current
 // Worker tick. An admission error schedules no callback. A successful admission
 // holds further input until done returns. Shutdown discards outstanding moves.
-// Repeated contention can shift the destination's next tick by up to one
-// eighth of a period. The simulation timestep stays fixed.
+// On contention the destination first retries without blocking and may
+// shift its next deadline by up to one eighth of a period. After two busy
+// ticks it can wait for a progressing source for up to two tick periods
+// (capped at 100 ms). This can overrun a tick. The timestep stays fixed.
 func (w *Worker) MoveSession(sessionID int64, to WorkerID, done SessionMoveCallback) error {
 	if w.partition == nil || to < 0 || int(to) >= len(w.gateway.workers) {
 		return ErrWorkerUnavailable
@@ -38,6 +41,7 @@ func (w *Worker) MoveSession(sessionID int64, to WorkerID, done SessionMoveCallb
 
 // MoveSessionToEntity routes a reconnect to the current authority for a
 // published lifetime. It follows handoffs and rejects deletion or ID reuse.
+// Waiting and callback timing follow MoveSession.
 func (w *Worker) MoveSessionToEntity(sessionID, entityID int64, done SessionMoveCallback) error {
 	if w.partition == nil {
 		return ErrWorkerUnavailable
@@ -81,13 +85,13 @@ func (w *Worker) moveUnbound(sid int64, dst *Worker, key workerMessageKey, done 
 	if q.pending == nil {
 		q.pending = make(map[*sessionMove]struct{})
 	}
-	r.move = &sessionMove{w, dst, r, r.epoch, key, done}
+	r.move = &sessionMove{source: w, destination: dst, route: r, epoch: r.epoch, target: key, done: done}
 	q.pending[r.move] = struct{}{}
 	q.active.Store(true)
 	return nil
 }
 
-// The offer is immutable. A source may cancel a closed session even if
+// The routing fields are immutable. A source may cancel a closed session even if
 // its intended destination has stalled. Never hold the list lock over a
 // simulation lock or callback.
 func (m *sessionMove) destinationNow() *Worker {
@@ -117,10 +121,15 @@ func (w *Worker) drainSessionMoves() {
 	for _, m := range batch {
 		src, r := m.source, m.route
 		if src != w && !src.gate.TryLock() {
-			if m.destinationNow() == w {
-				w.missedSlot(src)
+			if m.destinationNow() != w || r.closing() {
+				continue
 			}
-			continue
+			if !w.waitForTransfer(src, &m.retry) {
+				if m.destinationNow() == w && !r.closing() {
+					w.missedSlot(src)
+				}
+				continue
+			}
 		}
 		completed, err := w.trySessionMove(m)
 		if src != w {
@@ -140,16 +149,19 @@ func (w *Worker) drainSessionMoves() {
 	}
 }
 
+func (r *sessionRoute) closing() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed || r.session.IsClosing()
+}
+
 func (w *Worker) trySessionMove(m *sessionMove) (bool, error) {
 	src, r := m.source, m.route
 	if src.localSessions[r.session.ID] != r || r.move != m || r.epoch != m.epoch {
 		return false, nil
 	}
 	dst := m.destinationNow()
-	r.mu.Lock()
-	closed := r.closed || r.session.IsClosing()
-	r.mu.Unlock()
-	if closed || dst == nil {
+	if closed := r.closing(); closed || dst == nil {
 		if src != w {
 			return false, nil
 		}

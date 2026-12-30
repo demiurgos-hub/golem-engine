@@ -31,7 +31,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 - Use `golem.SendRequest(srv.Worker(), ...)` on an ordinary server. Requests run on the owning tick, follow handoffs in order and expire if the entity is deleted. `WorkerMessagingStats()` reports delivery and queue activity.
 - Use `Worker.TakeCommandQueueStats()` to measure peak inbox depth and capacity rejections over a reporting interval, including messages moved by handoffs.
 
-- Call `Worker.TakeHandoffStats()` on the tick to measure transfer latency, incoming batch processing and execution-slot waits over each reporting interval. The main tick timer excludes between-tick handoff processing and slot waits. It includes callback teleports and session moves processed on the tick.
+- Call `Worker.TakeHandoffStats()` on the tick to measure transfer latency, incoming batch processing and execution-slot waits over each reporting interval. `PriorityWaits`, `PriorityWait`, `MaxPriorityWait` and `PriorityMisses` report attempts to wait for a busy source. Tick wall time includes priority waits for callback teleports and session moves. It excludes between-tick transfers and waits for the Worker's own slot.
 
 - On Linux, set `ServerConfig.DedicatedWorkerCores` to give each simulation Worker a separate physical core within the game process. Use `WorkerCPUs` for explicit placement or `GOLEM_WORKER_CPUS` with `ServerConfigFromEnv`. Unsupported layouts log a warning and use normal scheduling.
 
@@ -58,7 +58,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
-- Login moves and callback teleports now retry across a wider range of tick timings to catch short gaps between busy ticks, including simultaneous transfers in opposite directions. Each destination adjusts its timing independently by at most one eighth of a period per tick, keeping the simulation step fixed.
+- Region crossings, teleports and session moves can now complete when busy Workers repeatedly miss each other's tick boundaries. After two nonblocking retries on distinct ticks, the destination can wait for a progressing source once per tick for up to two periods (40 ms at 50 Hz, capped at 100 ms). The source can yield for up to 1 ms between ticks to let the destination finish the batch. A tick may run late. The simulation step stays fixed.
+- Disconnecting during a pending login move no longer triggers a timing adjustment for the abandoned move.
 - Deleting a lead or a group member during a teleport now frees the destination queue entry even when the source stays busy. The destination skips canceled arrivals before scheduling a retry, including when a group member disappears during an earlier landing callback.
 - Frequent snapshots no longer prevent a pending `TeleportOnTick` from finding a free source tick. Transfers still wait when only one region has captured the current snapshot.
 - Sessions moving between regions now clear previously removed views reliably, including private avatar state after takeover or unbinding.

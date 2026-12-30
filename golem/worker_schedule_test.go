@@ -526,11 +526,19 @@ func runContendedCallbacks(t *testing.T, n, from, to int, direction string, busy
 		}
 		var last time.Duration
 		w.OnTickStart(func(tick uint64) {
-			offset := time.Since(start) - period*time.Duration(tick) - period*time.Duration(i)/time.Duration(n)
+			// A priority handoff may consume part of this tick before the
+			// start hook, or overrun it. Only the scheduled phase is bounded.
+			offset := w.schedule.offset
+			if w.handoffStats.PriorityWaits == 0 && w.handoffStats.SlotWaits == 0 {
+				actual := time.Since(start) - period*time.Duration(tick) - period*time.Duration(i)/time.Duration(n)
+				if actual != offset {
+					t.Errorf("worker %d tick %d unexpected offset %v, scheduled %v", i, tick, actual, offset)
+				}
+			}
 			if offset > period/2 || offset < -period/2 || offset-last > period/8 || last-offset > period/8 {
 				t.Errorf("worker %d tick %d offset %v after %v", i, tick, offset, last)
 			}
-			if direction == "stalled" && offset != 0 {
+			if direction == "stalled" && (offset != 0 || w.handoffStats.PriorityWaits != 0) {
 				t.Errorf("shifted for stalled peer %v", offset)
 			}
 			last = offset
