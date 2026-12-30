@@ -46,6 +46,11 @@ message EntityRemoved {
 }
 
 message EntityUpdate {
+{{- if $envelopes.Entity.Movement}}
+  // Transient network metadata. A zero mask marks a full baseline.
+  uint64 movement_mask = 2046;
+  uint64 movement_tick = 2047;
+{{- end}}
   oneof payload {
 {{- range $envelopes.Entity.Variants}}
     {{.MessageType}} {{.SnakeName}} = {{.Tag}};

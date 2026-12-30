@@ -675,7 +675,7 @@ func (r *Registry) preparePolledDeltaLocked(
 	}
 	deltaEnt, hasDelta := e.(ReplicationDeltaEntity)
 	if !hasDelta {
-		pubRaw, err := scoped.PublicFullUpdate()
+		pubRaw, err := ReplicationFull(e, true)
 		if err != nil {
 			return slab, 0, 0, 0, 0, false, false, err
 		}

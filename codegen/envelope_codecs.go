@@ -14,7 +14,11 @@ func writeGoEnvelope(b *strings.Builder, layout schema.EnvelopeLayout) {
 	w("type is%sPayload interface { is%sPayload() }", name, name)
 	w("")
 	w("// %s wraps one protocol payload.", name)
-	w("type %s struct { Payload is%sPayload }", name, name)
+	if layout.Movement {
+		w("type %s struct { Payload is%sPayload; MovementTick, MovementMask uint64 }", name, name)
+	} else {
+		w("type %s struct { Payload is%sPayload }", name, name)
+	}
 	for _, v := range layout.Variants {
 		w("")
 		w("type %s_%s struct { %s *%s }", name, v.MessageType, v.MessageType, v.MessageType)
@@ -48,16 +52,29 @@ func writeGoEnvelope(b *strings.Builder, layout schema.EnvelopeLayout) {
 	w("\t\treturn nil")
 	w("\t}")
 	w("\t_out := make([]byte, 0, pb.SizeUvarint(uint64(_tag<<3|2))+pb.SizeUvarint(uint64(len(_inner)))+len(_inner))")
-	w("\treturn pb.AppendFramedMessage(_out, _tag, _inner)")
+	if layout.Movement {
+		w("\t_out = pb.AppendFramedMessage(_out, _tag, _inner)")
+		w("\tif m.MovementTick != 0 { _out = pb.AppendUint64(pb.AppendTag(_out, 2047, 0), m.MovementTick); if m.MovementMask != 0 { _out = pb.AppendUint64(pb.AppendTag(_out, 2046, 0), m.MovementMask) } }")
+		w("\treturn _out")
+	} else {
+		w("\treturn pb.AppendFramedMessage(_out, _tag, _inner)")
+	}
 	w("}")
 	w("")
 	w("// Unmarshal decodes the envelope from protobuf wire format.")
 	w("func (m *%s) Unmarshal(data []byte) (retErr error) {", name)
 	w("\tdefer func() { if r := recover(); r != nil { retErr = fmt.Errorf(\"pb: decode %s: %%v\", r) } }()", name)
+	if layout.Movement {
+		w("\tm.MovementTick, m.MovementMask = 0, 0")
+	}
 	w("\trd := pb.NewReader(data)")
 	w("\tfor !rd.Done() {")
 	w("\t\tfield, wire := rd.Tag()")
 	w("\t\tswitch field {")
+	if layout.Movement {
+		w("\t\tcase 2047: m.MovementTick = rd.Uint64()")
+		w("\t\tcase 2046: m.MovementMask = rd.Uint64()")
+	}
 	for _, v := range layout.Variants {
 		w("\t\tcase %d:", v.Tag)
 		w("\t\t\tsub := &%s{}", v.MessageType)
@@ -74,6 +91,9 @@ func writeGoEnvelope(b *strings.Builder, layout schema.EnvelopeLayout) {
 func writeJSEnvelope(b *strings.Builder, layout schema.EnvelopeLayout, encode bool) {
 	w := func(f string, args ...any) { fmt.Fprintf(b, f+"\n", args...) }
 	w("export class %s {", layout.Name)
+	if layout.Movement {
+		w("  movementTick?: number; movementMask?: bigint;")
+	}
 	for _, v := range layout.Variants {
 		w("  %s?: %s;", schema.SnakeToCamel(v.SnakeName), v.MessageType)
 	}
@@ -93,6 +113,10 @@ func writeJSEnvelope(b *strings.Builder, layout schema.EnvelopeLayout, encode bo
 		w("    while (!r.done) {")
 		w("      const t = r.tag();")
 		w("      switch (t.field) {")
+		if layout.Movement {
+			w("        case 2047: m.movementTick = r.uint64(); break;")
+			w("        case 2046: m.movementMask = r.uint64BigInt(); break;")
+		}
 		for _, v := range layout.Variants {
 			w("        case %d: m.%s = %s.decode(r.bytes()); break;", v.Tag, schema.SnakeToCamel(v.SnakeName), v.MessageType)
 		}
@@ -109,6 +133,9 @@ func writeCSEnvelope(b *strings.Builder, layout schema.EnvelopeLayout, encode bo
 	w := func(f string, args ...any) { fmt.Fprintf(b, f+"\n", args...) }
 	w("    public sealed class %s", layout.Name)
 	w("    {")
+	if layout.Movement {
+		w("        public ulong MovementTick { get; set; }\n        public ulong MovementMask { get; set; }")
+	}
 	for _, v := range layout.Variants {
 		w("        public %s %s { get; set; }", v.MessageType, schema.SnakeToPascal(v.SnakeName))
 	}
@@ -132,6 +159,10 @@ func writeCSEnvelope(b *strings.Builder, layout schema.EnvelopeLayout, encode bo
 		w("                var tag = r.Tag();")
 		w("                switch (tag.Field)")
 		w("                {")
+		if layout.Movement {
+			w("                    case 2047: m.MovementTick = r.Uint64(); break;")
+			w("                    case 2046: m.MovementMask = r.Uint64(); break;")
+		}
 		for _, v := range layout.Variants {
 			w("                    case %d: m.%s = %s.Decode(r.Bytes()); break;", v.Tag, schema.SnakeToPascal(v.SnakeName), v.MessageType)
 		}

@@ -156,6 +156,10 @@ type ServerConfig struct {
 	// whose start tick the game replicates. Clients that predate it skip the
 	// frame. WireTick reads this clock across all Workers.
 	SendServerTicks bool
+
+	// SendMovementSamples enables timing for generated movement_sample groups
+	// and implies SendServerTicks. Compact timing requires a capable client.
+	SendMovementSamples bool
 	// WorldSnapshotExclude lists world data names omitted from the connect
 	// snapshot. Entries remain in Server.World; callers own on-demand delivery
 	// (typically via SendWorldData / SendStoredWorldData). NewServer copies and
@@ -476,6 +480,9 @@ type ReplicationStats struct {
 // Session lifecycle hooks (OnConnect, OnMessage, OnDisconnect) are queued
 // from connection goroutines and dispatched on the tick goroutine.
 func newRuntime(cfg ServerConfig) *Server {
+	if cfg.SendMovementSamples {
+		cfg.SendServerTicks = true
+	}
 	cfg.WorkerCPUs = slices.Clone(cfg.WorkerCPUs)
 	if cfg.TickRate <= 0 {
 		cfg.TickRate = 20
@@ -3705,7 +3712,7 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 		if d, ok := e.(registry.ReplicationDeltaEntity); ok && mask != 0 {
 			raw, err = d.MarshalDeltaMask(mask)
 		} else {
-			raw, err = e.FullUpdate()
+			raw, err = registry.ReplicationFull(e, false)
 		}
 		if err != nil {
 			return nil, false, err
@@ -3732,7 +3739,7 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 		}
 		raw, err = d.MarshalDeltaMask(pubMask)
 	} else {
-		raw, err = scoped.PublicFullUpdate()
+		raw, err = registry.ReplicationFull(e, true)
 	}
 	if err != nil {
 		return nil, false, err

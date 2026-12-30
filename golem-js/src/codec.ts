@@ -128,6 +128,18 @@ export class PbReader {
   uint32(): number { return this._uvarint() >>> 0; }
   uint64(): number { return this._varint64(); }
 
+  /** Read an exact 64-bit field mask, including bits above Number precision. */
+  uint64BigInt(): bigint {
+    let value = 0n;
+    for (let shift = 0n; shift <= 63n; shift += 7n) {
+      const b = this._view.getUint8(this._pos++);
+      if (shift === 63n && b > 1) throw new Error("pb: uint64 overflow");
+      value |= BigInt(b & 127) << shift;
+      if (b < 128) return value;
+    }
+    throw new Error("pb: uint64 overflow");
+  }
+
   sint32(): number {
     const v = this._uvarint();
     return (v >>> 1) ^ -(v & 1);

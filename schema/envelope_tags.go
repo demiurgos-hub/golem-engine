@@ -53,6 +53,10 @@ func eventEnvelopeTags(events []EventData) []namedEnvelopeTag {
 func validateProtocolLayout(layout ProtocolLayout) error {
 	for _, envelope := range []EnvelopeLayout{layout.Entity, layout.Command, layout.Event} {
 		occupied := make(map[int]string, len(envelope.Variants))
+		if envelope.Movement {
+			occupied[2046] = "movement_mask"
+			occupied[2047] = "movement_tick"
+		}
 		for _, explicit := range []bool{false, true} {
 			for _, v := range envelope.Variants {
 				if v.Explicit != explicit {

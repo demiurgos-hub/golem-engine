@@ -12,11 +12,12 @@ import (
 
 // SchemaFile is the YAML model for one entity schema (e.g. schemas/entities/player.yaml).
 type SchemaFile struct {
-	Entity     string       `yaml:"entity"`
-	Tag        *int         `yaml:"tag"`                  // optional EntityUpdate state tag; delta uses tag+1
-	Global     bool         `yaml:"global"`               // true = always replicated to every client (bypasses FOI)
-	Persistent *bool        `yaml:"persistent,omitempty"` // nil = default true; false = omit from snapshots
-	Collider   *ColliderDef `yaml:"collider,omitempty"`   // optional; bake-time / runtime only (not on the wire)
+	Entity         string       `yaml:"entity"`
+	Tag            *int         `yaml:"tag"`                       // optional EntityUpdate state tag; delta uses tag+1
+	Global         bool         `yaml:"global"`                    // true = always replicated to every client (bypasses FOI)
+	Persistent     *bool        `yaml:"persistent,omitempty"`      // nil = default true; false = omit from snapshots
+	Collider       *ColliderDef `yaml:"collider,omitempty"`        // optional; bake-time / runtime only (not on the wire)
+	MovementSample []string     `yaml:"movement_sample,omitempty"` // presence includes native position
 	// SnapshotReuse lets snapshot captures reuse the encoded state of an
 	// unchanged entity of this type (golem.ServerConfig.ReuseSnapshotRecords).
 	// Only persistent types may set it; their generated code then copies
@@ -110,6 +111,7 @@ type EntityData struct {
 	Persistent      bool                // false = omit this entity type from world snapshots
 	SnapshotReuse   bool                // generated entity implements snapshot.ReusableRecord
 	Collider        *ColliderData       // optional schema collider; not part of wire/snapshot state
+	MovementMask    uint64              // public movement fields, including position, or zero when disabled
 	Physics         *PhysicsBindingData // optional physics writer bindings to ordinary explicit vars
 	AllVars         []VarInfo
 	TickVars        []VarInfo
@@ -722,6 +724,10 @@ func BuildEntityData(sf SchemaFile, dimensions int, customTypes map[string]Custo
 		ed.CustomTypeNames = append(ed.CustomTypeNames, name)
 	}
 
+	ed.MovementMask, err = movementMask(ed, sf.MovementSample)
+	if err != nil {
+		log.Fatal(err)
+	}
 	ed.Physics, err = ResolvePhysicsBindings(ed)
 	if err != nil {
 		log.Fatal(err)

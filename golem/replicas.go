@@ -337,14 +337,14 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 			s.State = w.sealReplica(a.Golem_AppendFullUpdate(w.replicaBuffer(), true))
 		}
 	} else {
-		data, err := e.FullUpdate()
+		data, err := registry.ReplicationFull(e, false)
 		if err != nil {
 			return nil, err
 		}
 		s.full = slices.Clone(data)
 		s.State = s.full
 		if private {
-			data, err = scoped.PublicFullUpdate()
+			data, err = registry.ReplicationFull(e, true)
 			if err != nil {
 				return nil, err
 			}

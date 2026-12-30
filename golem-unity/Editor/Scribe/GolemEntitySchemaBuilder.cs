@@ -23,6 +23,7 @@ namespace GolemEngine.Unity.Editor
         public string EntityName;
         public bool Global;
         public bool Persistent = true;
+        public string[] MovementSample;
         public string RelativePath;
         public readonly List<GolemEntityVarModel> Vars = new List<GolemEntityVarModel>();
         public readonly List<string> Errors = new List<string>();
@@ -79,6 +80,7 @@ namespace GolemEngine.Unity.Editor
             model.EntityName = entityAttr.Name;
             model.Global = entityAttr.Global;
             model.Persistent = entityAttr.Persistent;
+            model.MovementSample = entityAttr.MovementSample;
             model.RelativePath = GolemScribePaths.CombineRelative(entitySchemaDir, GolemScribeNaming.EntitySchemaFileName(model.EntityName));
 
             var reserved = dimensions == 3 ? Reserved3D : Reserved2D;
@@ -171,6 +173,15 @@ namespace GolemEngine.Unity.Editor
             }
 
             model.Vars.Sort((a, b) => a.Tag.CompareTo(b.Tag));
+            if (model.MovementSample != null)
+            {
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var name in model.MovementSample)
+                    if (!seen.Add(name) || !model.Vars.Any(v => v.SnakeName == name && v.SyncYaml == "tick"))
+                        model.Errors.Add($"movement_sample '{name}' must name a unique tick field.");
+                if (dimensions + model.Vars.Count(v => v.SyncYaml == "tick") > 64)
+                    model.Errors.Add("movement_sample requires a 64-bit delta mask.");
+            }
             GolemPhysicsBindingValidation.Validate(model, dimensions);
             return model;
         }
@@ -196,6 +207,13 @@ namespace GolemEngine.Unity.Editor
             if (!model.Persistent)
             {
                 lines.Add("persistent: false");
+            }
+
+            if (model.MovementSample != null)
+            {
+                lines.Add(model.MovementSample.Length == 0 ? "movement_sample: []" : "movement_sample:");
+                foreach (var name in model.MovementSample)
+                    lines.Add("  - " + GolemYamlWriter.FormatScalar(name));
             }
 
             lines.Add("vars:");

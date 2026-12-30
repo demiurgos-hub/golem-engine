@@ -13,6 +13,7 @@ type EnvelopeVariant struct {
 type EnvelopeLayout struct {
 	Name     string
 	Variants []EnvelopeVariant
+	Movement bool // optional timing fields outside the EntityUpdate oneof
 }
 
 // ProtocolLayout holds resolved envelope layouts for all schema message families.
@@ -62,6 +63,12 @@ func allocateProtocolLayout(entities []EntityData, commands []CommandData, event
 		Command: allocateEnvelope("ClientMessage", commandEnvelopeTags(commands), "Command", "command", false),
 		Event:   allocateEnvelope("ServerEvent", eventEnvelopeTags(events), "Event", "event", false),
 		World:   EnvelopeLayout{Name: "WorldUpdate"},
+	}
+	for _, e := range entities {
+		if e.MovementMask != 0 {
+			layout.Entity.Movement = true
+			break
+		}
 	}
 	for i, world := range worlds {
 		tag := world.UpdateTag
