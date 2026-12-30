@@ -1,6 +1,7 @@
 package box3d
 
 import (
+	"errors"
 	"fmt"
 
 	b "github.com/demiurgos-hub/box3d-go"
@@ -150,10 +151,39 @@ func (s *motionContactState) policyEndpoint(w *World, values []p.ContactEvent, c
 	return values, nil
 }
 
+// A sweep is optional timing information for a parked solid. Never use a
+// partial list of intervals or infer separation from a failed calculation.
+// Explicit motion policies still require the complete trajectory.
+func (w *World) policySweep(ma, mz ColliderMotion, parked bool, buf []ContactInterval) (intervals []ContactInterval, sampleOnly bool, err error) {
+	rotating := ma.Start.Rotation != ma.End.Rotation || mz.Start.Rotation != mz.End.Rotation
+	pair := p.ContactPair{A: ma.Collider, B: mz.Collider, Kind: p.SolidContact}
+	if parked && (rotating || w.solverPair(pair)) {
+		return nil, true, nil
+	}
+	r, err := w.ColliderMotionIntervals(ma, mz, .00001, buf)
+	if err == nil && r.Incomplete && r.Total <= 16384 {
+		buf = make([]ContactInterval, r.Total)
+		r, err = w.ColliderMotionIntervals(ma, mz, .00001, buf)
+	}
+	if err != nil {
+		if parked && (errors.Is(err, b.ErrMotionCastConvergence) || errors.Is(err, b.ErrMotionIntervalLimit)) {
+			return nil, true, nil
+		}
+		return nil, false, fmt.Errorf("physics3d: policy contact intervals incomplete: %w", err)
+	}
+	if r.Incomplete {
+		if parked {
+			return nil, true, nil
+		}
+		return nil, false, fmt.Errorf("%w: policy contact interval capacity", p.ErrUnsupported)
+	}
+	return buf[:r.Count], false, nil
+}
+
 func (s *motionContactState) policyBoundaries(w *World, motion contactMotion, current map[p.ContactPair]p.ContactEvent) ([]motionSensorBoundary, error) {
 	var boundaries []motionSensorBoundary
-	intervals := make([]ContactInterval, 16)
-	for pair := range s.policy {
+	buf := make([]ContactInterval, 16)
+	for pair, policy := range s.policy {
 		event := p.ContactEvent{Pair: pair}
 		if !w.policyPairEnabled(pair) {
 			if old, ok := current[pair]; ok {
@@ -168,11 +198,13 @@ func (s *motionContactState) policyBoundaries(w *World, motion contactMotion, cu
 		a, z := w.colliders[pair.A], w.colliders[pair.B]
 		event.OwnerA, event.OwnerB = a.desc.Owner, z.desc.Owner
 		ma, mz := motion(pair.A, a), motion(pair.B, z)
-		rotating := ma.Start.Rotation != ma.End.Rotation || mz.Start.Rotation != mz.End.Rotation
-		if s.policy[pair].fromParking() && (rotating || w.solverPair(pair)) {
-			// Even a kinematic platform can exhaust rotational interval
-			// refinement against a parked body. Test the sampled endpoint
-			// before any later impact, and keep sweeps for pure translation.
+		intervals, sampleOnly, err := w.policySweep(ma, mz, policy.fromParking(), buf)
+		if err != nil {
+			return nil, err
+		}
+		if sampleOnly {
+			// A later impact may already have moved the live bodies. Query
+			// only the observed poses at the end of this sample.
 			ma.Start, mz.Start = ma.End, mz.End
 			hit, err := w.castColliderMotion(ma, mz, .00001, p.IncludeBackfaces)
 			if err != nil {
@@ -187,21 +219,11 @@ func (s *motionContactState) policyBoundaries(w *World, motion contactMotion, cu
 			}
 			continue
 		}
-		r, err := w.ColliderMotionIntervals(ma, mz, .00001, intervals)
-		if err == nil && r.Incomplete && r.Total <= 16384 {
-			intervals = make([]ContactInterval, r.Total)
-			r, err = w.ColliderMotionIntervals(ma, mz, .00001, intervals)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("physics3d: policy contact intervals incomplete: %w", err)
-		}
-		if r.Incomplete {
-			return nil, fmt.Errorf("%w: policy contact interval capacity", p.ErrUnsupported)
-		}
-		if _, active := current[pair]; active && (r.Count == 0 || intervals[0].Enter.Fraction > 0) {
+		buf = intervals[:cap(intervals)]
+		if _, active := current[pair]; active && (len(intervals) == 0 || intervals[0].Enter.Fraction > 0) {
 			boundaries = append(boundaries, motionSensorBoundary{0, false, event})
 		}
-		for _, interval := range intervals[:r.Count] {
+		for _, interval := range intervals {
 			enter, exit := event, event
 			enter.Point, enter.Normal, enter.Depth = interval.Enter.PointA, interval.Enter.Normal, interval.Enter.Depth
 			exit.Point, exit.Normal, exit.Depth = interval.Exit.PointA, interval.Exit.Normal, interval.Exit.Depth

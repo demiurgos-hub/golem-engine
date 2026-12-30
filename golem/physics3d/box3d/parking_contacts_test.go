@@ -214,6 +214,73 @@ func TestParkOnRotatingPlatform(t *testing.T) {
 	}
 }
 
+// A sliding triangle edge can pass too close to the round end of a
+// capsule to resolve a fractional contact time in float32.
+func TestParkCapsuleOnSlidingMesh(t *testing.T) {
+	for _, seed := range []int64{8, 24, 32, 42} {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			cfg := p.DefaultConfig()
+			cfg.TickRate = 50
+			w, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			r := rand.New(rand.NewSource(seed))
+			mesh := p.ShapeDesc{Kind: p.TriangleMesh}
+			for i := range 9 {
+				for j := range 9 {
+					mesh.Vertices = append(mesh.Vertices, p.Vec3{X: float32(i-4) * 1.5, Y: r.Float32() * .1, Z: float32(j-4) * 1.5})
+				}
+			}
+			for i := range 8 {
+				for j := range 8 {
+					a := uint32(i*9 + j)
+					mesh.Indices = append(mesh.Indices, a, a+1, a+9, a+9, a+1, a+10)
+				}
+			}
+			deck := parkingBody(t, w, p.Kinematic, 0, mesh)
+			h := parkingBody(t, w, p.FreeDynamic, .45, p.ShapeDesc{Kind: p.Capsule, PointA: p.Vec3{X: -.5}, PointB: p.Vec3{X: .5}, Radius: .3})
+			pose := p.Identity()
+			pose.Position = p.Vec3{X: r.Float32()*2 + .5, Y: .45, Z: r.Float32()*4 - 2}
+			if err = w.SetPose(h, pose); err != nil {
+				t.Fatal(err)
+			}
+			for range 60 {
+				parkingStep(t, w)
+			}
+			v := p.Vec3{X: 6 * (r.Float32() + .5), Z: 6 * (r.Float32() - .5)}
+			if err = w.SetVelocity(deck, v, p.Vec3{}); err != nil {
+				t.Fatal(err)
+			}
+			parkingStep(t, w)
+			if len(w.tracker.Current()) != 1 {
+				t.Fatal("missing initial support")
+			}
+			parkBody(t, w, h)
+			var separated, reentered bool
+			for range 25 {
+				for _, e := range parkingStep(t, w) {
+					if e.Force != (p.Vec3{}) {
+						t.Fatal("artificial force", e)
+					}
+					if e.Phase == p.Exit {
+						separated = true
+					}
+					if separated && e.Phase == p.Enter {
+						reentered = true
+					}
+				}
+			}
+			// In this scene the failed sweep spans the return to contact.
+			// Discarding the sample would miss the first confirmed overlap.
+			if seed == 8 && !reentered {
+				t.Fatal("lost contact with the sliding mesh")
+			}
+		})
+	}
+}
+
 func TestParkStackOnMesh(t *testing.T) {
 	for _, seed := range []int64{3, 4, 8, 13} {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
