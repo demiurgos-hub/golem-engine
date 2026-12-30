@@ -1338,7 +1338,7 @@ namespace GolemEngine.Unity
 
         private void HandleMessage(byte[] bytes) => HandleStream(bytes, ServerTickClock.NowMs);
 
-        private void ObserveTick(byte[] bytes, double arrival)
+        private void ObserveTick(byte[] bytes, double arrival, int generation)
         {
             var reader = new PbReader(bytes);
             ulong tick = 0;
@@ -1353,6 +1353,18 @@ namespace GolemEngine.Unity
             if (rate <= 0) return;
             _streamTick = tick;
             if (rate != _clock.TickRate || tick >= _clock.Tick) _clock.Observe(tick, rate, arrival);
+            List<byte[]> held;
+            lock (_spaceGate)
+            {
+                if (_spaceTransitionOpen || _heldBatches.Count == 0) return;
+                held = _heldBatches;
+                ClearSpaceTransitionLocked();
+            }
+            foreach (var batch in held)
+            {
+                if (generation != CurrentGeneration()) return;
+                HandleCompactStateBatch(batch, generation);
+            }
         }
 
         private void HandleStream(byte[] bytes, double arrival)
@@ -1387,7 +1399,7 @@ namespace GolemEngine.Unity
                 switch (tag.Field)
                 {
                     case 7 when tag.Wire == 2:
-                        ObserveTick(reader.Bytes(), arrival);
+                        ObserveTick(reader.Bytes(), arrival, generation);
                         break;
                     case 1:
                         var update = _decodeEntityUpdate(reader.Bytes());
@@ -1511,7 +1523,8 @@ namespace GolemEngine.Unity
             var overflow = false;
             lock (_spaceGate)
             {
-                if (_spaceTransitionOpen)
+                // Wait for a full-width epoch when the first datagram overtakes the clock.
+                if (_spaceTransitionOpen || (IsTimed(bytes) && _clock.TickRate == 0))
                 {
                     if (_heldBatches.Count >= MaxHeldSpaceTransitionBatches ||
                         _heldBytes + bytes.Length > MaxHeldSpaceTransitionBytes)
@@ -1707,11 +1720,17 @@ namespace GolemEngine.Unity
                     int n = (bytes[i + 2] & (i == 0 ? 127 : 255)) * 256 + bytes[i + 3];
                     i += 4;
                     if (n == 0 || n > end - i) return;
-                    var record = new byte[n];
-                    Buffer.BlockCopy(bytes, i, record, 0, n);
-                    if (age != 0 && Entities is ITimedEntityManager timed)
-                        timed.ApplyTimedCompactUpdate(record, batch, age == 65535 || (ulong)age > batch ? 0 : batch - (ulong)age + 1);
-                    else compactEntities.ApplyCompactUpdate(record);
+                    if (Entities is ITimedEntityManager timed)
+                    {
+                        var sample = age == 0 || age == 65535 || (ulong)age > batch ? 0 : batch - (ulong)age + 1;
+                        timed.ApplyTimedCompactUpdate(bytes, i, n, age == 0 ? 0 : batch, sample);
+                    }
+                    else
+                    {
+                        var record = new byte[n];
+                        Buffer.BlockCopy(bytes, i, record, 0, n);
+                        compactEntities.ApplyCompactUpdate(record);
+                    }
                     i += n;
                 }
                 return;

@@ -8,13 +8,25 @@ namespace GolemEngine.Unity
     {
         private readonly byte[] _buffer;
         private int _position;
+        private readonly int _end;
 
         public PbReader(byte[] buffer)
         {
             _buffer = buffer ?? Array.Empty<byte>();
+            _end = _buffer.Length;
         }
 
-        public bool Done => _position >= _buffer.Length;
+        /// <summary>Read one borrowed record without copying its batch or reading into the next record.</summary>
+        public PbReader(byte[] buffer, int offset, int length)
+        {
+            _buffer = buffer ?? throw new ArgumentNullException(nameof(buffer));
+            if (offset < 0 || offset > buffer.Length) throw new ArgumentOutOfRangeException(nameof(offset));
+            if (length < 0 || length > buffer.Length - offset) throw new ArgumentOutOfRangeException(nameof(length));
+            _position = offset;
+            _end = offset + length;
+        }
+
+        public bool Done => _position >= _end;
 
         public (int Field, int Wire) Tag()
         {
@@ -106,8 +118,8 @@ namespace GolemEngine.Unity
 
         public byte[] Remaining()
         {
-            var bytes = Slice(_position, _buffer.Length - _position);
-            _position = _buffer.Length;
+            var bytes = Slice(_position, _end - _position);
+            _position = _end;
             return bytes;
         }
 
@@ -140,7 +152,7 @@ namespace GolemEngine.Unity
         {
             ulong result = 0;
             var shift = 0;
-            while (_position < _buffer.Length && shift < 70)
+            while (_position < _end && shift < 70)
             {
                 var b = _buffer[_position++];
                 result |= (ulong)(b & 0x7f) << shift;
@@ -155,7 +167,7 @@ namespace GolemEngine.Unity
 
         private void EnsureAvailable(int length)
         {
-            if (length < 0 || _buffer.Length - _position < length)
+            if (length < 0 || _end - _position < length)
             {
                 throw new InvalidOperationException("protobuf payload is truncated");
             }

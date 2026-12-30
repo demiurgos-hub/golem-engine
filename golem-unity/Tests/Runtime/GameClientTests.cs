@@ -7,6 +7,22 @@ namespace GolemEngine.Unity.Tests
     public sealed partial class GameClientTests
     {
         [Test]
+        public void MovementWaitsForClockEpochAndPreservesAge()
+        {
+            var manager = new RecordingCompactEntityManager();
+            var client = new GameClient(manager, bytes => bytes, _ => Array.Empty<byte>(),
+                _ => Array.Empty<byte>(), _ => new RecordingTransport());
+            InvokeBatch(client, "ReceiveCompactStateBatch", new byte[] { 0, 4, 128, 1, 7, 0, 0, 0, 2 });
+            Assert.IsNull(manager.LastCompactUpdate);
+            var stamp = new PbWriter().Tag(1, 0).Uint64(4294967294UL).Tag(2, 0).Uint32(60).Finish();
+            InvokePrivate(client, "HandleMessage", new PbWriter().Tag(7, 2).Bytes(stamp).Finish());
+            Assert.AreEqual(60, client.ServerTickRate);
+            Assert.AreEqual(4294967298UL, manager.Batch);
+            Assert.AreEqual(4294967295UL, manager.Sample);
+            CollectionAssert.AreEqual(new byte[] { 7 }, manager.LastCompactUpdate);
+        }
+
+        [Test]
         public void MovementClockSmoothsAndReanchors()
         {
             var clock = new ServerTickClock();
@@ -818,8 +834,17 @@ namespace GolemEngine.Unity.Tests
             public object Get(long entityId) { return null; }
         }
 
-        private sealed class RecordingCompactEntityManager : IEntityManager, ICompactEntityManager
+        private sealed class RecordingCompactEntityManager : IEntityManager, ICompactEntityManager, ITimedEntityManager
         {
+            public ulong Batch, Sample;
+            public void ApplyTimedUpdate(object update, ulong batch) { LastUpdate = update; Batch = batch; }
+            public void ApplyTimedCompactUpdate(byte[] bytes, int offset, int length, ulong batch, ulong sample)
+            {
+                Batch = batch;
+                Sample = sample;
+                LastCompactUpdate = new byte[length];
+                Buffer.BlockCopy(bytes, offset, LastCompactUpdate, 0, length);
+            }
             public object LastUpdate { get; private set; }
             public byte[] LastCompactUpdate { get; private set; }
             public void ApplyUpdate(object update) { LastUpdate = update; }

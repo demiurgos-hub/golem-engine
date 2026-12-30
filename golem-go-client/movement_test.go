@@ -28,3 +28,17 @@ func TestMovementBatchRollover(t *testing.T) {
 		t.Fatal(tick, m.samples)
 	}
 }
+
+func TestMovementBeforeFirstClock(t *testing.T) {
+	m := &testMovementManager{}
+	d := newInboundDispatcher()
+	c := &GameClient{entities: m, inbound: d, now: time.Now}
+	c.dispatchInboundEvent(d, inboundEvent{kind: inboundEventCompactState, data: []byte{0, 4, 128, 1, 7, 0, 0, 0, 2}})
+	if len(m.samples) != 0 {
+		t.Fatal("delivered without clock")
+	}
+	c.handleMessage(d, []byte{58, 8, 8, 254, 255, 255, 255, 15, 16, 60})
+	if len(m.samples) != 1 || m.samples[0] != [2]uint64{1<<32 + 2, 1<<32 - 1} {
+		t.Fatal(m.samples)
+	}
+}

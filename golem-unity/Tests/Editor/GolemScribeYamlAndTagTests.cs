@@ -19,6 +19,30 @@ namespace GolemEngine.Unity.Editor.Tests
             public float ignored;
         }
 
+        [GolemEntity("Mover", MovementSample = new string[] { "yaw", "moving" })]
+        private sealed class Mover : MonoBehaviour
+        {
+            [GolemVar(1)] public float yaw;
+            [GolemVar(2)] public bool moving;
+        }
+
+        [GolemEntity("InvalidMover", MovementSample = new string[] { "label" })]
+        private sealed class InvalidMover : MonoBehaviour
+        {
+            [GolemVar(1, GolemSync.Once)] public string label;
+        }
+
+        [Test]
+        public void MovementFieldsRequireTickVariables()
+        {
+            var model = GolemEntitySchemaBuilder.Build(typeof(Mover), 3, "entities");
+            Assert.That(model.Errors, Is.Empty);
+            var yaml = GolemEntitySchemaBuilder.BuildYaml(model).Replace("\r\n", "\n");
+            Assert.That(yaml, Does.Contain("movement_sample:\n  - yaw\n  - moving\n"));
+            Assert.That(GolemEntitySchemaBuilder.Build(typeof(InvalidMover), 3, "entities").Errors,
+                Has.Some.Contain("movement_sample"));
+        }
+
         [GolemEntity("Bad")]
         private sealed class UnsupportedEntity : MonoBehaviour
         {

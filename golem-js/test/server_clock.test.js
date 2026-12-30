@@ -224,3 +224,14 @@ test("timed state unwraps batch ticks once and preserves sample age", () => {
   assert.equal(client.serverTick, 4294967298);
   assert.deepEqual(seen, [[4294967298,4294967295],"ordinary",[4294967298,0]]);
 });
+
+test("a datagram before the first clock uses the stream epoch", () => {
+  const {client,receive} = receiver();
+  const seen = [];
+  client.entities.applyCompactUpdate = () => assert.fail("lost timing");
+  client.entities.applyTimedCompactUpdate = (_, b, s) => seen.push([b, s]);
+  client._handleCompactStateBatch(Uint8Array.of(0,4,128,1,7,0,0,0,2));
+  assert.deepEqual(seen, []);
+  receive(message([7, serverTick(4294967294, 60)]));
+  assert.deepEqual(seen, [[4294967298,4294967295]]);
+});

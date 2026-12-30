@@ -97,7 +97,8 @@ namespace GolemEngine.Unity
     public interface ITimedEntityManager
     {
         void ApplyTimedUpdate(object update, ulong batch);
-        void ApplyTimedCompactUpdate(byte[] frame, ulong batch, ulong sample);
+        // The frame range is borrowed only for this call.
+        void ApplyTimedCompactUpdate(byte[] frame, int offset, int length, ulong batch, ulong sample);
     }
 
     /// <summary>Optional contract implemented by generated managers that can apply compact datagram state records.</summary>

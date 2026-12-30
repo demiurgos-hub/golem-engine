@@ -237,9 +237,9 @@ static class ManagerContract {
  var timed=new EntityManager();
  var seen=new List<(float,ulong,ulong,ulong,bool)>();
  timed.OnMovement((e,s,b,mask,baseline)=>seen.Add((((SyncedActor)e).PosX,s,b,mask,baseline)));
- timed.ApplyTimedCompactUpdate(new byte[]{7,2,1,21,0,0,128,63},12,11);
+ timed.ApplyTimedCompactUpdate(new byte[]{99,7,2,1,21,0,0,128,63,255},1,8,12,11);
  timed.ApplyTimedUpdate(new EntityUpdate{ActorState=new ActorState{EntityId=7,Revision=1},MovementTick=8},10);
- timed.ApplyTimedCompactUpdate(new byte[]{7,1,1},13,12);
+ timed.ApplyTimedCompactUpdate(new byte[]{7,1,1},0,3,13,12);
  Check(seen.Count==2 && seen[0]==(0f,8UL,10UL,0UL,true) && seen[1]==(1f,11UL,12UL,1UL,false),"timed replay");
  var m=new EntityManager();var order=new List<string>();
  m.RegisterActor(id=>new Actor(id,()=>{Check(m.Get(id)==null,"membership during hook");order.Add("hook");}));

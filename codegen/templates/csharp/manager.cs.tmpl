@@ -141,20 +141,20 @@ namespace {{.GoPackage}}
         public void ApplyCompactUpdate(byte[] frame)
         {
 {{- if .HasMovement}}
-            ApplyTimedCompactUpdate(frame, 0, 0);
+            ApplyTimedCompactUpdate(frame, 0, frame.Length, 0, 0);
         }
 
-        public void ApplyTimedCompactUpdate(byte[] frame, ulong batch, ulong sample)
+        public void ApplyTimedCompactUpdate(byte[] frame, int offset, int length, ulong batch, ulong sample)
         {
 {{- end}}
-            var reader = new PbReader(frame);
+            var reader = new PbReader(frame{{if .HasMovement}}, offset, length{{end}});
             var id = reader.Int64();
             var revision = reader.Uint64();
             var mask = reader.Uint64();
             if (mask == 0 || IsStale(id, revision)) return;
             if (!_entities.TryGetValue(id, out var existing))
             {
-                HoldCompact(id, frame{{if .HasMovement}}, batch, sample{{end}});
+                HoldCompact(id, frame{{if .HasMovement}}, offset, length, batch, sample{{end}});
                 return;
             }
             var body = reader.Remaining();
@@ -178,7 +178,7 @@ namespace {{.GoPackage}}
         }
 
         // Keep a copy of frame until the entity spawns; at the cap, evict the entity held longest and report it.
-        private void HoldCompact(long id, byte[] frame{{if .HasMovement}}, ulong batch, ulong sample{{end}})
+        private void HoldCompact(long id, byte[] frame{{if .HasMovement}}, int offset, int length, ulong batch, ulong sample{{end}})
         {
             var epoch = _clearEpoch;
             while (_heldCount >= MaxHeldCompactUpdates && _heldOrder.Count > 0)
@@ -204,7 +204,13 @@ namespace {{.GoPackage}}
                 _heldCompact[id] = held;
                 _heldOrder.Add(id);
             }
-            held.Add({{if .HasMovement}}((byte[])frame.Clone(), batch, sample){{else}}(byte[])frame.Clone(){{end}});
+{{- if .HasMovement}}
+            var owned = new byte[length];
+            Buffer.BlockCopy(frame, offset, owned, 0, length);
+            held.Add((owned, batch, sample));
+{{- else}}
+            held.Add((byte[])frame.Clone());
+{{- end}}
             _heldCount++;
         }
 
@@ -261,7 +267,7 @@ namespace {{.GoPackage}}
             foreach (var frame in held)
             {
                 if (_clearEpoch != epoch) return;
-                {{if .HasMovement}}ApplyTimedCompactUpdate(frame.Frame, frame.Batch, frame.Sample);{{else}}ApplyCompactUpdate(frame);{{end}}
+                {{if .HasMovement}}ApplyTimedCompactUpdate(frame.Frame, 0, frame.Frame.Length, frame.Batch, frame.Sample);{{else}}ApplyCompactUpdate(frame);{{end}}
             }
         }
 

@@ -148,13 +148,10 @@ type ServerConfig struct {
 	// data, stream events, Send) and on whichever goroutine, and once per second each session that
 	// got nothing on the stream in that tick receives the frame alone. Every
 	// stream message therefore follows the ServerTick of the tick it was
-	// queued in (between ticks, of the tick that began last). Datagrams carry
-	// no tick: compact state on the datagram lane and datagram-lane events
-	// apply under the last tick seen on the stream. The golem-js GameClient
-	// and the Go client turn it into ServerTick and an estimate of the
-	// current server tick, for example to draw the progress of an action
-	// whose start tick the game replicates. Clients that predate it skip the
-	// frame. WireTick reads this clock across all Workers.
+	// queued in (between ticks, of the tick that began last). Go, JavaScript
+	// and Unity estimate the server clock from these messages. Negotiated
+	// movement datagrams also advance it. WireTick reads this clock across
+	// all Workers. Clients that predate field 7 skip the frame.
 	SendServerTicks bool
 
 	// SendMovementSamples enables timing for generated movement_sample groups
