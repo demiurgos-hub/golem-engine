@@ -4,6 +4,9 @@ export class PlaybackClock {
   private lastSample = -Infinity;
   private lastNow = -Infinity;
   private playback = 0;
+  private lateSample = 0;
+  private lateAt = 0;
+  private lateDelay = 0;
 
   constructor(public intervalMs = 50) {}
 
@@ -12,18 +15,28 @@ export class PlaybackClock {
   reset(): void {
     this.delay = 70;
     this.lastSample = this.lastNow = -Infinity;
-    this.playback = 0;
+    this.playback = this.lateDelay = 0;
   }
 
   /** Observe fresh deltas only. Use apply to exclude baselines and same-entity repairs. */
   observe(sampleMs: number, serverMs: number): void {
-    if (!Number.isFinite(sampleMs) || !Number.isFinite(serverMs) || sampleMs === this.lastSample) return;
+    if (!Number.isFinite(sampleMs) || !Number.isFinite(serverMs)) return;
     let interval = this.interval();
     if (serverMs - sampleMs > Math.max(120, 3 * interval + 10)) return;
     const gap = sampleMs - this.lastSample;
     if (gap <= 3 * interval + 1) interval = Math.max(interval, gap);
     if (gap > 0) this.lastSample = sampleMs;
-    this.delay = Math.min(120, Math.max(this.delay, interval + 10 + Math.max(0, serverMs - sampleMs)));
+    // Two distinct late reports, separated in arrival time. One burst counts once.
+    const want = Math.min(120, interval + 10 + Math.max(0, serverMs - sampleMs));
+    if (want <= 70) return;
+    const elapsed = serverMs - this.lateAt;
+    if (this.lateDelay && elapsed <= Math.max(100, 3 * this.interval() + 1)) {
+      if (sampleMs === this.lateSample || elapsed < this.interval() / 2) return;
+      this.delay = Math.max(this.delay, Math.min(want, this.lateDelay));
+    }
+    this.lateSample = sampleMs;
+    this.lateAt = serverMs;
+    this.lateDelay = want;
   }
 
   private interval(): number {
@@ -35,13 +48,13 @@ export class PlaybackClock {
     return history.applyUpdate(s, baseline, serverMs, this, this.interval());
   }
 
-  /** Hold briefly when delay increases. Release headroom at 10 ms per second. */
+  /** Slow playback by at most 10% to build headroom. Release headroom at 10 ms per second. */
   advance(serverMs: number): number {
     if (!Number.isFinite(serverMs) || serverMs <= this.lastNow) return this.playback;
     if (this.lastNow === -Infinity) this.playback = serverMs - this.delay;
     else {
       this.delay = Math.max(70, this.delay - (serverMs - this.lastNow) * 0.01);
-      this.playback = Math.max(this.playback, serverMs - this.delay);
+      this.playback = Math.max(this.playback + (serverMs - this.lastNow) * 0.9, serverMs - this.delay);
     }
     this.lastNow = serverMs;
     return this.playback;
@@ -130,27 +143,37 @@ export class MovementInterpolator {
   applyUpdate(s: MovementSample, baseline: boolean, serverMs: number, clock: PlaybackClock, interval: number): boolean {
     if (!this.valid(s) || s.timeMs < 0) return false;
     if (s.timeMs === 0) {
-      this.seed(s, 0);
+      this.seed(s, 0, true);
       return true;
     }
     const prev = this.count ? this.at(this.count - 1) : undefined;
     const fresh = !prev || s.timeMs > prev.timeMs;
-    if (prev && (prev.timeMs === 0 || s.timeMs - prev.timeMs > 3 * interval + 1))
-      this.seed(prev, s.timeMs - interval);
+    if (prev?.timeMs === 0) this.seed(prev, s.timeMs - interval, true);
+    else if (prev && s.timeMs - prev.timeMs > Math.max(170, 3 * interval + 1) && this.idleRestart(s, interval))
+      this.seed(prev, s.timeMs - interval, false);
     if (!this.insert(s)) return false;
     if (fresh && !baseline) clock.observe(s.timeMs, serverMs);
     return true;
   }
 
-  private seed(s: MovementSample, time: number): void {
-    this.reset();
-    const slot = this.ring[0];
+  private seed(s: MovementSample, time: number, reset: boolean): void {
+    if (reset) this.reset();
+    const slot = this.actual;
     copy(slot, s);
-    normalize(slot);
     slot.timeMs = time;
     slot.hasVelocity = true;
     slot.vx = slot.vy = slot.vz = 0;
-    this.count = 1;
+    this.insert(slot);
+  }
+
+  // Keep the full span if the displacement exceeds two known steps.
+  private idleRestart(s: MovementSample, interval: number): boolean {
+    const p = this.actual;
+    this.endpoint(this.count - 1, p);
+    let speed2 = p.vx*p.vx + p.vy*p.vy + p.vz*p.vz;
+    if (s.hasVelocity) speed2 = Math.max(speed2, s.vx*s.vx + s.vy*s.vy + s.vz*s.vz);
+    const dx = s.x - p.x, dy = s.y - p.y, dz = s.z - p.z, span = 2 * interval / 1000;
+    return speed2 === 0 || dx*dx + dy*dy + dz*dz <= speed2 * span * span;
   }
 
   /** Copy an authoritative sample. Same-time writes replace the endpoint. */

@@ -26,6 +26,7 @@ using System.Globalization;
 using GolemEngine.Unity;
 
 var m = new MovementInterpolator();
+var peer = new MovementInterpolator();
 var c = new PlaybackClock();
 foreach (var line in File.ReadLines("movement.csv"))
 {
@@ -38,10 +39,13 @@ foreach (var line in File.ReadLines("movement.csv"))
     }
     switch (fields[0])
     {
-        case "reset": m.Reset(); break;
+        case "reset": m.Reset(); peer.Reset(); break;
         case "clock": c.IntervalMs = N(1); c.Reset(); break;
+        case "peer":
         case "apply":
-            if (!c.Apply(m, new MovementSample { TimeMs = N(1), X = N(2) }, N(3) != 0, N(4))) throw new Exception(line);
+            if (!c.Apply(fields[0] == "peer" ? peer : m, new MovementSample {
+                TimeMs = N(1), X = N(2), HasVelocity = fields.Length > 6, VX = fields.Length > 6 ? N(6) : 0
+            }, N(3) != 0, N(4))) throw new Exception(line);
             Check(c.DelayMs, 5); break;
         case "push":
             bool has = fields[3] != "-";

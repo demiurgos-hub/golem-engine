@@ -8,6 +8,7 @@ namespace GolemEngine.Unity
         private double _lastSample = double.NegativeInfinity;
         private double _lastNow = double.NegativeInfinity;
         private double _playback;
+        private double _lateSample, _lateAt, _lateDelay;
         public double IntervalMs { get; set; }
         public double DelayMs { get; private set; } = 70;
 
@@ -17,7 +18,7 @@ namespace GolemEngine.Unity
         {
             DelayMs = 70;
             _lastSample = _lastNow = double.NegativeInfinity;
-            _playback = 0;
+            _playback = _lateDelay = 0;
         }
 
         internal static bool Finite(double value) => !double.IsNaN(value) && !double.IsInfinity(value);
@@ -25,13 +26,24 @@ namespace GolemEngine.Unity
         /// <summary>Observe fresh deltas only. Use Apply to exclude baselines and same-entity repairs.</summary>
         public void Observe(double sampleMs, double serverMs)
         {
-            if (!Finite(sampleMs) || !Finite(serverMs) || sampleMs == _lastSample) return;
+            if (!Finite(sampleMs) || !Finite(serverMs)) return;
             double interval = Interval;
             if (serverMs - sampleMs > Math.Max(120, 3 * interval + 10)) return;
             double gap = sampleMs - _lastSample;
             if (gap <= 3 * interval + 1) interval = Math.Max(interval, gap);
             if (gap > 0) _lastSample = sampleMs;
-            DelayMs = Math.Min(120, Math.Max(DelayMs, interval + 10 + Math.Max(0, serverMs - sampleMs)));
+            // Two distinct late reports, separated in arrival time. One burst counts once.
+            double want = Math.Min(120, interval + 10 + Math.Max(0, serverMs - sampleMs));
+            if (want <= 70) return;
+            double elapsed = serverMs - _lateAt;
+            if (_lateDelay != 0 && elapsed <= Math.Max(100, 3 * Interval + 1))
+            {
+                if (sampleMs == _lateSample || elapsed < Interval / 2) return;
+                DelayMs = Math.Max(DelayMs, Math.Min(want, _lateDelay));
+            }
+            _lateSample = sampleMs;
+            _lateAt = serverMs;
+            _lateDelay = want;
         }
 
         internal double Interval => IntervalMs > 0 && Finite(IntervalMs) ? IntervalMs : 50;
@@ -40,7 +52,7 @@ namespace GolemEngine.Unity
         public bool Apply(MovementInterpolator history, MovementSample s, bool baseline, double serverMs)
             => history.ApplyUpdate(s, baseline, serverMs, this);
 
-        /// <summary>Hold briefly when delay increases. Release headroom at 10 ms per second.</summary>
+        /// <summary>Slow playback by at most 10% to build headroom. Release headroom at 10 ms per second.</summary>
         public double Advance(double serverMs)
         {
             if (!Finite(serverMs) || serverMs <= _lastNow) return _playback;
@@ -48,7 +60,7 @@ namespace GolemEngine.Unity
             else
             {
                 DelayMs = Math.Max(70, DelayMs - (serverMs - _lastNow) * 0.01);
-                _playback = Math.Max(_playback, serverMs - DelayMs);
+                _playback = Math.Max(_playback + (serverMs - _lastNow) * 0.9, serverMs - DelayMs);
             }
             _lastNow = serverMs;
             return _playback;
@@ -121,7 +133,7 @@ namespace GolemEngine.Unity
             if (!Valid(s) || s.TimeMs < 0) return false;
             if (s.TimeMs == 0)
             {
-                Seed(s, 0);
+                Seed(s, 0, true);
                 return true;
             }
             bool fresh = true;
@@ -129,17 +141,29 @@ namespace GolemEngine.Unity
             {
                 var prev = At(_count - 1);
                 fresh = s.TimeMs > prev.TimeMs;
-                if (prev.TimeMs == 0 || s.TimeMs - prev.TimeMs > 3 * clock.Interval + 1)
-                    Seed(prev, s.TimeMs - clock.Interval);
+                double interval = clock.Interval;
+                if (prev.TimeMs == 0) Seed(prev, s.TimeMs - interval, true);
+                else if (s.TimeMs - prev.TimeMs > Math.Max(170, 3 * interval + 1) && IdleRestart(s, interval))
+                    Seed(prev, s.TimeMs - interval, false);
             }
             if (!Insert(s)) return false;
             if (fresh && !baseline) clock.Observe(s.TimeMs, serverMs);
             return true;
         }
 
-        private void Seed(MovementSample s, double time)
+        // Keep the full span if the displacement exceeds two known steps.
+        private bool IdleRestart(in MovementSample s, double interval)
         {
-            Reset();
+            var p = Endpoint(_count - 1);
+            double speed2 = p.VX*p.VX + p.VY*p.VY + p.VZ*p.VZ;
+            if (s.HasVelocity) speed2 = Math.Max(speed2, s.VX*s.VX + s.VY*s.VY + s.VZ*s.VZ);
+            double dx = s.X - p.X, dy = s.Y - p.Y, dz = s.Z - p.Z, span = 2 * interval / 1000;
+            return speed2 == 0 || dx*dx + dy*dy + dz*dz <= speed2 * span * span;
+        }
+
+        private void Seed(MovementSample s, double time, bool reset)
+        {
+            if (reset) Reset();
             s.TimeMs = time;
             s.HasVelocity = true;
             s.VX = s.VY = s.VZ = 0;

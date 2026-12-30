@@ -14,7 +14,7 @@ func TestMovementTrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var m MovementInterpolator
+	var m, peer MovementInterpolator
 	var c PlaybackClock
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 		f := strings.Split(strings.TrimSpace(line), ",")
@@ -33,11 +33,20 @@ func TestMovementTrace(t *testing.T) {
 		switch f[0] {
 		case "reset":
 			m.Reset()
+			peer.Reset()
 		case "clock":
 			c.IntervalMs = n(1)
 			c.Reset()
-		case "apply":
-			if !c.Apply(&m, MovementSample{TimeMs: n(1), X: n(2)}, n(3) != 0, n(4)) {
+		case "apply", "peer":
+			history := &m
+			if f[0] == "peer" {
+				history = &peer
+			}
+			s := MovementSample{TimeMs: n(1), X: n(2)}
+			if len(f) > 6 {
+				s.HasVelocity, s.VX = true, n(6)
+			}
+			if !c.Apply(history, s, n(3) != 0, n(4)) {
 				t.Fatal(line)
 			}
 			check(c.DelayMs(), 5)

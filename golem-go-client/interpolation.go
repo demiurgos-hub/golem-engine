@@ -7,6 +7,7 @@ import "math"
 type PlaybackClock struct {
 	IntervalMs                           float64
 	delay, lastSample, lastNow, playback float64
+	lateSample, lateAt, lateDelay        float64
 	observed, started                    bool
 }
 
@@ -24,7 +25,7 @@ func (c *PlaybackClock) DelayMs() float64 {
 // Observe records a fresh delta in server milliseconds. Exclude baselines and
 // same-entity repairs. Apply handles these checks for generated callbacks.
 func (c *PlaybackClock) Observe(sampleMs, serverMs float64) {
-	if !finiteMovement(sampleMs) || !finiteMovement(serverMs) || c.observed && sampleMs == c.lastSample {
+	if !finiteMovement(sampleMs) || !finiteMovement(serverMs) {
 		return
 	}
 	interval := c.interval()
@@ -40,7 +41,20 @@ func (c *PlaybackClock) Observe(sampleMs, serverMs float64) {
 		c.lastSample = sampleMs
 	}
 	c.observed = true
-	c.delay = min(120, max(c.DelayMs(), interval+10+max(0, serverMs-sampleMs)))
+	// Require two distinct late reports, separated in arrival time so a single
+	// packet (or burst of queued callbacks) cannot slow the whole group.
+	want := min(120, interval+10+max(0, serverMs-sampleMs))
+	if want <= 70 {
+		return
+	}
+	elapsed := serverMs - c.lateAt
+	if c.lateDelay != 0 && elapsed <= max(100, 3*c.interval()+1) {
+		if sampleMs == c.lateSample || elapsed < c.interval()/2 {
+			return
+		}
+		c.delay = max(c.DelayMs(), min(want, c.lateDelay))
+	}
+	c.lateSample, c.lateAt, c.lateDelay = sampleMs, serverMs, want
 }
 
 func (c *PlaybackClock) interval() float64 {
@@ -57,24 +71,18 @@ func (c *PlaybackClock) Apply(m *MovementInterpolator, s MovementSample, baselin
 		return false
 	}
 	if s.TimeMs == 0 {
-		m.Reset()
-		s.HasVelocity = true
-		s.VX, s.VY, s.VZ = 0, 0, 0
-		return m.insert(s)
+		m.seed(s, 0, true)
+		return true
 	}
 	fresh := true
 	if m.count > 0 {
 		prev := m.at(m.count - 1)
 		fresh = s.TimeMs > prev.TimeMs
-		// The first step after an idle period spans one reporting interval.
 		interval := c.interval()
-		if prev.TimeMs == 0 || s.TimeMs-prev.TimeMs > 3*interval+1 {
-			seed := *prev
-			seed.TimeMs = s.TimeMs - interval
-			seed.HasVelocity = true
-			seed.VX, seed.VY, seed.VZ = 0, 0, 0
-			m.Reset()
-			m.insert(seed)
+		if prev.TimeMs == 0 {
+			m.seed(*prev, s.TimeMs-interval, true)
+		} else if s.TimeMs-prev.TimeMs > max(170, 3*interval+1) && m.idleRestart(s, interval) {
+			m.seed(*prev, s.TimeMs-interval, false)
 		}
 	}
 	if !m.insert(s) {
@@ -86,8 +94,30 @@ func (c *PlaybackClock) Apply(m *MovementInterpolator, s MovementSample, baselin
 	return true
 }
 
-// Advance returns nondecreasing playback time. Build headroom by holding
-// briefly, then shed excess delay at 10 ms per second.
+func (m *MovementInterpolator) seed(s MovementSample, ms float64, reset bool) {
+	if reset {
+		m.Reset()
+	}
+	s.TimeMs, s.HasVelocity = ms, true
+	s.VX, s.VY, s.VZ = 0, 0, 0
+	m.insert(s)
+}
+
+// Beyond the buffer plus extrapolation, distinguish a small step from travel
+// across a loss gap. Never compress several known steps into a single report.
+func (m *MovementInterpolator) idleRestart(s MovementSample, interval float64) bool {
+	p := m.endpoint(m.count - 1)
+	speed2 := p.VX*p.VX + p.VY*p.VY + p.VZ*p.VZ
+	if s.HasVelocity {
+		speed2 = max(speed2, s.VX*s.VX+s.VY*s.VY+s.VZ*s.VZ)
+	}
+	dx, dy, dz := s.X-p.X, s.Y-p.Y, s.Z-p.Z
+	span := 2 * interval / 1000
+	return speed2 == 0 || dx*dx+dy*dy+dz*dz <= speed2*span*span
+}
+
+// Advance grows headroom by slowing playback at most 10% and sheds
+// excess delay at 10 ms per second.
 func (c *PlaybackClock) Advance(serverMs float64) float64 {
 	if !finiteMovement(serverMs) {
 		return c.playback
@@ -100,7 +130,7 @@ func (c *PlaybackClock) Advance(serverMs float64) float64 {
 			return c.playback
 		}
 		c.delay = max(70, c.DelayMs()-(serverMs-c.lastNow)*0.01)
-		c.playback = max(c.playback, serverMs-c.delay)
+		c.playback = max(c.playback+(serverMs-c.lastNow)*0.9, serverMs-c.delay)
 	}
 	c.lastNow = serverMs
 	return c.playback
@@ -197,7 +227,7 @@ func (m *MovementInterpolator) insert(s MovementSample) bool {
 	normalizeMovement(&s)
 	*m.at(m.count - 1) = s
 	// A replacement or a newly derived tangent can change the last rendered segment.
-	if m.rendered && (m.last.TimeMs > m.at(max(0, m.count-3)).TimeMs || (replace && m.count == 1)) {
+	if m.rendered && (m.last.TimeMs > m.at(max(0, m.count-3)).TimeMs || m.count == 1) {
 		actual := m.evaluate(m.last.TimeMs)
 		m.correction = m.last
 		m.correction.X -= actual.X

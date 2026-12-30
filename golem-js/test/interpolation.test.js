@@ -5,17 +5,20 @@ import { MovementInterpolator, MovementSample, PlaybackClock } from "../dist/ind
 
 test("shared movement and playback trace", () => {
   const csv = readFileSync(new URL("../../internal/netwire/testdata/movement.csv", import.meta.url), "utf8");
-  const m = new MovementInterpolator(), c = new PlaybackClock(), out = new MovementSample();
+  const m = new MovementInterpolator(), peer = new MovementInterpolator(), c = new PlaybackClock(), out = new MovementSample();
   assert.equal(m.sample(0, out), false);
   for (const line of csv.trim().split(/\r?\n/)) {
     if (line.startsWith("#")) continue;
     const [op, time, x, v, z, w, ...extra] = line.split(",");
     const near = (a,b) => assert.ok(Math.abs(a - Number(b)) < 1e-8, line + " got " + a);
     switch (op) {
-      case "reset": m.reset(); break;
+      case "reset": m.reset(); peer.reset(); break;
       case "clock": c.intervalMs = +time; c.reset(); break;
+      case "peer":
       case "apply":
-        assert.ok(c.apply(m, Object.assign(new MovementSample(), {timeMs:+time, x:+x}), !!+v, +z));
+        assert.ok(c.apply(op === "peer" ? peer : m, Object.assign(new MovementSample(), {
+          timeMs:+time, x:+x, hasVelocity:extra.length > 0, vx:+extra[0] || 0,
+        }), !!+v, +z));
         near(c.delayMs,w);
         break;
       case "push":
