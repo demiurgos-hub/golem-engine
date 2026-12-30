@@ -402,8 +402,10 @@ type SharedData struct {
 }
 
 // HasMovement reports whether this protocol exposes movement callbacks.
-func (sd SharedData) HasMovement() bool {
-	for _, e := range sd.Entities {
+func (sd SharedData) HasMovement() bool { return hasMovement(sd.Entities) }
+
+func hasMovement(entities []EntityData) bool {
+	for _, e := range entities {
 		if e.MovementMask != 0 {
 			return true
 		}

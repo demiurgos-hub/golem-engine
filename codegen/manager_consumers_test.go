@@ -15,6 +15,15 @@ func TestMovementReplay(t *testing.T) {
  m.ApplyTimedUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorState{ActorState:&ActorState{EntityId:7,Revision:1}},MovementTick:8},10)
  m.ApplyTimedCompactUpdate([]byte{7,1,1},13,12)
  if !reflect.DeepEqual(seen,[]MovementUpdate{{8,10,0,true},{11,12,1,false}}){t.Fatal(seen)}
+ m.ApplyCompactUpdate([]byte{7,3,1})
+ m.ApplyCompactUpdate([]byte{7,4,4})
+ m.ApplyTimedCompactUpdate([]byte{7,5,1},0,0)
+ m.ApplyTimedUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorDelta{ActorDelta:&ActorDelta{EntityId:7,Revision:6}},MovementTick:15,MovementMask:1},16)
+ if !reflect.DeepEqual(seen[2:],[]MovementUpdate{{0,0,1,true},{0,0,1,true},{15,16,1,false}}){t.Fatal(seen)}
+ m.OnUpdate(func(SyncedEntity){t.Fatal("update after clear")})
+ m.OnMovement(func(SyncedEntity,MovementUpdate){m.Clear()})
+ m.ApplyCompactUpdate([]byte{7,7,1})
+ if m.Get(7)!=nil {t.Fatal("clear skipped")}
 }
 func TestManagerLifecycle(t *testing.T) {
  m:=NewEntityManager(); var order []string
@@ -145,6 +154,17 @@ timed.applyTimedCompactUpdate(Uint8Array.of(7,2,1,21,0,0,128,63),12,11);
 timed.applyTimedUpdate({actorState:Object.assign(new ActorState(),{entityId:7,revision:1,posX:0}),movementTick:8},10);
 timed.applyTimedCompactUpdate(Uint8Array.of(7,1,1),13,12);
 assert.deepEqual(seen,[[0,8,10,0n,true],[1,11,12,1n,false]]);
+timed.applyCompactUpdate(Uint8Array.of(7,3,1));
+timed.applyCompactUpdate(Uint8Array.of(7,4,4));
+timed.applyTimedCompactUpdate(Uint8Array.of(7,5,1),0,0);
+timed.applyTimedUpdate({actorDelta:Object.assign(new ActorDelta(),{entityId:7,revision:6}),movementTick:15,movementMask:1n},16);
+timed.applyTimedCompactUpdate(Uint8Array.of(7,7,129,128,128,128,128,128,128,128,128,1),18,17);
+assert.deepEqual(seen.slice(2),[[1,0,0,1n,true],[1,0,0,1n,true],[1,15,16,1n,false],[1,17,18,(1n<<63n)|1n,false]]);
+timed.onMovement(()=>timed.clear());
+timed.onMovement(()=>assert.fail("second movement after clear"));
+timed.onUpdate(()=>assert.fail("update after clear"));
+timed.applyCompactUpdate(Uint8Array.of(7,8,1));
+assert.equal(timed.get(7),undefined);
 const m = new EntityManager(); let order = [];
 class Actor extends SyncedActor { onRemove() { assert.equal(m.get(this.entityId),undefined); order.push('hook'); } }
 m.registerActor(Actor);
@@ -241,6 +261,15 @@ static class ManagerContract {
  timed.ApplyTimedUpdate(new EntityUpdate{ActorState=new ActorState{EntityId=7,Revision=1},MovementTick=8},10);
  timed.ApplyTimedCompactUpdate(new byte[]{7,1,1},0,3,13,12);
  Check(seen.Count==2 && seen[0]==(0f,8UL,10UL,0UL,true) && seen[1]==(1f,11UL,12UL,1UL,false),"timed replay");
+ timed.ApplyCompactUpdate(new byte[]{7,3,1});
+ timed.ApplyCompactUpdate(new byte[]{7,4,4});
+ timed.ApplyTimedCompactUpdate(new byte[]{7,5,1},0,3,0,0);
+ timed.ApplyTimedUpdate(new EntityUpdate{ActorDelta=new ActorDelta{EntityId=7,Revision=6},MovementTick=15,MovementMask=1},16);
+ Check(seen.Count==5 && seen[2]==(1f,0UL,0UL,1UL,true) && seen[3]==seen[2] && seen[4]==(1f,15UL,16UL,1UL,false),"fallback");
+ timed.OnMovement((e,s,b,mask,baseline)=>timed.Clear());
+ timed.OnUpdate(_=>throw new Exception("update after clear"));
+ timed.ApplyCompactUpdate(new byte[]{7,7,1});
+ Check(timed.Get(7)==null,"clear skipped");
  var m=new EntityManager();var order=new List<string>();
  m.RegisterActor(id=>new Actor(id,()=>{Check(m.Get(id)==null,"membership during hook");order.Add("hook");}));
  m.OnRemove(id=>{Check(m.Get(id)==null,"membership during notification");order.Add("listener");});

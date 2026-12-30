@@ -31,7 +31,7 @@ type pendingResync struct {
 }
 
 {{if .HasMovement}}
-// MovementUpdate describes the just-applied state. A zero SampleTick is an untimed baseline.
+// MovementUpdate describes the just-applied state. Timed baselines continue history. A zero SampleTick resets it.
 type MovementUpdate struct {
 	SampleTick, BatchTick, ChangedMask uint64
 	Baseline bool
@@ -192,7 +192,7 @@ func (m *EntityManager) ApplyCompactUpdate(frame []byte) {
 
 // ApplyTimedCompactUpdate applies a compact record with its original sample time.
 func (m *EntityManager) ApplyTimedCompactUpdate(frame []byte,batch,sample uint64) {
-	m.applyCompact(frame, MovementUpdate{BatchTick:batch,SampleTick:sample,Baseline:sample==0})
+	m.applyCompact(frame, MovementUpdate{BatchTick:batch,SampleTick:sample})
 }
 
 func (m *EntityManager) applyCompact(frame []byte,timing MovementUpdate) {
@@ -383,7 +383,11 @@ func (m *EntityManager) applyState{{.Name}}(st *{{.Name}}State{{if .MovementMask
 		return
 	}
 {{- if .MovementMask}}
-	if m.onMovement!=nil && (timing.Baseline || timing.SampleTick!=0 && timing.ChangedMask & {{.MovementMask}}!=0) { m.onMovement(entity,timing) }
+	if m.onMovement != nil {
+		epoch := m.clearEpoch
+		m.onMovement(entity, timing)
+		if m.clearEpoch != epoch { return }
+	}
 {{- end}}
 	if m.onUpdate != nil {
 		m.onUpdate(entity)
@@ -406,7 +410,20 @@ func (m *EntityManager) applyDelta{{.Name}}(d *{{.Name}}Delta{{if .MovementMask}
 	entity.ApplyDelta(d)
 	m.lastRevisions[id] = revision
 {{- if .MovementMask}}
-	if m.onMovement!=nil && (timing.Baseline || timing.SampleTick!=0 && timing.ChangedMask & {{.MovementMask}}!=0) { m.onMovement(entity,timing) }
+	if m.onMovement != nil {
+		if timing.ChangedMask == 0 {
+			// Legacy stream deltas have no mask. Recover it from presence.
+{{- range .WireLayout.Delta}}{{if .Optional}}
+			if d.{{.GoName}} != nil { timing.ChangedMask |= 1 << {{.BitIndex}} }
+{{- end}}{{end}}
+		}
+		if timing.ChangedMask & {{.MovementMask}} != 0 {
+			epoch := m.clearEpoch
+			timing.Baseline = timing.SampleTick == 0
+			m.onMovement(entity, timing)
+			if m.clearEpoch != epoch { return }
+		}
+	}
 {{- end}}
 	if m.onUpdate != nil {
 		m.onUpdate(entity)

@@ -1,8 +1,9 @@
 package schema
 
 import (
-	"gopkg.in/yaml.v3"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestMovementSample(t *testing.T) {
@@ -35,5 +36,33 @@ func TestMovementSample(t *testing.T) {
 	e.MovementMask = 0
 	if ValidateEnvelopeTags([]EntityData{e}, nil, nil) != nil {
 		t.Fatal("legacy tag")
+	}
+}
+
+func TestMovementHelperNames(t *testing.T) {
+	for _, name := range []string{"MovementUpdate", "MovementListener", "HeldMovement"} {
+		pd := ProtoTemplateData{CustomTypes: []CustomTypeData{{Name: name}}}
+		if err := validateCustomTypeNames(pd); err != nil {
+			t.Fatal(err)
+		}
+		pd.Entities = []EntityData{{Name: "Pawn", MovementMask: 3}}
+		if err := validateCustomTypeNames(pd); err == nil {
+			t.Fatal(name)
+		}
+	}
+}
+
+func TestMovementUnsupportedFields(t *testing.T) {
+	for _, v := range []VarInfo{{IsRepeated: true}, {IsMap: true}, {IsCustom: true}, {GoType: "[]byte", ProtoType: "bytes"}} {
+		v.BitIndex, v.SnakeName = 2, "field"
+		if _, err := movementMask(EntityData{Dimensions: 2, TickVars: []VarInfo{v}}, []string{"field"}); err == nil {
+			t.Fatal(v)
+		}
+	}
+	if _, err := movementMask(EntityData{Dimensions: 2, OnceVars: []VarInfo{{SnakeName: "once"}}}, []string{"once"}); err == nil {
+		t.Fatal("once")
+	}
+	if _, err := movementMask(EntityData{Dimensions: 2, TickVars: make([]VarInfo, 63)}, []string{}); err == nil {
+		t.Fatal("65 bits")
 	}
 }

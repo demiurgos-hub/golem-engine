@@ -36,7 +36,7 @@ namespace {{.GoPackage}}
         private readonly Dictionary<long, PendingResync> _pendingResync = new Dictionary<long, PendingResync>();
 {{- if .HasMovement}}
         private Action<object, ulong, ulong, ulong, bool> _onMovement;
-        /// <summary>Receives entity, sample tick, batch tick, changed mask and baseline flag after application.</summary>
+        /// <summary>Receives entity, sample tick, batch tick, changed mask and baseline flag after application. Timed baselines continue history. Zero time resets it.</summary>
         public void OnMovement(Action<object, ulong, ulong, ulong, bool> fn) { _onMovement = fn; }
 {{- end}}
         private Action<object> _onSpawn;
@@ -118,7 +118,7 @@ namespace {{.GoPackage}}
             }
             if (update.{{.Name}}Delta != null)
             {
-                ApplyDelta{{.Name}}(update.{{.Name}}Delta{{if .MovementMask}}, batch, update.MovementTick, update.MovementMask, false{{end}});
+                ApplyDelta{{.Name}}(update.{{.Name}}Delta{{if .MovementMask}}, batch, update.MovementTick, update.MovementMask{{end}});
                 return;
             }
 {{- end}}
@@ -164,7 +164,7 @@ namespace {{.GoPackage}}
                 var delta = {{.Name}}Delta.Decode(body);
                 delta.EntityId = id;
                 delta.Revision = revision;
-                ApplyDelta{{.Name}}(delta{{if .MovementMask}}, batch, sample, mask, batch != 0 && sample == 0{{end}});
+                ApplyDelta{{.Name}}(delta{{if .MovementMask}}, batch, sample, mask{{end}});
                 return;
             }
 {{- end}}
@@ -304,13 +304,15 @@ namespace {{.GoPackage}}
             else
             {
 {{- if .MovementMask}}
+                var epoch = _clearEpoch;
                 _onMovement?.Invoke(entity, sample, batch, 0, true);
+                if (_clearEpoch != epoch) return;
 {{- end}}
                 _onUpdate?.Invoke(entity);
             }
         }
 
-        private void ApplyDelta{{.Name}}({{.Name}}Delta delta{{if .MovementMask}}, ulong batch, ulong sample, ulong mask, bool reset{{end}})
+        private void ApplyDelta{{.Name}}({{.Name}}Delta delta{{if .MovementMask}}, ulong batch, ulong sample, ulong mask{{end}})
         {
             var id = delta.EntityId;
             var revision = delta.Revision;
@@ -320,8 +322,22 @@ namespace {{.GoPackage}}
                 entity.ApplyDelta(delta);
                 _lastRevisions[id] = revision;
 {{- if .MovementMask}}
-                if (reset || (sample != 0 && (mask & {{.MovementMask}}UL) != 0))
-                    _onMovement?.Invoke(entity, sample, batch, mask, reset);
+                if (_onMovement != null)
+                {
+                    if (mask == 0)
+                    {
+                        // Legacy stream deltas have no mask. Recover it from presence.
+{{- range .WireLayout.Delta}}{{if .Optional}}
+                        if (delta.{{.CSProtoField}} != null) mask |= 1UL << {{.BitIndex}};
+{{- end}}{{end}}
+                    }
+                    if ((mask & {{.MovementMask}}UL) != 0)
+                    {
+                        var epoch = _clearEpoch;
+                        _onMovement(entity, sample, batch, mask, sample == 0);
+                        if (_clearEpoch != epoch) return;
+                    }
+                }
 {{- end}}
                 _onUpdate?.Invoke(entity);
             }

@@ -173,6 +173,13 @@ namespace GolemEngine.Unity.Editor
             }
 
             model.Vars.Sort((a, b) => a.Tag.CompareTo(b.Tag));
+            ValidateMovement(model, dimensions);
+            GolemPhysicsBindingValidation.Validate(model, dimensions);
+            return model;
+        }
+
+        internal static void ValidateMovement(GolemEntitySchemaModel model, int dimensions)
+        {
             if (model.MovementSample != null)
             {
                 var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -182,8 +189,6 @@ namespace GolemEngine.Unity.Editor
                 if (dimensions + model.Vars.Count(v => v.SyncYaml == "tick") > 64)
                     model.Errors.Add("movement_sample requires a 64-bit delta mask.");
             }
-            GolemPhysicsBindingValidation.Validate(model, dimensions);
-            return model;
         }
 
         /// <summary>Emits deterministic entity schema YAML for a validated model.</summary>

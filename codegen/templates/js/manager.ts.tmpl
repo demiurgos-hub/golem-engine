@@ -39,10 +39,18 @@ export class EntityManager {
   private _onSpawn = new Set<(entity: SyncedEntity) => void>();
 {{- if .HasMovement}}
   private _onMovement = new Set<MovementListener>();
-  /** Called after a baseline or a coherent movement delta has applied. */
+  /** Called after application. Timed baselines continue history. Zero time resets it. */
   onMovement(fn: MovementListener): () => void {
     this._onMovement.add(fn);
     return () => { this._onMovement.delete(fn); };
+  }
+  private _notifyMovement(entity: SyncedEntity, sample: number, batch: number, mask: bigint, baseline: boolean): boolean {
+    const epoch = this._clearEpoch;
+    for (const fn of this._onMovement) {
+      fn(entity, sample, batch, mask, baseline);
+      if (this._clearEpoch !== epoch) return false;
+    }
+    return true;
   }
 {{- end}}
   private _onUpdate = new Set<(entity: SyncedEntity) => void>();
@@ -140,7 +148,7 @@ export class EntityManager {
       return;
     }
     if (update.{{.LowerName}}Delta) {
-      this._applyDelta{{.Name}}(update.{{.LowerName}}Delta{{if .MovementMask}}, batch, update.movementTick ?? 0, update.movementMask ?? 0n, false{{end}});
+      this._applyDelta{{.Name}}(update.{{.LowerName}}Delta{{if .MovementMask}}, batch, update.movementTick ?? 0, update.movementMask ?? 0n{{end}});
       return;
     }
 {{- end}}
@@ -183,7 +191,7 @@ export class EntityManager {
       const d = {{.Name}}Delta.decode(body);
       d.entityId = id;
       d.revision = revision;
-      this._applyDelta{{.Name}}(d{{if .MovementMask}}, batch, sample, mask, batch !== 0 && sample === 0{{end}});
+      this._applyDelta{{.Name}}(d{{if .MovementMask}}, batch, sample, mask{{end}});
       return;
     }
 {{- end}}
@@ -299,18 +307,22 @@ export class EntityManager {
       (e as EntityLifecycle).onSpawn?.();
       for (const fn of this._onSpawn) fn(e!);
 {{- if .MovementMask}}
-      if (this._clearEpoch === epoch) for (const fn of this._onMovement) fn(e!, sample, batch, 0n, true);
+      if (this._clearEpoch !== epoch || !this._notifyMovement(e!, sample, batch, 0n, true)) return;
 {{- end}}
       if (this._clearEpoch === epoch) this._replayHeldCompact(id);
     } else {
 {{- if .MovementMask}}
-      for (const fn of this._onMovement) fn(e!, sample, batch, 0n, true);
+      if (!this._notifyMovement(e!, sample, batch, 0n, true)) return;
 {{- end}}
-      for (const fn of this._onUpdate) fn(e!);
+      const epoch = this._clearEpoch;
+      for (const fn of this._onUpdate) {
+        fn(e!);
+        if (this._clearEpoch !== epoch) return;
+      }
     }
   }
 
-  private _applyDelta{{.Name}}(d: {{.Name}}Delta{{if .MovementMask}}, batch: number, sample: number, mask: bigint, reset: boolean{{end}}) {
+  private _applyDelta{{.Name}}(d: {{.Name}}Delta{{if .MovementMask}}, batch: number, sample: number, mask: bigint{{end}}) {
     const id = Number(d.entityId);
     const revision = Number(d.revision);
     if (this._isStale(id, revision)) return;
@@ -319,10 +331,21 @@ export class EntityManager {
       e.applyDelta(d);
       this._lastRevisions.set(id, revision);
 {{- if .MovementMask}}
-      if (reset || (sample && (mask & {{.MovementMask}}n)))
-        for (const fn of this._onMovement) fn(e, sample, batch, mask, reset);
+      if (this._onMovement.size) {
+        if (mask === 0n) {
+          // Legacy stream deltas have no mask. Recover it from presence.
+{{- range .WireLayout.Delta}}{{if .Optional}}
+          if (d.{{.TSProtoField}} !== undefined) mask |= 1n << {{.BitIndex}}n;
+{{- end}}{{end}}
+        }
+        if ((mask & {{.MovementMask}}n) && !this._notifyMovement(e, sample, batch, mask, sample === 0)) return;
+      }
 {{- end}}
-      for (const fn of this._onUpdate) fn(e);
+      const epoch = this._clearEpoch;
+      for (const fn of this._onUpdate) {
+        fn(e);
+        if (this._clearEpoch !== epoch) return;
+      }
     }
   }
 {{- end}}

@@ -64,12 +64,7 @@ func allocateProtocolLayout(entities []EntityData, commands []CommandData, event
 		Event:   allocateEnvelope("ServerEvent", eventEnvelopeTags(events), "Event", "event", false),
 		World:   EnvelopeLayout{Name: "WorldUpdate"},
 	}
-	for _, e := range entities {
-		if e.MovementMask != 0 {
-			layout.Entity.Movement = true
-			break
-		}
-	}
+	layout.Entity.Movement = hasMovement(entities)
 	for i, world := range worlds {
 		tag := world.UpdateTag
 		if tag < 1 {

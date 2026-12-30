@@ -43,6 +43,30 @@ namespace GolemEngine.Unity.Editor.Tests
                 Has.Some.Contain("movement_sample"));
         }
 
+        [GolemEntity("Position", MovementSample = new string[] { })]
+        private sealed class PositionOnly : MonoBehaviour { }
+
+        [GolemEntity("Duplicate", MovementSample = new string[] { "yaw", "yaw" })]
+        private sealed class Duplicate : MonoBehaviour
+        {
+            [GolemVar(1)] public float yaw;
+        }
+
+        [Test]
+        public void MovementFieldLimits()
+        {
+            var model = GolemEntitySchemaBuilder.Build(typeof(PositionOnly), 3, "entities");
+            Assert.That(GolemEntitySchemaBuilder.BuildYaml(model), Does.Contain("movement_sample: []"));
+            Assert.That(GolemEntitySchemaBuilder.Build(typeof(Duplicate), 3, "entities").Errors,
+                Has.Some.Contain("movement_sample"));
+            for (int i = 0; i < 61; i++) model.Vars.Add(new GolemEntityVarModel { SyncYaml = "tick" });
+            GolemEntitySchemaBuilder.ValidateMovement(model, 3);
+            Assert.That(model.Errors, Is.Empty);
+            model.Vars.Add(new GolemEntityVarModel { SyncYaml = "tick" });
+            GolemEntitySchemaBuilder.ValidateMovement(model, 3);
+            Assert.That(model.Errors, Has.Some.Contain("64-bit"));
+        }
+
         [GolemEntity("Bad")]
         private sealed class UnsupportedEntity : MonoBehaviour
         {
