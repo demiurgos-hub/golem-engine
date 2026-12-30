@@ -3342,8 +3342,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 
 		// Zero-copy pointer-free SlabFrame fast path for steady-state WebTransport
 		// sessions with only stayed compact deltas and no requeued loss state.
-		if isWT && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd &&
-			!hasOwnership && !hasResyncs && !hasStayedSpawns && !tracker.hasDirty() && !tracker.receiptNeeded {
+		steady := isWT && span.EnterStart == span.EnterEnd && span.ExitStart == span.ExitEnd &&
+			!hasOwnership && !hasResyncs && !hasStayedSpawns && !tracker.hasDirty() && !tracker.receiptNeeded
+		if steady {
 			if len(stayedSlots) == 0 {
 				continue
 			}
@@ -3541,7 +3542,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 
 		// Pack stayed compact datagrams (including multi-datagram, owner-diff,
 		// and fallback frames) directly into slabFrames.
-		if outstanding == nil && len(stayedSlots) != 0 {
+		// A nil index from the steady path means there were no older packets.
+		// Do not rescan this tick's completed prefix when resolving the suffix.
+		if !steady && len(stayedSlots) != 0 {
 			outstanding = s.outstandingMasks(tracker)
 		}
 		clear(fallbackStreamFrames)
