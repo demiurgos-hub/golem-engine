@@ -101,7 +101,7 @@ func TestPendingCallbacksShutdown(t *testing.T) {
 		}
 	}
 	s.gateway.shutdown()
-	if len(a.outgoing) != 0 || a.teleportCount != 0 || len(a.teleports) != 0 || s.gateway.moves.active.Load() || len(b.transfers) != 0 {
+	if len(a.outgoing) != 0 || a.teleportCount != 0 || len(a.teleports) != 0 || s.gateway.moving.Load() != 0 || len(b.transfers) != 0 {
 		t.Error("shutdown leaked a reservation")
 	}
 	data, err := s.CaptureSnapshot("fp")

@@ -79,7 +79,7 @@ func TestPriorityTransferUnderLoad(t *testing.T) {
 				runScheduledWorkers(t, ws, 2*time.Second)
 				stats := dst.TakeHandoffStats()
 				t.Logf("last callback %v, priority waits %d, max wait %v, longest tick %v", latest, stats.PriorityWaits, stats.MaxPriorityWait, maxWall)
-				if calls != [3]int{1, 1, 1} || dst.Stats().Pending != 0 || src.gateway.moves.active.Load() || src.teleportCount != 0 || dst.AuthorityGeneration(1) == 0 {
+				if calls != [3]int{1, 1, 1} || dst.Stats().Pending != 0 || src.gateway.moving.Load() != 0 || src.teleportCount != 0 || dst.AuthorityGeneration(1) == 0 {
 					t.Fatalf("calls=%v pending=%d stats=%+v", calls, dst.Stats().Pending, stats)
 				}
 				if stats.PriorityWaits == 0 || stats.MaxPriorityWait > 40*time.Millisecond || maxWall != tc.destination+stats.MaxPriorityWait || dst.TakeHandoffStats() != (HandoffStats{}) {
@@ -273,7 +273,7 @@ func TestPriorityWaitStallAndShutdown(t *testing.T) {
 				}
 				src.gate.Unlock()
 				src.gateway.shutdown()
-				if src.gateway.moves.active.Load() {
+				if src.gateway.moving.Load() != 0 {
 					t.Fatal("moves survived shutdown")
 				}
 				checkTransferSlots(t, ws)
@@ -560,7 +560,7 @@ func TestDisconnectedMoveDoesNotAdjust(t *testing.T) {
 				r.mu.Unlock()
 			}()
 			runScheduledWorkers(t, ws, 200*time.Millisecond)
-			if calls != 1 || src.gateway.moves.active.Load() || src.gateway.route(7) != nil || dst.schedule.offset != 0 || dst.TakeHandoffStats().PriorityWaits != 0 {
+			if calls != 1 || src.gateway.moving.Load() != 0 || src.gateway.route(7) != nil || dst.schedule.offset != 0 || dst.TakeHandoffStats().PriorityWaits != 0 {
 				t.Fatal("abandoned login affected scheduling", calls, dst.schedule.offset)
 			}
 		})

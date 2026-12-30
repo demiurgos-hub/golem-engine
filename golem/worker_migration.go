@@ -45,6 +45,7 @@ type migration struct {
 	state                        atomic.Uint32
 	started, suspended, finished time.Time
 	failure                      error
+	login                        *sessionMove
 }
 
 func (m *migration) status() migrationState { return migrationState(m.state.Load()) }

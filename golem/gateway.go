@@ -12,17 +12,18 @@ import (
 // Gateway owns admission and the session routes for a single listener.
 // Connections keep their transport queues for their entire lifetime.
 type Gateway struct {
-	shutdownOnce   sync.Once
-	root           *Server
-	listener       *net.Listener
-	partition      *Partitioner
-	workers        []*Worker
-	audiences      *audienceIndex // partitioned servers only
-	snapshots      partitionSnapshots
-	moves          sessionMoves
-	routes         sync.Map // session ID -> *sessionRoute
-	owners         sync.Map // entity ID -> authority, briefly *authorityChange during handoff
-	version, token atomic.Uint64
+	shutdownOnce     sync.Once
+	root             *Server
+	listener         *net.Listener
+	partition        *Partitioner
+	workers          []*Worker
+	audiences        *audienceIndex // partitioned servers only
+	snapshots        partitionSnapshots
+	moving           atomic.Int32
+	broadcastTransit sync.Map // suspended session IDs retain their last broadcast assignment
+	routes           sync.Map // session ID -> *sessionRoute
+	owners           sync.Map // entity ID -> authority, briefly *authorityChange during handoff
+	version, token   atomic.Uint64
 }
 
 type sessionRoute struct {
@@ -220,6 +221,9 @@ func (g *Gateway) shutdown() {
 }
 
 func (g *Gateway) close() {
+	for _, w := range g.workers {
+		w.settleSessions(true)
+	}
 	g.listener.CloseSessions()
 	for _, w := range g.workers {
 		w.upgradeHooked = g.root.upgradeHooked
@@ -249,8 +253,7 @@ func (g *Gateway) close() {
 		w.teleports = nil
 		w.teleportCount = 0
 	}
-	g.moves.pending = nil
-	g.moves.active.Store(false)
+	g.broadcastTransit.Clear()
 	g.routes.Clear()
 }
 
@@ -337,6 +340,7 @@ func (w *Worker) routeSession(r *sessionRoute) {
 	defer w.sessionMu.Unlock()
 	id := r.session.ID
 	delete(w.admitting, id)
+	w.gateway.broadcastTransit.Delete(id)
 	i, found := slices.BinarySearchFunc(w.ordered, id, compareRoute)
 	entry := net.SessionEntry{ID: id, Session: r.session, Transport: r.session.TransportKind()}
 	if !found {
@@ -391,6 +395,15 @@ func (w *Worker) assignedSessionIDs(includeAdmissions bool) []int64 {
 	for id := range pending {
 		ids = append(ids, id)
 	}
+	w.gateway.broadcastTransit.Range(func(k, v any) bool {
+		if v.(WorkerID) == w.id {
+			id := k.(int64)
+			if _, ok := w.localSessions[id]; !ok {
+				ids = append(ids, id)
+			}
+		}
+		return true
+	})
 	return ids
 }
 

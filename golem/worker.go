@@ -61,6 +61,7 @@ type Worker struct {
 	*Server
 	progress        workerProgress
 	arrivals        migrationQueue
+	relocations     []*migration
 	schedule        workerSchedule
 	snapshotPrepare func(SnapshotInfo) (bool, error)
 	snapshotCapture func(*SnapshotCapture) error
@@ -452,6 +453,10 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 			return err
 		}
 	}
+	if w.partition != nil {
+		w.settleSessions(false)
+		w.drainArrivals(interval)
+	}
 	if len(w.teleports) > 0 {
 		w.drainTeleports()
 	}
@@ -467,7 +472,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 
 	s.drainAsyncCallbacks()
 	if w.partition != nil {
-		w.drainSessionMoves()
+
 		w.finishTransferTurn()
 	}
 	s.drainMessages()
@@ -507,6 +512,9 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		if err != nil {
 			return err
 		}
+	}
+	if w.partition != nil {
+		w.publishSessions()
 	}
 	if w.partition != nil || w.gateway.snapshots.hooked {
 		w.capturePendingSnapshot()

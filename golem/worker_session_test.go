@@ -50,10 +50,6 @@ func TestSessionMoveTails(t *testing.T) {
 	driveWorker(t, a)
 	r.queued = append(r.queued, pendingMsg{kind: msgMessage, sess: r.session, data: []byte("e")})
 	r.notifyLocked()
-	a.gate.Lock()
-	driveWorker(t, b)
-	a.gate.Unlock()
-	driveWorker(t, a)
 	if events != "a" {
 		t.Fatal(events)
 	}
@@ -100,6 +96,8 @@ func TestSessionMoveLifetime(t *testing.T) {
 	}
 	done := b.Teleport(1, TeleportTarget{Position: p.Vec3{X: 100}})
 	driveWorker(t, c)
+	driveWorker(t, a)
+	driveWorker(t, c)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +116,7 @@ func TestSessionMoveLifetime(t *testing.T) {
 	r.notifyLocked()
 	driveWorker(t, c)
 	driveWorker(t, a)
-	if calls != 3 || a.gateway.route(7) != nil || a.gateway.moves.active.Load() {
+	if calls != 3 || a.gateway.route(7) != nil || a.gateway.moving.Load() != 0 {
 		t.Fatal("disconnect leaked")
 	}
 }

@@ -389,69 +389,7 @@ func (w *Worker) moveSession(src *Worker, id int64) {
 }
 
 func (w *Worker) transferSession(src *Worker, sid int64) {
-	src.interestMu.Lock()
-	retire := src.exitAvatarView[sid]
-	delete(src.exitAvatarView, sid)
-	foi, has := src.interest.SessionFOI(sid)
-	known := src.interest.RemoveFOI(sid)
-	// A second move can precede the destination's first grid pass. In
-	// that case the Manager is still empty and the original known IDs
-	// and revision floors are already detached from the previous Worker.
-	previous, inTransit := src.restoreKnown[sid]
-	delete(src.restoreKnown, sid)
-	groups := src.visibility.SessionGroups(sid)
-	src.visibility.RemoveSession(sid)
-	revisions := src.foiOrphanKnown[sid]
-	delete(src.foiOrphanKnown, sid)
-	// A removed view can outlive its FOI. Resolve it here while the old
-	// registry still knows the entity or its first pending deletion.
-	for id, rev := range revisions {
-		if rev == 0 {
-			revisions[id] = src.reg.ExitRevision(id)
-		}
-	}
-	if revisions == nil && has {
-		revisions = make(map[int64]uint64, len(known))
-	}
-	if inTransit {
-		known = previous
-	} else {
-		for eid := range known {
-			if _, recorded := revisions[eid]; !recorded {
-				revisions[eid] = src.reg.ExitRevision(eid)
-			}
-		}
-	}
-	src.interestMu.Unlock()
-	w.interestMu.Lock()
-	if retire {
-		w.exitAvatarView[sid] = true
-	}
-	for _, group := range groups {
-		w.visibility.JoinGroup(sid, group)
-	}
-	if has {
-		w.interest.AssignFOI(sid, foi.EntityID, foi.Radius, foi.Margin)
-		w.restoreKnown[sid] = known
-	}
-	if revisions != nil {
-		w.foiOrphanKnown[sid] = revisions
-	}
-	w.interestMu.Unlock()
-	if t := src.eventualTrackers[sid]; t != nil {
-		delete(src.eventualTrackers, sid)
-		delete(src.eventualDirtyTrackers, sid)
-		if w.eventualTrackers == nil {
-			w.eventualTrackers = make(map[int64]*eventualStateTracker)
-		}
-		w.eventualTrackers[sid] = t
-		t.srv = w.Server
-		t.syncDirtyRegistration()
-	}
-	if r := src.localSessions[sid]; r != nil {
-		src.unroute(sid)
-		w.routeSession(r)
-	}
+	w.installSession(src.detachSession(sid))
 }
 
 // onlyWorkerArrivals is called with interestMu held. Ordinary RemoveFOI

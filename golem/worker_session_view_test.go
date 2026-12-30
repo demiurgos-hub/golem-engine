@@ -58,7 +58,8 @@ func TestMoveSessionRemovedView(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				dst.drainSessionMoves()
+				src.publishSessions()
+				dst.drainArrivals(50000000)
 				if got := dst.foiOrphanKnown[sid][1]; got != want {
 					t.Fatalf("Worker %d got revision %d want %d", dst.ID(), got, want)
 				}
@@ -104,6 +105,7 @@ func TestMovedAvatarExitConsumed(t *testing.T) {
 	if err := a.MoveSession(11, b.ID(), func(*Worker, *Session, error) {}); err != nil {
 		t.Fatal(err)
 	}
+	a.publishSessions()
 	driveWorker(t, b)
 	if b.exitAvatarView[11] {
 		t.Error("retained forced exit after arrival")

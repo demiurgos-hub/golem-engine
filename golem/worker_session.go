@@ -2,8 +2,7 @@ package golem
 
 import (
 	"errors"
-	"sync"
-	"sync/atomic"
+	"time"
 )
 
 // SessionMoveCallback runs on the destination tick before resuming input,
@@ -16,23 +15,13 @@ type sessionMove struct {
 	epoch               uint64
 	target              workerMessageKey
 	done                SessionMoveCallback
-	retry               transferRetry // only the current destination, under its gate
-}
-
-type sessionMoves struct {
-	active  atomic.Bool
-	mu      sync.Mutex
-	pending map[*sessionMove]struct{}
+	view                *sessionView
 }
 
 // MoveSession requests relocation of an unbound session from its current
 // Worker tick. An admission error schedules no callback. A successful admission
 // holds further input until done returns. Shutdown discards outstanding moves.
-// On contention the destination first retries without blocking and may
-// shift its next deadline by up to one eighth of a period. After two busy
-// ticks it can wait for a progressing source for up to two tick periods
-// (capped at 100 ms). Sustained contention can cause repeated overruns
-// and reduce tick frequency. The simulation step stays fixed.
+// The destination processes ready sessions in a soft quarter-tick budget.
 func (w *Worker) MoveSession(sessionID int64, to WorkerID, done SessionMoveCallback) error {
 	if w.partition == nil || to < 0 || int(to) >= len(w.gateway.workers) {
 		return ErrWorkerUnavailable
@@ -48,10 +37,10 @@ func (w *Worker) MoveSessionToEntity(sessionID, entityID int64, done SessionMove
 		return ErrWorkerUnavailable
 	}
 	a := w.gateway.authority(entityID)
-	if a.worker == nil {
+	if a.lifetime == 0 {
 		return ErrAuthority
 	}
-	return w.moveUnbound(sessionID, nil, workerMessageKey{entityID, a.lifetime}, done)
+	return w.moveUnbound(sessionID, a.worker, workerMessageKey{entityID, a.lifetime}, done)
 }
 
 func (w *Worker) moveUnbound(sid int64, dst *Worker, key workerMessageKey, done SessionMoveCallback) error {
@@ -77,77 +66,14 @@ func (w *Worker) moveUnbound(sid int64, dst *Worker, key workerMessageKey, done 
 	if bound {
 		return errors.New("golem: cannot move a session with an avatar")
 	}
-	q := &w.gateway.moves
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.pending) >= 4096 {
+	if !reserveCount(&w.gateway.moving, maxSessionsMoving) {
 		return ErrWorkerBusy
 	}
-	if q.pending == nil {
-		q.pending = make(map[*sessionMove]struct{})
-	}
 	r.move = &sessionMove{source: w, destination: dst, route: r, epoch: r.epoch, target: key, done: done}
-	q.pending[r.move] = struct{}{}
-	q.active.Store(true)
+	m := w.newMigration(dst, loginMove)
+	m.login = r.move
+	w.relocations = append(w.relocations, m)
 	return nil
-}
-
-// The routing fields are immutable. A source may cancel a closed session even if
-// its intended destination has stalled. Never hold the list lock over a
-// simulation lock or callback.
-func (m *sessionMove) destinationNow() *Worker {
-	if m.destination != nil {
-		return m.destination
-	}
-	a := m.source.gateway.authority(m.target.id)
-	if a.lifetime != m.target.lifetime {
-		return nil
-	}
-	return a.worker
-}
-
-func (w *Worker) drainSessionMoves() {
-	q := &w.gateway.moves
-	if !q.active.Load() {
-		return
-	}
-	q.mu.Lock()
-	var batch []*sessionMove
-	for m := range q.pending {
-		if m.source == w || m.destinationNow() == w {
-			batch = append(batch, m)
-		}
-	}
-	q.mu.Unlock()
-	for _, m := range batch {
-		src, r := m.source, m.route
-		if src != w && !src.gate.TryLock() {
-			if m.destinationNow() != w || r.closing() {
-				continue
-			}
-			if !w.waitForTransfer(src, &m.retry, tickSession) {
-				if m.destinationNow() == w && !r.closing() {
-					w.missedSlot(src)
-				}
-				continue
-			}
-		}
-		completed, err := w.trySessionMove(m)
-		if src != w {
-			src.gate.Unlock()
-		}
-		if !completed {
-			continue
-		}
-		q.mu.Lock()
-		delete(q.pending, m)
-		q.active.Store(len(q.pending) != 0)
-		q.mu.Unlock()
-		m.done(w, r.session, err)
-		r.mu.Lock()
-		r.notifyLocked()
-		r.mu.Unlock()
-	}
 }
 
 func (r *sessionRoute) closing() bool {
@@ -156,33 +82,140 @@ func (r *sessionRoute) closing() bool {
 	return r.closed || r.session.IsClosing()
 }
 
-func (w *Worker) trySessionMove(m *sessionMove) (bool, error) {
-	src, r := m.source, m.route
-	if src.localSessions[r.session.ID] != r || r.move != m || r.epoch != m.epoch {
-		return false, nil
+func (s *sessionMove) targetWorker() (*Worker, error) {
+	if s.route.closing() {
+		return nil, ErrWorkerUnavailable
 	}
-	dst := m.destinationNow()
-	if closed := r.closing(); closed || dst == nil {
-		if src != w {
-			return false, nil
+	if s.target.id == 0 {
+		return s.destination, nil
+	}
+	a := s.source.gateway.authority(s.target.id)
+	if a.lifetime != s.target.lifetime {
+		return nil, ErrAuthority
+	}
+	return a.worker, nil
+}
+
+// The moving marker pauses even an already decoded input batch. Only
+// detach after its handler has saved the unconsumed suffix.
+func (w *Worker) publishSessions() {
+	for _, m := range w.relocations {
+		if m.status() != queued {
+			continue
 		}
-		r.move = nil
-		if closed {
-			return true, ErrWorkerUnavailable
+		s := m.login
+		dst, err := s.targetWorker()
+		if err != nil || dst == nil {
+			continue
 		}
-		return true, ErrAuthority
+		if !reserveCount(&dst.arrivals.detached, maxDetached) {
+			continue
+		}
+		m.destination = dst
+		s.view = w.detachSession(s.route.session.ID)
+		dst.arrivals.publish(m)
+	}
+}
+
+func (w *Worker) settleSessions(shutdown bool) {
+	batch := w.relocations
+	if len(batch) == 0 {
+		return
+	}
+	w.relocations = nil
+	keep := batch[:0]
+	for _, m := range batch {
+		s := m.login
+		state := m.status()
+		if state == offered && (shutdown || s.route.closing() || m.stalled()) {
+			m.destination.arrivals.recall(m, ErrWorkerUnavailable)
+			state = m.status()
+		}
+		var err error
+		switch state {
+		case queued:
+			dst, e := s.targetWorker()
+			if !shutdown && e == nil && dst != w {
+				keep = append(keep, m)
+				continue
+			}
+			err = e
+		case returning:
+			err = m.failure
+			w.installSession(s.view)
+			s.view = nil
+			s.epoch = s.route.epoch
+			m.destination.arrivals.detached.Add(-1)
+			if !shutdown && errors.Is(err, errFollowSession) {
+				m.state.Store(uint32(queued))
+				keep = append(keep, m)
+				continue
+			}
+		case landed:
+			m.destination.arrivals.detached.Add(-1)
+		default:
+			keep = append(keep, m)
+			continue
+		}
+		m.state.Store(uint32(settled))
+		w.gateway.moving.Add(-1)
+		if state != landed && !shutdown {
+			s.complete(w, err)
+		}
+	}
+	clear(batch[len(keep):])
+	w.relocations = append(keep, w.relocations...)
+}
+
+var errFollowSession = errors.New("golem: session target moved")
+
+func (s *sessionMove) complete(w *Worker, err error) {
+	r := s.route
+	r.move = nil
+	s.done(w, r.session, err)
+	r.mu.Lock()
+	r.notifyLocked()
+	r.mu.Unlock()
+}
+
+func (w *Worker) receiveSession(m *migration) error {
+	s := m.login
+	dst, err := s.targetWorker()
+	if err != nil {
+		return err
 	}
 	if dst != w {
-		return false, nil
+		return errFollowSession
 	}
-	if m.target.id != 0 {
-		if _, ok := w.reg.PublishedSpace(m.target.id); !ok {
-			return false, nil
+	if s.target.id != 0 {
+		if _, ok := w.reg.PublishedSpace(s.target.id); !ok {
+			return errFollowSession
 		}
 	}
-	r.move = nil
-	if src != w {
-		w.transferSession(src, r.session.ID)
+	if s.route.epoch != s.epoch || s.route.move != s {
+		return ErrWorkerUnavailable
 	}
-	return true, nil
+	w.installSession(s.view)
+	s.complete(w, nil)
+	return nil
+}
+
+func (w *Worker) drainArrivals(period time.Duration) {
+	if w.arrivals.detached.Load() == 0 {
+		return
+	}
+	start := time.Now()
+	for !w.gateway.root.messagesStopped.Load() {
+		m := w.arrivals.claim()
+		if m == nil {
+			return
+		}
+		w.arrivals.current.Store(m.id)
+		err := w.receiveSession(m)
+		w.arrivals.current.Store(0)
+		m.resolve(err)
+		if time.Since(start) >= period/4 {
+			return
+		}
+	}
 }
