@@ -43,19 +43,12 @@ func (w *Worker) parkServices(m *migration, d *transferPayload, fence *authority
 	if err != nil {
 		return err
 	}
+	m.data = d // Retain original lifetimes if a subsequent park fails.
 	if w.depart != nil {
 		for _, k := range tx.members {
 			w.depart(k.entity, tx.dst.id)
 		}
 	}
-	var suspended bool
-	defer func() {
-		if !suspended && w.returned != nil && w.fault == nil {
-			for _, k := range tx.members {
-				w.returned(k.entity, tx.dst.id, err)
-			}
-		}
-	}()
 	if park.planar.Suspend != nil {
 		if err = park.planar.Suspend(); err != nil {
 			return err
@@ -92,7 +85,7 @@ func (w *Worker) parkServices(m *migration, d *transferPayload, fence *authority
 		ps.retireAssemblyChildren(a.from)
 		ps.retireEpoch++
 	}
-	suspended = true
+
 	if ps := w.physics; ps != nil && ps.contactHistory != nil {
 		d.contacts = newPhysicsContactHistory()
 		tx.shiftPhysicsContacts(ps.contactHistory, d.contacts)
@@ -179,7 +172,7 @@ func (w *Worker) releasePark(park *parkedServices, resume bool) {
 				a.needsPath = a.state.HasDestination
 			}
 		} else {
-			n.cancelTraversal(a, "agent migrated")
+
 			n.releaseRoute(a)
 		}
 	}
@@ -259,18 +252,12 @@ func (r routeIntent) prepare(d *transferPayload) (transferStage, error) {
 	if cfg.StagedPhysics && dst.physics != nil && (d.assembly == nil || d.assembly.agents[r.id] == nil) {
 		return transferStage{}, p.ErrUnsupported
 	}
-	if dst.navigation == nil || !dst.NavigationReady().Ready || dst.navigation.profileUnavailable(cfg.Profile) {
-		return transferStage{}, p.ErrBusy
-	}
-	revision := dst.navigation.backend.CurrentRevision(cfg.Profile)
-	if revision == 0 {
-		return transferStage{}, p.ErrBusy
-	}
-	if err := dst.checkNavigationLanding(cfg, pos); err != nil {
+	unchanged, err := dst.navigationLanding(cfg, pos)
+	if err != nil {
 		return transferStage{}, err
 	}
 	return transferStage{validate: func() error {
-		if dst.navigation.backend.CurrentRevision(cfg.Profile) != revision {
+		if !unchanged() {
 			return p.ErrStale
 		}
 		return nil
@@ -312,4 +299,19 @@ func (d *transferPayload) rollback(stages transferStages) error {
 	err := stages.rollback()
 	d.tx.dst.failMigration(err)
 	return err
+}
+
+func (w *Worker) navigationLanding(cfg NavigationAgentConfig, pos p.Vec3) (func() bool, error) {
+	n := w.navigation
+	if n == nil || !w.NavigationReady().Ready || n.profileUnavailable(cfg.Profile) {
+		return nil, p.ErrBusy
+	}
+	revision := n.backend.CurrentRevision(cfg.Profile)
+	if revision == 0 {
+		return nil, p.ErrBusy
+	}
+	if err := w.checkNavigationLanding(cfg, pos); err != nil {
+		return nil, err
+	}
+	return func() bool { return n.backend.CurrentRevision(cfg.Profile) == revision }, nil
 }

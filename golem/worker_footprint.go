@@ -159,12 +159,15 @@ func (tx *workerTransfer) moveFootprint() {
 	for _, m := range tx.members {
 		delete(tx.dst.footprint.pending, m.id)
 		if m.id != tx.lead {
-			q := m.point()
-			if owner, ok := tx.dst.partition.Locate(q); ok && owner != tx.dst.id {
-				tx.dst.footprint.include(m.id, q)
-			}
+			tx.dst.includeOutlier(m.id, m.point())
 		}
 	}
 
 	tx.dst.publishFootprint()
+}
+
+func (w *Worker) includeOutlier(id int64, q Point) {
+	if owner, ok := w.partition.Locate(q); ok && owner != w.id {
+		w.footprint.include(id, q)
+	}
 }

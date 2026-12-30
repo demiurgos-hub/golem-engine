@@ -394,3 +394,128 @@ func TestMigrationBackendFaults(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrationWaitsForTraversal(t *testing.T) {
+	for _, member := range []int64{1, 2} {
+		ws := testWorkers(t)
+		a, b := ws[0], ws[1]
+		for _, w := range ws {
+			if err := w.SetSurfaceNavigation(&navigationTestBackend{revision: 1}, NavigationConfig{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, id := range []int64{1, 2} {
+			e := &navigationTestEntity{id: id}
+			e.SetPosition3D(-40, 0, 0)
+			if err := a.CreateEntity(e); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := a.SetAuthorityGroup(1, 2); err != nil {
+			t.Fatal(err)
+		}
+		cfg := transferNavConfig
+		cfg.StagedPhysics = false
+		if err := a.AttachNavigation(member, cfg); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		if err := a.TeleportOnTick(1, TeleportTarget{}, func(w *Worker, e Entity, err error) {
+			if w != a || e == nil || !errors.Is(err, ErrWorkerBusy) {
+				t.Fatal(err)
+			}
+			calls++
+		}); err != nil {
+			t.Fatal(err)
+		}
+		action := &navigationTestTraversal{}
+		agent := a.navigation.agents[member]
+		agent.traversal = &navigationTraversal{action: action}
+		agent.state.Mode = NavigationTraversing
+		a.publishDepartures()
+		a.settleEntities(false)
+		a.drainTeleports()
+		if err := <-a.Teleport(1, TeleportTarget{}); !errors.Is(err, ErrWorkerBusy) {
+			t.Fatal(err)
+		}
+		if err := a.publish(); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 || action.cancelled != 0 || len(a.outgoing) != 0 || !a.footprint.published.Load().contains(1) || b.Stats().Pending != 0 {
+			t.Fatal(calls, action.cancelled, b.Stats())
+		}
+		if err := a.StopNavigation(member); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.publish(); err != nil {
+			t.Fatal(err)
+		}
+		acceptGroup(t, b)
+		if action.cancelled != 1 || b.Len() != 2 || a.Len() != 0 {
+			t.Fatal("traversal ownership", action.cancelled, a.Len(), b.Len())
+		}
+	}
+}
+
+func TestMigrationFailedParkReturnsBeforeDeletion(t *testing.T) {
+	for _, deleted := range []int64{0, 1, 2} {
+		tx, world, _ := workerAssemblyFixture(t)
+		a, b := tx.src, tx.dst
+		if err := a.SetAuthorityGroup(1, 2); err != nil {
+			t.Fatal(err)
+		}
+		failure := errors.New("park refused")
+		world.parkErr = failure
+		events := ""
+		a.OnTransferSuspend(func(e Entity, _ WorkerID) {
+			events += "S"
+			if e.EntityID() == 1 && deleted != 0 {
+				a.DeleteEntity(deleted)
+			}
+		})
+		var retry <-chan error
+		a.OnTransferReturn(func(e Entity, _ WorkerID, err error) {
+			events += "R"
+			if err != failure || a.Len() < 2 || a.transferring || retry == nil && b.Stats().Pending != 0 {
+				t.Fatal("partial return", err)
+			}
+			if e.EntityID() == 1 {
+				if err := a.CreateEntity(person(3, -80)); err != nil {
+					t.Fatal(err)
+				}
+				if deleted == 0 {
+					retry = a.Teleport(1, TeleportTarget{})
+				}
+			}
+		})
+		if err := a.TeleportOnTick(1, TeleportTarget{}, func(w *Worker, e Entity, err error) {
+			events += "C"
+			if w != a || deleted == 1 && (e != nil || !errors.Is(err, ErrAuthority)) || deleted != 1 && (e == nil || err != failure) {
+				t.Fatal("wrong completion", e, err)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.publishDepartures()
+		if deleted != 0 {
+			if err := a.CreateEntity(person(deleted, -70)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a.settleEntities(false)
+		a.drainTeleports()
+		a.drainTeleports()
+		if events != "SSRRC" || a.teleportCount != 0 {
+			t.Fatal(events, a.teleportCount)
+		}
+		if retry != nil {
+			world.parkErr = nil
+			a.OnTransferSuspend(nil)
+			a.OnTransferReturn(nil)
+			acceptGroup(t, b)
+			if err := <-retry; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

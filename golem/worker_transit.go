@@ -44,6 +44,11 @@ func (w *Worker) publishDepartures() {
 			continue
 		}
 		dst := m.destination
+		if m.entity.target == nil && m.entity.traversing() {
+			m.entity.release()
+			m.entity.canceled.Store(true)
+			continue
+		}
 		if !reserveCount(&dst.arrivals.detached, maxDetached) {
 			continue
 		}
@@ -58,6 +63,11 @@ func (w *Worker) publishDepartures() {
 			w.settleIncident(dst)
 			dst.arrivals.detached.Add(-1)
 			m.resolve(err)
+			m.entity.release()
+			dst.arrivals.reserved.Add(-1)
+			if m.data != nil {
+				w.returnUnparked(m, err)
+			}
 			continue
 		}
 		dst.arrivals.publish(m)
@@ -68,6 +78,9 @@ func (w *Worker) suspend(m *migration) error {
 	h := m.entity
 	if err := w.checkSpaceMutable("suspend"); err != nil {
 		return err
+	}
+	if h.traversing() {
+		return ErrWorkerBusy
 	}
 	if err := h.validate(); err != nil {
 		return err
@@ -105,12 +118,8 @@ func (w *Worker) suspend(m *migration) error {
 	defer w.finishTransfer()
 	defer func() { w.notifying = nil }()
 	if err := w.parkServices(m, data, changes[0].next.revoked); err != nil {
-		for _, del := range tx.deletions {
-			w.transferDeletes = append(w.transferDeletes, del.id)
-		}
 		return err
 	}
-	m.data = data
 	if len(w.triggerPairs)+len(w.solidPairs) > 0 {
 		data.triggers = make(contactPairs)
 		data.solids = make(contactPairs)
@@ -368,10 +377,7 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 		pub.last = nil
 		pub.retry = peerSet{}
 		w.published[k.id] = pub
-		q := changes[i].next.landing
-		if owner, ok := w.partition.Locate(q); ok && owner != w.id {
-			w.footprint.include(k.id, q)
-		}
+		w.includeOutlier(k.id, changes[i].next.landing)
 	}
 	w.publishFootprint()
 	if refusal == nil {
@@ -430,6 +436,24 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 			}
 		}
 	}
+	w.applyMemberDeletes(tx)
+}
+
+func (w *Worker) returnUnparked(m *migration, err error) {
+	tx := m.data.tx
+	if w.returned != nil && w.fault == nil {
+		start := time.Now()
+		w.notifying = tx
+		for _, k := range tx.members {
+			w.returned(k.entity, tx.dst.id, err)
+		}
+		w.notifying = nil
+		m.callbacks += time.Since(start)
+	}
+	w.applyMemberDeletes(tx)
+}
+
+func (w *Worker) applyMemberDeletes(tx *workerTransfer) {
 	for _, d := range tx.deletions {
 		if a := w.gateway.authority(d.id); a.worker == w && a.lifetime == d.lifetime {
 			w.DeleteEntity(d.id)
@@ -534,7 +558,11 @@ func (w *Worker) settleEntities(shutdown bool) {
 		if !m.suspended.IsZero() {
 			w.settleIncident(dst)
 		}
-		dst.arrivals.release(m)
+		if state == returning && m.suspended.IsZero() {
+			m.state.Store(uint32(settled))
+		} else {
+			dst.arrivals.release(m)
+		}
 		w.arrivals.current.Store(0)
 		elapsed := time.Since(start)
 		if state == returning {

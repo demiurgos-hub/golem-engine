@@ -63,6 +63,8 @@ func targetPoint(e Entity, t TeleportTarget) Point {
 // the single completion asynchronously. Never wait from a tick callback.
 // Remote moves suspend after replication. The destination installs the
 // group at the beginning of a tick. Rejections resume on the source.
+// Cross-Worker teleports return ErrWorkerBusy during a navigation traversal
+// by any member. Finish or stop the traversal before retrying.
 func (w *Worker) Teleport(id int64, t TeleportTarget) <-chan error {
 	result := make(chan error, 1)
 	h := &handoff{id: id, source: w, target: &t, result: result, start: time.Now()}
@@ -124,6 +126,9 @@ func (w *Worker) requestTeleport(h *handoff) error {
 		h.complete(w.teleportLocal(h))
 		return nil
 	}
+	if h.traversing() {
+		return ErrWorkerBusy
+	}
 	return h.offer(dest)
 }
 
@@ -160,7 +165,9 @@ func (w *Worker) offerCrossing(id int64, to WorkerID) {
 		}
 		return
 	}
-	_ = h.offer(to)
+	if !h.traversing() {
+		_ = h.offer(to)
+	}
 }
 
 func (h *handoff) reject(to WorkerID, err error) {
@@ -304,4 +311,16 @@ func (s *Server) reconcileArrivalsLocked() map[int64]map[int64]uint64 {
 		delete(s.exitAvatarView, sid)
 	}
 	return revisions
+}
+
+// Traversal actions may retain game objects. They must finish on their owner.
+func (h *handoff) traversing() bool {
+	if n := h.source.navigation; n != nil {
+		for _, k := range h.component.members {
+			if a := n.agents[k.id]; a != nil && a.traversal != nil {
+				return true
+			}
+		}
+	}
+	return false
 }

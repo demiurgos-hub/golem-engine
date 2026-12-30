@@ -137,18 +137,12 @@ func prepareTransferNavigation(tx *workerTransfer) (transferStage, error) {
 			if cfg.StagedPhysics && w.physics != nil && !w.space0.physicsAttached(id) {
 				return transferStage{}, p.ErrUnsupported
 			}
-			if (len(checks) == 0 && !w.NavigationReady().Ready) || w.navigation.profileUnavailable(cfg.Profile) {
-				return transferStage{}, p.ErrBusy
-			}
-			revision := w.navigation.backend.CurrentRevision(cfg.Profile)
-			if revision == 0 {
-				return transferStage{}, p.ErrBusy
-			}
-			if err := w.checkNavigationLanding(cfg, m.to.Position); err != nil {
+			unchanged, err := w.navigationLanding(cfg, m.to.Position)
+			if err != nil {
 				return transferStage{}, err
 			}
 			checks = append(checks, func() bool {
-				return n.agents[id] == agent && w.navigation.backend.CurrentRevision(cfg.Profile) == revision
+				return n.agents[id] == agent && unchanged()
 			})
 			commits = append(commits, func() { n.detach(id); n.addAgent(id, cfg) })
 		}

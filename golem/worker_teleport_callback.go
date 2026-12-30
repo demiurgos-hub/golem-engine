@@ -6,6 +6,7 @@ import (
 )
 
 // TeleportOnTick requests a lead and its complete group move from this tick.
+// A cross-Worker request during a group traversal returns ErrWorkerBusy.
 // Admission errors schedule no callback. While running, done runs once after
 // success on the destination tick, or after rejection on the source tick.
 // Landing and completion share a tick. If the original lifetime ends, done
@@ -42,7 +43,9 @@ type teleportResult struct {
 // local landing or a remote rejection without scheduling another callback.
 func (h *handoff) queueTeleportResult(err error) {
 	r := h.tickResult
-	r.err = err
+	if r.err == nil {
+		r.err = err
+	}
 	if !r.queued {
 		r.queued = true
 		h.source.teleports = append(h.source.teleports, h)
