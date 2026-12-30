@@ -845,7 +845,7 @@ func (l *Listener) SendEventualSlabOwned(sessionID int64, token uint64, slab []b
 	var accepted bool
 	err := l.withDatagramSession(sessionID, reliableDatagrams, func(s *Session) error {
 		var err error
-		accepted, err = s.queueEventualSlab(token, slab, frames, owner, time.Now(), nil, 0)
+		accepted, err = s.queueEventualSlab(token, slab, frames, owner, nil, 0)
 		return err
 	})
 	if !accepted && owner != nil {

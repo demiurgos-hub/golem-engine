@@ -77,14 +77,16 @@ func WrapSpaceSettled(transition uint64) []byte {
 // per second, from which clients estimate the current server tick
 // (ServerConfig.SendServerTicks). Clients that do not know field 7 skip it.
 func WrapServerTick(tick uint64, tickRate int) []byte {
-	w := &pb.Writer{}
+	// Two one-byte tags, a uint64 and a uint32. Only the envelope escapes.
+	var buf [17]byte
+	body := buf[:0]
 	if tick != 0 {
-		w.Tag(1, 0).Uint64(tick)
+		body = pb.AppendUint64(pb.AppendTag(body, 1, 0), tick)
 	}
 	if tickRate > 0 {
-		w.Tag(2, 0).Uint32(uint32(tickRate))
+		body = pb.AppendUint32(pb.AppendTag(body, 2, 0), uint32(tickRate))
 	}
-	return wrapServerMessage(serverMessageServerTickField, w.Finish())
+	return wrapServerMessage(serverMessageServerTickField, body)
 }
 
 // WrapWorldCleared returns a ServerMessage envelope carrying

@@ -710,6 +710,7 @@ func TestPartitionConcurrentDiffAndStreamSubmission(t *testing.T) {
 		}
 	}
 	for i := range 3 {
+		w.config.SendServerTicks = i == 2
 		w.tick++
 		if i != 0 {
 			r.dirty = true
@@ -720,6 +721,9 @@ func TestPartitionConcurrentDiffAndStreamSubmission(t *testing.T) {
 		}
 		if len(w.audience.queued) != 0 || len(w.diffArena.Sessions) != 0 {
 			t.Fatal("delivery did not finish the interest pass")
+		}
+		if i != 0 && w.streamPass.checkStamp != w.config.SendServerTicks {
+			t.Fatal("parallel pass lost stamp policy")
 		}
 		if i != 0 && len(w.streamPass.jobs) != n {
 			t.Fatalf("queued %d of %d steady submissions", len(w.streamPass.jobs), n)

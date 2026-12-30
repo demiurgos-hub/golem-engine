@@ -104,4 +104,4 @@ Framework consumer typing gates cover Phaser and Threlte full, empty, global-onl
 
 Keep the Go envelope tags and scalar encoding helpers consistent with the resolved schema. Qualify changes to generated append encoders with baked consumers, canonical wire comparisons and the Go output fixtures. Include compact datagram records with both authoritative and public masks. Changing a Go encoder implementation alone must not change protocol fingerprints.
 
-Trace movement_sample through Scribe, entity validation, the resolved movement mask, generated encoders and all three client managers. Preserve legacy output and schema fingerprints when omitted.
+Trace movement_sample through Scribe, entity validation, the resolved movement mask, generated encoders and all three client managers. Keep schema fingerprints stable. Only opted-in entities coalesce movement-related physics dirty bits under their existing lock.

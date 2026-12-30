@@ -21,10 +21,16 @@ func (s *Server) WireTick() uint64 {
 }
 
 // MovementTick is the authoritative wire time for generated movement writes.
-// It returns zero before publication and when movement timing is disabled.
+// A partitioned Worker uses its scheduled step in the shared wire clock
+// domain, including during long steps. Disabled timing returns zero.
 func (s *Server) MovementTick() uint64 {
 	if s == nil || !s.config.SendMovementSamples {
 		return 0
+	}
+	if s.worker != nil && s.worker.partition != nil {
+		if step := s.worker.movementStep.Load(); step != 0 {
+			return step
+		}
 	}
 	return s.WireTick()
 }

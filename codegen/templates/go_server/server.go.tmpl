@@ -239,37 +239,43 @@ func (s *Synced{{.Name}}) Collider() (golem.CollisionShape, string, bool) {
 func (s *Synced{{.Name}}) SetPhysicsRotation(value physics.Quat) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	changed := false
+	{{if .MovementMask}}var changed uint64{{else}}changed := false{{end}}
 {{- range .Physics.Rotation}}
 	if s.{{.FieldName}} != value.{{.Component}} {
 		s.{{.FieldName}} = value.{{.Component}}
-		s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
-		changed = true
+		{{if $.MovementMask}}changed |= {{$.LowerName}}Field{{.GoName}}{{else}}s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
+		changed = true{{end}}
 	}
 {{- end}}
-	if changed { s.revision++ }
+	{{if .MovementMask}}if changed != 0 {
+		s.golem_markDirty(changed)
+		s.revision++
+	}{{else}}if changed { s.revision++ }{{end}}
 }
 {{end}}{{if .Physics.LinearVelocity}}
 // SetPhysicsVelocity stores accepted centre-of-mass linear and angular velocity in explicit schema variables.
 func (s *Synced{{.Name}}) SetPhysicsVelocity(linear, angular physics.Vec3) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	changed := false
+	{{if .MovementMask}}var changed uint64{{else}}changed := false{{end}}
 {{- range .Physics.LinearVelocity}}
 	if s.{{.FieldName}} != linear.{{.Component}} {
 		s.{{.FieldName}} = linear.{{.Component}}
-		s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
-		changed = true
+		{{if $.MovementMask}}changed |= {{$.LowerName}}Field{{.GoName}}{{else}}s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
+		changed = true{{end}}
 	}
 {{- end}}
 {{- range .Physics.AngularVelocity}}
 	if s.{{.FieldName}} != angular.{{.Component}} {
 		s.{{.FieldName}} = angular.{{.Component}}
-		s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
-		changed = true
+		{{if $.MovementMask}}changed |= {{$.LowerName}}Field{{.GoName}}{{else}}s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
+		changed = true{{end}}
 	}
 {{- end}}
-	if changed { s.revision++ }
+	{{if .MovementMask}}if changed != 0 {
+		s.golem_markDirty(changed)
+		s.revision++
+	}{{else}}if changed { s.revision++ }{{end}}
 }
 {{end}}{{if .Physics.Active}}
 // SetPhysicsActive stores accepted activation using the ordinary schema setter.
@@ -849,7 +855,7 @@ func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.Di
 	_dst = s.golem_appendDeltaLocked(_dst, _mask)
 {{- end}}
 {{- if .MovementMask}}
-	if _mask & {{.MovementMask}} != 0 && s.dirty & {{.MovementMask}} &^ _mask == 0 {
+	if _mask & {{.MovementMask}} != 0 {
 		_dst = golem.AppendMovementTime(_dst, s.golem_movementTick, _mask)
 	}
 {{- end}}

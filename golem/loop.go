@@ -3995,9 +3995,10 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		defer localWakes.Flush()
 	}
 	var pass *workerStreamPass
-	if s.Partitioned() && canPoolSlab && defaultWrap && !populateDeltas && !s.config.SendServerTicks &&
+	if s.Partitioned() && canPoolSlab && defaultWrap && !populateDeltas &&
 		len(entries) >= 256 && s.reg.AllDirectReporters() {
 		pass = &s.worker.streamPass
+		pass.checkStamp = s.config.SendServerTicks
 	}
 	checkStamp := s.config.SendServerTicks
 	spawnGen := s.spawnGen

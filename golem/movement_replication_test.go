@@ -1,8 +1,12 @@
 package golem
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
@@ -146,5 +150,73 @@ func TestMovementAcrossWorkers(t *testing.T) {
 	transferred, ok := b.Get(e.id)
 	if !ok || transferred != e || e.tick != 8 {
 		t.Fatal("movement time lost crossing boundary")
+	}
+}
+
+func TestScheduledMovementTicks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, err := NewPartitionedServer(ServerConfig{TickRate: 50, CellSize: 8, SendMovementSamples: true}, threeRegions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parent.Workers()[0]
+		parent.tick = 1
+		parent.beginServerTick()
+		w.movementEpoch = time.Now()
+		var ticks []uint64
+		w.OnTick(func(_ float64, w *Worker) {
+			before := w.MovementTick()
+			ticks = append(ticks, before)
+			if len(ticks) == 2 {
+				// Simulate independent publication and two missed deadlines.
+				time.Sleep(45 * time.Millisecond)
+				parent.tick = 5
+				parent.beginServerTick()
+				if before != w.MovementTick() {
+					t.Error("stamp changed mid-step")
+				}
+			}
+		})
+		runScheduledWorkers(t, []*Worker{w}, 110*time.Millisecond)
+		if len(ticks) != 4 || ticks[0] != 2 || ticks[1] != 3 || ticks[2] != 5 || ticks[3] != 6 {
+			t.Fatal(ticks)
+		}
+	})
+}
+
+func TestLiveMovementTicks(t *testing.T) {
+	parent, err := NewPartitionedServer(ServerConfig{TickRate: 60, CellSize: 8, SendMovementSamples: true}, threeRegions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	workers := parent.Workers()
+	done := make(chan struct{}, len(workers))
+	for _, w := range workers {
+		var last uint64
+		w.OnTick(func(_ float64, w *Worker) {
+			tick := w.MovementTick()
+			if tick <= last {
+				t.Errorf("worker %d: %d after %d", w.ID(), tick, last)
+			}
+			last = tick
+			if w.Tick() == 30 {
+				done <- struct{}{}
+			}
+		})
+	}
+	go func() {
+		for range workers {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return
+			}
+		}
+		cancel()
+	}()
+	if err := parent.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
 }

@@ -51,12 +51,15 @@ func writeGoEnvelope(b *strings.Builder, layout schema.EnvelopeLayout) {
 	w("\tdefault:")
 	w("\t\treturn nil")
 	w("\t}")
-	w("\t_out := make([]byte, 0, pb.SizeUvarint(uint64(_tag<<3|2))+pb.SizeUvarint(uint64(len(_inner)))+len(_inner))")
 	if layout.Movement {
+		w("\t_size := pb.SizeUvarint(uint64(_tag<<3|2))+pb.SizeUvarint(uint64(len(_inner)))+len(_inner)")
+		w("\tif m.MovementTick != 0 { _size += 2+pb.SizeUvarint(m.MovementTick); if m.MovementMask != 0 { _size += 2+pb.SizeUvarint(m.MovementMask) } }")
+		w("\t_out := make([]byte, 0, _size)")
 		w("\t_out = pb.AppendFramedMessage(_out, _tag, _inner)")
 		w("\tif m.MovementTick != 0 { _out = pb.AppendUint64(pb.AppendTag(_out, 2047, 0), m.MovementTick); if m.MovementMask != 0 { _out = pb.AppendUint64(pb.AppendTag(_out, 2046, 0), m.MovementMask) } }")
 		w("\treturn _out")
 	} else {
+		w("\t_out := make([]byte, 0, pb.SizeUvarint(uint64(_tag<<3|2))+pb.SizeUvarint(uint64(len(_inner)))+len(_inner))")
 		w("\treturn pb.AppendFramedMessage(_out, _tag, _inner)")
 	}
 	w("}")
