@@ -130,7 +130,7 @@ func TestTeleportInvalidOrdinaryTarget(t *testing.T) {
 	driveWorker(t, w)
 }
 
-func scheduledWorkers(t *testing.T, n int) []*Worker {
+func scheduledWorkers(t testing.TB, n int) []*Worker {
 	t.Helper()
 	cfg := PartitionConfig{Bounds: Bounds{Point{-50, -50}, Point{float64(n * 100), 50}}, WorkerFOI: 5}
 	for i := range n {
