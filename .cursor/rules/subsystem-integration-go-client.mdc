@@ -52,3 +52,5 @@ When changing Go client generated shapes, update `codegen` tests and runtime tes
 The package-private `validateFallbackPair` owns the WebTransport-to-WebSocket direction rule shared by fetched config and connection plans. Endpoint, ACK and certificate validators remain client-owned; do not import server packages for policy.
 
 The optional golem_movement=1 capability selects v1 compact timing. See subsystem-netwire for framing. Keep the stream anchor separate from the latest clock observation, unwrap batch ticks around it and preserve the original sample time through space and pre-spawn holds. Only publish movement after application and revision checks. Zero sample time marks an untimed baseline. Keep the clock and movement fixtures in sync across Go, JS and Unity.
+
+The renderer-independent PlaybackClock and MovementInterpolator use server milliseconds, velocity in units/second and normalized XYZW quaternions. Preserve preallocated hot paths and exercise internal/netwire/testdata/movement.csv in all three clients.

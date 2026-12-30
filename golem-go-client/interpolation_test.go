@@ -1,0 +1,97 @@
+package golemclient
+
+import (
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"unsafe"
+)
+
+func TestMovementTrace(t *testing.T) {
+	data, err := os.ReadFile("../internal/netwire/testdata/movement.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m MovementInterpolator
+	var c PlaybackClock
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		f := strings.Split(strings.TrimSpace(line), ",")
+		n := func(i int) float64 {
+			x, err := strconv.ParseFloat(f[i], 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return x
+		}
+		check := func(actual float64, i int) {
+			if !(math.Abs(actual-n(i)) < 1e-8) {
+				t.Fatalf("%s: got %v", line, actual)
+			}
+		}
+		switch f[0] {
+		case "reset":
+			m.Reset()
+		case "push":
+			s := MovementSample{TimeMs: n(1), X: n(2), QZ: n(4), QW: n(5), HasVelocity: f[3] != "-"}
+			if s.HasVelocity {
+				s.VX = n(3)
+			}
+			if !m.Push(s) {
+				t.Fatal(line)
+			}
+		case "reject":
+			if m.Push(MovementSample{TimeMs: n(1), X: n(2)}) {
+				t.Fatal(line)
+			}
+		case "sample":
+			p, ok := m.Sample(n(1))
+			if !ok {
+				t.Fatal(line)
+			}
+			check(p.X, 2)
+			check(p.QZ, 3)
+		case "observe":
+			c.Observe(n(1), n(2))
+			check(c.DelayMs(), 3)
+		case "advance":
+			check(c.Advance(n(1)), 2)
+		default:
+			if !strings.HasPrefix(line, "#") {
+				t.Fatal(line)
+			}
+		}
+	}
+}
+
+func TestMovementPlaybackStorage(t *testing.T) {
+	var m MovementInterpolator
+	if _, ok := m.Sample(0); ok {
+		t.Fatal("empty history")
+	}
+	for i := range 20 {
+		m.Push(MovementSample{TimeMs: float64(i), X: float64(i)})
+	}
+	if s, _ := m.Sample(0); s.X != 4 {
+		t.Fatal("oldest", s)
+	}
+	if m.Push(MovementSample{TimeMs: 20, X: math.NaN()}) {
+		t.Fatal("NaN accepted")
+	}
+	i := 20.0
+	if n := testing.AllocsPerRun(1000, func() { m.Push(MovementSample{TimeMs: i, X: i}); m.Sample(i - 0.5); i++ }); n != 0 {
+		t.Fatal(n)
+	}
+}
+
+func BenchmarkMovementPlayback(b *testing.B) {
+	var m MovementInterpolator
+	b.ReportAllocs()
+	b.ReportMetric(float64(unsafe.Sizeof(m)), "bytes/entity")
+	for i := 0; i < b.N; i++ {
+		ms := float64(i) * 50
+		m.Push(MovementSample{TimeMs: ms, X: float64(i)})
+		m.Sample(ms - 70)
+	}
+}
