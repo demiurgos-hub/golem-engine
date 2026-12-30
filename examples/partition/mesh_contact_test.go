@@ -42,7 +42,7 @@ func TestBox3DRefusedMeshCrossing(t *testing.T) {
 			r := rand.New(rand.NewSource(seed))
 			ground, err := world.CreateBody(p.DefaultBody(p.Static))
 			check(t, err)
-			terrain, err := world.CreateShape(borderMesh(r))
+			terrain, err := world.CreateShape(borderMesh(r, 24, 1, .2))
 			check(t, err)
 			_, err = world.CreateCollider(p.DefaultCollider(ground, terrain))
 			check(t, err)
@@ -103,9 +103,39 @@ func TestBox3DRefusedMeshCrossing(t *testing.T) {
 	}
 }
 
-// Hold the destination inside admission for 25 source ticks. The platform
-// must keep turning beneath the parked body regardless of the eventual result.
 func TestBox3DTransferOnRotatingPlatform(t *testing.T) {
+	speed := float32(1.9107636)
+	testPlatformTransfer(t, platformScene{
+		platform: p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: 5, Y: 1, Z: 5}},
+		offsetY:  -1,
+		cargo:    p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: .5, Y: .5, Z: .5}},
+		start:    p.Vec3{X: .41864115, Y: .8},
+		linear:   p.Vec3{X: speed, Y: .2 * speed},
+		angular:  p.Vec3{X: .1 * speed, Y: speed, Z: .1 * speed},
+	})
+}
+
+func TestBox3DTransferOnSlidingMesh(t *testing.T) {
+	// This triangle edge previously stopped the server on tick 63.
+	r := rand.New(rand.NewSource(8))
+	testPlatformTransfer(t, platformScene{
+		platform: borderMesh(r, 8, 0, .1),
+		cargo:    p.ShapeDesc{Kind: p.Capsule, PointA: p.Vec3{X: -.5}, PointB: p.Vec3{X: .5}, Radius: .3},
+		start:    p.Vec3{X: r.Float32()*2 + .5, Y: .45, Z: r.Float32()*4 - 2},
+		linear:   p.Vec3{X: 6 * (r.Float32() + .5), Z: 6 * (r.Float32() - .5)},
+	})
+}
+
+type platformScene struct {
+	platform, cargo        p.ShapeDesc
+	offsetY                float32
+	start, linear, angular p.Vec3
+}
+
+// Hold the destination inside admission for 25 source ticks. The platform
+// must keep moving beneath the parked body regardless of the eventual result.
+func testPlatformTransfer(t *testing.T, scene platformScene) {
+	t.Helper()
 	for _, refuse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("refuse=%t", refuse), func(t *testing.T) {
 			s := newRegions(t, golem.ServerConfig{})
@@ -113,22 +143,22 @@ func TestBox3DTransferOnRotatingPlatform(t *testing.T) {
 			world := gravityRegions(t, s, src)
 			deck, err := world.CreateBody(p.DefaultBody(p.Kinematic))
 			check(t, err)
-			shape, err := world.CreateShape(p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: 5, Y: 1, Z: 5}})
+			shape, err := world.CreateShape(scene.platform)
 			check(t, err)
 			c := p.DefaultCollider(deck, shape)
-			c.LocalPose.Position.Y = -1
+			c.LocalPose.Position.Y = scene.offsetY
 			_, err = world.CreateCollider(c)
 			check(t, err)
 			d := p.DefaultBody(p.FreeDynamic)
 			d.Owner = 1
-			d.Pose.Position = p.Vec3{X: .41864115, Y: .8}
+			d.Pose.Position = scene.start
 			body, err := world.CreateBody(d)
 			check(t, err)
-			shape, err = world.CreateShape(p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: .5, Y: .5, Z: .5}})
+			shape, err = world.CreateShape(scene.cargo)
 			check(t, err)
 			_, err = world.CreateCollider(p.DefaultCollider(body, shape))
 			check(t, err)
-			check(t, src.CreateEntity(solid.NewSyncedWalker(d.Pose.Position.X, d.Pose.Position.Y, 0, 0, 0, 1)))
+			check(t, src.CreateEntity(solid.NewSyncedWalker(scene.start.X, scene.start.Y, scene.start.Z, 0, 0, 1)))
 			check(t, src.AttachPhysics(1, body, golem.PhysicsAttachmentConfig{}))
 
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -156,8 +186,7 @@ func TestBox3DTransferOnRotatingPlatform(t *testing.T) {
 				switch w.Tick() {
 				case 60:
 					if err := w.QueuePhysicsCommand(func(v p.World) error {
-						speed := float32(1.9107636)
-						return v.SetVelocity(deck, p.Vec3{X: speed, Y: .2 * speed}, p.Vec3{X: .1 * speed, Y: speed, Z: .1 * speed})
+						return v.SetVelocity(deck, scene.linear, scene.angular)
 					}); err != nil {
 						t.Error(err)
 					}
@@ -187,20 +216,20 @@ func TestBox3DTransferOnRotatingPlatform(t *testing.T) {
 	}
 }
 
-func borderMesh(r *rand.Rand) p.ShapeDesc {
-	const n = 24
+func borderMesh(r *rand.Rand, n int, offsetX, height float32) p.ShapeDesc {
 	ground := p.ShapeDesc{Kind: p.TriangleMesh}
 	for i := range n + 1 {
 		for j := range n + 1 {
 			ground.Vertices = append(ground.Vertices, p.Vec3{
-				X: float32(i-n/2)*1.5 + 1, Y: float32(r.Float64()) * .2, Z: float32(j-n/2) * 1.5,
+				X: float32(i-n/2)*1.5 + offsetX, Y: r.Float32() * height, Z: float32(j-n/2) * 1.5,
 			})
 		}
 	}
 	for i := range n {
 		for j := range n {
 			a := uint32(i*(n+1) + j)
-			ground.Indices = append(ground.Indices, a, a+1, a+n+1, a+n+1, a+1, a+n+2)
+			next := a + uint32(n+1)
+			ground.Indices = append(ground.Indices, a, a+1, next, next, a+1, next+1)
 		}
 	}
 	return ground
