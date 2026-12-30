@@ -108,7 +108,9 @@ namespace GolemEngine.Unity
         // Callers validate the transport kind and retain their contextual diagnostics.
         internal static GolemEndpointUrlError Validate(string transport, string url)
         {
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var parsed))
+            // On Unix, System.Uri accepts a rooted path as an absolute file URI.
+            if (url?.StartsWith("/", StringComparison.Ordinal) == true ||
+                !Uri.TryCreate(url, UriKind.Absolute, out var parsed))
             {
                 return GolemEndpointUrlError.InvalidAbsoluteUrl;
             }
