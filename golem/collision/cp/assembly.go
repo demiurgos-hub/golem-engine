@@ -36,6 +36,7 @@ type jointRecord struct {
 }
 
 type sourceImage struct {
+	prior       []priorOverlap
 	bodies      []bodyRecord
 	joints      []jointRecord
 	handles     []*cp.Body
@@ -120,16 +121,118 @@ func (im *sourceImage) unchanged(other sourceImage) bool {
 	return true
 }
 
-// PrepareTransfer captures complete mobile components, builds detached native
-// replacements, then checks the final volumes. No live body is inserted or
-// removed until Commit. Dropping the private stage performs a full rollback.
+// PrepareTransfer stages a local teleport or an import from a private
+// schema staging backend. Live Worker migrations use ExportMigration.
 func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {
+	image, _, err := b.ExportMigration(move.Members, nil)
+	if err != nil || image == nil {
+		return collision.TransferStage{}, err
+	}
+	im := image.(*sourceImage)
+	stage, err := im.stage(dst, move, b == dst)
+	if err != nil {
+		return collision.TransferStage{}, err
+	}
+	validate, commit := stage.Validate, stage.Commit
+	ids := slices.Clone(move.Members)
+	stage.Validate = func() error {
+		now, err := b.captureAssembly(ids)
+		if err != nil {
+			return err
+		}
+		if !im.unchanged(now) {
+			return errors.New("collisioncp: assembly changed during transfer")
+		}
+		return validate()
+	}
+	stage.Commit = func() { b.removeAssembly(im); commit() }
+	return stage, nil
+}
+
+func (b *CpBackend) removeAssembly(im *sourceImage) {
+	for _, j := range im.joints {
+		b.RemoveJoint(j.id)
+	}
+	for i, r := range im.bodies {
+		if r.primary >= 0 {
+			b.Remove(r.id)
+		} else {
+			b.removeBody(im.handles[i])
+		}
+	}
+}
+
+// ExportMigration captures detached body and joint descriptions. Native
+// pointers in the image are opaque remapping keys on the receiving side.
+func (b *CpBackend) ExportMigration(members []collision.TransferMember, observe func(int64)) (collision.MigrationImage, collision.Parking, error) {
+	var park collision.Parking
+	if err := transferReady(b.space); err != nil {
+		return nil, park, err
+	}
+	im, err := b.captureAssembly(members)
+	if err != nil || len(im.bodies) == 0 {
+		return nil, park, err
+	}
+	old := make([]stagedBody, len(im.bodies))
+	retiring := make(map[*cp.Body]bool)
+	for i, r := range im.bodies {
+		if im.handles[i] != nil {
+			old[i] = stagedBody{im.handles[i], im.shapes[i], r}
+			retiring[im.handles[i]] = true
+		} else {
+			old[i] = r.stage()
+		}
+	}
+	if err := checkTransferHandlers(b.space, old, retiring); err != nil {
+		return nil, park, err
+	}
+	im.prior = b.captureOverlaps(old, retiring, observe)
+	var guards []stagedBody
+	park.Suspend = func() error {
+		if err := transferReady(b.space); err != nil {
+			return err
+		}
+		// Leave non-integrating copies in the broad phase so other bodies
+		// cannot occupy the return footprint. Never step the parked handles.
+		b.removeAssembly(&im)
+		b.materializeSpace()
+		for _, r := range im.bodies {
+			r.dynamic = false
+			r.velocity, r.force, r.spin, r.torque = cp.Vector{}, cp.Vector{}, 0, 0
+			guard := r.stage()
+			b.installBody(guard, true)
+			guards = append(guards, guard)
+		}
+		return nil
+	}
+	park.Retire = func() {
+		for _, g := range guards {
+			if g.record.primary < 0 {
+				b.removeBody(g.body)
+			} else if b.entries[g.record.id].body == g.body {
+				b.Remove(g.record.id)
+			}
+		}
+	}
+	park.Resume = func() {
+		park.Retire()
+		for _, item := range old {
+			b.installBody(item, false)
+		}
+		for i, j := range im.joints {
+			b.installJoint(j.id, im.constraints[i], j.desc)
+		}
+		restoreSleep(b.space, old)
+	}
+	return &im, park, nil
+}
+
+func (im *sourceImage) Stage(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {
+	return im.stage(dst, move, false)
+}
+func (im *sourceImage) stage(dst collision.Backend, move collision.Transfer, local bool) (collision.TransferStage, error) {
 	var stage collision.TransferStage
 	if err := move.Validate(); err != nil {
-		return stage, err
-	}
-	im, err := b.captureAssembly(move.Members)
-	if err != nil || len(im.bodies) == 0 {
 		return stage, err
 	}
 	d, ok := dst.(*CpBackend)
@@ -137,14 +240,14 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 		return stage, errors.New("collisioncp: missing compatible destination")
 	}
 	members := make(map[int64]collision.TransferMember)
-	ids := make([]collision.TransferMember, len(move.Members))
-	for i, m := range move.Members {
+
+	for _, m := range move.Members {
 		if m.Filter != nil {
 			f := *m.Filter
 			m.Filter = &f
 		}
 		members[m.ID] = m
-		ids[i].ID = m.ID
+
 	}
 	remap := HandleRemap{make(map[*cp.Body]*cp.Body), make(map[*cp.Shape]*cp.Shape), make(map[*cp.Constraint]*cp.Constraint)}
 	next := make([]stagedBody, len(im.bodies))
@@ -171,7 +274,7 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 	joints := slices.Clone(im.joints)
 	for i := range joints {
 		j := &joints[i]
-		if b != d && d.joints[j.id] != nil {
+		if !local && d.joints[j.id] != nil {
 			return stage, errors.New("collisioncp: occupied destination joint ID")
 		}
 		// The gear equation is ratio*angleB - angleA = phase.
@@ -189,8 +292,8 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 	}
 	tolerance := move.MaxPenetration
 	var prior *priorPlacement
-	if !move.Teleport && b != d {
-		prior = &priorPlacement{b, im.bodies, move.SameEntity}
+	if !move.Teleport && !local {
+		prior = &priorPlacement{im.prior, move.SameEntity}
 	}
 	retiring := make(map[*cp.Body]bool, len(im.handles))
 	for _, body := range im.handles {
@@ -199,20 +302,15 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 		}
 	}
 	validate := func() error {
-		if err := transferReady(b.space); err != nil {
-			return err
-		}
 		if err := transferReady(d.space); err != nil {
 			return err
 		}
 		exclude := make(map[*cp.Body]bool)
-		if b == d {
+		if local {
 			exclude = retiring
-		} else if err := checkTransferHandlers(b.space, next, retiring); err != nil {
-			return err
 		}
 		for id, m := range members {
-			if e, exists := d.entries[id]; exists && d != b {
+			if e, exists := d.entries[id]; exists && !local {
 				if !m.ReplaceReplica || e.proxy == nil {
 					return fmt.Errorf("collisioncp: occupied destination ID %d", id)
 				}
@@ -227,27 +325,8 @@ func (b *CpBackend) PrepareTransfer(dst collision.Backend, move collision.Transf
 	if err := validate(); err != nil {
 		return stage, err
 	}
-	stage.Validate = func() error {
-		now, err := b.captureAssembly(ids)
-		if err != nil {
-			return err
-		}
-		if !im.unchanged(now) {
-			return errors.New("collisioncp: assembly changed during transfer")
-		}
-		return validate()
-	}
+	stage.Validate = validate
 	stage.Commit = func() {
-		for _, j := range joints {
-			b.RemoveJoint(j.id)
-		}
-		for i, r := range im.bodies {
-			if r.primary >= 0 {
-				b.Remove(r.id)
-			} else {
-				b.removeBody(im.handles[i])
-			}
-		}
 		d.materializeSpace()
 		for _, item := range next {
 			d.installBody(item, false)

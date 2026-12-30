@@ -1,4 +1,4 @@
-github.com/demiurgos-hub/golem-engine/golem/collision v0.4.2-0.20261228204540-aa48237ab0d1 h1:/sKIKLAP69ije8wtS0XqpyMPzXhbRg28JD76DM7pWMc=
-github.com/demiurgos-hub/golem-engine/golem/collision v0.4.2-0.20261228204540-aa48237ab0d1/go.mod h1:hXRsmSn8GeDFzsPqCEE5meFLruEPLecBKIm5qTgCOrI=
+github.com/demiurgos-hub/golem-engine/golem/collision v0.4.2-0.20261230121623-4c849caa0e4e h1:zb7QfOhGat/4IiJCOZT5uviVZa1PhojoBBqpi4bqgEU=
+github.com/demiurgos-hub/golem-engine/golem/collision v0.4.2-0.20261230121623-4c849caa0e4e/go.mod h1:hXRsmSn8GeDFzsPqCEE5meFLruEPLecBKIm5qTgCOrI=
 github.com/jakecoffman/cp/v2 v2.4.0 h1:Mf5SIl1/mV4igtTWnSF4LqJ5LyYNdOiqyF/qKCkDiYU=
 github.com/jakecoffman/cp/v2 v2.4.0/go.mod h1:6lPSBgxx6+//RIlSaMH3XaXtcCwPY1ZCJox1ThK5bZw=

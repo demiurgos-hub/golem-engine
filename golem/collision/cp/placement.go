@@ -20,59 +20,97 @@ func penetration(probe, other *cp.Shape, points *cp.ContactPointSet) float64 {
 	return depth
 }
 
+type priorOverlap struct {
+	i, k         int
+	id           int64
+	registered   bool
+	pos          cp.Vector
+	angle, depth float64
+	geometry     shapeRecord
+}
+
 type priorPlacement struct {
-	src        *CpBackend
-	bodies     []bodyRecord
+	contacts   []priorOverlap
 	sameEntity func(int64) bool
 }
 
-// An ordinary crossing keeps the same physical pose. Compare a blocking
-// destination contact with that pose in the source space, using the original
-// filter. Neither solver slop nor an unrelated overlap grants clearance.
+func (b *CpBackend) captureOverlaps(old []stagedBody, retiring map[*cp.Body]bool, observe func(int64)) []priorOverlap {
+	var out []priorOverlap
+	if b.circles.disabled {
+		b.flushDirty()
+	}
+	for i, item := range old {
+		for k, probe := range item.shapes {
+			if probe.Sensor() {
+				continue
+			}
+			check := func(other *cp.Shape, points *cp.ContactPointSet) {
+				if retiring[other.Body()] || other.Sensor() || other.Filter.Reject(probe.Filter) {
+					return
+				}
+				id, registered := b.owners[other.Body()]
+				if !b.circles.disabled {
+					id, registered = other.Body().UserData.(int64)
+				}
+				if !registered && other.Body().GetType() != cp.BODY_STATIC {
+					return
+				}
+				depth := penetration(probe, other, points)
+				if depth <= 0 {
+					return
+				}
+				shape, err := captureShape(other, true)
+				if err != nil {
+					return
+				}
+				if registered && observe != nil {
+					observe(id)
+				}
+				out = append(out, priorOverlap{i, k, id, registered, other.Body().Position(), other.Body().Angle(), depth, shape})
+			}
+			if b.circles.disabled {
+				// A detached probe avoids mutating or filtering against the live
+				// source body during the native broad phase query.
+				probe = item.record.stage().shapes[k]
+				b.space.ShapeQuery(probe, check)
+			} else {
+				for id, e := range b.entries {
+					if id == item.record.id {
+						continue
+					}
+					other := deferredRecord(id, e).stage().shapes[0]
+					points := cp.ShapesCollide(probe, other)
+					check(other, &points)
+				}
+			}
+		}
+	}
+	return out
+}
+
 func (p *priorPlacement) permits(dst *CpBackend, i, k int, probe, other *cp.Shape, depth float64) bool {
-	src := p.src
-	filter := p.bodies[i].shapes[k].filter
 	target, err := captureShape(other, true)
 	if err != nil {
 		return false
-	}
-	matches := func(old *cp.Shape) bool {
-		if old.Sensor() || old.Filter.Reject(filter) {
-			return false
-		}
-		shape, err := captureShape(old, true)
-		if err != nil || shape.radius != target.radius || shape.offset != target.offset || !slices.Equal(shape.vertices, target.vertices) {
-			return false
-		}
-		points := cp.ShapesCollide(probe, old)
-		return depth <= penetration(probe, old, &points)
 	}
 	id, registered := dst.owners[other.Body()]
 	if !dst.circles.disabled {
 		id, registered = other.Body().UserData.(int64)
 	}
-	if src.circles.disabled {
-		src.flushDirty()
+	if registered && p.sameEntity != nil && !p.sameEntity(id) {
+		return false
 	}
-	var found bool
-	if registered {
-		e, ok := src.entries[id]
-		if !ok || p.sameEntity != nil && !p.sameEntity(id) {
-			return false
+	for _, prior := range p.contacts {
+		if prior.i != i || prior.k != k || prior.registered != registered || prior.id != id || depth > prior.depth {
+			continue
 		}
-		if e.circle != nil {
-			return matches(deferredRecord(id, e).stage().shapes[0])
+		if !registered && (other.Body().GetType() != cp.BODY_STATIC || prior.pos != other.Body().Position() || prior.angle != other.Body().Angle()) {
+			continue
 		}
-		e.body.EachShape(func(old *cp.Shape) { found = found || matches(old) })
-	} else if other.Body().GetType() == cp.BODY_STATIC && src.circles.disabled {
-		// Raw terrain has no entity ID. Match identical world fixtures at
-		// the same transform, including gravity-induced resting contacts.
-		src.space.BBQuery(probe.BB(), filter, func(old *cp.Shape, _ any) {
-			body := old.Body()
-			if body.GetType() == cp.BODY_STATIC && body.Position() == other.Body().Position() && body.Angle() == other.Body().Angle() {
-				found = found || matches(old)
-			}
-		}, nil)
+		shape := prior.geometry
+		if shape.radius == target.radius && shape.offset == target.offset && slices.Equal(shape.vertices, target.vertices) {
+			return true
+		}
 	}
-	return found
+	return false
 }

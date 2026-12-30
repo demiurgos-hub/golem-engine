@@ -62,75 +62,149 @@ func (b *ResolvBackend) RemoveProjection(id int64) {
 	}
 }
 
-// PrepareTransfer builds private shape copies and checks every external solid.
-// Shapes remain axis-aligned. The common rigid transform moves their centres.
-func (b *ResolvBackend) PrepareTransfer(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {
-	var stage collision.TransferStage
-	if err := move.Validate(); err != nil {
-		return stage, err
-	}
-	d, _ := dst.(*ResolvBackend)
-	exclude := make(map[int64]bool)
-	type change struct {
-		old, next entry
-		origin    collision.Vec2
-	}
-	var changes []change
-	for _, m := range move.Members {
-		if b == d || m.ReplaceReplica {
-			exclude[m.ID] = true
-		}
+type overlapWitness struct {
+	shape collision.Shape
+	depth float64
+}
+type registration struct {
+	id          int64
+	shape       collision.Shape
+	layer, mask uint32
+	trigger     bool
+	position    collision.Vec2
+	prior       map[int64]overlapWitness
+}
+type migrationImage []registration
+
+// ExportMigration snapshots exact source contacts. Detection-only originals
+// remain in place as the return reservation until settlement.
+func (b *ResolvBackend) ExportMigration(members []collision.TransferMember, observe func(int64)) (collision.MigrationImage, collision.Parking, error) {
+	var im migrationImage
+	var parked []entry
+	for _, m := range members {
 		e, ok := b.entries[m.ID]
 		if !ok {
 			continue
 		}
 		if e.proxy {
-			return stage, fmt.Errorf("resolv: entity %d is a replica", m.ID)
-		}
-		if d == nil {
-			return stage, fmt.Errorf("resolv: missing compatible destination for entity %d", m.ID)
+			return nil, collision.Parking{}, fmt.Errorf("resolv: entity %d is a replica", m.ID)
 		}
 		pos := e.shape.Position()
-		next := e
-		next.shape = makeShape(e.origShape)
-		if move.Teleport {
-			next.shape.SetPosition(m.Position.X, m.Position.Y)
-		} else {
-			next.shape.SetPositionVec(pos)
+		r := registration{id: e.id, shape: e.origShape, layer: e.layer, mask: e.mask, trigger: e.trigger, position: collision.Vec2{X: pos.X, Y: pos.Y}}
+		if !e.trigger {
+			for id, other := range b.entries {
+				if id == e.id || other.trigger || e.mask&other.layer == 0 || other.mask&e.layer == 0 {
+					continue
+				}
+				q := other.shape.Position()
+				depth := penetration(e.origShape, other.origShape, math.Abs(pos.X-q.X), math.Abs(pos.Y-q.Y))
+				if depth <= 0 {
+					continue
+				}
+				if observe != nil {
+					observe(id)
+				}
+				if r.prior == nil {
+					r.prior = make(map[int64]overlapWitness)
+				}
+				r.prior[id] = overlapWitness{other.origShape, depth}
+			}
 		}
+		im = append(im, r)
+		parked = append(parked, e)
+	}
+	if len(im) == 0 {
+		return nil, collision.Parking{}, nil
+	}
+	return im, collision.Parking{
+		Suspend: func() error {
+			for i, e := range parked {
+				p := e.shape.Position()
+				if b.entries[e.id] != e || p.X != im[i].position.X || p.Y != im[i].position.Y {
+					return fmt.Errorf("resolv: stale source entity %d", e.id)
+				}
+			}
+			return nil
+		},
+		Resume: func() {},
+		Retire: func() {
+			for _, e := range parked {
+				if b.entries[e.id] == e {
+					delete(b.entries, e.id)
+				}
+			}
+		},
+	}, nil
+}
+
+// PrepareTransfer stages a local teleport or a private schema registration.
+func (b *ResolvBackend) PrepareTransfer(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {
+	image, park, err := b.ExportMigration(move.Members, nil)
+	if err != nil || image == nil {
+		return collision.TransferStage{}, err
+	}
+	stage, err := image.(migrationImage).stage(dst, move, b == dst)
+	if err != nil {
+		return collision.TransferStage{}, err
+	}
+	validate, commit := stage.Validate, stage.Commit
+	stage.Validate = func() error {
+		if err := park.Suspend(); err != nil {
+			return err
+		}
+		return validate()
+	}
+	stage.Commit = func() { park.Retire(); commit() }
+	return stage, nil
+}
+func (im migrationImage) Stage(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {
+	return im.stage(dst, move, false)
+}
+func (im migrationImage) stage(dst collision.Backend, move collision.Transfer, local bool) (collision.TransferStage, error) {
+	var stage collision.TransferStage
+	if err := move.Validate(); err != nil {
+		return stage, err
+	}
+	d, _ := dst.(*ResolvBackend)
+	if d == nil {
+		return stage, errors.New("resolv: missing compatible destination")
+	}
+	exclude := make(map[int64]bool)
+	members := make(map[int64]collision.TransferMember)
+	for _, m := range move.Members {
+		members[m.ID] = m
+		if local || m.ReplaceReplica {
+			exclude[m.ID] = true
+		}
+	}
+	changes := make([]entry, len(im))
+	for i, r := range im {
+		m, ok := members[r.id]
+		if !ok {
+			return stage, errors.New("resolv: incomplete group")
+		}
+		next := entry{id: r.id, origShape: r.shape, shape: makeShape(r.shape), layer: r.layer, mask: r.mask, trigger: r.trigger}
+		pos := r.position
+		if move.Teleport {
+			pos = m.Position
+		}
+		next.shape.SetPosition(pos.X, pos.Y)
 		if m.Filter != nil {
 			next.layer, next.mask = m.Filter.Layer, m.Filter.Mask
 		}
-		changes = append(changes, change{e, next, collision.Vec2{X: pos.X, Y: pos.Y}})
+		changes[i] = next
 	}
-	if len(changes) == 0 {
-		return stage, nil
-	}
-	tolerance, teleport, sameEntity := move.MaxPenetration, move.Teleport, move.SameEntity
 	stage.Validate = func() error {
-		for _, c := range changes {
-			e := c.next
-			if b.entries[e.id] != c.old || c.old.shape.Position().X != c.origin.X || c.old.shape.Position().Y != c.origin.Y {
-				return fmt.Errorf("resolv: stale source entity %d", e.id)
-			}
-			if current, exists := d.entries[e.id]; exists && b != d && (!exclude[e.id] || !current.proxy) {
+		for i, e := range changes {
+			if current, exists := d.entries[e.id]; exists && !local && (!exclude[e.id] || !current.proxy) {
 				return fmt.Errorf("resolv: occupied destination ID %d", e.id)
 			}
 			pos := e.shape.Position()
 			existing := func(other entry, depth float64) bool {
-				if teleport {
-					return false
-				}
-				old, ok := b.entries[other.id]
-				if !ok || old.trigger || old.origShape != other.origShape || old.mask&c.old.layer == 0 || c.old.mask&old.layer == 0 ||
-					sameEntity != nil && !sameEntity(other.id) {
-					return false
-				}
-				p := old.shape.Position()
-				prior := penetration(c.old.origShape, old.origShape, math.Abs(c.origin.X-p.X), math.Abs(c.origin.Y-p.Y))
-				return depth <= prior
+				prior, ok := im[i].prior[other.id]
+				return !move.Teleport && ok && prior.shape == other.origShape && depth <= prior.depth && (move.SameEntity == nil || move.SameEntity(other.id))
 			}
-			if !e.trigger && !d.canPlace(e.origShape, e.layer, e.mask, pos.X, pos.Y, tolerance, exclude, existing) {
+			if !e.trigger && !d.canPlace(e.origShape, e.layer, e.mask, pos.X, pos.Y, move.MaxPenetration, exclude, existing) {
 				return fmt.Errorf("resolv: obstructed 2D landing for entity %d", e.id)
 			}
 		}
@@ -140,9 +214,8 @@ func (b *ResolvBackend) PrepareTransfer(dst collision.Backend, move collision.Tr
 		return collision.TransferStage{}, err
 	}
 	stage.Commit = func() {
-		for _, c := range changes {
-			delete(b.entries, c.old.id)
-			d.entries[c.next.id] = c.next
+		for _, next := range changes {
+			d.entries[next.id] = next
 		}
 	}
 	return stage, nil

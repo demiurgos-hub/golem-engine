@@ -482,3 +482,44 @@ func TestConcurrentAssemblyTransfer(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestMigrationParking(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		src, dst := New(), New()
+		a, z := jointFixture(t, src)
+		j := mustJoint(t, src, a, z, JointDesc{Kind: Pivot})
+		joint := src.Joint(j)
+		a.SetVelocity(3, 4)
+		a.SetForce(cp.Vector{X: 1, Y: 2})
+		move := moveIDs(1, 2)
+		im, park, err := src.ExportMigration(move.Members, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = park.Suspend(); err != nil {
+			t.Fatal(err)
+		}
+		src.Step(.05)
+		if src.Body(1) == a || src.Joint(j) != nil || src.space.ContainsBody(a) {
+			t.Fatal("stepped source handles")
+		}
+		if reject {
+			park.Resume()
+			if src.Body(1) != a || src.Body(2) != z || src.Joint(j) != joint || a.Velocity() != (cp.Vector{X: 3, Y: 4}) || a.Force() != (cp.Vector{X: 1, Y: 2}) {
+				t.Fatal("failed to restore parked handles")
+			}
+			src.Step(.05)
+		} else {
+			stage, err := im.Stage(dst, move)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stage.Commit()
+			park.Retire()
+			if src.Body(1) != nil || dst.Body(1) == nil || dst.Joint(j) == nil {
+				t.Fatal("wrong settlement")
+			}
+			dst.Step(.05)
+		}
+	}
+}
