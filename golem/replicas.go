@@ -50,7 +50,8 @@ func (r *replica) view() ReplicaView {
 
 type sample struct {
 	ReplicaView
-	owner int64
+	owner        int64
+	movementTick uint64 // source time of the immutable movement delta
 
 	group                      string
 	global                     bool
@@ -300,6 +301,9 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 		if s.compact, err = w.replicaCompact(e, s.mask); err != nil {
 			return err
 		}
+	}
+	if w.config.SendMovementSamples && len(s.compact) > 0 {
+		s.movementTick = registry.CompactMovementTick(e, s.mask, s.compact)
 	}
 	if s.publicMask == s.mask {
 		s.publicDelta, s.publicCompact = s.delta, s.compact

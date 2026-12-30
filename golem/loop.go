@@ -314,6 +314,7 @@ type Server struct {
 	slotCompactOwner   []registry.SlotCompactOwner
 	deltaTickGen       uint32
 	compactTickGen     uint32
+	movementBatch      uint64 // immutable wire time throughout the current replication pass
 	slabFree           chan *tickSlab
 
 	// SpaceAcks waiting for the tick: the latest acknowledged transition per
@@ -3139,7 +3140,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 	defer slab.Release()
 
 	defaultWrap := s.listener.UsesDefaultEntityWrapper()
-	maxDatagramPayload := golemnet.EventualStateDatagramPayloadBudget()
+	maxDatagramPayload := golemnet.MovementPayloadBudget(s.movementBatch != 0)
 	hasObservers := s.hasReplicationObservers()
 	slotCap, tickGen, slotHot, slotOwner := s.prepareCompactDeltaSlots()
 
@@ -3147,9 +3148,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		deltasFlushed int
 		err           error
 	)
-	slab.buf, s.flushedCompactMeta, deltasFlushed, err = s.reg.FlushAllCompactInto(
+	slab.buf, s.flushedCompactMeta, deltasFlushed, err = s.reg.FlushAllCompactAt(
 		&s.flushResult, slab.buf, maxDatagramPayload, hasObservers,
-		tickGen, slotHot, slotOwner, s.flushedCompactMeta[:0],
+		tickGen, slotHot, slotOwner, s.flushedCompactMeta[:0], s.movementBatch,
 	)
 	if err != nil {
 		s.flushResult.Reset()
@@ -3305,6 +3306,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		}
 
 		isWT := entry.Transport == golemnet.TransportWebTransport
+		maxDatagramPayload := golemnet.MovementPayloadBudget(s.movementBatch != 0 && entry.Session.MovementSamples())
 		var tracker *eventualStateTracker
 		var outstanding *outstandingMaskIndex
 		if isWT {
@@ -3361,7 +3363,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 				token := s.nextEventualStateToken()
 				owner := takeSlabRef()
-				if err := wakes.SendEventualSlabPrevalidated(entry.Session, token, slab.buf, slabFrames[fStart:len(slabFrames)], owner, now); err != nil {
+				if err := wakes.SendMovementSlabPrevalidated(entry.Session, token, slab.buf, slabFrames[fStart:len(slabFrames)], owner, now, s.movementBatch); err != nil {
 					if isDisconnectedSessionSend(err) {
 						continue
 					}
@@ -3535,7 +3537,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 			}
 			token := s.nextEventualStateToken()
 			owner := takeSlabRef()
-			if err := wakes.SendEventualSlabPrevalidated(entry.Session, token, slab.buf, slabFrames[fStart:len(slabFrames)], owner, now); err != nil {
+			if err := wakes.SendMovementSlabPrevalidated(entry.Session, token, slab.buf, slabFrames[fStart:len(slabFrames)], owner, now, s.movementBatch); err != nil {
 				if isDisconnectedSessionSend(err) {
 					disconnected = true
 					return nil
@@ -3633,7 +3635,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				}
 			}
 			start := len(slab.buf)
-			slab.buf = golemnet.AppendCompactStateDatagramFrame(slab.buf, frame.datagram)
+			slab.buf = golemnet.AppendMovementFrame(slab.buf, frame.datagram, frame.age)
 			slabFrames = append(slabFrames, golemnet.SlabFrame{Off: uint32(start), Len: uint32(len(slab.buf) - start)})
 			ch.mask &= original // Repeated fields are still tracked by their original token.
 			pendingChanges = append(pendingChanges, ch)

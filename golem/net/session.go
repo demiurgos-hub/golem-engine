@@ -40,6 +40,7 @@ type Session struct {
 	tickStamps *listenerTickStamps
 	streamPump streamPumpScratch
 
+	movement        bool // immutable after admission
 	actualTransport Transport
 	reliable        reliableMessageChannel
 	datagrams       datagramChannel
@@ -800,7 +801,7 @@ func (b *StreamWakes) SendSlabBatchPrevalidated(s *Session, slab []byte, frames 
 // Empty batches are skipped. A closing or overflowing queue rejects a nonempty
 // batch with ErrSessionNotFound. Rejected and skipped owners are released here.
 func (b *StreamWakes) SendEventualSlabPrevalidated(s *Session, token uint64, slab []byte, frames []SlabFrame, owner Releaser, now time.Time) error {
-	accepted, err := s.queueEventualSlab(token, slab, frames, owner, now, b)
+	accepted, err := s.queueEventualSlab(token, slab, frames, owner, now, b, 0)
 	if !accepted && owner != nil {
 		owner.Release()
 	}
@@ -887,7 +888,7 @@ func (s *Session) sendEventualStateOwned(token uint64, data []byte) error {
 
 // Accepted batches transfer ownership to the queue. Otherwise the caller must
 // release the owner after dropping any listener lock.
-func (s *Session) queueEventualSlab(token uint64, slab []byte, frames []SlabFrame, owner Releaser, now time.Time, wakes *StreamWakes) (bool, error) {
+func (s *Session) queueEventualSlab(token uint64, slab []byte, frames []SlabFrame, owner Releaser, now time.Time, wakes *StreamWakes, batch uint64) (bool, error) {
 	if s.protocol == nil {
 		return false, ErrReliableDatagramsNotSupported
 	}
@@ -897,7 +898,7 @@ func (s *Session) queueEventualSlab(token uint64, slab []byte, frames []SlabFram
 	if s.isClosing() {
 		return false, ErrSessionNotFound
 	}
-	ok, closed, wasEmpty := s.eventualQ.pushSlab(token, slab, frames, owner, now)
+	ok, closed, wasEmpty := s.eventualQ.pushSlab(token, slab, frames, owner, now, batch, s.movement)
 	if !ok {
 		if !closed {
 			s.closeOnQueueFailure("eventual state datagram", sendBufSize)

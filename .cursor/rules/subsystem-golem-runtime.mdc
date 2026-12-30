@@ -141,3 +141,5 @@ Give each `OnUpdates` call a fresh, retainable batch of read-only payloads. Blin
 All three interest delivery paths call `finishInterestPass` on success to record orphan revisions, clean up visibility and publish statistics. Pass the count from the flush when deltas go straight into slots. `StreamWireMsgs` counts submitted chunks across recipients before stamping and transport batching.
 
 Worker arrivals alone keep arena delivery active. Consume the incoming sessions' exit revisions once per pass in compact datagram, mixed transport, callback and stream delivery. Only the arriving sessions receive a reliable refresh. Test stale feedback and retry of a new loss across a handoff.
+
+SendMovementSamples implies SendServerTicks. Freeze MovementTick after simulation. Sample metadata follows the encoded revision through mask joins and retries. Preserve the 32-byte slot, slab reuse, tracker masks and owner redaction.

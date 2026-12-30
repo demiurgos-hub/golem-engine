@@ -1,6 +1,10 @@
 package registry
 
-import "github.com/demiurgos-hub/golem-engine/golem/pb"
+import (
+	"encoding/binary"
+	"github.com/demiurgos-hub/golem-engine/golem/pb"
+	"github.com/demiurgos-hub/golem-engine/internal/netwire"
+)
 
 // MovementTimer is implemented by generated entities with a movement_sample.
 // A zero mask requests full state. The revision fences concurrent writes.
@@ -42,4 +46,30 @@ func ReplicationFull(e Entity, public bool) ([]byte, error) {
 		}
 	}
 	return data, err
+}
+
+// CompactMovementTick fences custom wrappers and concurrent mutations against
+// the revision actually encoded in this compact record.
+func CompactMovementTick(e Entity, mask uint64, record []byte) uint64 {
+	timer, ok := e.(MovementTimer)
+	if !ok {
+		return 0
+	}
+	tick, revision := timer.Golem_MovementTime(mask)
+	if tick == 0 {
+		return 0
+	}
+	_, n := binary.Uvarint(record)
+	if n <= 0 {
+		return 0
+	}
+	rev, n := binary.Uvarint(record[n:])
+	if n <= 0 || rev != revision {
+		return 0
+	}
+	return tick
+}
+
+func stampCompact(e Entity, batch, mask uint64, frame []byte) {
+	netwire.SetMovementAge(frame, netwire.MovementAge(batch, CompactMovementTick(e, mask, frame[4:])))
 }

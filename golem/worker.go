@@ -504,6 +504,9 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	s.stepCollision(dt)
 
 	s.reconcileNavigation()
+	// Freeze after replica intake and simulation. The parent clock may advance
+	// independently while a partitioned Worker packs or queues the batch.
+	s.movementBatch = s.MovementTick()
 	if s.interest != nil {
 		if err := s.runInterestTick(); err != nil {
 			return err

@@ -7,6 +7,7 @@ import (
 
 // Config holds settings for the integrated transport listener and HTTP server.
 type Config struct {
+	MovementSamples   bool      // allow clients to request timed compact state v1
 	Addr              string    // listen address, e.g. ":8080" or ":4433"
 	Path              string    // transport endpoint path, e.g. "/ws" or "/wt"
 	StaticDir         string    // directory of static files served over HTTP (optional)

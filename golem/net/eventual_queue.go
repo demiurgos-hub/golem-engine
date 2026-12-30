@@ -7,12 +7,14 @@ import (
 )
 
 type eventualDatagramItem struct {
-	token      uint64
-	queuedAt   time.Time
-	payload    []byte
-	slab       []byte
-	slabFrames []SlabFrame
-	owner      Releaser
+	batchTick               uint32
+	timed, legacyProjection bool
+	token                   uint64
+	queuedAt                time.Time
+	payload                 []byte
+	slab                    []byte
+	slabFrames              []SlabFrame
+	owner                   Releaser
 }
 
 // eventualQueue is a bounded FIFO ring buffer (cap sendBufSize) for outbound
@@ -87,7 +89,7 @@ func (q *eventualQueue) pushOwned(token uint64, payload []byte, now time.Time) (
 	return true, false, wasEmpty
 }
 
-func (q *eventualQueue) pushSlab(token uint64, slab []byte, frames []SlabFrame, owner Releaser, now time.Time) (ok, closed, wasEmpty bool) {
+func (q *eventualQueue) pushSlab(token uint64, slab []byte, frames []SlabFrame, owner Releaser, now time.Time, batch uint64, timed bool) (ok, closed, wasEmpty bool) {
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
@@ -102,7 +104,8 @@ func (q *eventualQueue) pushSlab(token uint64, slab []byte, frames []SlabFrame, 
 		queuedAt:   now,
 		slab:       slab,
 		slabFrames: frames,
-		owner:      owner,
+		batchTick:  uint32(batch), timed: batch != 0 && timed, legacyProjection: batch != 0 && !timed,
+		owner: owner,
 	}
 	q.tail = (q.tail + 1) & int32(len(q.ring)-1)
 	wasEmpty = q.count == 0

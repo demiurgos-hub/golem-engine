@@ -645,6 +645,21 @@ func (r *Registry) FlushAllCompactInto(
 	slotOwner []SlotCompactOwner,
 	metaOut []FlushedCompactMeta,
 ) ([]byte, []FlushedCompactMeta, int, error) {
+	return r.FlushAllCompactAt(result, slab, maxPayloadBytes, populateDeltaIDs, tickGen, slotHot, slotOwner, metaOut, 0)
+}
+
+// FlushAllCompactAt also stamps the otherwise unused high half of compact
+// frame lengths with the sample age relative to batchTick when nonzero.
+func (r *Registry) FlushAllCompactAt(
+	result *FlushResult,
+	slab []byte,
+	maxPayloadBytes int,
+	populateDeltaIDs bool,
+	tickGen uint32,
+	slotHot []SlotCompactHot,
+	slotOwner []SlotCompactOwner,
+	metaOut []FlushedCompactMeta, batchTick uint64,
+) ([]byte, []FlushedCompactMeta, int, error) {
 	result.Reset()
 	metaOut = metaOut[:0]
 
@@ -700,7 +715,7 @@ func (r *Registry) FlushAllCompactInto(
 	if len(r.reporters) != 0 {
 		var repCount int
 		var err error
-		slab, metaOut, repCount, err = r.flushReportersCompactLocked(result, spawnedIDs, slab, maxPayloadBytes, populateDeltaIDs, tickGen, slotHot, slotOwner, metaOut)
+		slab, metaOut, repCount, err = r.flushReportersCompactLocked(result, spawnedIDs, slab, maxPayloadBytes, populateDeltaIDs, tickGen, slotHot, slotOwner, metaOut, batchTick)
 		flushedCount += repCount
 		if err != nil {
 			return slab, metaOut, flushedCount, err

@@ -723,7 +723,7 @@ func (r *Registry) flushReportersCompactLocked(
 	tickGen uint32,
 	slotHot []SlotCompactHot,
 	slotOwner []SlotCompactOwner,
-	metaOut []FlushedCompactMeta,
+	metaOut []FlushedCompactMeta, batchTick uint64,
 ) ([]byte, []FlushedCompactMeta, int, error) {
 	batch := r.dirty.take()
 	defer r.dirty.release(batch)
@@ -772,6 +772,9 @@ func (r *Registry) flushReportersCompactLocked(
 			)
 			if framedLen <= maxPayloadBytes {
 				binary.BigEndian.PutUint32(slab[start:recStart], uint32(compactLen))
+				if batchTick != 0 {
+					stampCompact(h.entity, batchTick, mask, slab[start:])
+				}
 				authOff = uint32(start)
 				authLen = uint32(framedLen)
 				if h.isOwnerScoped {
@@ -793,6 +796,9 @@ func (r *Registry) flushReportersCompactLocked(
 							pFramedLen := 4 + pCompactLen
 							if pCompactLen > 0 && pFramedLen <= maxPayloadBytes {
 								binary.BigEndian.PutUint32(slab[pStart:pRecStart], uint32(pCompactLen))
+								if batchTick != 0 {
+									stampCompact(h.entity, batchTick, pubMask, slab[pStart:])
+								}
 								pubOff = uint32(pStart)
 								pubLen = uint32(pFramedLen)
 								hasPub = true
