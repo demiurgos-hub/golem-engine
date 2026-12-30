@@ -46,3 +46,25 @@ func TestMovementBeforeFirstClock(t *testing.T) {
 		t.Fatal(m.samples)
 	}
 }
+
+func TestMovementCallbacksAcrossSpaceAndReconnect(t *testing.T) {
+	first, second := &spaceChannel{}, &spaceChannel{}
+	c := newSpaceClient(first, second)
+	m := &testMovementManager{}
+	c.entities = m
+	connectSpaceClient(t, c)
+	defer c.Disconnect()
+	data := []byte{0, 4, 128, 1, 7, 0, 0, 0, 42}
+	first.callbacks.onEventualStateMessage(data)
+	first.callbacks.onMessage(spaceChangedField(3, 1))
+	waitForCondition(t, "first transition", func() bool { return c.Space() == 3 })
+	c.Disconnect()
+	connectSpaceClient(t, c)
+	first.callbacks.onEventualStateMessage(data)
+	second.callbacks.onEventualStateMessage(data)
+	second.callbacks.onMessage(concatFields(spaceChangedField(4, 2), []byte{58, 4, 8, 41, 16, 60}, spaceSettledField(2)))
+	waitForCondition(t, "second space acknowledgement", func() bool { return len(second.sentFrames()) == 1 })
+	if c.Space() != 4 || len(m.samples) != 1 || m.samples[0] != [2]uint64{42, 39} {
+		t.Fatal(c.Space(), m.samples)
+	}
+}

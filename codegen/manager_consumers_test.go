@@ -7,6 +7,23 @@ import("testing";"reflect"; "github.com/demiurgos-hub/golem-engine/golem-go-clie
 type hookedActor struct { *SyncedActor; remove func() }
 func (a *hookedActor) OnSpawn() {}
 func (a *hookedActor) OnRemove() { a.remove() }
+func TestMovementWithoutStreamMask(t *testing.T) {
+ m:=NewEntityManager()
+ m.ApplyEntityUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorState{ActorState:&ActorState{EntityId:7,Revision:1,PosX:9}}})
+ var seen []MovementUpdate
+ m.OnMovement(func(e SyncedEntity,u MovementUpdate){
+  if e.(*SyncedActor).PosX()!=0 { t.Fatal("pose was not applied") }
+  seen=append(seen,u)
+ })
+ for _,tick:=range []uint64{0,15} {
+  for _,body:=range [][]byte{{8,7,21,0,0,0,0,192,62,2},{8,7,32,0,192,62,2}} {
+   var d ActorDelta
+   if err:=d.Unmarshal(body); err!=nil { t.Fatal(err) }
+   m.ApplyTimedUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorDelta{ActorDelta:&d},MovementTick:tick},16)
+  }
+ }
+ if !reflect.DeepEqual(seen,[]MovementUpdate{{0,16,1,true},{15,16,1,false}}){t.Fatal(seen)}
+}
 func TestMovementReplay(t *testing.T) {
  m:=NewEntityManager()
  var seen []MovementUpdate
@@ -156,6 +173,15 @@ import { EntityManager } from './out/EntityManager.js';
 import { SyncedActor } from './out/ActorSynced.js';
 import { ActorState, ActorDelta } from './out/entities_pb.js';
 import { PbWriter } from 'golem-engine';
+{
+ const m = new EntityManager(), calls = [];
+ m.applyUpdate({actorState:Object.assign(new ActorState(),{entityId:7,revision:1,posX:9})});
+ m.onMovement((e,...args)=>calls.push([e.posX,...args]));
+ for(const movementTick of [0,15])
+   for(const body of [[8,7,21,0,0,0,0,192,62,2],[8,7,32,0,192,62,2]])
+     m.applyTimedUpdate({actorDelta:ActorDelta.decode(Uint8Array.from(body)),movementTick,movementMask:0n},16);
+ assert.deepEqual(calls,[[0,0,16,1n,true],[0,15,16,1n,false]]);
+}
 const timed = new EntityManager(), seen = [];
 timed.onMovement((entity, ...args)=>seen.push([entity.posX, ...args]));
 timed.applyTimedCompactUpdate(Uint8Array.of(7,2,1,21,0,0,128,63),12,11);
@@ -269,6 +295,14 @@ static class ManagerContract {
  class Actor : SyncedActor, IEntityLifecycle { public Action Remove; public Actor(long id,Action remove):base(id){Remove=remove;} public void OnSpawn(){} public void OnRemove(){Remove();} }
  static void Check(bool value,string message){if(!value)throw new Exception(message);}
  public static void Run(){
+ var legacy=new EntityManager();
+ legacy.ApplyUpdate(new EntityUpdate{ActorState=new ActorState{EntityId=7,Revision=1,PosX=9}});
+ var calls=new List<(float,ulong,ulong,ulong,bool)>();
+ legacy.OnMovement((e,s,b,mask,baseline)=>calls.Add((((SyncedActor)e).PosX,s,b,mask,baseline)));
+ foreach(ulong tick in new ulong[]{0,15})
+  foreach(var body in new[]{new byte[]{8,7,21,0,0,0,0,192,62,2},new byte[]{8,7,32,0,192,62,2}})
+   legacy.ApplyTimedUpdate(new EntityUpdate{ActorDelta=ActorDelta.Decode(body),MovementTick=tick},16);
+ Check(calls.Count==2 && calls[0]==(0f,0UL,16UL,1UL,true) && calls[1]==(0f,15UL,16UL,1UL,false),"legacy field presence");
  var timed=new EntityManager();
  var seen=new List<(float,ulong,ulong,ulong,bool)>();
  timed.OnMovement((e,s,b,mask,baseline)=>seen.Add((((SyncedActor)e).PosX,s,b,mask,baseline)));

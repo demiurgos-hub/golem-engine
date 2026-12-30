@@ -162,7 +162,7 @@ function message(...fields) {
 }
 
 function receiver() {
-  let receive;
+  let receive, eventual;
   let now = 0;
   const seen = [];
   const client = new GameClient({
@@ -171,10 +171,10 @@ function receiver() {
     encode: () => new Uint8Array(),
     encodePacket: () => new Uint8Array(),
     now: () => now,
-    createChannel: () => ({ onMessage: fn => receive = fn, onClose() {}, onOpen() {}, close() {} }),
+    createChannel: () => ({ onMessage: fn => receive = fn, onEventualStateMessage: fn => eventual = fn, send() {}, onClose() {}, onOpen() {}, close() {} }),
   });
   client.connect("wss://example.test");
-  return { receive: bytes => receive(bytes), seen, client, setNow: t => { now = t; } };
+  return { receive: bytes => receive(bytes), eventual, seen, client, setNow: t => { now = t; } };
 }
 
 test("GameClient exposes the tick of the batch while its updates apply", () => {
@@ -215,22 +215,22 @@ test("GameClient forgets the server tick on disconnect and reconnect", () => {
 });
 
 test("timed state unwraps batch ticks once and preserves sample age", () => {
-  const {client,receive} = receiver();
+  const {client,receive,eventual} = receiver();
   const seen = [];
   client.entities.applyCompactUpdate = () => seen.push("ordinary");
   client.entities.applyTimedCompactUpdate = (_, b, s) => seen.push([b, s]);
   receive(message([7, serverTick(4294967294, 60)]));
-  client._handleCompactStateBatch(Uint8Array.of(0,4,128,1,7, 0,0,0,1,8, 255,255,0,1,9, 0,0,0,2));
+  eventual(Uint8Array.of(0,4,128,1,7, 0,0,0,1,8, 255,255,0,1,9, 0,0,0,2));
   assert.equal(client.serverTick, 4294967298);
   assert.deepEqual(seen, [[4294967298,4294967295],"ordinary",[4294967298,0]]);
 });
 
 test("a datagram before the first clock uses the stream epoch", () => {
-  const {client,receive} = receiver();
+  const {client,receive,eventual} = receiver();
   const seen = [];
   client.entities.applyCompactUpdate = () => assert.fail("lost timing");
   client.entities.applyTimedCompactUpdate = (_, b, s) => seen.push([b, s]);
-  client._handleCompactStateBatch(Uint8Array.of(0,4,128,1,7,0,0,0,2));
+  eventual(Uint8Array.of(0,4,128,1,7,0,0,0,2));
   assert.deepEqual(seen, []);
   receive(message([4, new Uint8Array()], [5, new Uint8Array()]));
   assert.deepEqual(seen, []);
@@ -239,11 +239,13 @@ test("a datagram before the first clock uses the stream epoch", () => {
 });
 
 test("disconnect drops unanchored movement", () => {
-  const {client,receive} = receiver();
+  const {client,receive,eventual} = receiver();
   client.entities.applyCompactUpdate = () => assert.fail("stale movement");
-  client._handleCompactStateBatch(Uint8Array.of(0,4,128,1,7,0,0,0,2));
+  eventual(Uint8Array.of(0,4,128,1,7,0,0,0,2));
+  client.entities.applyTimedCompactUpdate = () => assert.fail("stale timed movement");
   client.disconnect();
   client.connect("wss://example.test");
+  eventual(Uint8Array.of(0,4,128,1,7,0,0,0,2)); // old channel
   receive(message([7, serverTick(4,60)]));
   assert.equal(client._heldBatches.length, 0);
 });

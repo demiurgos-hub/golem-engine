@@ -235,6 +235,11 @@ func TestMovementUpgradeFallback(t *testing.T) {
 }
 
 func TestMovementAcrossPacketBoundaries(t *testing.T) {
+	t.Run("empty", func(t *testing.T) { checkMovementAcrossPackets(t, false) })
+	t.Run("overlap", func(t *testing.T) { checkMovementAcrossPackets(t, true) })
+}
+
+func checkMovementAcrossPackets(t *testing.T, overlap bool) {
 	s, _, _, _ := replicationTestPeerWith(t, ServerConfig{TickRate: 60, CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram, SendMovementSamples: true})
 	peer, _, sid := dialReplicationQuery(t, s, "?golem_movement=1")
 	var movers [7]*timedMover
@@ -256,6 +261,12 @@ func TestMovementAcrossPacketBoundaries(t *testing.T) {
 		}
 	}
 	step(40)
+	tracker := s.eventualTracker(sid)
+	var prior uint64
+	if overlap {
+		prior = s.nextEventualStateToken()
+		tracker.markSent(prior, []eventualStateChange{{id: 7, mask: 2}})
+	}
 	for i, e := range movers {
 		e.tick = 41
 		mask := uint64(1)
@@ -265,6 +276,10 @@ func TestMovementAcrossPacketBoundaries(t *testing.T) {
 		e.change(mask)
 	}
 	step(41)
+	index := s.eventualScratch.outstanding
+	if !overlap && index != nil || overlap && (index == nil || index.generation != 1 || index.mask(7) != 2 || index.mask(1) != 0) {
+		t.Fatal("fallback rebuilt the index after sending the prefix")
+	}
 	read := func(tick uint32) (uint64, []byte) {
 		t.Helper()
 		p, err := netwire.DecodePacket(receiveReplicationDatagram(t, peer))
@@ -278,7 +293,11 @@ func TestMovementAcrossPacketBoundaries(t *testing.T) {
 		var ids []byte
 		for len(frames) > 0 {
 			rec, rest, age, ok := netwire.NextMovementRecord(frames, len(ids) == 0)
-			if !ok || len(rec) != 574 || rec[2] != 1 || uint32(age) != tick-40 {
+			wantLen, wantMask := 574, byte(1)
+			if overlap && tick == 41 && len(rec) > 0 && rec[0] == 7 {
+				wantLen, wantMask = 575, 3
+			}
+			if !ok || len(rec) != wantLen || rec[2] != wantMask || uint32(age) != tick-40 {
 				t.Fatal("bad projection", len(rec), age)
 			}
 			ids = append(ids, rec[0])
@@ -291,6 +310,15 @@ func TestMovementAcrossPacketBoundaries(t *testing.T) {
 	seen := map[byte]bool{}
 	for i := range 4 {
 		token, ids := read(41)
+		changes, ok := tracker.inFlightChangesForToken(token)
+		if !ok || len(changes) != len(ids) {
+			t.Fatal("missing packet tracking", token, ids)
+		}
+		for j, ch := range changes {
+			if ch.id != int64(ids[j]) || ch.mask != 1 {
+				t.Fatal("repeated bits changed token ownership", ch)
+			}
+		}
 		if i == 1 {
 			lost = ids
 		}
@@ -304,6 +332,12 @@ func TestMovementAcrossPacketBoundaries(t *testing.T) {
 	}
 	if len(seen) != 7 || len(lost) != 2 {
 		t.Fatal(seen, lost)
+	}
+	if overlap {
+		if old, ok := tracker.inFlightChangesForToken(prior); !ok || len(old) != 1 || old[0].mask != 2 {
+			t.Fatal("old token lost", old)
+		}
+		feedback = append(feedback, golemnet.EventualStateDelivery{Token: prior, Delivered: true})
 	}
 	slices.Reverse(feedback)
 	s.enqueueEventualStateFeedback(&Session{ID: sid}, feedback)

@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"math"
 	"net"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,8 +65,13 @@ func connect(t *testing.T, ctx context.Context, addr, query string) <-chan recei
 		if e.EntityID() != 1 {
 			return
 		}
-		ms := float64(u.SampleTick) * 1000 / 60
-		now := float64(u.BatchTick) * 1000 / 60
+		ms, now := 0.0, 0.0
+		if tick, anchored := c.EstimateServerTick(time.Now()); anchored {
+			rate := float64(c.ServerTickRate())
+			ms, now = float64(u.SampleTick)*1000/rate, tick*1000/rate
+		} else if u.SampleTick != 0 {
+			t.Error("timed pose without a server clock", u)
+		}
 		if !clock.Apply(&history, gc.MovementSample{TimeMs: ms, X: float64(e.PosX())}, u.Baseline, now) {
 			t.Error("non-monotonic movement", u)
 		}
@@ -100,13 +107,13 @@ func next(t *testing.T, ctx context.Context, seen <-chan received, x float32) re
 }
 
 func TestMovement(t *testing.T) {
-	for _, mode := range []string{"direct", "polled", "stream", "disabled"} {
+	for _, mode := range []string{"direct", "polled", "stream", "disabled", "legacy-stream"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := config(t)
-			if mode == "stream" {
+			if mode == "stream" || mode == "legacy-stream" {
 				cfg.StateUpdateLane = golem.StateUpdateLaneStream
 			}
-			cfg.SendMovementSamples = mode != "disabled"
+			cfg.SendMovementSamples = mode != "disabled" && mode != "legacy-stream"
 			s, rt := server.NewServer(cfg)
 			actor := server.NewSyncedRunner(0, 0, 0, 42, nil, 1)
 			var entity golem.Entity = actor
@@ -146,6 +153,14 @@ func TestMovement(t *testing.T) {
 			}
 			if (own.SampleTick != 0) != cfg.SendMovementSamples || (other.SampleTick != 0) != (mode == "stream") || own.Baseline != (own.SampleTick == 0) || other.Baseline != (other.SampleTick == 0) {
 				t.Fatal(own, other)
+			}
+			if mode == "legacy-stream" {
+				if err := s.Post(func(*golem.Server) { actor.SetYaw(0) }); err != nil {
+					t.Fatal(err)
+				}
+				if u := next(t, ctx, a, 1); u.yaw != 0 || !u.Baseline || u.ChangedMask != 4 {
+					t.Fatal("legacy stream lost yaw presence", u)
+				}
 			}
 			if own.pose != 0 && own.SampleTick > 0 && own.BatchTick == own.SampleTick && mode != "stream" {
 				t.Fatal("first step skipped playback buffer", own)
@@ -196,6 +211,110 @@ func TestMovement(t *testing.T) {
 				t.Fatal("transient tick persisted", tick)
 			}
 		})
+	}
+}
+
+// Render on a separate cadence from the real transport callbacks. Only copied
+// values cross goroutines. The avatar stays on the source as the runner crosses.
+func TestMovementPlaybackThroughHandoff(t *testing.T) {
+	cfg := config(t)
+	root := partition(t, cfg)
+	a, b := root.Workers()[0], root.Workers()[1]
+	actor := server.NewSyncedRunner(-2, 0, 0, 0, nil, 1)
+	if err := a.CreateEntity(actor); err != nil {
+		t.Fatal(err)
+	}
+	a.OnConnect(func(sess *golem.Session) {
+		viewer := server.NewSyncedRunner(-1, 0, 0, 0, nil, 100+sess.ID)
+		if err := a.SpawnAvatar(sess, viewer, golem.AvatarOptions{FOIRadius: 10}); err != nil {
+			t.Error(err)
+		}
+	})
+	var running, arrived atomic.Bool
+	b.OnArrival(func(e golem.Entity, _ golem.WorkerID) {
+		if e == actor {
+			arrived.Store(true)
+		}
+	})
+	for _, w := range root.Workers() {
+		w.OnTick(func(_ float64, w *golem.Worker) {
+			if e, ok := w.Get(1); ok && e == actor && running.Load() {
+				if x, _ := actor.Position(); x < 2 {
+					actor.SetPosition(x+0.125, 0)
+				}
+			}
+		})
+	}
+	ctx := start(t, root)
+	c := client.CreateClient()
+	updates := make(chan received, 64)
+	c.Entities.OnMovement(func(e client.SyncedEntity, u client.MovementUpdate) {
+		if e.EntityID() == 1 {
+			select {
+			case updates <- received{MovementUpdate: u, x: e.(*client.SyncedRunner).PosX()}:
+			case <-ctx.Done():
+			}
+		}
+	})
+	if err := c.Connect(ctx, gc.ConnectOptions{Transport: gc.TransportWebTransport, URL: "https://" + cfg.Addr + "/wt?golem_movement=1", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Disconnect()
+	next(t, ctx, updates, -2)
+	var h gc.MovementInterpolator
+	clock := gc.PlaybackClock{IntervalMs: 1000.0 / 60}
+	clock.Apply(&h, gc.MovementSample{X: -2}, true, 0)
+	render := time.NewTicker(time.Second / 120)
+	defer render.Stop()
+	running.Store(true)
+	serverMs := func() float64 {
+		tick, ok := c.EstimateServerTick(time.Now())
+		if !ok || c.ServerTickRate() != 60 {
+			t.Fatal("missing server clock")
+		}
+		return tick * 1000 / 60
+	}
+	lastMs := clock.Advance(serverMs())
+	var lastTick uint64
+	var left, right, between, stopped bool
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("playback timeout at tick %d", lastTick)
+		case u := <-updates:
+			if u.SampleTick == 0 || u.SampleTick < lastTick {
+				t.Fatal("sample time", lastTick, u)
+			}
+			lastTick = u.SampleTick
+			stopped = u.x == 2
+			before, _ := h.Sample(lastMs)
+			s := gc.MovementSample{TimeMs: float64(lastTick) * 1000 / 60, X: float64(u.x), HasVelocity: true}
+			if u.x < 2 {
+				s.VX = 7.5
+			}
+			if !clock.Apply(&h, s, u.Baseline, serverMs()) {
+				t.Fatal("rejected", u)
+			}
+			if after, _ := h.Sample(lastMs); math.Abs(before.X-after.X) > 1e-8 {
+				t.Fatal("jump at insertion", before, after, u)
+			}
+		case <-render.C:
+			ms := clock.Advance(serverMs())
+			pose, ok := h.Sample(ms)
+			if !ok || ms < lastMs || math.IsNaN(pose.X) || pose.X < -2.01 || pose.X > 2.4 {
+				t.Fatal("invalid render", ms, pose)
+			}
+			lastMs = ms
+			left = left || pose.X > -1.9 && pose.X < -0.5
+			right = right || pose.X > 0.5 && pose.X < 1.9
+			between = between || math.Abs(pose.X) < 0.4 && math.Abs(pose.X*8-math.Round(pose.X*8)) > 0.001
+			if stopped && math.Abs(pose.X-2) < 1e-5 {
+				if !arrived.Load() || !left || !between || !right {
+					t.Fatal("missing rendered crossing", arrived.Load(), left, between, right)
+				}
+				return
+			}
+		}
 	}
 }
 
