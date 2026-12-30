@@ -1,8 +1,10 @@
 ---
-description: golem/visibility — named visibility group policy manager (non-thread-safe) and Worker session migration.
+description: golem/visibility — named visibility group policy manager (non-thread-safe) and owned Worker session views during asynchronous migration.
 globs:
   - golem/visibility/**/*.go
   - golem/handoff.go
+  - golem/worker_transit.go
+  - golem/worker_session_view.go
 alwaysApply: false
 ---
 

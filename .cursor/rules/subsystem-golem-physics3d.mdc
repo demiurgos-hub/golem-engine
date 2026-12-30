@@ -1,5 +1,5 @@
 ---
-description: physics3d — independent float32 contracts, native Box3D stepping and targeted CCD, retained controller/support trajectories, staged frame safety, per-space root worlds and attached-body space transfer, recovery/debug captures, Unity dynamics comparisons and actual-server qualification and per-Worker body capture, indexed joint assemblies and correction.
+description: physics3d — independent float32 contracts, native Box3D stepping and targeted CCD, retained controller/support trajectories, staged frame safety, per-space root worlds and attached-body space transfer, recovery/debug captures, Unity dynamics comparisons and actual-server qualification and per-Worker assembly export, reversible parking, indexed joint assemblies and correction.
 globs:
   - golem/physics3d/**/*
   - golem/physics*.go
@@ -9,6 +9,7 @@ globs:
   - qualification/*Physics*
   - examples/physics-stress/**/*
   - golem/worker_physics*.go
+  - golem/worker_parking.go
   - golem/worker_contacts*.go
 alwaysApply: false
 ---
@@ -19,7 +20,7 @@ Only partitioned worlds opt into Box3D's EnableWorkerHingePivots. Preserve the c
 
 OnPhysicsContact delivers accepted pair transitions on each participating Worker. Preserve authoritative contact history by lifetime and collider slot. Reconcile rebuilt pairs at the first accepted frame, including an empty frame. Use WorkerContactCollider and WorkerContactAtStart on Box3D to distinguish child colliders and genuine swept re-entry after a clear landing. Keep terminal exits separate from solver forces. Never dispatch replica-only contacts. Unowned geometry uses world-local identity.
 
-Worker transfers retire destroyed body, joint, collider and private shape handles. Commands enqueued before retirement may ignore a stale-handle result only when every underlying error names a retired handle. MoveToSpace keeps its existing body-only rule. Notify PhysicsTransferReceiver after group publication and before arrival callbacks. Preserve the existing handle for an ungrouped ordinary-server teleport, including adapters without AssemblyWorld.
+Park a complete assembly between frames, retaining its original motion and handles. Keep stationary collision coverage and exclude parked handles from mutation and active integration. Resume the originals on rejection. Worker transfers retire destroyed body, joint, collider and private shape handles. Commands enqueued before retirement may ignore a stale-handle result only when every underlying error names a retired handle. MoveToSpace keeps its existing body-only rule. Notify PhysicsTransferReceiver after group publication and before arrival callbacks. Preserve the existing handle for an ungrouped ordinary-server teleport, including adapters without AssemblyWorld.
 
 AssemblyWorld uses transfer-local indices for bodies, shared shapes, colliders and joint endpoints. Follow joint adjacency through helpers and stop at static geometry. Preserve a static hinge pivot when the gameplay anchor matches the hinge frame. Replica projections omit constraints. Import bodies and colliders before joints and restore activation last. On failure roll back only the staged import. Keep unrelated handles and application-owned shapes alive.
 

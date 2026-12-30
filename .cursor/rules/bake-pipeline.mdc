@@ -1,5 +1,5 @@
 ---
-description: bake pipeline — server-only Worker commands and shared schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders and Worker-aware Go server runtimes and parent snapshot bindings, Go game snapshot helpers.
+description: bake pipeline — server-only Worker commands and shared schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders and Worker-aware Go server runtimes with asynchronous transfer examples and parent snapshot bindings, Go game snapshot helpers.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -32,7 +32,7 @@ Resolve Worker commands separately and pass them only to the Go server shared te
 
 Use `NewRuntime(parent)` for generated snapshot and host helpers. Keep all gameplay bindings on Workers. Changes to save file versions or regional placement must preserve schema fingerprints and client wire output.
 
-The generated `NewWorkerRuntime` binds the same encoders, router and event broadcaster to a Worker-scoped Server. The ordinary `NewRuntime` and entity `BindServer` signatures remain compatible. Bake and check the independent 2D and 3D consumers under `examples/partition/` with the local tool. Region settings stay out of schemas and wire fingerprints.
+The generated `NewWorkerRuntime` binds the same encoders, router and event broadcaster to a Worker-scoped Server. The ordinary `NewRuntime` and entity `BindServer` signatures remain compatible. Bake and check the independent 2D and 3D consumers under `examples/partition/` with the local tool and verify the published engine and adapter pins with `GOWORK=off`. Region settings stay out of schemas and wire fingerprints.
 
 The go-server target also writes `golem_host.go` (`Runtime.Host`, a thin binding to `golem/host.RunGame`) and `inspector_schema.go` (`InspectorSchema()`), built by `codegen/go_inspector.go` from the same resolved wire layout and envelope tags as the codecs, so field tags and dirty bits cannot drift from the encoders. `examples/inspector-demo` checks the baked descriptor against baked encoders.
 

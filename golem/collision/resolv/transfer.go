@@ -157,6 +157,8 @@ func (b *ResolvBackend) PrepareLocal(move collision.Transfer) (collision.Transfe
 	stage.Commit = func() { park.Retire(); commit() }
 	return stage, nil
 }
+
+// Stage validates and prepares the shape set on the destination tick.
 func (im migrationImage) Stage(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {
 	return im.stage(dst, move, false)
 }

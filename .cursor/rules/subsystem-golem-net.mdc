@@ -1,9 +1,10 @@
 ---
-description: golem/net — Worker-scoped broadcasts, shared wire timestamps, integrated WebSocket/WebTransport routing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable and eventual-state queues, owned and borrowed ACK callbacks and the Gateway transport boundary, session relocation and login liveness.
+description: golem/net — Worker-scoped broadcasts, shared wire timestamps, integrated WebSocket/WebTransport routing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable and eventual-state queues, owned and borrowed ACK callbacks and the Gateway transport boundary, asynchronous session relocation, retained broadcast assignments and login liveness.
 globs:
   - golem/net/**/*.go
   - golem/gateway.go
   - golem/worker_session*.go
+  - golem/worker_transit.go
   - golem/server_tick.go
 alwaysApply: false
 ---

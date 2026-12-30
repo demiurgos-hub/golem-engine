@@ -21,7 +21,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 - Define internal Worker commands in `schemas/worker_commands/` or set `worker_command_schema` in `golem.yaml`. Regenerate the Go server bindings to use `rt.WorkerCommands` for entity or Worker destinations. Client bindings and wire fingerprints stay unchanged.
 - Add `reply` to a Worker command to request a typed result asynchronously. Use the generated `Request…From` method to follow a source entity across transfers. Requests default to a five-second timeout when the context has no deadline.
 
-- Implement `PhysicsTransferReceiver.OnPhysicsTransfer` to rebind Box3D body, collider, joint and shape handles after a Worker transfer. Partitioned physics worlds must implement `physics3d.AssemblyWorld`. Ordinary games can still teleport a standalone body in place.
+- Implement `PhysicsTransferReceiver.OnPhysicsTransfer` to rebind Box3D body, collider, joint and shape handles after a Worker transfer. Partitioned physics worlds must support `physics3d.AssemblyWorld`, `ParkAssembly` and `ResumeAssembly`. Ordinary games can still teleport a standalone body in place.
 
 - Use Chipmunk's `AddJoint` with a `JointDesc` to create managed constraints. Use `Joint` to resolve a `JointID` on its current backend. Directly registered Resolv shapes now support staged placement checks and transfer with their filters and trigger settings.
 
@@ -31,7 +31,6 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 - Use `golem.SendRequest(srv.Worker(), ...)` on an ordinary server. Requests run on the owning tick, follow handoffs in order and expire if the entity is deleted. `WorkerMessagingStats()` reports delivery and queue activity.
 - Use `Worker.TakeCommandQueueStats()` to measure peak inbox depth and capacity rejections over a reporting interval, including messages moved by handoffs.
 
-- Call `Worker.TakeHandoffStats()` on the tick to measure transfer latency, incoming batch processing and execution-slot waits over each reporting interval. `PriorityWaits`, `PriorityWait`, `MaxPriorityWait` and `PriorityMisses` report attempts to wait for a busy source. Tick wall time includes priority waits for callback teleports and session moves. It excludes between-tick transfers and waits for the Worker's own slot.
 
 - On Linux, set `ServerConfig.DedicatedWorkerCores` to give each simulation Worker a separate physical core within the game process. Use `WorkerCPUs` for explicit placement or `GOLEM_WORKER_CPUS` with `ServerConfigFromEnv`. Unsupported layouts log a warning and use normal scheduling.
 
@@ -48,6 +47,11 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- **Breaking for server meshing.** Replace `Worker.OnDeparture` with `OnTransferSuspend` and restore local indexes in `OnTransferReturn` if a landing fails. `OnArrival` follows handle remapping on success. A suspended group keeps its IDs and objects but pauses simulation. Messages follow the original lifetimes. Local teleports retain their existing behavior.
+- Workers now accept region crossings, teleports and logins at the start of their own ticks. Each landing and its callback run on the same tick. A soft budget of one quarter of a tick (5 ms at 50 Hz) spreads bursts across ticks. An admitted move can pause while the destination is busy. Handle `ErrWorkerBusy` at admission. An expensive callback can still overrun its own Worker. Snapshot hooks run after pending entity transfers settle on the affected Workers.
+- **Breaking for monitoring.** Replace `SlotWait*` and `Priority*` samples with queue depth, queue time, transit time, installation, restoration, settlement and callback timing from `Worker.Stats` and `TakeHandoffStats`. Use `Server.AuthoritativeCount()` to include suspended entities and `WorkerHealth.ActiveMigration` to identify a stalled installation.
+- Upgrade physics and collision modules alongside the engine. Partitioned 2D adapters now implement `collision.MigrationBackend`. Replace `PrepareTransfer` with `PrepareLocal` for local teleports and `ExportMigration` for regional moves. Detection-only 3D adapters must export overlap evidence and validate placement against it. Incompatible adapters fail at startup.
+
 - WebTransport reuses a lookup table across clients to check unacknowledged fields and keeps previously encoded records when one entity needs extra fields.
 - Partitioned games skip repeated authority lookups for immediate commands to the same local entity. Each command still checks its sender's current ownership.
 
@@ -58,12 +62,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
-- Region crossings, teleports and session moves can now complete when busy Workers repeatedly miss each other's tick boundaries. After two nonblocking retries on distinct ticks, the destination can wait for a progressing source once per tick for up to two periods (40 ms at 50 Hz, capped at 100 ms). The source can yield for up to 1 ms between ticks to let the destination finish the batch. Sustained contention can cause repeated overruns and reduce tick frequency. The simulation step stays fixed.
-- Busy Workers rotate priority among competing regions and transfer types so a steady stream of teleports can no longer monopolize the wait ahead of logins. Destinations remember slow source ticks after a timeout to avoid repeatedly waiting the full limit.
-- `TeleportOnTick` processes remote arrivals from the same source together before running their successful callbacks. If an earlier callback deletes a later arrival, the later callback receives a nil entity and `ErrAuthority` on the destination, even if the ID has already been reused.
 - Disconnecting during a pending login move no longer triggers a timing adjustment for the abandoned move.
-- Deleting a lead or a group member during a teleport now frees the destination queue entry even when the source stays busy. The destination skips canceled arrivals before scheduling a retry, including when a group member disappears during an earlier landing callback.
-- Frequent snapshots no longer prevent a pending `TeleportOnTick` from finding a free source tick. Transfers still wait when only one region has captured the current snapshot.
 - Sessions moving between regions now clear previously removed views reliably, including private avatar state after takeover or unbinding.
 - On servers with snapshot hooks, synchronous captures that overlap another capture or its write submission now return an error matching `ErrSnapshotNotReady`. Retry on a later tick. This prevents an older queued save from replacing a newer direct save.
 - Reusing an entity ID on the same Worker across its snapshot tick no longer rejects a valid save. Ambiguous reuse across Workers still fails.

@@ -226,6 +226,7 @@ func (b *CpBackend) ExportMigration(members []collision.TransferMember, observe 
 	return &im, park, nil
 }
 
+// Stage validates and prepares the native assembly on the destination tick.
 func (im *sourceImage) Stage(dst collision.Backend, move collision.Transfer) (collision.TransferStage, error) {
 	return im.stage(dst, move, false)
 }

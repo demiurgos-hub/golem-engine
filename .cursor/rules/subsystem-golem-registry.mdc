@@ -1,9 +1,11 @@
 ---
-description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup and atomic multi-registry restore publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and direct replication encoding and hook-free Worker withdrawal with structural history retirement.
+description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup and atomic multi-registry restore publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and direct replication encoding and hook-free Worker suspension and reinstallation with structural history retirement.
 globs:
   - golem/registry/**/*.go
   - golem/partition_restore*.go
   - golem/handoff.go
+  - golem/worker_transit.go
+  - golem/worker_session_view.go
   - golem/replicas.go
 alwaysApply: false
 ---

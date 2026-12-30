@@ -1,8 +1,10 @@
 ---
-description: golem/interest — dense grid slots, per-space fields of interest, cross-Worker audiences, inverse membership, reusable diff storage, Worker handoffs and exit revisions, including conservative grid queries for peer visibility.
+description: golem/interest — dense grid slots, per-space fields of interest, cross-Worker audiences, inverse membership, reusable diff storage, asynchronous Worker handoffs, parked views and exit revisions, including conservative grid queries for peer visibility.
 globs:
   - golem/interest/**/*.go
   - golem/handoff.go
+  - golem/worker_transit.go
+  - golem/worker_session_view.go
   - golem/avatar_binding.go
   - golem/worker_session_view_test.go
   - golem/partition_audience.go

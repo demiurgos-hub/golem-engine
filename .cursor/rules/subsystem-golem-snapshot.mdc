@@ -1,9 +1,10 @@
 ---
-description: golem/snapshot — entity snapshots (v1 space zero, v2 entity spaces, v3 authority links), coordinated partitioned capture and repartitioning, strict startup entity restoration, versioned portable/paired physics checkpoints (single- and multi-space), stable reconstruction and timed-intent recovery boundaries and single-Worker physics recovery requirements, game preparation hooks, ordered write submission, spawn-time group reconciliation, capture IDs and named blocks.
+description: golem/snapshot — entity snapshots (v1 space zero, v2 entity spaces, v3 authority links), partitioned capture with incident migration draining and repartitioning, strict startup entity restoration, versioned portable/paired physics checkpoints (single- and multi-space), stable reconstruction and timed-intent recovery boundaries and single-Worker physics recovery requirements, game preparation hooks, ordered write submission, spawn-time group reconciliation, capture IDs and named blocks.
 globs:
   - golem/snapshot/**/*.go
   - golem/snapshot*.go
   - golem/partition_snapshot*.go
+  - golem/worker_transit.go
   - golem/partition_restore*.go
   - golem/partition_exchange_test.go
   - examples/partition/snapshot_test.go
@@ -26,7 +27,7 @@ Format 4 stores spaced records, a possibly empty authority-link section and a no
 
 Partitioned games use the parent Server for entity and content snapshots. Scoped Workers reject these calls with `ErrPartitioned`. Paired physics checkpoints and `SnapshotAll` remain unavailable across Workers. Use synchronous parent capture before Run or after it returns, and the OnTick methods during Run. Never wait for a live capture from a Worker tick.
 
-Each Worker freezes only published authoritative records after replication, using its local incarnation cache when enabled. `snapshot.Freeze` owns its bytes before that Worker advances. Keep the generation pointer stable across the two-gate handoff check. Retry offers between captured and uncaptured Workers. Reject conflicting ID reuse across that boundary between different Workers. A single Worker can legitimately capture the gap between deletion and recreation. Collect contributions in site order and submit writes in request order off the simulation threads. Fail unfinished requests on shutdown before joining task pools.
+Each Worker freezes only published authoritative records after replication, using its local incarnation cache when enabled. `snapshot.Freeze` owns its bytes before that Worker advances. Synchronize the closing boundary with both endpoints of each migration. Drain incident entity transfers before the capture hook. Enroll new departures only between two open or two frozen endpoints of the same generation. Abandon canceled cuts without clearing incident counts. Reject conflicting ID reuse across that boundary between different Workers. A single Worker can legitimately capture the gap between deletion and recreation. Collect contributions in site order and submit writes in request order off the simulation threads. Fail unfinished requests on shutdown before joining task pools.
 
 `EncodePartition` emits version 1 without links. Version 3 keeps the space-zero record layout and appends a varint link count followed by (lead ID, member ID) varint pairs. Validate counts, identities, disjoint groups and references. Only links whose two endpoints were saved survive. `DecodePartition` accepts space-zero records from versions 1 to 3. Use `DecodeAll` for version 4. Ordinary `Decode` and `Load` reject grouped files. `ReadFingerprint` handles every version.
 

@@ -1,11 +1,12 @@
 ---
-description: collision and collision3d — typed backends, shared named-layer policy, and backend-local spatial traversal, deferred kinematic circles and Worker assembly transfers and replica projection.
+description: collision and collision3d — typed backends, shared named-layer policy, and backend-local spatial traversal, deferred kinematic circles and portable Worker assemblies with source-local parking and replica projection.
 globs:
   - golem/collision/**/*
   - golem/collision3d/**/*
   - golem/worker_physics.go
   - golem/worker_collision*.go
   - golem/worker_transfer_2d*.go
+  - golem/worker_parking.go
   - golem/worker_contacts*.go
   - golem/collision_events.go
 alwaysApply: false
@@ -13,7 +14,7 @@ alwaysApply: false
 
 # Collision
 
-SimpleBackend.CanTransfer may preserve an existing overlap with the same solid on an ordinary Worker crossing. Reject new obstructions. Explicit teleports still use CanPlace and their requested penetration tolerance. Validate 3D schema colliders against the destination's bound layers even when the source has no detector.
+Use SimpleBackend.CaptureOverlaps on the source and pass only its immutable evidence to the destination. SimpleBackend.CanTransfer may preserve an existing overlap with the same solid on an ordinary Worker crossing. Reject new obstructions. Explicit teleports still use CanPlace and their requested penetration tolerance. Validate 3D schema colliders against the destination's bound layers even when the source has no detector.
 
 RemoveProjection must check that the registration is still a replica. A direct registration can replace a remote copy before a failed correction or exit. Cleanup must leave the local replacement intact.
 
@@ -21,9 +22,9 @@ Keep Chipmunk joint identity separate from native pointers. Retain authored sett
 
 On ordinary crossings, SameEntity prevents treating an ID reused for a different lifetime as an existing overlap. Matching raw static terrain must have the same transform and geometry. Use TransferSourceFactory to stage newly applicable schema colliders alongside existing registrations. Wake teleported assemblies. Keep ordinary handoff sleep and limit diagnostic volume without suppressing subsequent projection attempts.
 
-Partitioned transfer uses the optional collision.WorkerBackend extension. Keep portable pose, topology, placement, immutable replica projections and staged migration separate from the ordinary Backend interface. Project only the authoritative pose of anchored fixtures. A transfer stages the complete component and excludes its own destination copies during placement.
+Partitioned transfer uses the collision.MigrationBackend extension with immutable overlap evidence and source-local parking. Keep portable pose, topology, placement, immutable replica projections and staged migration separate from the ordinary Backend interface. Project only the authoritative pose of anchored fixtures. A transfer stages the complete component and excludes its own destination copies during placement.
 
-Worker transfers copy shape, filter and motion into the receiving backend. Use CaptureBody for Chipmunk, ShapeFor for detection backends, and LandingTest for final placement. Serialize Chipmunk body creation around the library's global ID counter. Keep simulation and queries independent.
+Worker transfers copy shape, filter and motion into the receiving backend. ExportMigration captures a complete assembly and immutable evidence. Call PrepareLocal for local teleports only. Use MigrationImage.Stage to check destination placement without referencing the live original. Serialize Chipmunk body creation around the library's global ID counter. Keep simulation and queries independent.
 
 The root module owns `golem/collision3d`. `golem/collision`, `collision/cp`, and `collision/resolv` are separate Go modules, developed through the ignored local `go.work`. Test each module explicitly; root `go test ./...` does not cover nested modules.
 
