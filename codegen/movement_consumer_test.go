@@ -67,8 +67,8 @@ foreach (var line in File.ReadLines("movement.csv"))
 var start = GC.GetAllocatedBytesForCurrentThread();
 for (int i = 1; i <= 10000; i++)
 {
-    m.Push(new MovementSample { TimeMs = i * 50, X = i });
-    m.Sample(i * 50 - 70, out _);
+    c.Apply(m, new MovementSample { TimeMs = i * 50, X = i }, false, i * 50);
+    m.Sample(c.Advance(i * 50), out _);
 }
 if (GC.GetAllocatedBytesForCurrentThread() != start) throw new Exception("steady-state allocations");
 `

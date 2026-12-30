@@ -101,6 +101,14 @@ func TestMovementPlaybackStorage(t *testing.T) {
 	if n := testing.AllocsPerRun(1000, func() { m.Push(MovementSample{TimeMs: i, X: i}); m.Sample(i - 0.5); i++ }); n != 0 {
 		t.Fatal(n)
 	}
+	var clock PlaybackClock
+	if n := testing.AllocsPerRun(1000, func() {
+		i += 50
+		clock.Apply(&m, MovementSample{TimeMs: i, X: i}, false, i)
+		m.Sample(clock.Advance(i))
+	}); n != 0 {
+		t.Fatal(n)
+	}
 }
 
 func BenchmarkMovementPlayback(b *testing.B) {

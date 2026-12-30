@@ -24,6 +24,14 @@ func TestMovementReplay(t *testing.T) {
  m.OnMovement(func(SyncedEntity,MovementUpdate){m.Clear()})
  m.ApplyCompactUpdate([]byte{7,7,1})
  if m.Get(7)!=nil {t.Fatal("clear skipped")}
+ m.ApplyTimedCompactUpdate([]byte{7,9,1},10,9)
+ m.ApplyTimedCompactUpdate([]byte{7,10,1},11,10)
+ m.OnMovement(func(_ SyncedEntity,u MovementUpdate){
+  if u.SampleTick==9 {m.Clear()}
+  if u.SampleTick==10 {t.Fatal("replayed after clear")}
+ })
+ m.ApplyTimedUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorState{ActorState:&ActorState{EntityId:7,Revision:8}},MovementTick:8},10)
+ if m.Get(7)!=nil {t.Fatal("replay did not clear")}
 }
 func TestManagerLifecycle(t *testing.T) {
  m:=NewEntityManager(); var order []string
@@ -165,6 +173,13 @@ timed.onMovement(()=>assert.fail("second movement after clear"));
 timed.onUpdate(()=>assert.fail("update after clear"));
 timed.applyCompactUpdate(Uint8Array.of(7,8,1));
 assert.equal(timed.get(7),undefined);
+const clearing = new EntityManager();
+clearing.applyTimedCompactUpdate(Uint8Array.of(7,9,1),10,9);
+clearing.applyTimedCompactUpdate(Uint8Array.of(7,10,1),11,10);
+clearing.onMovement((e,s)=>{ if(s===9) clearing.clear(); assert.notEqual(s,10); });
+clearing.onUpdate(()=>assert.fail("update during cleared replay"));
+clearing.applyTimedUpdate({actorState:Object.assign(new ActorState(),{entityId:7,revision:8}),movementTick:8},10);
+assert.equal(clearing.get(7),undefined);
 const m = new EntityManager(); let order = [];
 class Actor extends SyncedActor { onRemove() { assert.equal(m.get(this.entityId),undefined); order.push('hook'); } }
 m.registerActor(Actor);
@@ -275,6 +290,11 @@ static class ManagerContract {
  timed.OnUpdate(_=>throw new Exception("update after clear"));
  timed.ApplyCompactUpdate(new byte[]{7,7,1});
  Check(timed.Get(7)==null,"clear skipped");
+ timed.ApplyTimedCompactUpdate(new byte[]{7,9,1},0,3,10,9);
+ timed.ApplyTimedCompactUpdate(new byte[]{7,10,1},0,3,11,10);
+ timed.OnMovement((e,s,b,mask,baseline)=>{if(s==9) timed.Clear();Check(s!=10,"replayed after clear");});
+ timed.ApplyTimedUpdate(new EntityUpdate{ActorState=new ActorState{EntityId=7,Revision=8},MovementTick=8},10);
+ Check(timed.Get(7)==null,"replay did not clear");
  var m=new EntityManager();var order=new List<string>();
  m.RegisterActor(id=>new Actor(id,()=>{Check(m.Get(id)==null,"membership during hook");order.Add("hook");}));
  m.OnRemove(id=>{Check(m.Get(id)==null,"membership during notification");order.Add("listener");});
