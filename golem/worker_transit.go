@@ -292,6 +292,7 @@ func (w *Worker) land(m *migration) error {
 		return nil
 	}
 	h := m.entity
+	h.source.recordCompletion(time.Since(m.started))
 	if h.tickResult != nil {
 		e := w.teleportEntity(h)
 		var err error
@@ -512,7 +513,6 @@ func (w *Worker) settleEntities(shutdown bool) {
 			if len(m.data.projected) > 0 {
 				w.syncMigration()
 			}
-			w.recordCompletion(m.finished.Sub(m.started))
 			if h.tickResult != nil {
 				w.teleportCount--
 			}

@@ -3,7 +3,7 @@ package golem
 import "time"
 
 // HandoffStats covers a sampling interval on one Worker. Durations are wall
-// time. Entity completion is sampled on the source at settlement. Its latency
+// time. Entity completion is credited to the source at landing. Its latency
 // includes queuing and retries, so it can overlap other transfers and ticks.
 type HandoffStats struct {
 	Completed           uint64
@@ -26,12 +26,14 @@ type HandoffStats struct {
 // Call it from a single sampler, for example in OnTickEnd. It leaves the
 // cumulative Stats counters and the main tick wall time unchanged.
 func (w *Worker) TakeHandoffStats() HandoffStats {
-	stats := w.handoffStats
 	q := &w.arrivals
+	q.mu.Lock()
+	stats := w.handoffStats
+	w.handoffStats = HandoffStats{}
+	q.mu.Unlock()
 	stats.Queued, stats.InTransit = q.depth()
 	stats.PeakPending = int(q.intervalPeak.Swap(int32(stats.Queued + stats.InTransit)))
 	stats.Refused = q.intervalRefused.Swap(0)
-	w.handoffStats = HandoffStats{}
 	return stats
 }
 
@@ -80,7 +82,12 @@ func (w *Worker) recordCancellation() {
 	w.handoffStats.Canceled++
 }
 
+// The destination credits the original source before delivering success.
+// Serialize only these three interval fields with sampling and other
+// landings, using the existing queue metadata lock.
 func (w *Worker) recordCompletion(d time.Duration) {
+	w.arrivals.mu.Lock()
+	defer w.arrivals.mu.Unlock()
 	h, c := &w.handoffStats, &w.counters
 	h.Completed++
 	h.Latency += d

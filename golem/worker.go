@@ -104,7 +104,7 @@ type Worker struct {
 	counters         workerCounters
 	nextRejectLog    time.Time                                      // owned by the source tick
 	observeMigration func(*migration, time.Duration, time.Duration) // optional benchmark observer on destination
-	handoffStats     HandoffStats                                   // sampled on the tick
+	handoffStats     HandoffStats                                   // tick-owned except completion totals under arrivals.mu
 	replicaStats     ReplicaStats
 	streamWakes      golemnet.StreamWakes
 	streamPass       workerStreamPass
@@ -118,7 +118,7 @@ type Worker struct {
 }
 
 // WorkerStats reports cumulative inter-Worker traffic and authority changes.
-// Completed entity transfers are counted at source settlement. Refused
+// Completed entity transfers are counted on the source at landing. Refused
 // counts capacity failures. A recall does not increment Rejected.
 // LastRejection describes the latest rejected handoff attempt, or is empty
 // before any rejection. It includes the entity ID and destination Worker.

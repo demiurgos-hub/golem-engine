@@ -147,3 +147,30 @@ func TestHandoffDistinctPlayerMailboxes(t *testing.T) {
 		t.Fatal(order)
 	}
 }
+
+func TestHandoffCompletionVisibleBeforeSettlement(t *testing.T) {
+	ws := scheduledWorkers(t, 2)
+	a, b := ws[0], ws[1]
+	if err := a.CreateEntity(person(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	if err := a.TeleportOnTick(1, TeleportTarget{Position: p.Vec3{X: 100}}, func(_ *Worker, _ Entity, err error) {
+		called = true
+		if err != nil || a.Stats().Transfers != 1 {
+			t.Error("landing invisible to completion", err, a.Stats())
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.publishDepartures()
+	b.drainArrivals(time.Second)
+	stats := a.TakeHandoffStats()
+	if !called || stats.Completed != 1 || a.Stats().LastHandoff != stats.Latency || b.Stats().Pending != 1 {
+		t.Fatal(stats, a.Stats(), b.Stats())
+	}
+	a.settleEntities(false)
+	if a.TakeHandoffStats().Completed != 0 || a.Stats().Transfers != 1 || b.Stats().Pending != 0 {
+		t.Fatal("double counting")
+	}
+}
