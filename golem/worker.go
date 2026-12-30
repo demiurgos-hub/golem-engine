@@ -59,6 +59,7 @@ type workerSimulation struct {
 // this Worker. Use the parent Server for Run, endpoint and lifecycle operations.
 type Worker struct {
 	*Server
+	transitBroadcast  sync.Map // assigned sessions detached from active input and replication
 	progress          workerProgress
 	arrivals          migrationQueue
 	relocations       []*migration
@@ -505,14 +506,16 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 			return err
 		}
 	}
-	if w.partition != nil {
-		w.publishSessions()
-		w.publishDepartures()
-	}
+	// Close a ready cut before starting new departures. Queued groups are
+	// still active, so this avoids manufacturing extra work for the drain.
 	if w.partition != nil || w.gateway.snapshots.hooked {
 		w.capturePendingSnapshot()
 	} else {
 		s.drainSnapshotRequests()
+	}
+	if w.partition != nil && !w.gateway.root.messagesStopped.Load() {
+		w.publishSessions()
+		w.publishDepartures()
 	}
 
 	wall := time.Since(start)

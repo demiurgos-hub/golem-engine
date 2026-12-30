@@ -20,7 +20,7 @@ func (w *Worker) TeleportOnTick(entityID int64, target TeleportTarget, done func
 	if w.gateway.root.messagesStopped.Load() {
 		return ErrServerNotRunning
 	}
-	if w.teleportCount >= 1024 {
+	if w.teleportCount >= maxTransfers {
 		return ErrWorkerBusy
 	}
 	h := &handoff{source: w, id: entityID, target: &target, start: time.Now(), tickResult: &teleportResult{done: done}}

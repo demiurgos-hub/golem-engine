@@ -76,7 +76,7 @@ func (w *Worker) requestTeleport(h *handoff) error {
 	w.lifeMu.Lock()
 	stopped := w.life == lifecycleStopped || w.life == lifecycleStopping
 	w.lifeMu.Unlock()
-	if stopped {
+	if stopped || w.gateway.root.messagesStopped.Load() {
 		return ErrServerNotRunning
 	}
 	if w.transferring || w.outgoing[h.id] != nil {

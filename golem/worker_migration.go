@@ -59,6 +59,11 @@ type migration struct {
 func (m *migration) status() migrationState { return migrationState(m.state.Load()) }
 func (m *migration) resolve(err error) {
 	m.failure, m.finished = err, time.Now()
+	// A completed landing no longer consumes a suspension slot, even
+	// when the source has not yet reached its settlement phase.
+	if m.destination != nil && m.status() == claimed {
+		m.destination.arrivals.detached.Add(-1)
+	}
 	if err != nil {
 		m.state.Store(uint32(returning))
 	} else {
@@ -169,6 +174,9 @@ func (q *migrationQueue) recall(m *migration, err error) bool {
 	if !m.state.CompareAndSwap(uint32(offered), uint32(returning)) {
 		return false
 	}
+	if m.destination != nil {
+		q.detached.Add(-1)
+	}
 	m.recalled = true
 	m.failure, m.finished = err, time.Now()
 	lane := m.lane
@@ -196,9 +204,6 @@ func (q *migrationQueue) recall(m *migration, err error) bool {
 }
 
 func (q *migrationQueue) release(m *migration) {
-	if !m.suspended.IsZero() {
-		q.detached.Add(-1)
-	}
 	q.reserved.Add(-1)
 	m.state.Store(uint32(settled))
 }

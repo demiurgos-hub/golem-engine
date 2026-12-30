@@ -15,6 +15,7 @@ func TestHandoffStatsWindow(t *testing.T) {
 	}
 	done := a.Teleport(1, TeleportTarget{Position: p.Vec3{X: 5}})
 	a.departures[0].entity.start = time.Now().Add(-time.Minute)
+	a.departures[0].started = a.departures[0].entity.start
 	a.publishDepartures()
 	if stats := a.TakeHandoffStats(); stats != (HandoffStats{}) {
 		t.Fatalf("retry counted as completion: %+v", stats)
@@ -33,7 +34,7 @@ func TestHandoffStatsWindow(t *testing.T) {
 	if a.TakeHandoffStats() != (HandoffStats{}) || b.TakeHandoffStats() != (HandoffStats{}) {
 		t.Fatal("prior window leaked into idle window")
 	}
-	if a.Stats().MaxHandoff != src.MaxLatency || a.Stats().Transfers != 1 {
+	if a.Stats().MaxHandoff < time.Minute || a.Stats().Transfers != 1 {
 		t.Fatal("cumulative counters were reset")
 	}
 }

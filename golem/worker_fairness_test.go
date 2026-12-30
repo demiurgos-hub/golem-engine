@@ -42,7 +42,7 @@ func TestMigrationManySources(t *testing.T) {
 				var logins int
 				var latest, longestTeleport time.Duration
 				// Exercise logins both with and without teleports from the same
-				// source that might have just opened its execution slot.
+				// source publishing both kinds of work on the same tick.
 				senders := 7
 				if busy == 21*time.Millisecond {
 					senders = 6

@@ -67,6 +67,9 @@ func (w *Worker) moveUnbound(sid int64, dst *Worker, key workerMessageKey, done 
 		return errors.New("golem: cannot move a session with an avatar")
 	}
 	if !reserveCount(&w.gateway.moving, maxSessionsMoving) {
+		if dst != nil {
+			dst.arrivals.refuse()
+		}
 		return ErrWorkerBusy
 	}
 	r.move = &sessionMove{source: w, destination: dst, route: r, epoch: r.epoch, target: key, done: done}
@@ -128,9 +131,18 @@ func (w *Worker) settleSessions(shutdown bool) {
 	for _, m := range batch {
 		s := m.login
 		state := m.status()
-		if state == offered && (shutdown || s.route.closing() || m.stalled()) {
-			m.destination.arrivals.recall(m, ErrWorkerUnavailable)
-			state = m.status()
+		if state == offered {
+			target, reason := s.targetWorker()
+			if shutdown || m.stalled() {
+				reason = ErrWorkerUnavailable
+			}
+			if reason == nil && target != m.destination {
+				reason = errFollowSession
+			}
+			if reason != nil {
+				m.destination.arrivals.recall(m, reason)
+				state = m.status()
+			}
 		}
 		var err error
 		switch state {
@@ -142,18 +154,23 @@ func (w *Worker) settleSessions(shutdown bool) {
 			}
 			err = e
 		case returning:
+			if m.recalled {
+				w.counters.recalled.Add(1)
+				w.handoffStats.Recalled++
+			}
 			err = m.failure
 			w.installSession(s.view)
 			s.view = nil
 			s.epoch = s.route.epoch
-			m.destination.arrivals.detached.Add(-1)
+			w.handoffStats.Restored++
+
 			if !shutdown && errors.Is(err, errFollowSession) {
 				m.state.Store(uint32(queued))
 				keep = append(keep, m)
 				continue
 			}
 		case landed:
-			m.destination.arrivals.detached.Add(-1)
+		// The destination resumed the original route before resolving.
 		default:
 			keep = append(keep, m)
 			continue
@@ -161,8 +178,16 @@ func (w *Worker) settleSessions(shutdown bool) {
 		m.state.Store(uint32(settled))
 		w.gateway.moving.Add(-1)
 		m.loginDestination(nil)
+		if shutdown && state != landed {
+			w.counters.canceled.Add(1)
+			w.handoffStats.Canceled++
+		}
 		if state != landed && !shutdown {
+			start := time.Now()
 			s.complete(w, err)
+			d := time.Since(start)
+			w.handoffStats.Callbacks += d
+			w.counters.callbacks.Add(int64(d))
 		}
 	}
 	clear(batch[len(keep):])

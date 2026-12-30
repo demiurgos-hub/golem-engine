@@ -1,9 +1,14 @@
 package golem
 
 import (
+	"errors"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
+	"github.com/demiurgos-hub/golem-engine/golem/snapshot"
 )
 
 func TestMigrationQueue(t *testing.T) {
@@ -85,4 +90,171 @@ func TestSessionBurstBudget(t *testing.T) {
 			t.Fatal("failed to drain")
 		}
 	})
+}
+
+func TestMigrationStalledClaim(t *testing.T) {
+	for _, phase := range []string{"admission", "arrival", "completion"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ws := scheduledWorkers(t, 3)
+				src, dst := ws[0], ws[1]
+				stalled := func() {
+					before := src.progress.tick.Load()
+					time.Sleep(250 * time.Millisecond)
+					if src.progress.tick.Load() < before+11 || dst.gateway.root.WorkerHealth(time.Second)[dst.id].ActiveMigration == 0 {
+						t.Error("source stopped or missing claim")
+					}
+				}
+				if phase == "admission" {
+					dst.AdmitTransfer(func(int64, Point) error { stalled(); return nil })
+				}
+				if phase == "arrival" {
+					dst.OnArrival(func(Entity, WorkerID) { stalled() })
+				}
+				calls := 0
+				src.OnTick(func(float64, *Worker) {
+					if src.Tick() == 2 {
+						sendTestTeleport(t, src, dst, 1, func() {
+							if phase == "completion" {
+								stalled()
+							}
+							calls++
+						})
+					}
+				})
+				runScheduledWorkers(t, ws, time.Second)
+				if calls != 1 || src.Stats().Transfers != 1 || dst.Stats().Pending != 0 || ws[2].Tick() < 48 {
+					t.Fatal(calls, src.Stats(), dst.Stats())
+				}
+			})
+		})
+	}
+}
+
+func TestMigrationInFlightCapture(t *testing.T) {
+	for _, refuse := range []bool{false, true} {
+		ws := scheduledWorkers(t, 2)
+		src, dst := ws[0], ws[1]
+		root := src.gateway.root
+		e := &meshEntity{walkingEntity: person(1, 0)}
+		if err := src.CreateEntity(e, 71); err != nil {
+			t.Fatal(err)
+		}
+		before := src.gateway.authority(1)
+		var sequence []int
+		send := func(n int) {
+			if err := SendRequest(dst, 1, n, func(w *Worker, got Entity, v int) {
+				if got != e || (w == src) != refuse {
+					t.Fatal("command target")
+				}
+				sequence = append(sequence, v)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		send(1)
+		done := src.Teleport(1, TeleportTarget{Position: p.Vec3{X: 100}})
+		src.publishDepartures()
+		if root.AuthoritativeCount() != 1 || src.Len()+dst.Len() != 0 || src.AuthorityGeneration(1) != 0 || src.gateway.authority(1).lifetime != before.lifetime {
+			t.Fatal("invalid transit authority")
+		}
+		if _, ok := src.OwnedEntity(1, 71); ok || src.SetOwner(1, 2) || dst.CreateEntity(person(1, 100)) == nil {
+			t.Fatal("exposed suspended ownership")
+		}
+		send(2)
+		save := queueMeshCapture(root)
+		src.capturePendingSnapshot()
+		dst.capturePendingSnapshot()
+		if c := root.gateway.snapshots.active.Load(); c == nil || c.parts[0].captured || c.parts[1].captured {
+			t.Fatal("saved in flight")
+		}
+		errBlocked := errors.New("admission rejected")
+		if refuse {
+			dst.AdmitTransfer(func(int64, Point) error { return errBlocked })
+		}
+		dst.drainArrivals(time.Second)
+		dst.capturePendingSnapshot()
+		if root.gateway.snapshots.active.Load().parts[1].captured {
+			t.Fatal("captured before settlement")
+		}
+		src.settleEntities(false)
+		if err := <-done; errors.Is(err, errBlocked) != refuse {
+			t.Fatal(err)
+		}
+		send(3)
+		src.drainRequests()
+		dst.drainRequests()
+		if !slices.Equal(sequence, []int{1, 2, 3}) || src.TakeCommandQueueStats().Reserved+dst.TakeCommandQueueStats().Reserved != 0 {
+			t.Fatal(sequence)
+		}
+		src.capturePendingSnapshot()
+		dst.capturePendingSnapshot()
+		result := <-save
+		records, err := snapshot.Decode(result.data, "fp")
+		if err != nil || result.err != nil || len(records) != 1 || records[0].EntityID != 1 {
+			t.Fatal(records, err, result.err)
+		}
+		if (string(records[0].StateData) == "0 777") != refuse {
+			t.Fatal("wrong capture pose", records)
+		}
+	}
+}
+
+func TestMigrationRecallAndClaimedDeletion(t *testing.T) {
+	for _, claim := range []bool{false, true} {
+		ws := scheduledWorkers(t, 2)
+		src, dst := ws[0], ws[1]
+		for id := int64(1); id <= 2; id++ {
+			if err := src.CreateEntity(person(id, float64(id))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := src.SetAuthorityGroup(1, 2); err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		if err := src.TeleportOnTick(1, TeleportTarget{Position: p.Vec3{X: 100}}, func(w *Worker, e Entity, err error) {
+			count++
+			if e != nil || !errors.Is(err, ErrAuthority) || (w == dst) != claim {
+				t.Fatal("completion charged to wrong owner", err)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		src.publishDepartures()
+		if claim {
+			dst.AdmitTransfer(func(id int64, _ Point) error {
+				if id == 1 {
+					src.DeleteEntity(1)
+				}
+				return nil
+			})
+		} else {
+			src.DeleteEntity(1)
+		}
+		dst.drainArrivals(time.Second)
+		src.settleEntities(false)
+		src.drainTeleports()
+		if count != 1 || src.gateway.authority(1).lifetime != 0 || src.gateway.root.AuthoritativeCount() != 1 || dst.Stats().Pending != 0 {
+			t.Fatal("lost cancellation", count)
+		}
+	}
+}
+
+func TestMigrationUnclaimedShutdown(t *testing.T) {
+	ws := testWorkers(t)
+	src, dst := ws[0], ws[2]
+	e := person(1, -100)
+	if err := src.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	done := src.Teleport(1, TeleportTarget{Position: p.Vec3{X: 100}})
+	src.publishDepartures()
+	src.gateway.shutdown()
+	if err := <-done; !errors.Is(err, ErrServerNotRunning) {
+		t.Fatal(err)
+	}
+	if got, _ := src.Get(1); got != e || e.x != -100 || dst.Stats().Pending != 0 || src.incident != 0 || dst.incident != 0 {
+		t.Fatal("failed to restore unclaimed transfer")
+	}
 }

@@ -78,7 +78,7 @@ func (p *workerStreamPass) submit(lane *submissionLane, wakes *golemnet.StreamWa
 }
 
 // publishWithStreams waits for every validated batch to reach its session's
-// FIFO before waking writers, releasing the execution slot or timing the tick.
+// FIFO before waking writers, publishing departures or timing the tick.
 func (w *Worker) publishWithStreams() (err error) {
 	p := &w.streamPass
 	n := len(p.jobs)

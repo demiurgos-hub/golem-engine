@@ -228,7 +228,7 @@ func (s *Server) RoutePlayerCommand(senderID, entityID int64, command any, lane 
 	}
 	var a authority
 	if entityID != 0 {
-		// The tick holds the local execution slot. Deletion or handoff
+		// The current tick owns the entity. Deletion or handoff
 		// revokes this generation, and a session can move independently.
 		// Reuse only the directory entry, never the entity or its grant.
 		immediate := lane == PlayerCommandUnordered || q.ordered == 0 && len(q.pending) == 0

@@ -2,9 +2,10 @@ package golem
 
 import (
 	"errors"
+	"slices"
+
 	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
-	"slices"
 )
 
 // Service handles and borrowed routes never leave the source Worker.

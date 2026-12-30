@@ -2,6 +2,7 @@ package golem
 
 import (
 	"fmt"
+
 	"github.com/demiurgos-hub/golem-engine/golem/collision3d"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )

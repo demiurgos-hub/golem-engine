@@ -187,7 +187,7 @@ func TestMigrationTransferCycle(t *testing.T) {
 	})
 }
 
-func TestMigrationBeyondWaitLimit(t *testing.T) {
+func TestMigrationLongReciprocalTicks(t *testing.T) {
 	// Equal timeouts used to keep two 80 ms Workers in lockstep. Unequal
 	// workloads can also repeat the same overlap in either direction.
 	for _, loads := range [][2]int{{80, 80}, {100, 80}, {80, 100}, {150, 180}, {180, 150}} {
@@ -256,7 +256,7 @@ func TestMigrationSlowCompletionReleasesSource(t *testing.T) {
 	})
 }
 
-func TestDisconnectedMoveDoesNotAdjust(t *testing.T) {
+func TestDisconnectedMoveReturnsOnSource(t *testing.T) {
 	for _, follow := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			ws := scheduledWorkers(t, 2)

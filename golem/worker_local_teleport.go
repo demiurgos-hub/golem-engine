@@ -8,8 +8,7 @@ import (
 )
 
 // teleportLocal keeps ordinary and same-site moves entirely on this tick.
-func (dst *Worker) teleportLocal(h *handoff) (err error) {
-	w := dst
+func (w *Worker) teleportLocal(h *handoff) (err error) {
 	if err = w.checkSpaceMutable("teleport"); err != nil {
 		return err
 	}
@@ -18,7 +17,7 @@ func (dst *Worker) teleportLocal(h *handoff) (err error) {
 	}
 	w.transferring = true
 	defer w.finishTransfer()
-	tx, err := h.plan(dst)
+	tx, err := h.plan(w)
 	if err != nil {
 		return err
 	}

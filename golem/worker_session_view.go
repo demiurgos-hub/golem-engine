@@ -56,7 +56,8 @@ func (src *Worker) detachSession(sid int64) *sessionView {
 	}
 	r := src.localSessions[sid]
 	if r != nil {
-		src.gateway.broadcastTransit.Store(sid, src.id)
+		r.broadcast = &src.transitBroadcast
+		r.broadcast.Store(sid, struct{}{})
 		src.unroute(sid)
 	}
 	return &sessionView{sid, retire, has, foi, groups, known, revisions, tracker, r}

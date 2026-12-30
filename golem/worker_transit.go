@@ -2,9 +2,10 @@ package golem
 
 import (
 	"errors"
-	"github.com/demiurgos-hub/golem-engine/golem/collision"
 	"slices"
 	"time"
+
+	"github.com/demiurgos-hub/golem-engine/golem/collision"
 )
 
 // All data below changes hands at publish and again on return. The source
@@ -47,7 +48,10 @@ func (w *Worker) publishDepartures() {
 			dst.arrivals.detached.Add(-1)
 			continue
 		}
-		if err := w.suspend(m); err != nil {
+		w.arrivals.current.Store(m.id)
+		err := w.suspend(m)
+		w.arrivals.current.Store(0)
+		if err != nil {
 			w.settleIncident(dst)
 			dst.arrivals.detached.Add(-1)
 			m.resolve(err)
@@ -256,7 +260,15 @@ func (w *Worker) land(m *migration) error {
 		return err
 	}
 	w.install(m, stages, nil, false)
-	m.entity.source.counters.transfers.Add(1)
+	c := &m.entity.source.counters
+	c.transfers.Add(1)
+	elapsed := int64(time.Since(m.started))
+	c.latency.Store(elapsed)
+	for old := c.longest.Load(); elapsed > old; old = c.longest.Load() {
+		if c.longest.CompareAndSwap(old, elapsed) {
+			break
+		}
+	}
 	h := m.entity
 	if h.tickResult != nil {
 		e := w.teleportEntity(h)
@@ -425,13 +437,14 @@ func (w *Worker) settleEntities(shutdown bool) {
 			keep = append(keep, m)
 			continue
 		}
+		if state == queued && !h.canceled.Load() && !shutdown {
+			keep = append(keep, m)
+			continue
+		}
+		w.arrivals.current.Store(m.id)
 		start := time.Now()
 		switch state {
 		case queued:
-			if !h.canceled.Load() && !shutdown {
-				keep = append(keep, m)
-				continue
-			}
 			w.counters.canceled.Add(1)
 			w.handoffStats.Canceled++
 			h.release()
@@ -453,8 +466,7 @@ func (w *Worker) settleEntities(shutdown bool) {
 			w.handoffStats.Completed++
 			w.handoffStats.Latency += d
 			w.handoffStats.MaxLatency = max(w.handoffStats.MaxLatency, d)
-			w.counters.latency.Store(int64(d))
-			w.counters.longest.Store(max(int64(d), w.counters.longest.Load()))
+
 			if h.tickResult != nil {
 				w.teleportCount--
 			}
@@ -468,6 +480,7 @@ func (w *Worker) settleEntities(shutdown bool) {
 			}
 			if !m.suspended.IsZero() {
 				w.finishPark(m, true)
+				w.handoffStats.Restored++
 				w.install(m, nil, err, shutdown)
 			} else {
 				h.release()
@@ -498,6 +511,7 @@ func (w *Worker) settleEntities(shutdown bool) {
 			w.settleIncident(dst)
 		}
 		dst.arrivals.release(m)
+		w.arrivals.current.Store(0)
 		elapsed := time.Since(start)
 		if state == returning {
 			w.handoffStats.Restoration += elapsed
