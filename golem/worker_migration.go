@@ -39,7 +39,7 @@ type migrationLane struct {
 // queued and only the claimant can finish a claimed transfer. A reserved
 // source entry doubles as the settlement slot, even if its queue is full.
 type migration struct {
-	policy                       uint64
+	policy, recallTick           uint64
 	entity                       *handoff
 	mail                         []*workerMessage // synchronized by the original inbox
 	replies                      []*workerReply
@@ -176,6 +176,7 @@ func (q *migrationQueue) recall(m *migration, err error) bool {
 	}
 	if m.destination != nil {
 		q.detached.Add(-1)
+		m.recallTick = m.destination.progress.tick.Load()
 	}
 	m.recalled = true
 	m.failure, m.finished = err, time.Now()
@@ -212,10 +213,20 @@ func (w *Worker) newMigration(dst *Worker, kind migrationKind) *migration {
 	return &migration{id: w.gateway.version.Add(1), lane: migrationLane{w.id, kind}, destination: dst, started: time.Now()}
 }
 
+const migrationStallTimeout = 10 * time.Second
+
+func (w *Worker) migrationStalled() bool {
+	if last := w.LastTickCompleted(); !last.IsZero() {
+		return time.Since(last) >= migrationStallTimeout
+	}
+	started := w.progress.started.Load()
+	return started != 0 && time.Since(healthOrigin)-time.Duration(started) >= migrationStallTimeout
+}
+
 func (m *migration) stalled() bool {
-	if time.Since(m.suspended) < 10*time.Second {
+	if time.Since(m.suspended) < migrationStallTimeout {
 		return false
 	}
 	last := m.destination.LastTickCompleted()
-	return last.IsZero() || time.Since(last) > 10*time.Second
+	return last.IsZero() || time.Since(last) >= migrationStallTimeout
 }

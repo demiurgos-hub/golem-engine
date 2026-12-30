@@ -519,3 +519,91 @@ func TestMigrationFailedParkReturnsBeforeDeletion(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrationRefusalWindows(t *testing.T) {
+	for _, hz := range []int{1, 20, 50, 59} {
+		for _, moving := range []bool{false, true} {
+			ws := scheduledWorkers(t, 3)
+			a, b := ws[0], ws[1]
+			a.config.TickRate = hz
+			e := person(1, 100)
+			if err := a.CreateEntity(e); err != nil {
+				t.Fatal(err)
+			}
+			b.AdmitTransfer(func(int64, Point) error { return ErrWorkerBusy })
+			a.offerCrossing(1, b.id)
+			acceptGroup(t, b)
+			wait := hz
+			if moving {
+				wait = (hz + 3) / 4
+			}
+			for i := 1; i <= wait; i++ {
+				a.tick++
+				if moving {
+					e.x += .1
+				}
+				a.offerCrossing(1, b.id)
+				if (a.outgoing[1] != nil) != (i == wait) {
+					t.Fatal(hz, moving, i, wait)
+				}
+			}
+			acceptGroup(t, b)
+			b.AdmitTransfer(nil)
+			a.offerCrossing(1, b.id)
+			if a.outgoing[1] == nil {
+				t.Fatal("policy change ignored")
+			}
+		}
+	}
+}
+
+func TestMigrationStallRequiresProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ws := scheduledWorkers(t, 2)
+		a, b := ws[0], ws[1]
+		if err := a.CreateEntity(person(1, 100)); err != nil {
+			t.Fatal(err)
+		}
+		a.offerCrossing(1, b.id)
+		a.publishDepartures()
+		time.Sleep(10 * time.Second)
+		a.settleEntities(false)
+		for range 80 {
+			a.tick++
+			a.offerCrossing(1, b.id)
+		}
+		if a.Len() != 1 || a.outgoing[1] != nil || a.Stats().Recalled != 1 {
+			t.Fatal(a.Stats())
+		}
+		b.progress.record(1)
+		a.offerCrossing(1, b.id)
+		if a.outgoing[1] == nil {
+			t.Fatal("no recovery")
+		}
+		time.Sleep(11 * time.Second)
+		a.publishDepartures()
+		a.settleEntities(false)
+		a.offerCrossing(1, b.id)
+		if a.Len() != 1 || a.outgoing[1] != nil || b.Stats().Pending != 0 {
+			t.Fatal("suspended for stalled worker")
+		}
+	})
+}
+
+func TestMigrationLocalRefusalPolicyAndReuse(t *testing.T) {
+	tx, src, _ := workerAssemblyFixture(t)
+	a, b := tx.src, tx.dst
+	b.AdmitTransfer(func(int64, Point) error { return nil })
+	src.projectionError = errors.New("source export failed")
+	a.offerCrossing(1, b.id)
+	a.publishDepartures()
+	a.settleEntities(false)
+	a.offerCrossing(1, b.id)
+	if a.outgoing[1] != nil || a.blocked[1].revision == 0 {
+		t.Fatal("lost destination policy")
+	}
+	a.DeleteEntity(1)
+	if _, ok := a.blocked[1]; ok {
+		t.Fatal("refusal survived deletion")
+	}
+}

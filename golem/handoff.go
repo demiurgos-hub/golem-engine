@@ -141,18 +141,64 @@ func setTarget(e Entity, t TeleportTarget) {
 }
 
 type refusedCrossing struct {
-	point       Point
-	destination WorkerID
-	revision    uint64
-	retryAfter  uint64
+	point        Point
+	destination  WorkerID
+	revision     uint64
+	tick         uint64
+	waitProgress bool
+}
+
+func (w *Worker) rememberRefusal(m *migration) {
+	h, dst := m.entity, m.destination
+	if h.target != nil {
+		return
+	}
+	e, ok := w.Get(h.id)
+	if !ok {
+		return
+	}
+	// A deferred deletion or return hook can already have reused this ID.
+	for _, k := range h.component.members {
+		if k.id == h.id && k.lifetime != w.gateway.authority(h.id).lifetime {
+			return
+		}
+	}
+	r := refusedCrossing{point: entityPoint(e), destination: dst.id, revision: m.policy, tick: w.tick}
+	if m.recalled {
+		if !errors.Is(m.failure, ErrWorkerUnavailable) {
+			return
+		}
+		r.waitProgress = true
+		r.tick = m.recallTick
+	}
+	if w.blocked == nil {
+		w.blocked = make(map[int64]refusedCrossing)
+	}
+	w.blocked[h.id] = r
 }
 
 func (w *Worker) offerCrossing(id int64, to WorkerID) {
+	dst := w.gateway.workers[to]
 	if q, ok := w.blocked[id]; ok {
-		if e, live := w.Get(id); live && q.destination == to && q.revision == w.gateway.workers[to].admissionRevision.Load() && w.tick < q.retryAfter && q.point == entityPoint(e) {
-			return
+		if q.destination == to {
+			if q.waitProgress {
+				if dst.progress.tick.Load() == q.tick {
+					return
+				}
+			} else if q.revision == dst.admissionRevision.Load() {
+				delay := uint64(w.config.TickRate)
+				if e, live := w.Get(id); live && q.point != entityPoint(e) {
+					delay = (delay + 3) / 4
+				}
+				if w.tick-q.tick < delay {
+					return
+				}
+			}
 		}
 		delete(w.blocked, id)
+	}
+	if dst.migrationStalled() {
+		return
 	}
 	if group := w.groups[id]; group != nil && group.lead != id {
 		return

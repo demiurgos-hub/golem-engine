@@ -1,7 +1,6 @@
 package golem
 
 import (
-	"errors"
 	"slices"
 	"time"
 
@@ -44,7 +43,7 @@ func (w *Worker) publishDepartures() {
 			continue
 		}
 		dst := m.destination
-		if m.entity.target == nil && m.entity.traversing() {
+		if m.entity.target == nil && (m.entity.traversing() || dst.migrationStalled()) {
 			m.entity.release()
 			m.entity.canceled.Store(true)
 			continue
@@ -57,6 +56,7 @@ func (w *Worker) publishDepartures() {
 			continue
 		}
 		w.arrivals.current.Store(m.id)
+		m.policy = dst.admissionRevision.Load()
 		err := w.suspend(m)
 		w.arrivals.current.Store(0)
 		if err != nil {
@@ -537,16 +537,7 @@ func (w *Worker) settleEntities(shutdown bool) {
 				err = ErrServerNotRunning
 			} else {
 				h.reject(dst.id, err)
-				if h.target == nil && !errors.Is(err, ErrWorkerUnavailable) {
-					if e, ok := w.Get(h.id); ok {
-						if w.blocked == nil {
-							w.blocked = make(map[int64]refusedCrossing)
-						}
-						// A stationary obstruction may disappear without moving the lead.
-						// Reprobe at most once per second unless placement or policy changes.
-						w.blocked[h.id] = refusedCrossing{entityPoint(e), dst.id, m.policy, w.tick + uint64(w.config.TickRate)}
-					}
-				}
+				w.rememberRefusal(m)
 			}
 			if (!shutdown && w.fault == nil) || h.tickResult == nil {
 				h.complete(err)
