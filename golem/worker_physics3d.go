@@ -83,7 +83,7 @@ func physicsTransferPose(w *Worker, id int64) (p.Pose, bool, error) {
 	if w.physics == nil || w.physics.agents[id] == nil {
 		return p.Pose{}, false, nil
 	}
-	if err := w.physics.world.Synchronize(); err != nil {
+	if err := w.syncMigration(); err != nil {
 		return p.Pose{}, false, err
 	}
 	state, err := w.physics.body(id)
@@ -122,7 +122,7 @@ func assemblyBackend(w *Worker) (p.AssemblyWorld, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: Worker %d backend %T lacks physics3d.AssemblyWorld", p.ErrUnsupported, w.id, ps.world)
 	}
-	if err := ps.world.Synchronize(); err != nil {
+	if err := w.syncMigration(); err != nil {
 		return nil, err
 	}
 	if err := ps.world.Metrics().Fault; err != nil {
@@ -254,7 +254,7 @@ func (a *assemblyImage) stage(tx *workerTransfer) (transferStage, error) {
 	stage.to, err = target.ImportAssembly(image)
 	if err != nil {
 		if errors.Is(err, p.ErrFaulted) || dst.world.Metrics().Fault != nil {
-			tx.dst.fault = err
+			tx.dst.failMigration(err)
 		}
 		return transferStage{}, err
 	}
@@ -333,7 +333,7 @@ func (s *physicsAssemblyStage) admit(world p.AssemblyWorld, image p.Assembly, me
 	if !matchesAssembly(image, s.to) {
 		return p.ErrInvalid
 	}
-	if err := dst.world.Synchronize(); err != nil {
+	if err := tx.dst.syncMigration(); err != nil {
 		return err
 	}
 	exclude := slices.Clone(s.to.Bodies)

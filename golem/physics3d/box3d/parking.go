@@ -29,6 +29,11 @@ func (w *World) ParkAssembly(handles p.AssemblyHandles) error {
 			}
 		}
 	}
+	contacts, err := w.policyContactCandidates(func(h p.BodyHandle) bool { return seen[h] && w.bodies[h].id.GetType() == b.DynamicBody })
+	if err != nil {
+		return err
+	}
+	w.preserveContacts(contacts)
 	if w.parked == nil {
 		w.parked = make(map[p.Handle]bool)
 	}

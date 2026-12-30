@@ -17,7 +17,7 @@ func (w *World) CreateCollider(d p.ColliderDesc) (p.ColliderHandle, error) {
 		return p.ColliderHandle{}, err
 	}
 	s, ok := w.shapes[d.Shape]
-	if !ok {
+	if !ok || w.parked[p.Handle(d.Shape)] {
 		return p.ColliderHandle{}, staleHandle(p.Handle(d.Shape))
 	}
 	if !d.LocalPose.Valid() || !p.Finite(d.Density) || d.Density < 0 || !p.Finite(d.Material.Friction) || d.Material.Friction < 0 || !p.Finite(d.Material.Restitution) || d.Material.Restitution < 0 || d.Material.Restitution > 1 || !p.Finite(d.Material.RollingResistance) || d.Material.RollingResistance < 0 {
@@ -183,7 +183,7 @@ func (w *World) SetColliderShape(h p.ColliderHandle, shape p.ShapeHandle, local 
 		return staleHandle(p.Handle(h))
 	}
 	next, ok := w.shapes[shape]
-	if !ok {
+	if !ok || w.parked[p.Handle(shape)] {
 		return staleHandle(p.Handle(shape))
 	}
 	if !local.Valid() {

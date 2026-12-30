@@ -50,7 +50,7 @@ func (w *Worker) parkServices(m *migration, d *transferPayload, fence *authority
 	}
 	var suspended bool
 	defer func() {
-		if !suspended && w.returned != nil {
+		if !suspended && w.returned != nil && w.fault == nil {
 			for _, k := range tx.members {
 				w.returned(k.entity, tx.dst.id, err)
 			}
@@ -64,6 +64,13 @@ func (w *Worker) parkServices(m *migration, d *transferPayload, fence *authority
 	if a != nil {
 		ps := w.physics
 		if err = ps.world.(assemblyParkingWorld).ParkAssembly(a.from); err != nil {
+			if park.planar.Resume != nil {
+				park.planar.Resume()
+			}
+			return err
+		}
+		if err = w.syncMigration(); err != nil {
+			err = errors.Join(err, ps.world.(assemblyParkingWorld).ResumeAssembly(a.from))
 			if park.planar.Resume != nil {
 				park.planar.Resume()
 			}
@@ -149,13 +156,11 @@ func (w *Worker) releasePark(park *parkedServices, resume bool) {
 	if len(park.from.Bodies) != 0 {
 		ps := w.physics
 		if err := ps.world.(assemblyParkingWorld).ResumeAssembly(park.from); err != nil {
-			w.fault = err
-			ps.space.faultServices(err)
-			return
-		}
-		if !resume {
+			w.failMigration(err)
+		} else if !resume {
 			w.retireAssembly(park.from)
 		} else {
+			w.syncMigration()
 			for _, b := range park.bodies {
 				ps.bodies[b.body], ps.agents[b.id] = b.id, b
 				if tr := park.actions[b.id]; tr != nil {
@@ -203,14 +208,14 @@ func (d *transferPayload) stageServices() (transferStages, error) {
 	}
 	planar, err := d.stagePlanar(nil)
 	if err != nil {
-		return nil, errors.Join(err, stages.rollback())
+		return nil, errors.Join(err, d.rollback(stages))
 	}
 	if planar.commit != nil || planar.validate != nil {
 		stages = append(stages, planar)
 	}
 	assembly, err := d.assembly.stage(d.tx)
 	if err != nil {
-		return nil, errors.Join(err, stages.rollback())
+		return nil, errors.Join(err, d.rollback(stages))
 	}
 	if assembly.commit != nil {
 		stages = append(stages, assembly)
@@ -218,12 +223,12 @@ func (d *transferPayload) stageServices() (transferStages, error) {
 	for _, r := range d.routes {
 		stage, err := r.prepare(d)
 		if err != nil {
-			return nil, errors.Join(err, stages.rollback())
+			return nil, errors.Join(err, d.rollback(stages))
 		}
 		stages = append(stages, stage)
 	}
 	if err := stages.validate(); err != nil {
-		return nil, errors.Join(err, stages.rollback())
+		return nil, errors.Join(err, d.rollback(stages))
 	}
 	return stages, nil
 }
@@ -279,4 +284,32 @@ func (r routeIntent) prepare(d *transferPayload) (transferStage, error) {
 			a.needsPath = true
 		}
 	}}, nil
+}
+
+// A failed undo or publication invalidates subsequent gameplay and saves.
+// Keep the first cause even when independent cleanup also fails.
+func (w *Worker) failMigration(err error) {
+	if err == nil {
+		return
+	}
+	if w.fault == nil {
+		w.fault = err
+	}
+	w.space0.faultServices(err)
+}
+
+func (w *Worker) syncMigration() error {
+	if w.physics != nil {
+		if err := w.physics.world.Synchronize(); err != nil {
+			w.failMigration(err)
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *transferPayload) rollback(stages transferStages) error {
+	err := stages.rollback()
+	d.tx.dst.failMigration(err)
+	return err
 }

@@ -557,7 +557,7 @@ func (w *Worker) receiveReplicas() error {
 		}
 	}
 	if w.physics != nil && len(batch) > 0 {
-		if err := w.physics.world.Synchronize(); err != nil {
+		if err := w.syncMigration(); err != nil {
 			return err
 		}
 	}
@@ -663,15 +663,13 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 
 func (w *Worker) dropReplica(id int64, exit bool) error {
 	w.retireObsolete(id)
-	if w.fault != nil {
-		return w.fault
-	}
 	r := w.replicas[id]
 	if r == nil {
 		return nil
 	}
-	if err := w.removeCopy(id, r); err != nil {
-		return err
+	err := w.removeCopy(id, r)
+	if err != nil {
+		w.failMigration(err)
 	}
 	w.reg.Withdraw(id, exit)
 	w.retireReplicaFeedback(id)
@@ -679,5 +677,5 @@ func (w *Worker) dropReplica(id int64, exit bool) error {
 	w.interestMu.Lock()
 	w.visibility.RemoveEntity(id)
 	w.interestMu.Unlock()
-	return nil
+	return err
 }

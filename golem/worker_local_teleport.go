@@ -32,7 +32,7 @@ func (w *Worker) teleportLocal(h *handoff) (err error) {
 	defer func() {
 		if !committed {
 			if cleanup := stages.rollback(); cleanup != nil {
-				w.fault = cleanup
+				w.failMigration(cleanup)
 				err = errors.Join(err, cleanup)
 			}
 		}
@@ -95,6 +95,9 @@ func (w *Worker) teleportLocal(h *handoff) (err error) {
 		deferred.frameCallbacks = nil
 	}
 	w.transferring = false
+	if w.fault != nil {
+		return w.fault
+	}
 	stages.after()
 	for _, fn := range callbacks {
 		fn()

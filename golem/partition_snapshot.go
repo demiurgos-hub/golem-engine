@@ -74,6 +74,11 @@ func (s *Server) enterPartitionCapture() error {
 	defer s.lifeMu.Unlock()
 	switch s.life {
 	case lifecycleCreated, lifecycleStopped:
+		for _, w := range s.gateway.workers {
+			if w.fault != nil {
+				return w.fault
+			}
+		}
 		s.preRunCaptureMu.RLock()
 		return nil
 	default:
@@ -205,6 +210,9 @@ func (w *Worker) capturePendingSnapshot() {
 		start := time.Now()
 		defer func() { observe(w, time.Since(start), c.parts[w.id].captured) }()
 	}
+	if w.fault != nil {
+		return
+	} // Run aborts outstanding requests with ErrServerNotRunning.
 	err := c.prepare(w)
 	if err == nil && (c.preparing.Load() != 0 || w.gateway.snapshots.active.Load() != c || c.ctx != nil && c.ctx.Err() != nil) {
 		return

@@ -13,15 +13,30 @@ import (
 // adapter makes failures at individual Worker transaction boundaries explicit.
 type workerAssemblyWorld struct {
 	*physicsTestWorld
-	next            uint32
-	jointed         []p.BodyHandle
-	componentErr    error
-	landing         func(p.BodyHandle, float32, []p.BodyHandle) bool
-	projectionError error
+	next                        uint32
+	jointed                     []p.BodyHandle
+	componentErr                error
+	landing                     func(p.BodyHandle, float32, []p.BodyHandle) bool
+	projectionError             error
+	parkErr, resumeErr, syncErr error
+	dirty                       bool
 }
 
-func (*workerAssemblyWorld) ParkAssembly(p.AssemblyHandles) error   { return nil }
-func (*workerAssemblyWorld) ResumeAssembly(p.AssemblyHandles) error { return nil }
+func (w *workerAssemblyWorld) ParkAssembly(p.AssemblyHandles) error {
+	w.dirty = w.parkErr == nil
+	return w.parkErr
+}
+func (w *workerAssemblyWorld) Synchronize() error {
+	if w.dirty && w.syncErr != nil {
+		return w.syncErr
+	}
+	w.dirty = false
+	return w.physicsTestWorld.Synchronize()
+}
+func (w *workerAssemblyWorld) ResumeAssembly(p.AssemblyHandles) error {
+	w.dirty = true
+	return w.resumeErr
+}
 
 type oldControllerAssemblyWorld struct {
 	*workerAssemblyWorld
@@ -431,5 +446,49 @@ func TestWorkerPhysicsProjectionErrors(t *testing.T) {
 	}
 	if err := tx.src.validateBackend(&oldControllerAssemblyWorld{workerAssemblyWorld: src}); !errors.Is(err, p.ErrUnsupported) || !strings.Contains(err.Error(), "RefreshAssemblySupport") {
 		t.Fatal(err)
+	}
+}
+
+func TestMigrationRestoreFault(t *testing.T) {
+	for _, stage := range []string{"resume", "sync", "return"} {
+		t.Run(stage, func(t *testing.T) {
+			tx, src, _ := workerAssemblyFixture(t)
+			a, b := tx.src, tx.dst
+			fault := errors.New("migration " + stage)
+			if stage == "resume" {
+				src.resumeErr = fault
+			}
+			if stage == "sync" {
+				src.syncErr = fault
+			}
+			b.AdmitTransfer(func(int64, Point) error { return ErrWorkerBusy })
+			calls := 0
+			a.OnTransferReturn(func(Entity, WorkerID, error) {
+				calls++
+				if src.dirty {
+					t.Error("unsynchronized return")
+				}
+			})
+			result := a.Teleport(1, TeleportTarget{})
+			a.publishDepartures()
+			if stage != "sync" && src.dirty {
+				t.Fatal("unsynchronized parking")
+			}
+			b.drainArrivals(50000000)
+			a.settleEntities(false)
+			err := <-result
+			if stage == "return" {
+				if !errors.Is(err, ErrWorkerBusy) || calls != 1 || a.fault != nil {
+					t.Fatal(err, calls, a.fault)
+				}
+				return
+			}
+			if !errors.Is(err, fault) || calls != 0 || !errors.Is(a.physics.fault, fault) || !errors.Is(a.step(.02, 20000000), fault) {
+				t.Fatal(err, calls, a.fault)
+			}
+			if _, err := a.gateway.root.CaptureSnapshot("test"); !errors.Is(err, fault) {
+				t.Fatal("unsafe snapshot", err)
+			}
+		})
 	}
 }

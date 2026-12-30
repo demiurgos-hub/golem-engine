@@ -314,7 +314,7 @@ type workerThreads struct {
 	release func()
 }
 
-func (s *Server) runSimulations(ctx context.Context) error {
+func (s *Server) runSimulations(ctx context.Context) (result error) {
 	for _, w := range s.gateway.workers {
 		w.progress.started.Store(time.Since(healthOrigin).Nanoseconds())
 	}
@@ -350,7 +350,14 @@ func (s *Server) runSimulations(ctx context.Context) error {
 		local.lifeMu.Unlock()
 		defer local.finalizeLifecycle()
 	}
-	defer g.shutdown()
+	defer func() {
+		g.shutdown()
+		for _, w := range g.workers {
+			if w.fault != nil && (result == nil || errors.Is(result, context.Canceled) || errors.Is(result, context.DeadlineExceeded)) {
+				result = w.fault
+			}
+		}
+	}()
 	// Resolve waiting captures before a Worker pool can join a task waiting on one.
 	defer g.snapshots.writers.Wait()
 	defer s.markLifecycleStopping()
@@ -450,6 +457,9 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		w.sessionMu.Unlock()
 		defer w.finishEventWakes()
 		w.settleEntities(false)
+		if w.fault != nil {
+			return w.fault
+		}
 		if err := w.receiveReplicas(); err != nil {
 			return err
 		}
@@ -457,9 +467,15 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	if w.partition != nil {
 		w.settleSessions(false)
 		w.drainArrivals(interval)
+		if w.fault != nil {
+			return w.fault
+		}
 	}
 	if len(w.teleports) > 0 {
 		w.drainTeleports()
+		if w.fault != nil {
+			return w.fault
+		}
 	}
 	for _, fn := range s.onTickStart {
 		fn(s.tick)
@@ -507,6 +523,9 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 			return err
 		}
 	}
+	if w.fault != nil {
+		return w.fault
+	}
 	// Close a ready cut before starting new departures. Queued groups are
 	// still active, so this avoids manufacturing extra work for the drain.
 	if w.partition != nil || w.gateway.snapshots.hooked {
@@ -517,6 +536,9 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	if w.partition != nil && !w.gateway.root.messagesStopped.Load() {
 		w.publishSessions()
 		w.publishDepartures()
+		if w.fault != nil {
+			return w.fault
+		}
 	}
 
 	wall := time.Since(start)

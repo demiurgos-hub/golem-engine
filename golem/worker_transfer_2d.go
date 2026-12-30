@@ -198,18 +198,18 @@ func (d *transferPayload) stagePlanar(b collision.WorkerBackend) (transferStage,
 	stages := transferStages{stage}
 	factory, ok := additions.(collision.MigrationBackend)
 	if !ok {
-		return transferStage{}, errors.Join(p.ErrUnsupported, stages.rollback())
+		return transferStage{}, errors.Join(p.ErrUnsupported, d.rollback(stages))
 	}
 	synthetic, _, err := factory.ExportMigration(move.Members, nil)
 	if err != nil {
-		return transferStage{}, errors.Join(err, stages.rollback())
+		return transferStage{}, errors.Join(err, d.rollback(stages))
 	}
 	if synthetic == nil {
-		return transferStage{}, errors.Join(p.ErrInvalid, stages.rollback())
+		return transferStage{}, errors.Join(p.ErrInvalid, d.rollback(stages))
 	}
 	added, err := synthetic.Stage(dst.backend2D(), move)
 	if err != nil {
-		return transferStage{}, errors.Join(fmt.Errorf("golem: Worker %d staging new 2D colliders: %w", dst.id, err), stages.rollback())
+		return transferStage{}, errors.Join(fmt.Errorf("golem: Worker %d staging new 2D colliders: %w", dst.id, err), d.rollback(stages))
 	}
 	stages = append(stages, transferStage{validate: added.Validate, rollback: added.Rollback, commit: added.Commit})
 	return transferStage{validate: stages.validate, rollback: stages.rollback, commit: stages.commit, after: stages.after}, nil

@@ -70,3 +70,61 @@ func TestParkAssembly(t *testing.T) {
 		}
 	}
 }
+
+func TestParkedGeometryOwnership(t *testing.T) {
+	w := motionWorld(t)
+	a, err := w.CreateBody(p.DefaultBody(p.FreeDynamic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := w.CreateShape(p.ShapeDesc{Kind: p.Sphere, Radius: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := w.CreateCollider(p.DefaultCollider(a, shared))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Synchronize(); err != nil {
+		t.Fatal(err)
+	}
+	image, original, err := w.CaptureAssembly([]p.BodyHandle{a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parked, err := w.ImportAssembly(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Synchronize(); err != nil {
+		t.Fatal(err)
+	}
+	_, parked, err = w.CaptureAssembly(parked.Bodies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(original.RetiringShapes) != 0 || len(parked.RetiringShapes) != 1 {
+		t.Fatal("unexpected shape ownership")
+	}
+	if err = w.ParkAssembly(parked); err != nil {
+		t.Fatal(err)
+	}
+	private := parked.RetiringShapes[0]
+	var stale *p.StaleHandleError
+	if _, err = w.CreateCollider(p.DefaultCollider(a, private)); !errors.As(err, &stale) {
+		t.Fatal(err)
+	}
+	if err = w.SetColliderShape(c, private, p.Identity()); !errors.As(err, &stale) {
+		t.Fatal(err)
+	}
+	if err = w.ParkAssembly(original); err != nil {
+		t.Fatal(err)
+	}
+	other, err := w.CreateBody(p.DefaultBody(p.Kinematic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.CreateCollider(p.DefaultCollider(other, shared)); err != nil {
+		t.Fatal(err)
+	}
+}

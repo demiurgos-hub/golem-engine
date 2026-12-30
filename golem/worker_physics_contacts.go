@@ -257,7 +257,7 @@ func (h *physicsContactHistory) exit(w *Worker, out []p.ContactEvent, key physic
 		a := w.gateway.authority(owner.id)
 		if a.lifetime == owner.lifetime {
 			visible = visible || received && a.worker == w
-		} else if a.worker != nil {
+		} else if a.lifetime != 0 {
 			// The numeric ID now addresses a different entity.
 			if e.OwnerA == owner.id {
 				e.OwnerA = 0

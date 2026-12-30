@@ -261,7 +261,7 @@ func (w *Worker) drainArrivals(period time.Duration) {
 		w.recordArrival(m, claim, elapsed, err)
 		m.resolve(err)
 		processed = true
-		if time.Since(start) >= period/4 {
+		if w.fault != nil || time.Since(start) >= period/4 {
 			return
 		}
 	}

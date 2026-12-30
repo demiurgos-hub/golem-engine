@@ -6,11 +6,11 @@ import (
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 )
 
-func (w *World) policyContactCandidates(body p.BodyHandle) ([]p.ContactPair, error) {
+func (w *World) policyContactCandidates(affected func(p.BodyHandle) bool) ([]p.ContactPair, error) {
 	var pairs []p.ContactPair
 	for _, event := range w.tracker.Current() {
 		a, z := w.colliders[event.Pair.A], w.colliders[event.Pair.B]
-		if event.Pair.Kind != p.SolidContact || a == nil || z == nil || a.desc.Body != body && z.desc.Body != body {
+		if event.Pair.Kind != p.SolidContact || a == nil || z == nil || !affected(a.desc.Body) && !affected(z.desc.Body) {
 			continue
 		}
 		if _, _, err := w.policyPairEndpoint(event.Pair); err != nil {
@@ -137,8 +137,19 @@ func (w *World) prunePolicyContacts() {
 				break
 			}
 		}
-		if !found {
+		// Kinematic guards have no solver manifold with other kinematics.
+		// Keep checking confirmed pairs through a real gap until resume.
+		if !found && !(w.policyPairEnabled(pair) && (w.parked[p.Handle(pair.A)] || w.parked[p.Handle(pair.B)])) {
 			delete(w.policyContacts, pair)
 		}
+	}
+}
+
+func (w *World) preserveContacts(contacts []p.ContactPair) {
+	if len(contacts) > 0 && w.policyContacts == nil {
+		w.policyContacts = map[p.ContactPair]struct{}{}
+	}
+	for _, pair := range contacts {
+		w.policyContacts[pair] = struct{}{}
 	}
 }

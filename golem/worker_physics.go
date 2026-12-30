@@ -56,7 +56,7 @@ func (w *Worker) capturePhysical(e Entity) (*physicalCopy, error) {
 		if !ok {
 			return nil, fmt.Errorf("%w: physics backend cannot transfer bodies", p.ErrUnsupported)
 		}
-		if err := ps.world.Synchronize(); err != nil {
+		if err := w.syncMigration(); err != nil {
 			return nil, err
 		}
 		im, colliders, shapes, err := tw.CaptureReplica(ps.agents[id].body)

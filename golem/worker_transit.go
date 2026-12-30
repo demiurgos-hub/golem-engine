@@ -37,6 +37,9 @@ type traveler struct {
 
 func (w *Worker) publishDepartures() {
 	for _, m := range w.departures {
+		if w.fault != nil {
+			return
+		}
 		if m.status() != queued || m.entity.canceled.Load() || w.gateway.root.messagesStopped.Load() {
 			continue
 		}
@@ -266,6 +269,14 @@ func (w *Worker) land(m *migration) error {
 		return err
 	}
 	w.install(m, stages, nil, false)
+	// Publication is irreversible. A fault after installation must never
+	// return a second copy to the source.
+	if w.fault != nil {
+		if m.entity.tickResult == nil {
+			m.entity.complete(w.fault)
+		}
+		return nil
+	}
 	c := &m.entity.source.counters
 	c.transfers.Add(1)
 	elapsed := int64(time.Since(m.started))
@@ -298,7 +309,7 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 	ids := make([]int64, len(tx.members))
 	for i, k := range tx.members {
 		if err := w.dropReplica(k.id, false); err != nil {
-			w.fault = err
+			w.failMigration(err)
 		}
 		q := k.point()
 		if refusal != nil {
@@ -381,11 +392,13 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 	}
 	if refusal == nil {
 		if err := tx.installSurroundings(data.surroundings); err != nil {
-			w.fault = err
+			w.failMigration(err)
+		} else if len(data.surroundings) > 0 {
+			w.syncMigration()
 		}
 	}
 	w.transferring = false
-	if !shutdown {
+	if !shutdown && w.fault == nil {
 		start := time.Now()
 		stages.after()
 		for _, k := range tx.members {
@@ -399,14 +412,14 @@ func (w *Worker) install(m *migration, stages transferStages, refusal error, shu
 		m.callbacks += time.Since(start)
 	}
 	w.notifying = nil
-	if refusal == nil && (data.assembly != nil || data.planar != nil || data.detector != nil) {
+	if w.fault == nil && refusal == nil && (data.assembly != nil || data.planar != nil || data.detector != nil) {
 		for _, k := range tx.members {
 			if k.entity.IsGlobal() || tx.src.seesLanding(k.point()) {
 				a := w.gateway.authority(k.id)
 				if a.worker == w && a.lifetime == k.lifetime {
 					s, err := w.capture(k.entity, a.generation, nil)
 					if err != nil {
-						w.fault = err
+						w.failMigration(err)
 					} else {
 						// Settlement seeds collision coverage before the next publication.
 						// A later sample from the very same tick must supersede this one.
@@ -463,11 +476,14 @@ func (w *Worker) settleEntities(shutdown bool) {
 				a := w.gateway.authority(s.ID)
 				if a.generation == s.Generation {
 					if err := w.acceptSample(s, a.revoked); err != nil {
-						w.fault = err
+						w.failMigration(err)
 					}
 				}
 			}
 
+			if len(m.data.projected) > 0 {
+				w.syncMigration()
+			}
 			d := m.finished.Sub(h.start)
 			w.handoffStats.Completed++
 			w.handoffStats.Latency += d
@@ -491,7 +507,9 @@ func (w *Worker) settleEntities(shutdown bool) {
 			} else {
 				h.release()
 			}
-			if shutdown {
+			if w.fault != nil {
+				err = w.fault
+			} else if shutdown {
 				err = ErrServerNotRunning
 			} else {
 				h.reject(dst.id, err)
@@ -506,7 +524,7 @@ func (w *Worker) settleEntities(shutdown bool) {
 					}
 				}
 			}
-			if !shutdown || h.tickResult == nil {
+			if (!shutdown && w.fault == nil) || h.tickResult == nil {
 				h.complete(err)
 			}
 		default:
