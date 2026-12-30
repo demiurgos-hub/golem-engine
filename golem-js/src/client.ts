@@ -1222,12 +1222,7 @@ export class GameClient {
         if (tickRate !== this.serverTickRate || tick >= (this.serverTick ?? 0))
           this._serverClock.observe(tick, tickRate, this._now());
         if (this.serverTickRate && this._spaceTransition === undefined && this._heldBatches.length) {
-          const held = this._heldBatches;
-          this._clearSpaceTransition();
-          for (const batch of held) {
-            if (!live()) return;
-            this._applyCompactStateBatch(batch);
-          }
+          this._replayHeldBatches(this._connectionGeneration);
         }
       },
     });
@@ -1264,15 +1259,8 @@ export class GameClient {
     if (this._spaceTransition !== transition) {
       return;
     }
-    const held = this._heldBatches;
-    this._clearSpaceTransition();
     const generation = this._connectionGeneration;
-    for (const batch of held) {
-      if (!this._isCurrentGeneration(generation)) {
-        return;
-      }
-      this._applyCompactStateBatch(batch);
-    }
+    this._replayHeldBatches(generation);
     const channel = this._channel;
     if (this._isCurrentGeneration(generation) && channel?.connected) {
       try {
@@ -1288,6 +1276,16 @@ export class GameClient {
     this.world?.clearWorld?.(name);
   }
 
+  private _replayHeldBatches(generation: number): void {
+    const held = this._heldBatches;
+    this._clearSpaceTransition();
+    for (const batch of held) {
+      if (!this._isCurrentGeneration(generation)) return;
+      if (!this.serverTickRate && isTimedMovementBatch(batch)) this._handleCompactStateBatch(batch);
+      else this._applyCompactStateBatch(batch);
+    }
+  }
+
   private _movementBatchTick(bytes: Uint8Array): number {
     const low = new DataView(bytes.buffer, bytes.byteOffset + bytes.length - 4, 4).getUint32(0);
     const anchor = this.serverTick;
@@ -1295,13 +1293,13 @@ export class GameClient {
   }
 
   private _handleCompactStateBatch(bytes: Uint8Array): void {
-    if (bytes.length >= 8 && (bytes[2] & 128) && this.serverTickRate) {
+    if (isTimedMovementBatch(bytes) && this.serverTickRate) {
       const batch = this._movementBatchTick(bytes);
       if (batch > (this.serverTick ?? 0)) this._serverClock.observe(batch, this.serverTickRate, this._now());
     }
     // Bound pre-clock batches using the same queue as transitions. The
     // stream tick resolves the 32-bit epoch even on a long-running server.
-    const needsAnchor = bytes.length >= 8 && (bytes[2] & 128) && !this.serverTickRate;
+    const needsAnchor = isTimedMovementBatch(bytes) && !this.serverTickRate;
     if (this._spaceTransition === undefined && !needsAnchor) {
       this._applyCompactStateBatch(bytes);
       return;
@@ -1323,7 +1321,7 @@ export class GameClient {
     }
     // A callback may disconnect or reconnect; later frames belong to the old connection.
     const generation = this._connectionGeneration;
-    if (bytes.length >= 8 && (bytes[2] & 128)) {
+    if (isTimedMovementBatch(bytes)) {
       const batch = this._movementBatchTick(bytes);
       const end = bytes.length - 4;
       for (let i = 0; i < end;) {
@@ -1650,4 +1648,8 @@ export function unwrapServerMessage(bytes: Uint8Array): ServerMessage {
     serverEvent: payload => { result.serverEvent = payload; },
   });
   return result;
+}
+
+function isTimedMovementBatch(bytes: Uint8Array): boolean {
+  return bytes.length >= 8 && (bytes[2] & 128) !== 0;
 }

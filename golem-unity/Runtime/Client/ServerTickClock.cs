@@ -20,6 +20,7 @@ namespace GolemEngine.Unity
         {
             Tick = 0;
             TickRate = _head = _count = 0;
+            _arrival = _server = _at = 0;
         }
 
         public void Observe(ulong tick, int rate, double now)
@@ -28,14 +29,19 @@ namespace GolemEngine.Unity
             if (rate != TickRate) Reset();
             var ms = tick * 1000.0 / rate;
             var offset = ms - now;
-            if (Stale(now) || now < _at - 250)
-            {
-                _head = _count = 0;
-                _server = ms;
-                _at = now;
-            }
             // Monotone deque, retaining the least delayed observation for two seconds.
             _window ??= new Point[128];
+            if (Stale(now) || now < _at - 250)
+            {
+                _head = 0;
+                _count = 1;
+                _window[0] = new Point { At = now, Offset = offset };
+                _server = ms;
+                _at = _arrival = now;
+                Tick = tick;
+                TickRate = rate;
+                return;
+            }
             while (_count > 0 && _window[(_head + _count - 1) % _window.Length].Offset <= offset) _count--;
             if (_count == _window.Length)
             {

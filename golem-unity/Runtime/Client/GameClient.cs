@@ -19,11 +19,13 @@ namespace GolemEngine.Unity
         private readonly ServerTickClock _clock = new ServerTickClock();
         private ulong _streamTick;
 
-        public ulong? ServerTick => _clock.TickRate == 0 ? (ulong?)null : _clock.Tick;
-        public int ServerTickRate => _clock.TickRate;
-        public double? EstimateServerTick() => _clock.Estimate(ServerTickClock.NowMs);
-        public bool ServerTickStale => _clock.Stale(ServerTickClock.NowMs);
-        public double? ServerTickTime(ulong tick) => _clock.TickTime(tick);
+        // Connection replacement may reset the clock from outside the dispatch thread.
+        public ulong? ServerTick { get { lock (_spaceGate) return _clock.TickRate == 0 ? (ulong?)null : _clock.Tick; } }
+        public int ServerTickRate { get { lock (_spaceGate) return _clock.TickRate; } }
+        public double? EstimateServerTick() { lock (_spaceGate) return _clock.Estimate(ServerTickClock.NowMs); }
+        public bool ServerTickStale { get { lock (_spaceGate) return _clock.Stale(ServerTickClock.NowMs); } }
+        public double? ServerTickTime(ulong tick) { lock (_spaceGate) return _clock.TickTime(tick); }
+        private ulong StreamTick { get { lock (_spaceGate) return _streamTick; } }
 
         private const int ServerMessageSpaceChangedField = 4;
         private const int ServerMessageSpaceSettledField = 5;
@@ -733,10 +735,14 @@ namespace GolemEngine.Unity
                 var arrival = ServerTickClock.NowMs;
                 EnqueueIfCurrent(generation, transport, () =>
                 {
-                    if (IsTimed(bytes) && _clock.TickRate > 0)
+                    if (IsTimed(bytes))
                     {
-                        var batch = BatchTick(bytes);
-                        if (batch > _clock.Tick) _clock.Observe(batch, _clock.TickRate, arrival);
+                        lock (_spaceGate)
+                        {
+                            if (generation != System.Threading.Volatile.Read(ref _connectionGeneration)) return;
+                            var batch = BatchTick(bytes, _clock.Tick);
+                            if (_clock.TickRate > 0 && batch > _clock.Tick) _clock.Observe(batch, _clock.TickRate, arrival);
+                        }
                     }
                     ReceiveCompactStateBatch(bytes, generation);
                 });
@@ -1351,19 +1357,25 @@ namespace GolemEngine.Unity
                 else reader.Skip(tag.Wire);
             }
             if (rate <= 0) return;
-            _streamTick = tick;
-            if (rate != _clock.TickRate || tick >= _clock.Tick) _clock.Observe(tick, rate, arrival);
             List<byte[]> held;
             lock (_spaceGate)
             {
+                if (generation != System.Threading.Volatile.Read(ref _connectionGeneration)) return;
+                _streamTick = tick;
+                if (rate != _clock.TickRate || tick >= _clock.Tick) _clock.Observe(tick, rate, arrival);
                 if (_spaceTransitionOpen || _heldBatches.Count == 0) return;
                 held = _heldBatches;
                 ClearSpaceTransitionLocked();
             }
+            ReplayHeldBatches(held, generation);
+        }
+
+        private void ReplayHeldBatches(List<byte[]> held, int generation)
+        {
             foreach (var batch in held)
             {
                 if (generation != CurrentGeneration()) return;
-                HandleCompactStateBatch(batch, generation);
+                ReceiveCompactStateBatch(batch, generation);
             }
         }
 
@@ -1403,7 +1415,7 @@ namespace GolemEngine.Unity
                         break;
                     case 1:
                         var update = _decodeEntityUpdate(reader.Bytes());
-                        if (Entities is ITimedEntityManager timed) timed.ApplyTimedUpdate(update, _streamTick);
+                        if (Entities is ITimedEntityManager timed) timed.ApplyTimedUpdate(update, StreamTick);
                         else Entities.ApplyUpdate(update);
                         break;
                     case 2:
@@ -1479,14 +1491,7 @@ namespace GolemEngine.Unity
                 held = _heldBatches;
                 ClearSpaceTransitionLocked();
             }
-            foreach (var batch in held)
-            {
-                if (generation != CurrentGeneration())
-                {
-                    return;
-                }
-                HandleCompactStateBatch(batch, generation);
-            }
+            ReplayHeldBatches(held, generation);
             IGolemTransport transport;
             lock (_connectionGate)
             {
@@ -1595,10 +1600,10 @@ namespace GolemEngine.Unity
 
         private void ResetSpace()
         {
-            _streamTick = 0;
-            _clock.Reset();
             lock (_spaceGate)
             {
+                _streamTick = 0;
+                _clock.Reset();
                 _space = 0;
                 _currentTransition = 0;
                 ClearSpaceTransitionLocked();
@@ -1712,7 +1717,7 @@ namespace GolemEngine.Unity
             if (IsTimed(bytes))
             {
                 var end = bytes.Length - 4;
-                var batch = BatchTick(bytes);
+                var batch = BatchTick(bytes, ServerTick ?? 0);
                 for (int i = 0; i < end;)
                 {
                     if (generation != CurrentGeneration() || end - i < 4) return;
@@ -1757,14 +1762,14 @@ namespace GolemEngine.Unity
 
         private static bool IsTimed(byte[] data) => data.Length >= 8 && (data[2] & 128) != 0;
 
-        private ulong BatchTick(byte[] data)
+        private static ulong BatchTick(byte[] data, ulong anchor)
         {
             var i = data.Length - 4;
             var low = (uint)(data[i] << 24 | data[i + 1] << 16 | data[i + 2] << 8 | data[i + 3]);
-            if (_clock.TickRate == 0) return low;
-            var delta = unchecked((int)(low - (uint)_clock.Tick));
-            if (delta < 0 && (ulong)-(long)delta > _clock.Tick) return 0;
-            return unchecked(_clock.Tick + (ulong)delta);
+            if (anchor == 0) return low;
+            var delta = unchecked((int)(low - (uint)anchor));
+            if (delta < 0 && (ulong)-(long)delta > anchor) return 0;
+            return unchecked(anchor + (ulong)delta);
         }
 
         private static int ClientPacketEntrySize(byte[] frame)

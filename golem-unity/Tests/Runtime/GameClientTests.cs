@@ -14,6 +14,8 @@ namespace GolemEngine.Unity.Tests
                 _ => Array.Empty<byte>(), _ => new RecordingTransport());
             InvokeBatch(client, "ReceiveCompactStateBatch", new byte[] { 0, 4, 128, 1, 7, 0, 0, 0, 2 });
             Assert.IsNull(manager.LastCompactUpdate);
+            InvokePrivate(client, "HandleMessage", new byte[] { 34, 0, 42, 0 });
+            Assert.IsNull(manager.LastCompactUpdate);
             var stamp = new PbWriter().Tag(1, 0).Uint64(4294967294UL).Tag(2, 0).Uint32(60).Finish();
             InvokePrivate(client, "HandleMessage", new PbWriter().Tag(7, 2).Bytes(stamp).Finish());
             Assert.AreEqual(60, client.ServerTickRate);
@@ -35,8 +37,38 @@ namespace GolemEngine.Unity.Tests
             Assert.AreEqual(81, clock.Estimate(4000).Value, 0.001);
             clock.Observe(42, 20, 4100);
             Assert.AreEqual(42, clock.Estimate(4100).Value, 0.001);
+            clock.Observe(10, 20, 6100);
+            Assert.AreEqual(10, clock.Estimate(6100).Value, 0.001);
+            clock.Observe(5, 20, 5800);
+            Assert.AreEqual(5, clock.Estimate(5800).Value, 0.001);
             clock.Reset();
             Assert.IsTrue(clock.Stale(4100));
+        }
+
+        [Test]
+        public void MovementClockReadsDuringReplacementStayFinite()
+        {
+            var client = new GameClient(new RecordingCompactEntityManager(), bytes => bytes, _ => Array.Empty<byte>(),
+                _ => Array.Empty<byte>(), _ => new RecordingTransport());
+            var stamp = new PbWriter().Tag(7, 2).Bytes(new byte[] { 8, 40, 16, 60 }).Finish();
+            var reader = System.Threading.Tasks.Task.Run(() =>
+            {
+                for (int i = 0; i < 10000; i++)
+                {
+                    var estimate = client.EstimateServerTick() ?? 0;
+                    var time = client.ServerTickTime(40) ?? 0;
+                    if (double.IsNaN(estimate) || double.IsInfinity(estimate) ||
+                        double.IsNaN(time) || double.IsInfinity(time)) return false;
+                }
+                return true;
+            });
+            for (int i = 0; i < 100; i++)
+            {
+                InvokePrivate(client, "HandleMessage", stamp);
+                client.Disconnect();
+            }
+            Assert.IsTrue(reader.Result);
+            Assert.IsNull(client.ServerTick);
         }
 
         [Test]

@@ -37,6 +37,10 @@ func TestMovementBeforeFirstClock(t *testing.T) {
 	if len(m.samples) != 0 {
 		t.Fatal("delivered without clock")
 	}
+	c.handleMessage(d, []byte{34, 0, 42, 0})
+	if len(m.samples) != 0 {
+		t.Fatal("space settle bypassed clock hold")
+	}
 	c.handleMessage(d, []byte{58, 8, 8, 254, 255, 255, 255, 15, 16, 60})
 	if len(m.samples) != 1 || m.samples[0] != [2]uint64{1<<32 + 2, 1<<32 - 1} {
 		t.Fatal(m.samples)

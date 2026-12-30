@@ -681,14 +681,7 @@ func (c *GameClient) handleMessage(d *inboundDispatcher, data []byte) {
 		case serverMessageServerTickField:
 			c.applyServerTick(d, msg.Payload)
 			if d.streamTick != 0 && !d.space.open && len(d.space.held) > 0 {
-				held := d.space.held
-				d.space = spaceTransitionState{}
-				for _, batch := range held {
-					if d.isDone() {
-						return
-					}
-					c.handleCompactStateBatch(d, batch)
-				}
+				c.replayHeldBatches(d)
 			}
 		case serverMessageEntityField:
 			// Entity, world and event fields with an empty payload carry nothing.

@@ -232,6 +232,18 @@ test("a datagram before the first clock uses the stream epoch", () => {
   client.entities.applyTimedCompactUpdate = (_, b, s) => seen.push([b, s]);
   client._handleCompactStateBatch(Uint8Array.of(0,4,128,1,7,0,0,0,2));
   assert.deepEqual(seen, []);
+  receive(message([4, new Uint8Array()], [5, new Uint8Array()]));
+  assert.deepEqual(seen, []);
   receive(message([7, serverTick(4294967294, 60)]));
   assert.deepEqual(seen, [[4294967298,4294967295]]);
+});
+
+test("disconnect drops unanchored movement", () => {
+  const {client,receive} = receiver();
+  client.entities.applyCompactUpdate = () => assert.fail("stale movement");
+  client._handleCompactStateBatch(Uint8Array.of(0,4,128,1,7,0,0,0,2));
+  client.disconnect();
+  client.connect("wss://example.test");
+  receive(message([7, serverTick(4,60)]));
+  assert.equal(client._heldBatches.length, 0);
 });
