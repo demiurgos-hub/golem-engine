@@ -220,3 +220,15 @@ func TestLiveMovementTicks(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMovementUpgradeFallback(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		s, _, _, _ := replicationTestPeerWith(t, ServerConfig{TickRate: 60, CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram, SendMovementSamples: enabled})
+		for _, q := range []string{"?golem_movement=1", "?golem_movement=", "?golem_movement=2", "?golem_movement=1&golem_movement=1"} {
+			_, _, sid := dialReplicationQuery(t, s, q)
+			if s.listener.SessionMovementSamples(sid) != (enabled && q == "?golem_movement=1") {
+				t.Fatal(enabled, q)
+			}
+		}
+	}
+}
