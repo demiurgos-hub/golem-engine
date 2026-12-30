@@ -8,7 +8,8 @@ import (
 // ParkAssembly reserves the original volumes using stationary kinematic
 // bodies. Keep the accepted states, impulses, forces and handle graph out of
 // the active frame. Existing support survives parking without replaying
-// impulses. Separation from a moving neighbour still ends its contact.
+// impulses. For parked supports that rotate, the engine checks contact
+// at each native physics sample and reports changes at that boundary.
 func (w *World) ParkAssembly(handles p.AssemblyHandles) error {
 	if err := w.guard(); err != nil {
 		return err

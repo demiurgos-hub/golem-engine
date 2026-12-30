@@ -156,6 +156,64 @@ func TestParkUnderDynamicBody(t *testing.T) {
 	}
 }
 
+// The first parked frame used to exhaust the rotational interval budget
+// while the platform rose and tilted into the stationary box.
+func TestParkOnRotatingPlatform(t *testing.T) {
+	w, err := New(p.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	deck, err := w.CreateBody(p.DefaultBody(p.Kinematic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shape, err := w.CreateShape(p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: 5, Y: 1, Z: 5}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := p.DefaultCollider(deck, shape)
+	c.LocalPose.Position.Y = -1
+	if _, err = w.CreateCollider(c); err != nil {
+		t.Fatal(err)
+	}
+	box := parkingBody(t, w, p.FreeDynamic, .8, p.ShapeDesc{Kind: p.Box, HalfExtents: p.Vec3{X: .5, Y: .5, Z: .5}})
+	pose := p.Identity()
+	pose.Position = p.Vec3{X: .41864115, Y: .8}
+	if err = w.SetPose(box, pose); err != nil {
+		t.Fatal(err)
+	}
+	for range 60 {
+		parkingStep(t, w)
+	}
+	speed := float32(1.9107636)
+	if err = w.SetVelocity(deck, p.Vec3{X: speed, Y: .2 * speed}, p.Vec3{X: .1 * speed, Y: speed, Z: .1 * speed}); err != nil {
+		t.Fatal(err)
+	}
+	parkingStep(t, w)
+	if len(w.tracker.Current()) != 1 {
+		t.Fatal("missing initial support")
+	}
+	hs := parkBody(t, w, box)
+	for range 25 {
+		events := parkingStep(t, w)
+		if len(events) == 0 {
+			t.Fatal("lost rotating platform")
+		}
+		for _, e := range events {
+			if e.Phase != p.Stay || e.Force != (p.Vec3{}) {
+				t.Fatalf("unexpected support event: %+v", e)
+			}
+		}
+	}
+	if err = w.ResumeAssembly(hs); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		parkingStep(t, w)
+	}
+}
+
 func TestParkStackOnMesh(t *testing.T) {
 	for _, seed := range []int64{3, 4, 8, 13} {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {

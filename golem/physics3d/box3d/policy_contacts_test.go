@@ -108,6 +108,11 @@ func testMotionPolicyRotation(t *testing.T, depth float32) {
 }
 
 func TestParkMovingPlatform(t *testing.T) {
+	t.Run("sliding", func(t *testing.T) { testParkMovingPlatform(t, 0) })
+	t.Run("rotating", func(t *testing.T) { testParkMovingPlatform(t, 1) })
+}
+
+func testParkMovingPlatform(t *testing.T, yaw float32) {
 	cfg := p.DefaultConfig()
 	cfg.Gravity = p.Vec3{}
 	w, err := New(cfg)
@@ -148,6 +153,13 @@ func TestParkMovingPlatform(t *testing.T) {
 		found := false
 		for _, e := range f.Events {
 			if e.Phase == phase {
+				if id == 3 || id == 4 {
+					sample := e.Fraction * float32(cfg.Substeps)
+					onBoundary := sample == float32(int(sample))
+					if found || onBoundary != (yaw != 0) {
+						t.Fatalf("frame %d: unexpected transition timing %+v", id, f.Events)
+					}
+				}
 				found = true
 			} else if e.Phase != p.Stay {
 				t.Fatalf("frame %d: %+v", id, f.Events)
@@ -172,11 +184,11 @@ func TestParkMovingPlatform(t *testing.T) {
 		t.Fatal(err)
 	}
 	frame(2, p.Stay)
-	if err = w.SetVelocity(platform, p.Vec3{X: 60}, p.Vec3{}); err != nil {
+	if err = w.SetVelocity(platform, p.Vec3{X: 60}, p.Vec3{Y: yaw}); err != nil {
 		t.Fatal(err)
 	}
 	frame(3, p.Exit)
-	if err = w.SetVelocity(platform, p.Vec3{X: -60}, p.Vec3{}); err != nil {
+	if err = w.SetVelocity(platform, p.Vec3{X: -60}, p.Vec3{Y: -yaw}); err != nil {
 		t.Fatal(err)
 	}
 	frame(4, p.Enter)

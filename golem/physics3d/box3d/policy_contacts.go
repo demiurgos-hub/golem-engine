@@ -168,9 +168,11 @@ func (s *motionContactState) policyBoundaries(w *World, motion contactMotion, cu
 		a, z := w.colliders[pair.A], w.colliders[pair.B]
 		event.OwnerA, event.OwnerB = a.desc.Owner, z.desc.Owner
 		ma, mz := motion(pair.A, a), motion(pair.B, z)
-		if s.policy[pair].fromParking() && w.solverPair(pair) {
-			// Until the first solver witness, check only the observed endpoint.
-			// A later impact may already have moved the live body elsewhere.
+		rotating := ma.Start.Rotation != ma.End.Rotation || mz.Start.Rotation != mz.End.Rotation
+		if s.policy[pair].fromParking() && (rotating || w.solverPair(pair)) {
+			// Even a kinematic platform can exhaust rotational interval
+			// refinement against a parked body. Test the sampled endpoint
+			// before any later impact, and keep sweeps for pure translation.
 			ma.Start, mz.Start = ma.End, mz.End
 			hit, err := w.castColliderMotion(ma, mz, .00001, p.IncludeBackfaces)
 			if err != nil {
