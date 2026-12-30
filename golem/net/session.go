@@ -801,11 +801,7 @@ func (b *StreamWakes) SendSlabBatchPrevalidated(s *Session, slab []byte, frames 
 // Empty batches are skipped. A closing or overflowing queue rejects a nonempty
 // batch with ErrSessionNotFound. Rejected and skipped owners are released here.
 func (b *StreamWakes) SendEventualSlabPrevalidated(s *Session, token uint64, slab []byte, frames []SlabFrame, owner Releaser, now time.Time) error {
-	accepted, err := s.queueEventualSlab(token, slab, frames, owner, b, 0)
-	if !accepted && owner != nil {
-		owner.Release()
-	}
-	return err
+	return b.SendMovementSlabPrevalidated(s, token, slab, frames, owner, 0)
 }
 
 // SendUnreliable queues a single lossy datagram for delivery when supported.
