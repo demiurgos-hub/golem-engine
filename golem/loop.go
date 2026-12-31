@@ -285,6 +285,7 @@ type Server struct {
 	msgPending            []pendingMsg
 	replicationScratch    replicationScratch
 	eventualScratch       eventualStateSendScratch
+	refreshReady          bool // a receipt unblocked the next ordered marker
 	eventualTrackers      map[int64]*eventualStateTracker
 	eventualDirtyTrackers map[int64]*eventualStateTracker
 	eventualRemoved       map[int64]uint64
@@ -2502,7 +2503,9 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 		s.clearEventualEntities(result.Removals)
 	}
 
-	if len(updates) == 0 && !s.pendingMovementRetry() {
+	ready := s.refreshReady
+	s.refreshReady = false
+	if len(updates) == 0 && !ready && !s.pendingMovementRetry() {
 		s.cleanupVisibilityForRemovals(result.Removals)
 		s.storeReplicationSnapshot(0, 0, 0, 0, deltasFlushed)
 		return nil

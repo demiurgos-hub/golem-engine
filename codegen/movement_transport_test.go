@@ -53,12 +53,14 @@ vars:
 		t.Fatal(err)
 	}
 	writeConsumerFile(t, dir, "server/transport_test.go", string(src))
-	runConsumer(t, dir, "go", "mod", "tidy")
+
 	// Drive real Worker steps with deterministic deadlines without adding a runtime test hook.
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
 	}
+	runConsumer(t, dir, "go", "mod", "edit", "-replace=github.com/demiurgos-hub/golem-engine/golem/collision/cp="+filepath.ToSlash(filepath.Join(root, "golem", "collision", "cp")))
+	runConsumer(t, dir, "go", "mod", "tidy")
 	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
 		filepath.Join(root, "golem", "movement_step_overlay.go"):           filepath.Join(root, "codegen", "testdata", "movement", "overlay", "step.go"),
 		filepath.Join(root, "golem", "net", "movement_session_overlay.go"): filepath.Join(root, "golem", "testdata", "movementbench", "session.go"),

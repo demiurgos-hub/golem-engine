@@ -14,6 +14,8 @@ import (
 
 	"github.com/demiurgos-hub/golem-engine/golem"
 	gc "github.com/demiurgos-hub/golem-engine/golem-go-client"
+	"github.com/demiurgos-hub/golem-engine/golem/collision"
+	collisioncp "github.com/demiurgos-hub/golem-engine/golem/collision/cp"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 	"movementtest/client"
@@ -1097,4 +1099,80 @@ func TestMovementRetainedView(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestMovementChipmunk(t *testing.T) {
+	s, _ := server.NewServer(config(t))
+	b := collisioncp.New()
+	s.SetCollisionBackend(b)
+	e := &server.SyncedPaced{}
+	e.SetEntityID(3)
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	b.AddDynamic(3, collision.Circle{R: 1}, 1, 1, false, 1, 1, 0, 0)
+	r := s.MovementTestClock(1)
+	if _, err := r.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
+	b.TeleportBody(3, 5, 0)
+	if err := b.TryTeleportBody(3, 10, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.TryTeleportBody(3, math.NaN(), 0); err == nil {
+		t.Fatal("invalid target")
+	}
+	if d, err := r.FlushAll(); err != nil || len(d.Deltas) != 0 {
+		t.Fatal("published old pose", err)
+	}
+	s.MovementTestClock(2)
+	s.MovementTestReadBack()
+	if d, err := r.FlushAll(); err != nil || len(d.Deltas) != 1 {
+		t.Fatal(d, err)
+	}
+	x, _ := e.Position()
+	if seq, reset, snap := e.Golem_MovementPublication(); seq != 2 || reset != seq || !snap || x != 10 {
+		t.Fatal(seq, reset, snap, x)
+	}
+	b.SetVelocity(3, 60, 0)
+	s.MovementTestClock(3)
+	s.MovementTestReadBack()
+	if d, err := r.FlushAll(); err != nil || len(d.Deltas) != 1 {
+		t.Fatal(d, err)
+	}
+	if tick, _ := e.Golem_MovementTime(0); tick != 3 {
+		t.Fatal("repeat reset", tick)
+	}
+}
+
+func TestMovementQuietReceipt(t *testing.T) {
+	cfg := config(t)
+	cfg.CellSize = 0
+	s, _ := server.NewServer(cfg)
+	e := &server.SyncedPlainMover{}
+	e.SetEntityID(3)
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	p := s.MovementTestPeer(1)
+	step := func(tick uint64, reset, want bool) {
+		t.Helper()
+		s.MovementTestClock(tick)
+		if reset {
+			e.ResetMovementInterpolation()
+		}
+		if err := s.MovementTestFlush(); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, marker, _ := s.MovementTestDrain(p); marker != want {
+			t.Fatal(tick, marker)
+		}
+	}
+	step(1, false, false)
+	step(2, true, true)
+	step(3, true, false)
+	s.MovementTestAck(p.ID, 0)
+	step(4, false, true)
+	s.MovementTestAck(p.ID, 0)
+	step(5, false, false)
 }

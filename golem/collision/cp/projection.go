@@ -95,8 +95,22 @@ func (b *CpBackend) TryTeleportBody(id int64, x, y float64) error {
 	if e.dynamic {
 		e.body.SetPosition(cp.Vector{X: x, Y: y})
 		e.body.EachShape(b.markDirty)
+		e.teleported = true
+		b.entries[id] = e
 	} else {
 		b.Update(id, x, y)
 	}
 	return nil
+}
+
+// TakeBodyTeleport consumes the current dynamic registration's teleport
+// notification. The server applies it to the pose returned by ReadBack.
+func (b *CpBackend) TakeBodyTeleport(id int64) bool {
+	e := b.entries[id]
+	if !e.teleported {
+		return false
+	}
+	e.teleported = false
+	b.entries[id] = e
+	return true
 }

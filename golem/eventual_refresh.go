@@ -101,6 +101,9 @@ func (t *eventualStateTracker) acknowledgeRefresh(transition uint64) {
 		return
 	}
 	t.receiptPending = false
+	if t.receiptNeeded && t.srv != nil && t.srv.interest == nil {
+		t.srv.refreshReady = true
+	}
 	for id, r := range t.refreshes {
 		if r.phase == refreshWaiting {
 			if r.fields == 0 {

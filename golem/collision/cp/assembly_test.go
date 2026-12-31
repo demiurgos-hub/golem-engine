@@ -560,3 +560,53 @@ func (b *CpBackend) probeMigration(dst collision.Backend, move collision.Transfe
 	}
 	return stage, nil
 }
+
+func TestTeleportNotificationLifetime(t *testing.T) {
+	for _, rollback := range []bool{false, true} {
+		src, dst := New(), New()
+		shape := collision.Circle{R: 1}
+		src.AddDynamic(1, shape, 1, 1, false, 1, 1, 0, 0)
+		src.SetTeleportGuard(func(int64) bool { return false })
+		if src.TryTeleportBody(1, 1, 0) == nil || src.TakeBodyTeleport(1) {
+			t.Fatal("rejected teleport")
+		}
+		src.SetTeleportGuard(nil)
+		src.TeleportBody(1, 2, 0)
+		move := moveIDs(1)
+		im, park, err := src.ExportMigration(move.Members, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := park.Suspend(); err != nil {
+			t.Fatal(err)
+		}
+		if src.TakeBodyTeleport(1) {
+			t.Fatal("guard inherited notification")
+		}
+		if rollback {
+			park.Resume()
+			dst = src
+		} else {
+			stage, err := im.Stage(dst, move)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stage.Commit()
+			park.Retire()
+		}
+		if !dst.TakeBodyTeleport(1) || dst.TakeBodyTeleport(1) {
+			t.Fatal("lost or repeated reset", rollback)
+		}
+		dst.TeleportBody(1, 4, 0)
+		dst.AddDynamic(1, shape, 1, 1, false, 1, 1, 0, 0)
+		if dst.TakeBodyTeleport(1) {
+			t.Fatal("replacement inherited reset")
+		}
+		dst.Remove(1)
+		dst.Add(1, shape, 1, 1, false)
+		dst.TeleportBody(1, 5, 0)
+		if dst.TakeBodyTeleport(1) {
+			t.Fatal("kinematic reset")
+		}
+	}
+}

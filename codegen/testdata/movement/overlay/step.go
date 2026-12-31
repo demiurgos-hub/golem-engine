@@ -89,3 +89,6 @@ func (s *Server) MovementTestEncoding(e Entity, mask uint64, compact bool) ([]by
 	data, fields, tick, _, err := registry.EncodeMovement(e, nil, mask, compact)
 	return data, fields, tick, err
 }
+
+// MovementTestReadBack advances real collision bodies before the replication pass.
+func (s *Server) MovementTestReadBack() { s.stepCollision2D(1.0 / 60) }
