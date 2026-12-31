@@ -69,6 +69,9 @@ type Synced{{.Name}} struct {
 	dirty         uint64
 	lastFlushMask uint64
 	revision      uint64
+{{- if .MovementMask}}
+	golem_movementTick uint64
+{{- end}}
 {{- range .TickVars}}
 	{{.FieldName}} {{.GoType}}
 {{- end}}
@@ -137,6 +140,18 @@ func (s *Synced{{.Name}}) SetEntityID(id int64) {
 // ID assignment and before registry insertion so OnSpawn can use Server().
 // Wrapper types that embed *Synced{{.Name}} inherit this method.
 func (s *Synced{{.Name}}) BindServer(srv *golem.Server) {
+{{- if .MovementMask}}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.srv != srv {
+		if !s.srv.Partitioned() || !srv.Partitioned() || s.srv.Partitioner() != srv.Partitioner() {
+			s.golem_movementTick = 0
+		} else if s.dirty & {{.MovementMask}} != 0 {
+			// Landing pose setters run before rebinding. Include the destination step.
+			s.golem_movementTick = max(s.golem_movementTick, srv.MovementTick())
+		}
+	}
+{{- end}}
 	s.srv = srv
 }
 
@@ -164,11 +179,35 @@ func (s *Synced{{.Name}}) BindDirtyHandle(h *golem.DirtyHandle) bool {
 // golem_markDirty records changed fields and tells the registry about the
 // first ones since a flush. The caller holds s.mu.
 func (s *Synced{{.Name}}) golem_markDirty(mask uint64) {
+{{- if .MovementMask}}
+	if mask & {{.MovementMask}} != 0 {
+		// A delayed destination can accept a transfer one scheduled step behind.
+		// Same-tick writes replace the endpoint, but older writes would be dropped.
+		if tick := s.srv.MovementTick(); tick != 0 {
+			s.golem_movementTick = max(s.golem_movementTick, tick)
+		} else {
+			s.golem_movementTick = 0
+		}
+	}
+{{- end}}
 	if s.dirty == 0 && s.golem_dirtyHandle != nil {
 		s.golem_dirtyHandle.Mark()
 	}
 	s.dirty |= mask
 }
+{{- if .MovementMask}}
+
+// Golem_MovementTime reads the tick and revision together for replication.
+// Pending group changes omitted from a partial retry must not advance playback.
+func (s *Synced{{.Name}}) Golem_MovementTime(mask uint64) (uint64, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if mask != 0 && (mask & {{.MovementMask}} == 0 || s.dirty & {{.MovementMask}} &^ mask != 0) {
+		return 0, s.revision
+	}
+	return s.golem_movementTick, s.revision
+}
+{{- end}}
 {{- if .Collider}}
 {{- if .Collider.IsAABB3D}}
 
@@ -214,37 +253,43 @@ func (s *Synced{{.Name}}) Collider() (golem.CollisionShape, string, bool) {
 func (s *Synced{{.Name}}) SetPhysicsRotation(value physics.Quat) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	changed := false
+	{{if .MovementMask}}var changed uint64{{else}}changed := false{{end}}
 {{- range .Physics.Rotation}}
 	if s.{{.FieldName}} != value.{{.Component}} {
 		s.{{.FieldName}} = value.{{.Component}}
-		s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
-		changed = true
+		{{if $.MovementMask}}changed |= {{$.LowerName}}Field{{.GoName}}{{else}}s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
+		changed = true{{end}}
 	}
 {{- end}}
-	if changed { s.revision++ }
+	{{if .MovementMask}}if changed != 0 {
+		s.golem_markDirty(changed)
+		s.revision++
+	}{{else}}if changed { s.revision++ }{{end}}
 }
 {{end}}{{if .Physics.LinearVelocity}}
 // SetPhysicsVelocity stores accepted centre-of-mass linear and angular velocity in explicit schema variables.
 func (s *Synced{{.Name}}) SetPhysicsVelocity(linear, angular physics.Vec3) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	changed := false
+	{{if .MovementMask}}var changed uint64{{else}}changed := false{{end}}
 {{- range .Physics.LinearVelocity}}
 	if s.{{.FieldName}} != linear.{{.Component}} {
 		s.{{.FieldName}} = linear.{{.Component}}
-		s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
-		changed = true
+		{{if $.MovementMask}}changed |= {{$.LowerName}}Field{{.GoName}}{{else}}s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
+		changed = true{{end}}
 	}
 {{- end}}
 {{- range .Physics.AngularVelocity}}
 	if s.{{.FieldName}} != angular.{{.Component}} {
 		s.{{.FieldName}} = angular.{{.Component}}
-		s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
-		changed = true
+		{{if $.MovementMask}}changed |= {{$.LowerName}}Field{{.GoName}}{{else}}s.golem_markDirty({{$.LowerName}}Field{{.GoName}})
+		changed = true{{end}}
 	}
 {{- end}}
-	if changed { s.revision++ }
+	{{if .MovementMask}}if changed != 0 {
+		s.golem_markDirty(changed)
+		s.revision++
+	}{{else}}if changed { s.revision++ }{{end}}
 }
 {{end}}{{if .Physics.Active}}
 // SetPhysicsActive stores accepted activation using the ordinary schema setter.
@@ -318,18 +363,21 @@ func (s *Synced{{.Name}}) Position3D() (float32, float32, float32) {
 func (s *Synced{{.Name}}) SetPosition(x, y float32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	changed := false
+	{{if .MovementMask}}var changed uint64{{else}}changed := false{{end}}
 	if s.posX != x {
 		s.posX = x
-		s.golem_markDirty({{.LowerName}}FieldPosX)
-		changed = true
+		{{if .MovementMask}}changed |= {{.LowerName}}FieldPosX{{else}}s.golem_markDirty({{.LowerName}}FieldPosX)
+		changed = true{{end}}
 	}
 	if s.posY != y {
 		s.posY = y
-		s.golem_markDirty({{.LowerName}}FieldPosY)
-		changed = true
+		{{if .MovementMask}}changed |= {{.LowerName}}FieldPosY{{else}}s.golem_markDirty({{.LowerName}}FieldPosY)
+		changed = true{{end}}
 	}
-	if changed {
+	if changed{{if .MovementMask}} != 0{{end}} {
+{{- if .MovementMask}}
+		s.golem_markDirty(changed)
+{{- end}}
 {{- if not .Is3D}}
 		s.golem_storePosXY(s.posX, s.posY)
 {{- end}}
@@ -342,23 +390,26 @@ func (s *Synced{{.Name}}) SetPosition(x, y float32) {
 func (s *Synced{{.Name}}) SetPosition3D(x, y, z float32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	changed := false
+	{{if .MovementMask}}var changed uint64{{else}}changed := false{{end}}
 	if s.posX != x {
 		s.posX = x
-		s.golem_markDirty({{.LowerName}}FieldPosX)
-		changed = true
+		{{if .MovementMask}}changed |= {{.LowerName}}FieldPosX{{else}}s.golem_markDirty({{.LowerName}}FieldPosX)
+		changed = true{{end}}
 	}
 	if s.posY != y {
 		s.posY = y
-		s.golem_markDirty({{.LowerName}}FieldPosY)
-		changed = true
+		{{if .MovementMask}}changed |= {{.LowerName}}FieldPosY{{else}}s.golem_markDirty({{.LowerName}}FieldPosY)
+		changed = true{{end}}
 	}
 	if s.posZ != z {
 		s.posZ = z
-		s.golem_markDirty({{.LowerName}}FieldPosZ)
-		changed = true
+		{{if .MovementMask}}changed |= {{.LowerName}}FieldPosZ{{else}}s.golem_markDirty({{.LowerName}}FieldPosZ)
+		changed = true{{end}}
 	}
-	if changed {
+	if changed{{if .MovementMask}} != 0{{end}} {
+{{- if .MovementMask}}
+		s.golem_markDirty(changed)
+{{- end}}
 		s.revision++
 	}
 }
@@ -817,6 +868,11 @@ func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.Di
 {{- else}}
 	_dst = s.golem_appendDeltaLocked(_dst, _mask)
 {{- end}}
+{{- if .MovementMask}}
+	if _mask & {{.MovementMask}} != 0 {
+		_dst = golem.AppendMovementTime(_dst, s.golem_movementTick, _mask)
+	}
+{{- end}}
 	s.mu.Unlock()
 	return _dst, _mask, nil
 }
@@ -829,6 +885,11 @@ func (s *Synced{{.Name}}) Golem_AppendDeltaMask(_dst []byte, _mask uint64) ([]by
 	}
 	s.mu.Lock()
 	_dst = s.golem_appendDeltaLocked(_dst, _mask)
+{{- if .MovementMask}}
+	if _mask & {{.MovementMask}} != 0 && s.dirty & {{.MovementMask}} &^ _mask == 0 {
+		_dst = golem.AppendMovementTime(_dst, s.golem_movementTick, _mask)
+	}
+{{- end}}
 	s.mu.Unlock()
 	return _dst, nil
 }
@@ -902,6 +963,14 @@ func (s *Synced{{.Name}}) golem_appendCompactDeltaLocked(_dst []byte, _mask uint
 // compact datagram record and returns the extended slice and flushed mask
 // (0 if nothing changed). Only the registry may pass its dequeued handle.
 func (s *Synced{{.Name}}) Golem_AppendCompactFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
+{{- if .MovementMask}}
+	_out, _mask, _, _err := s.Golem_AppendMovementFlush(_dst, _queued)
+	return _out, _mask, _err
+}
+
+// Golem_AppendMovementFlush captures timing and compact fields under one lock.
+func (s *Synced{{.Name}}) Golem_AppendMovementFlush(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, uint64, error) {
+{{- end}}
 	s.mu.Lock()
 	_mask := s.dirty
 	s.lastFlushMask = _mask
@@ -911,15 +980,19 @@ func (s *Synced{{.Name}}) Golem_AppendCompactFlushUpdate(_dst []byte, _queued *g
 			_queued.ClearQueued()
 		}
 		s.mu.Unlock()
-		return _dst, 0, nil
+		return _dst, 0, {{if .MovementMask}}0, {{end}}nil
 	}
 {{- if HasFixedScalarDelta .}}
 {{template "appendFixedCompactDelta" .}}
 {{- else}}
 	_dst = s.golem_appendCompactDeltaLocked(_dst, _mask)
 {{- end}}
+{{- if .MovementMask}}
+	var _sample uint64
+	if _mask & {{.MovementMask}} != 0 { _sample = s.golem_movementTick }
+{{- end}}
 	s.mu.Unlock()
-	return _dst, _mask, nil
+	return _dst, _mask, {{if .MovementMask}}_sample, {{end}}nil
 }
 
 // Golem_AppendCompactDeltaMask appends a compact datagram record for the
@@ -960,10 +1033,17 @@ func (s *Synced{{.Name}}) Golem_AppendFullUpdate(_dst []byte, _public bool) []by
 {{- else}}
 	st = {{template "fullStateLiteral" (FullStateProjection . true)}}
 {{- end}}
+{{- if .MovementMask}}
+	_tick := s.golem_movementTick
+{{- end}}
 	s.mu.Unlock()
 	_start := len(_dst)
 	_dst = st.golemAppendMarshal(append(_dst, 0, 0))
+{{- if .MovementMask}}
+	return golem.AppendMovementTime(pb.PatchFramedHeader(_dst, _start, _golemEntityTag{{.Name}}State), _tick, 0)
+{{- else}}
 	return pb.PatchFramedHeader(_dst, _start, _golemEntityTag{{.Name}}State)
+{{- end}}
 }
 
 func (s *Synced{{.Name}}) FullUpdate() ([]byte, error) {
@@ -1013,6 +1093,9 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.golem_storePosXY(st.PosX, st.PosY)
 {{- end}}
 	s.revision = st.Revision
+{{- if .MovementMask}}
+	s.golem_movementTick = 0
+{{- end}}
 {{- range .AllVars}}
 {{- if .IsBytes}}
 	s.{{.FieldName}} = _bytes.Clone(st.{{.GoName}})

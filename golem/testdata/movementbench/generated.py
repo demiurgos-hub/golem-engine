@@ -1,0 +1,78 @@
+"""Build a standalone Linux benchmark with bindings baked by the engine being measured."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+MODULE = "github.com/demiurgos-hub/golem-engine"
+
+
+def build(root, mode, output, work, padding):
+    def run(*args, cwd=work):
+        subprocess.run(args, cwd=cwd, check=True, env={**os.environ, "GOWORK": "off"})
+
+    run("go", "build", "-o", work / "bake", "./cmd/golem-bake", cwd=root)
+    (work / "go.mod").write_text(
+        f"module movementbench\ngo 1.25.4\nrequire {MODULE} v0.0.0\n"
+        + "".join(f"replace {MODULE}{suffix} => {json.dumps(str(root) + suffix)}\n"
+                  for suffix in ("", "/golem/collision", "/golem/nav", "/golem/physics3d"))
+    )
+    (work / "golem.yaml").write_text("""entity_schema: entities
+simulation: {dimensions: 3}
+proto: {package: movementbench, out: entities.proto}
+integrations:
+  go-server: {out: server, package: server}
+""")
+    timed = mode in ("timed", "mixed")
+    sampled = timed or mode.endswith("-sampled")
+    (work / "entities").mkdir()
+    (work / "entities/mover.yaml").write_text(
+        "entity: Mover\n" + ("movement_sample: [yaw]\n" if sampled else "")
+        + "vars:\n" + "".join(f"  {field}: {{type: float, tag: {i}}}\n"
+                              for i, field in enumerate(("a", "b", "c", "d", "yaw"), 1))
+        + ("  padding: {type: bytes, tag: 6}\n" if padding else "")
+    )
+    run(work / "bake")
+    generated = "\n".join(f.read_text() for f in (work / "server").glob("*.go"))
+    compact = generated.split("func (s *SyncedMover) golem_appendCompactDeltaLocked(", 1)[1].split("\n}", 1)[0]
+    if ("pb.PutFloat32(" in compact) == padding:
+        raise ValueError("unexpected generated compact encoder for mover schema")
+    (work / "server/generated_test.go").write_text((HERE / "generated_test.go").read_text())
+    flags = {"clock": not mode.startswith("off"), "timed": timed, "mixed": mode == "mixed",
+             "hasPadding": padding}
+    config = "package server\n" + f'import "{MODULE}/golem"\n'
+    config += "".join(f"const {k} = {str(v).lower()}\n" for k, v in flags.items())
+    set_padding = "e.SetPadding(p)" if padding else 'panic("rebuild with --oversized-field")'
+    config += "func setPadding(e *SyncedMover, p []byte) { " + set_padding + " }\n"
+    configure = "cfg.SendMovementSamples=true" if timed else ""
+    config += "func configure(cfg *golem.ServerConfig) { " + configure + " }\n"
+    (work / "server/config_test.go").write_text(config)
+    overlay = {}
+    for package, file in (("golem", "driver.go"), ("golem/net", "session.go")):
+        source = (HERE / file).read_text()
+        if not (root / "golem/net/movement.go").exists():
+            if sampled:
+                raise ValueError("sampled modes require movement support")
+            source = "".join(line for line in source.splitlines(True)
+                             if "s.movementBatch" not in line and "s.movement =" not in line)
+        (work / file).write_text(source)
+        overlay[str(root / package / "movement_overlay.go")] = str(work / file)
+    (work / "overlay.json").write_text(json.dumps({"Replace": overlay}))
+    run("go", "mod", "tidy")
+    run("go", "test", "-overlay=overlay.json", "-c", "-o", output, "./server")
+    run(output, "-test.run=^TestMovementBench")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("engine", type=Path)
+    parser.add_argument("mode", choices=("off", "off-sampled", "clock", "clock-sampled", "timed", "mixed"))
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--oversized-field", action="store_true", help="include bytes for stream fallback trials")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as temp:
+        build(args.engine.resolve(), args.mode, args.output.resolve(), Path(temp), args.oversized_field)

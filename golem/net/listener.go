@@ -845,7 +845,7 @@ func (l *Listener) SendEventualSlabOwned(sessionID int64, token uint64, slab []b
 	var accepted bool
 	err := l.withDatagramSession(sessionID, reliableDatagrams, func(s *Session) error {
 		var err error
-		accepted, err = s.queueEventualSlab(token, slab, frames, owner, time.Now(), nil)
+		accepted, err = s.queueEventualSlab(token, slab, frames, owner, nil, 0)
 		return err
 	})
 	if !accepted && owner != nil {
@@ -1371,6 +1371,10 @@ func logSessionRequest(prefix string, r *http.Request, transport Transport, extr
 }
 
 func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *http.Request, attempt *sessionAttempt) {
+	if l.config.MovementSamples && r != nil && sess.protocol != nil {
+		versions := r.URL.Query()["golem_movement"]
+		sess.movement = len(versions) == 1 && versions[0] == "1"
+	}
 	if !l.beginAcceptedSession(sess) {
 		sess.beginClose("")
 		sess.abortClose()

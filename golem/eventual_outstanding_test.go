@@ -134,6 +134,51 @@ func TestOutstandingMasksArenaPrefix(t *testing.T) {
 	}
 }
 
+func TestOutstandingMasksQuietTicks(t *testing.T) {
+	s, peer, stream, sid := replicationTestPeerWith(t, ServerConfig{CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram})
+	anchor := &parityDirect{parityEntity: &parityEntity{}}
+	other := &parityDirect{parityEntity: &parityEntity{}}
+	anchor.id, other.id, other.x = 1, 2, 1000
+	for _, e := range []*parityDirect{anchor, other} {
+		if err := s.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step := func() {
+		t.Helper()
+		if err := s.runInterestTick(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.AssignFOI(sid, anchor.id, 10, 1)
+	step()
+	mustReadReliableFrame(t, stream)
+	anchor.change(2)
+	step()
+	receiveReplicationDatagram(t, peer)
+	tracker := s.eventualTracker(sid)
+	index := s.outstandingMasks(tracker)
+	if index.mask(anchor.id) != 2 {
+		t.Fatal("expected an unacknowledged field")
+	}
+	before := index.generation
+	step()
+	if index.generation != before {
+		t.Fatal("rebuilt outstanding masks on a quiet tick")
+	}
+	other.change(1)
+	step()
+	if index.generation != before {
+		t.Fatal("rebuilt outstanding masks for an out-of-view change")
+	}
+	anchor.change(1)
+	step()
+	p, err := netwire.DecodePacket(receiveReplicationDatagram(t, peer))
+	if err != nil || index.generation != before+1 || !bytes.Equal(p.Payload, golemnet.AppendCompactStateDatagramFrame(nil, anchor.compactRecord(nil, 3))) {
+		t.Fatalf("expected one rebuild and both fields after quiet ticks, got %x (%v)", p.Payload, err)
+	}
+}
+
 func TestOutstandingMasksGenerationWrap(t *testing.T) {
 	var s Server
 	a, b := s.eventualTracker(1), s.eventualTracker(2)

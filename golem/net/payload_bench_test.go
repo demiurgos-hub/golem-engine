@@ -110,7 +110,7 @@ func BenchmarkNextEventualStatePacketLargeQueue(b *testing.B) {
 		state := newDatagramProtocolState()
 		var q eventualQueue
 		for token := uint64(1); token <= 128; token++ {
-			if ok, _, _ := q.pushOwned(token, payload, now); !ok {
+			if ok, _, _ := q.pushOwned(token, payload); !ok {
 				b.Fatal("queue full")
 			}
 		}

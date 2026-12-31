@@ -50,7 +50,8 @@ func (r *replica) view() ReplicaView {
 
 type sample struct {
 	ReplicaView
-	owner int64
+	owner        int64
+	movementTick uint64 // source time of the immutable movement delta
 
 	group                      string
 	global                     bool
@@ -301,6 +302,9 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 			return err
 		}
 	}
+	if w.config.SendMovementSamples && len(s.compact) > 0 {
+		s.movementTick = registry.CompactMovementTick(e, s.mask, s.compact)
+	}
 	if s.publicMask == s.mask {
 		s.publicDelta, s.publicCompact = s.delta, s.compact
 	} else if s.publicMask != 0 {
@@ -337,14 +341,14 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 			s.State = w.sealReplica(a.Golem_AppendFullUpdate(w.replicaBuffer(), true))
 		}
 	} else {
-		data, err := e.FullUpdate()
+		data, err := registry.ReplicationFull(e, false)
 		if err != nil {
 			return nil, err
 		}
 		s.full = slices.Clone(data)
 		s.State = s.full
 		if private {
-			data, err = scoped.PublicFullUpdate()
+			data, err = registry.ReplicationFull(e, true)
 			if err != nil {
 				return nil, err
 			}

@@ -1,0 +1,45 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { MovementInterpolator, MovementSample, PlaybackClock } from "../dist/index.js";
+
+test("shared movement and playback trace", () => {
+  const csv = readFileSync(new URL("../../internal/netwire/testdata/movement.csv", import.meta.url), "utf8");
+  const m = new MovementInterpolator(), peer = new MovementInterpolator(), c = new PlaybackClock(), out = new MovementSample();
+  assert.equal(m.sample(0, out), false);
+  for (const line of csv.trim().split(/\r?\n/)) {
+    if (line.startsWith("#")) continue;
+    const [op, time, x, v, z, w, ...extra] = line.split(",");
+    const near = (a,b) => assert.ok(Math.abs(a - Number(b)) < 1e-8, line + " got " + a);
+    switch (op) {
+      case "reset": m.reset(); peer.reset(); break;
+      case "clock": c.intervalMs = +time; c.reset(); break;
+      case "peer":
+      case "apply":
+        assert.ok(c.apply(op === "peer" ? peer : m, Object.assign(new MovementSample(), {
+          timeMs:+time, x:+x, hasVelocity:extra.length > 0, vx:+extra[0] || 0,
+        }), !!+v, +z));
+        near(c.delayMs,w);
+        break;
+      case "push":
+        assert.ok(m.push(Object.assign(new MovementSample(), {
+          timeMs: +time, x: +x, hasVelocity: v !== "-", vx: v === "-" ? 0 : +v, qz: +z, qw: +w,
+          y: +extra[0] || 0, z: +extra[1] || 0, qx: +extra[2] || 0, qy: +extra[3] || 0,
+        })));
+        break;
+      case "reject": assert.equal(m.push(Object.assign(new MovementSample(), {timeMs:+time, x:+x})), false); break;
+      case "frames":
+        for (let i = 0; i < +x; i++) {
+          assert.ok(m.sample(c.advance(+time + i * 1000 / 120), out));
+          near(out.x, +v + i * +z);
+        }
+        break;
+      case "sample": assert.ok(m.sample(+time, out)); near(out.x,x); near(out.qz,v);
+        if (z !== undefined) [out.y,out.z,out.qx,out.qy,out.qw].forEach((a,i) => near(a,[z,w,...extra][i]));
+        break;
+      case "observe": c.observe(+time,+x); near(c.delayMs,v); break;
+      case "advance": near(c.advance(+time),x); break;
+      default: assert.fail(line);
+    }
+  }
+});

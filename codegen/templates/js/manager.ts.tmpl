@@ -16,6 +16,10 @@ export type SyncedEntity = {{if .Entities}}{{range $i, $e := .Entities}}{{if $i}
  * resync listeners are told about that entity.
  */
 const maxHeldCompactUpdates = 256;
+{{- if .HasMovement}}
+type HeldMovement = { frame: Uint8Array; batch: number; sample: number };
+export type MovementListener = (entity: SyncedEntity, sampleTick: number, batchTick: number, changedMask: bigint, baseline: boolean) => void;
+{{- end}}
 
 /** Bounds how often one pending resync is requested again after its recovery full state was rejected as stale. */
 const maxResyncRetries = 3;
@@ -25,7 +29,7 @@ export class EntityManager {
   private _entities = new Map<number, SyncedEntity>();
   private _lastRevisions = new Map<number, number>();
   /** Compact records that arrived before their entity's spawn, in hold order. */
-  private _heldCompact = new Map<number, Uint8Array[]>();
+  private _heldCompact = new Map<number, {{if .HasMovement}}HeldMovement{{else}}Uint8Array{{end}}[]>();
   private _heldCount = 0;
   /** Advanced by clear() so a callback that clears stops a replay. */
   private _clearEpoch = 0;
@@ -33,6 +37,22 @@ export class EntityManager {
   private _pendingResync = new Map<number, { revision: number; retries: number }>();
   private _onResyncNeeded = new Set<(entityId: number) => void>();
   private _onSpawn = new Set<(entity: SyncedEntity) => void>();
+{{- if .HasMovement}}
+  private _onMovement = new Set<MovementListener>();
+  /** Called after application. Timed baselines continue history. Zero time resets it. */
+  onMovement(fn: MovementListener): () => void {
+    this._onMovement.add(fn);
+    return () => { this._onMovement.delete(fn); };
+  }
+  private _notifyMovement(entity: SyncedEntity, sample: number, batch: number, mask: bigint, baseline: boolean): boolean {
+    const epoch = this._clearEpoch;
+    for (const fn of this._onMovement) {
+      fn(entity, sample, batch, mask, baseline);
+      if (this._clearEpoch !== epoch) return false;
+    }
+    return true;
+  }
+{{- end}}
   private _onUpdate = new Set<(entity: SyncedEntity) => void>();
   private _onRemove = new Set<(entityId: number) => void>();
 {{- range .Entities}}
@@ -116,13 +136,19 @@ export class EntityManager {
    * Creates, updates, or removes entities and fires the appropriate callback.
    */
   applyUpdate(update: EntityUpdate) {
+{{- if .HasMovement}}
+    this.applyTimedUpdate(update, 0);
+  }
+
+  applyTimedUpdate(update: EntityUpdate, batch: number) {
+{{- end}}
 {{- range .Entities}}
     if (update.{{.LowerName}}State) {
-      this._applyState{{.Name}}(update.{{.LowerName}}State);
+      this._applyState{{.Name}}(update.{{.LowerName}}State{{if .MovementMask}}, batch, update.movementTick ?? 0{{end}});
       return;
     }
     if (update.{{.LowerName}}Delta) {
-      this._applyDelta{{.Name}}(update.{{.LowerName}}Delta);
+      this._applyDelta{{.Name}}(update.{{.LowerName}}Delta{{if .MovementMask}}, batch, update.movementTick ?? 0, update.movementMask ?? 0n{{end}});
       return;
     }
 {{- end}}
@@ -143,14 +169,20 @@ export class EntityManager {
    * overtake the reliable stream that carries the spawn.
    */
   applyCompactUpdate(frame: Uint8Array) {
+{{- if .HasMovement}}
+    this.applyTimedCompactUpdate(frame, 0, 0);
+  }
+
+  applyTimedCompactUpdate(frame: Uint8Array, batch: number, sample: number) {
+{{- end}}
     const r = new PbReader(frame);
     const id = Number(r.int64());
     const revision = Number(r.uint64());
-    const mask = Number(r.uint64());
-    if (mask === 0 || this._isStale(id, revision)) return;
+    const mask = {{if .HasMovement}}r.uint64BigInt(){{else}}Number(r.uint64()){{end}};
+    if (mask === 0{{if .HasMovement}}n{{end}} || this._isStale(id, revision)) return;
     const entity = this._entities.get(id);
     if (!entity) {
-      this._holdCompact(id, frame);
+      this._holdCompact(id, frame{{if .HasMovement}}, batch, sample{{end}});
       return;
     }
     const body = r.remaining();
@@ -159,7 +191,7 @@ export class EntityManager {
       const d = {{.Name}}Delta.decode(body);
       d.entityId = id;
       d.revision = revision;
-      this._applyDelta{{.Name}}(d);
+      this._applyDelta{{.Name}}(d{{if .MovementMask}}, batch, sample, mask{{end}});
       return;
     }
 {{- end}}
@@ -176,7 +208,7 @@ export class EntityManager {
    * Keep a copy of frame until the entity spawns. At the cap, evict every record
    * of the entity held longest (Map insertion order) and report it for a resync.
    */
-  private _holdCompact(id: number, frame: Uint8Array): void {
+  private _holdCompact(id: number, frame: Uint8Array{{if .HasMovement}}, batch: number, sample: number{{end}}): void {
     const epoch = this._clearEpoch;
     while (this._heldCount >= maxHeldCompactUpdates) {
       const oldest = this._heldCompact.keys().next();
@@ -198,7 +230,7 @@ export class EntityManager {
       held = [];
       this._heldCompact.set(id, held);
     }
-    held.push(frame.slice());
+    held.push({{if .HasMovement}}{frame: frame.slice(), batch, sample}{{else}}frame.slice(){{end}});
     this._heldCount++;
   }
 
@@ -245,7 +277,7 @@ export class EntityManager {
     const epoch = this._clearEpoch;
     for (const frame of held) {
       if (this._clearEpoch !== epoch) return;
-      this.applyCompactUpdate(frame);
+      {{if .HasMovement}}this.applyTimedCompactUpdate(frame.frame, frame.batch, frame.sample);{{else}}this.applyCompactUpdate(frame);{{end}}
     }
   }
 
@@ -254,7 +286,7 @@ export class EntityManager {
     return last !== undefined && revision < last;
   }
 {{range .Entities}}
-  private _applyState{{.Name}}(s: {{.Name}}State) {
+  private _applyState{{.Name}}(s: {{.Name}}State{{if .MovementMask}}, batch: number, sample: number{{end}}) {
     const id = Number(s.entityId);
     const revision = Number(s.revision);
     if (this._isStale(id, revision)) {
@@ -274,13 +306,25 @@ export class EntityManager {
       const epoch = this._clearEpoch;
       (e as EntityLifecycle).onSpawn?.();
       for (const fn of this._onSpawn) fn(e!);
+{{- if .MovementMask}}
+      if (this._clearEpoch !== epoch || !this._notifyMovement(e!, sample, batch, 0n, true)) return;
+{{- end}}
       if (this._clearEpoch === epoch) this._replayHeldCompact(id);
     } else {
+{{- if .MovementMask}}
+      if (!this._notifyMovement(e!, sample, batch, 0n, true)) return;
+      const epoch = this._clearEpoch;
+      for (const fn of this._onUpdate) {
+        fn(e!);
+        if (this._clearEpoch !== epoch) return;
+      }
+{{- else}}
       for (const fn of this._onUpdate) fn(e!);
+{{- end}}
     }
   }
 
-  private _applyDelta{{.Name}}(d: {{.Name}}Delta) {
+  private _applyDelta{{.Name}}(d: {{.Name}}Delta{{if .MovementMask}}, batch: number, sample: number, mask: bigint{{end}}) {
     const id = Number(d.entityId);
     const revision = Number(d.revision);
     if (this._isStale(id, revision)) return;
@@ -288,17 +332,34 @@ export class EntityManager {
     if (e) {
       e.applyDelta(d);
       this._lastRevisions.set(id, revision);
+{{- if .MovementMask}}
+      if (this._onMovement.size) {
+        if (mask === 0n) {
+          // Legacy stream deltas have no mask. Recover it from presence.
+{{- range .WireLayout.Delta}}{{if .Optional}}
+          if (d.{{.TSProtoField}} !== undefined) mask |= 1n << {{.BitIndex}}n;
+{{- end}}{{end}}
+        }
+        if ((mask & {{.MovementMask}}n) && !this._notifyMovement(e, sample, batch, mask, sample === 0)) return;
+      }
+      const epoch = this._clearEpoch;
+      for (const fn of this._onUpdate) {
+        fn(e);
+        if (this._clearEpoch !== epoch) return;
+      }
+{{- else}}
       for (const fn of this._onUpdate) fn(e);
+{{- end}}
     }
   }
 {{- end}}
 }
 
 /** Return the newest revision among held compact records. */
-function heldRevision(held: Uint8Array[]): number {
+function heldRevision(held: {{if .HasMovement}}HeldMovement{{else}}Uint8Array{{end}}[]): number {
   let newest = 0;
   for (const frame of held) {
-    const r = new PbReader(frame);
+    const r = new PbReader(frame{{if .HasMovement}}.frame{{end}});
     r.int64();
     newest = Math.max(newest, Number(r.uint64()));
   }

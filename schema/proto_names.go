@@ -29,6 +29,11 @@ var generatedTypeNames = []string{
 // the command builders and send helpers, and per world type its loader.
 func validateCustomTypeNames(pd ProtoTemplateData) error {
 	taken := make(map[string]string)
+	if hasMovement(pd.Entities) {
+		for _, name := range []string{"MovementUpdate", "MovementListener", "HeldMovement"} {
+			taken[name] = "a generated movement helper"
+		}
+	}
 	for _, name := range generatedTypeNames {
 		taken[name] = "a generated helper"
 	}

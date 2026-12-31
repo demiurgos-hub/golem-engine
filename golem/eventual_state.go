@@ -57,6 +57,7 @@ type eventualStateFrame struct {
 	stream       []byte
 	payloadLen   int
 	fitsDatagram bool
+	age          uint16
 	// ownerScoped marks frames of OwnerScopedEntity entities, whose private
 	// bytes are re-checked against the recipient's ownership before sending.
 	ownerScoped bool
@@ -945,11 +946,14 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 	}
 	if compact != nil {
 		payloadLen := golemnet.CompactStateDatagramFramePayloadLen(compact)
-		if payloadLen <= golemnet.EventualStateDatagramPayloadBudget() {
+		if payloadLen <= golemnet.MovementPayloadBudget(s.movementBatch != 0) {
 			f := eventualStateFrame{
 				datagram:     compact,
 				payloadLen:   payloadLen,
 				fitsDatagram: true,
+			}
+			if s.movementBatch != 0 {
+				f.age = golemnet.MovementAge(s.movementBatch, registry.CompactMovementTick(e, mask, compact))
 			}
 			return f, true, nil
 		}
@@ -1043,12 +1047,17 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		}
 	}()
 
+	timed := s.movementBatch != 0 && s.listener.SessionMovementSamples(sessionID)
+	budget := golemnet.MovementPayloadBudget(timed)
 	flushPending := func() (bool, error) {
 		if len(pendingChanges) == 0 {
 			return false, nil
 		}
 		owned := payloadBuf
 		payloadBuf = nil
+		if timed {
+			owned.buf = golemnet.FinishMovementBatch(owned.buf, s.movementBatch)
+		}
 		owned.frame[0] = golemnet.SlabFrame{Off: 0, Len: uint32(len(owned.buf))}
 		token := s.nextEventualStateToken()
 		if err := s.listener.SendEventualSlabOwned(sessionID, token, owned.buf, owned.frame[:], owned); err != nil {
@@ -1117,7 +1126,7 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 			streamChanges = append(streamChanges, ch)
 			continue
 		}
-		if pendingBytes > 0 && pendingBytes+frame.payloadLen > golemnet.EventualStateDatagramPayloadBudget() {
+		if pendingBytes > 0 && pendingBytes+frame.payloadLen > budget {
 			sessionGone, err := flushPending()
 			if err != nil || sessionGone {
 				return stats, err
@@ -1137,7 +1146,11 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 				retries++
 			}
 		}
-		payloadBuf.buf = golemnet.AppendCompactStateDatagramFrame(payloadBuf.buf, frame.datagram)
+		if timed {
+			payloadBuf.buf = golemnet.AppendMovementFrame(payloadBuf.buf, frame.datagram, frame.age)
+		} else {
+			payloadBuf.buf = golemnet.AppendCompactStateDatagramFrame(payloadBuf.buf, frame.datagram)
+		}
 		pendingBytes += frame.payloadLen
 	}
 	sessionGone, err := flushPending()

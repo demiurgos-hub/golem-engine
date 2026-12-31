@@ -17,14 +17,15 @@ type streamJob struct {
 }
 
 type workerStreamPass struct {
-	jobs    []streamJob
-	reasons []replicaReason
-	slab    *tickSlab
-	stats   eventualStateSendStats
-	flushed int
-	done    sync.WaitGroup
-	lanes   [2]submissionLane
-	extra   golemnet.StreamWakes
+	checkStamp bool
+	jobs       []streamJob
+	reasons    []replicaReason
+	slab       *tickSlab
+	stats      eventualStateSendStats
+	flushed    int
+	done       sync.WaitGroup
+	lanes      [2]submissionLane
+	extra      golemnet.StreamWakes
 }
 
 type submissionLane struct {
@@ -62,7 +63,7 @@ func (p *workerStreamPass) submit(lane *submissionLane, wakes *golemnet.StreamWa
 	wakes.UntilFlush = true
 	for i, job := range jobs {
 		batch := p.slab.frames[job.from:job.to]
-		if err := wakes.SendSlabBatchPrevalidated(job.session, p.slab.buf, batch, p.slab, false); err != nil {
+		if err := wakes.SendSlabBatchPrevalidated(job.session, p.slab.buf, batch, p.slab, p.checkStamp); err != nil {
 			if isDisconnectedSessionSend(err) {
 				continue
 			}

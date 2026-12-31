@@ -25,13 +25,13 @@ func (s *Server) viewForSession(sessionID int64, e Entity) recipientView {
 
 func fullUpdateForView(e Entity, view recipientView) ([]byte, error) {
 	if view == publicView {
-		scoped, ok := e.(registry.OwnerScopedEntity)
+		_, ok := e.(registry.OwnerScopedEntity)
 		if !ok {
 			return nil, fmt.Errorf("missing OwnerScopedEntity")
 		}
-		return scoped.PublicFullUpdate()
+		return registry.ReplicationFull(e, true)
 	}
-	return e.FullUpdate()
+	return registry.ReplicationFull(e, false)
 }
 
 type fullAppender interface {

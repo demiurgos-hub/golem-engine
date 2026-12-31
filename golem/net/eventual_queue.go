@@ -3,12 +3,13 @@ package net
 import (
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 type eventualDatagramItem struct {
-	token      uint64
-	queuedAt   time.Time
+	batchTick               uint32
+	timed, legacyProjection bool
+	token                   uint64
+
 	payload    []byte
 	slab       []byte
 	slabFrames []SlabFrame
@@ -64,7 +65,7 @@ func (q *eventualQueue) ensureSpaceLocked() bool {
 	return true
 }
 
-func (q *eventualQueue) pushOwned(token uint64, payload []byte, now time.Time) (ok, closed, wasEmpty bool) {
+func (q *eventualQueue) pushOwned(token uint64, payload []byte) (ok, closed, wasEmpty bool) {
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
@@ -75,9 +76,8 @@ func (q *eventualQueue) pushOwned(token uint64, payload []byte, now time.Time) (
 		return false, false, false
 	}
 	q.ring[q.tail] = eventualDatagramItem{
-		token:    token,
-		queuedAt: now,
-		payload:  payload,
+		token:   token,
+		payload: payload,
 	}
 	q.tail = (q.tail + 1) & int32(len(q.ring)-1)
 	wasEmpty = q.count == 0
@@ -87,7 +87,7 @@ func (q *eventualQueue) pushOwned(token uint64, payload []byte, now time.Time) (
 	return true, false, wasEmpty
 }
 
-func (q *eventualQueue) pushSlab(token uint64, slab []byte, frames []SlabFrame, owner Releaser, now time.Time) (ok, closed, wasEmpty bool) {
+func (q *eventualQueue) pushSlab(token uint64, slab []byte, frames []SlabFrame, owner Releaser, batch uint64, timed bool) (ok, closed, wasEmpty bool) {
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
@@ -99,10 +99,10 @@ func (q *eventualQueue) pushSlab(token uint64, slab []byte, frames []SlabFrame, 
 	}
 	q.ring[q.tail] = eventualDatagramItem{
 		token:      token,
-		queuedAt:   now,
 		slab:       slab,
 		slabFrames: frames,
-		owner:      owner,
+		batchTick:  uint32(batch), timed: batch != 0 && timed, legacyProjection: batch != 0 && !timed,
+		owner: owner,
 	}
 	q.tail = (q.tail + 1) & int32(len(q.ring)-1)
 	wasEmpty = q.count == 0

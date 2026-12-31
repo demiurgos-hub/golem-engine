@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/demiurgos-hub/golem-engine/golem/pb"
+	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
 
 // DirtyReporter is optionally implemented by entities that tell the registry
@@ -675,7 +676,7 @@ func (r *Registry) preparePolledDeltaLocked(
 	}
 	deltaEnt, hasDelta := e.(ReplicationDeltaEntity)
 	if !hasDelta {
-		pubRaw, err := scoped.PublicFullUpdate()
+		pubRaw, err := ReplicationFull(e, true)
 		if err != nil {
 			return slab, 0, 0, 0, 0, false, false, err
 		}
@@ -723,7 +724,7 @@ func (r *Registry) flushReportersCompactLocked(
 	tickGen uint32,
 	slotHot []SlotCompactHot,
 	slotOwner []SlotCompactOwner,
-	metaOut []FlushedCompactMeta,
+	metaOut []FlushedCompactMeta, batchTick uint64,
 ) ([]byte, []FlushedCompactMeta, int, error) {
 	batch := r.dirty.take()
 	defer r.dirty.release(batch)
@@ -748,8 +749,16 @@ func (r *Registry) flushReportersCompactLocked(
 			start := len(slab)
 			slab = append(slab, 0, 0, 0, 0)
 			recStart := len(slab)
-			var mask uint64
-			slab, mask, err = h.directCompact.Golem_AppendCompactFlushUpdate(slab, h)
+			var mask, sample uint64
+			var flusher movementFlusher
+			if batchTick != 0 {
+				flusher, _ = h.directCompact.(movementFlusher)
+			}
+			if flusher != nil {
+				slab, mask, sample, err = flusher.Golem_AppendMovementFlush(slab, h)
+			} else {
+				slab, mask, err = h.directCompact.Golem_AppendCompactFlushUpdate(slab, h)
+			}
 			if err != nil {
 				slab = slab[:start]
 				goto flushErr
@@ -772,6 +781,11 @@ func (r *Registry) flushReportersCompactLocked(
 			)
 			if framedLen <= maxPayloadBytes {
 				binary.BigEndian.PutUint32(slab[start:recStart], uint32(compactLen))
+				if flusher != nil {
+					netwire.SetMovementAge(slab[start:recStart], netwire.MovementAge(batchTick, sample))
+				} else if batchTick != 0 {
+					stampCompact(h.entity, batchTick, mask, slab[start:])
+				}
 				authOff = uint32(start)
 				authLen = uint32(framedLen)
 				if h.isOwnerScoped {
@@ -793,6 +807,9 @@ func (r *Registry) flushReportersCompactLocked(
 							pFramedLen := 4 + pCompactLen
 							if pCompactLen > 0 && pFramedLen <= maxPayloadBytes {
 								binary.BigEndian.PutUint32(slab[pStart:pRecStart], uint32(pCompactLen))
+								if batchTick != 0 {
+									stampCompact(h.entity, batchTick, pubMask, slab[pStart:])
+								}
 								pubOff = uint32(pStart)
 								pubLen = uint32(pFramedLen)
 								hasPub = true

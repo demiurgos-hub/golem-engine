@@ -16,6 +16,16 @@ namespace GolemEngine.Unity
         /// <summary>Total bytes of compact datagram batches held while a space transition is open.</summary>
         public const int MaxHeldSpaceTransitionBytes = 4 * 1024 * 1024;
 
+        private readonly ServerTickClock _clock = new ServerTickClock();
+        private ulong _streamTick;
+
+        // Connection replacement may reset the clock from outside the dispatch thread.
+        public ulong? ServerTick { get { lock (_spaceGate) return _clock.TickRate == 0 ? (ulong?)null : _clock.Tick; } }
+        public int ServerTickRate { get { lock (_spaceGate) return _clock.TickRate; } }
+        public double? EstimateServerTick() { lock (_spaceGate) return _clock.Estimate(ServerTickClock.NowMs); }
+        public bool ServerTickStale { get { lock (_spaceGate) return _clock.Stale(ServerTickClock.NowMs); } }
+        public double? ServerTickTime(ulong tick) { lock (_spaceGate) return _clock.TickTime(tick); }
+
         private const int ServerMessageSpaceChangedField = 4;
         private const int ServerMessageSpaceSettledField = 5;
         private const int ServerMessageWorldClearedField = 6;
@@ -132,8 +142,10 @@ namespace GolemEngine.Unity
         private void RequestEntityResync(long entityId)
         {
             IGolemTransport transport;
+            int generation;
             lock (_connectionGate)
             {
+                generation = _connectionGeneration;
                 transport = _transport;
             }
             if (transport != null && transport.Connected)
@@ -144,7 +156,7 @@ namespace GolemEngine.Unity
                 }
                 catch (Exception)
                 {
-                    FailControlSend("entity_resync_send_failed", "golem-unity: EntityResync send failed");
+                    FailControlSend(generation, "entity_resync_send_failed", "golem-unity: EntityResync send failed");
                 }
             }
         }
@@ -220,7 +232,6 @@ namespace GolemEngine.Unity
                 throw new InvalidOperationException(
                     "golem-unity: parameterless transport factory cannot honor GolemConnectOptions.Transport; use Func<GolemConnectOptions, IGolemTransport> or Connect(string)");
             }
-            ClearQueuedFrames();
             var generation = ReplaceConnection(default, resetAffinity: true);
             GolemUnityLog.Info(
                 $"connect transport={(string.IsNullOrEmpty(options.Transport) ? "factory-default" : options.Transport)} url={RedactUrl(options.Url)}");
@@ -260,7 +271,6 @@ namespace GolemEngine.Unity
             }
             ValidateConnectionConfig(config);
             var planKey = ConnectionPlanKey(config);
-            ClearQueuedFrames();
             var generation = ReplaceConnection(cancellationToken, resetAffinity: false);
             lock (_connectionGate)
             {
@@ -279,7 +289,6 @@ namespace GolemEngine.Unity
 
         public void Disconnect()
         {
-            ClearQueuedFrames();
             ReplaceConnection(default, resetAffinity: false);
         }
 
@@ -711,11 +720,31 @@ namespace GolemEngine.Unity
 
         private void WireMessages(int generation, IGolemTransport transport)
         {
-            transport.MessageEvent += bytes => EnqueueIfCurrent(generation, transport, () => HandleMessage(bytes));
+            transport.MessageEvent += bytes =>
+            {
+                var arrival = ServerTickClock.NowMs;
+                EnqueueIfCurrent(generation, transport, () => HandleStream(bytes, arrival, generation));
+            };
             transport.UnreliableStateMessageEvent += bytes => EnqueueIfCurrent(generation, transport, () => ReceiveCompactStateBatch(bytes, generation));
             transport.ReliableUnorderedMessageEvent += bytes => EnqueueIfCurrent(generation, transport, () => ReceiveCompactStateBatch(bytes, generation));
             transport.ReliableOrderedMessageEvent += bytes => EnqueueIfCurrent(generation, transport, () => ReceiveCompactStateBatch(bytes, generation));
-            transport.EventualStateMessageEvent += bytes => EnqueueIfCurrent(generation, transport, () => ReceiveCompactStateBatch(bytes, generation));
+            transport.EventualStateMessageEvent += bytes =>
+            {
+                var arrival = ServerTickClock.NowMs;
+                EnqueueIfCurrent(generation, transport, () =>
+                {
+                    if (IsTimed(bytes))
+                    {
+                        lock (_spaceGate)
+                        {
+                            if (generation != CurrentGeneration()) return;
+                            var batch = BatchTick(bytes, _clock.Tick);
+                            if (_clock.TickRate > 0 && batch > _clock.Tick) _clock.Observe(batch, _clock.TickRate, arrival);
+                        }
+                    }
+                    ReceiveCompactStateBatch(bytes, generation);
+                });
+            };
         }
 
         private void EnqueueIfCurrent(int generation, IGolemTransport transport, Action action)
@@ -743,10 +772,10 @@ namespace GolemEngine.Unity
                     {
                         return;
                     }
+                    ClearQueuedFrames();
+                    ResetSpace();
                 }
                 GolemUnityLog.LogDisconnect(info.Transport ?? "unknown", info);
-                ClearQueuedFrames();
-                ResetSpace();
                 DisconnectedEvent?.Invoke(info);
             });
         }
@@ -768,13 +797,22 @@ namespace GolemEngine.Unity
 
         private int ReplaceConnection(CancellationToken cancellationToken, bool resetAffinity)
         {
+            TryReplaceConnection(cancellationToken, resetAffinity, null, out var generation);
+            return generation;
+        }
+
+        private bool TryReplaceConnection(CancellationToken cancellationToken, bool resetAffinity,
+            int? expectedGeneration, out int generation)
+        {
             IGolemTransport active;
             IGolemTransport pending;
             CancellationTokenSource previous;
-            int generation;
             lock (_connectionGate)
             {
-                generation = ++_connectionGeneration;
+                generation = _connectionGeneration;
+                if (expectedGeneration.HasValue && expectedGeneration.Value != generation) return false;
+                generation = System.Threading.Interlocked.Increment(ref _connectionGeneration);
+                ClearQueuedFrames();
                 active = _transport;
                 pending = _pendingTransport;
                 previous = _connectionCts;
@@ -787,8 +825,8 @@ namespace GolemEngine.Unity
                     _stickyPlanKey = null;
                     _preferFallback = false;
                 }
+                ResetSpace();
             }
-            ResetSpace();
             previous?.Cancel();
             previous?.Dispose();
             if (pending != null && pending != active)
@@ -796,7 +834,7 @@ namespace GolemEngine.Unity
                 CloseTransport(pending);
             }
             CloseTransport(active);
-            return generation;
+            return true;
         }
 
         private CancellationToken ConnectionToken(int generation)
@@ -1311,10 +1349,46 @@ namespace GolemEngine.Unity
             _flushScheduled = false;
         }
 
-        private void HandleMessage(byte[] bytes)
+        private void HandleMessage(byte[] bytes) => HandleStream(bytes, ServerTickClock.NowMs, CurrentGeneration());
+
+        private void ObserveTick(byte[] bytes, double arrival, int generation)
+        {
+            var reader = new PbReader(bytes);
+            ulong tick = 0;
+            int rate = 0;
+            while (!reader.Done)
+            {
+                var tag = reader.Tag();
+                if (tag.Field == 1 && tag.Wire == 0) tick = reader.Uint64();
+                else if (tag.Field == 2 && tag.Wire == 0) rate = unchecked((int)reader.Uint32());
+                else reader.Skip(tag.Wire);
+            }
+            if (rate <= 0) return;
+            List<byte[]> held;
+            lock (_spaceGate)
+            {
+                if (generation != CurrentGeneration()) return;
+                _streamTick = tick;
+                if (rate != _clock.TickRate || tick >= _clock.Tick) _clock.Observe(tick, rate, arrival);
+                if (_spaceTransitionOpen || _heldBatches.Count == 0) return;
+                held = _heldBatches;
+                ClearSpaceTransitionLocked();
+            }
+            ReplayHeldBatches(held, generation);
+        }
+
+        private void ReplayHeldBatches(List<byte[]> held, int generation)
+        {
+            foreach (var batch in held)
+            {
+                if (generation != CurrentGeneration()) return;
+                ReceiveCompactStateBatch(batch, generation);
+            }
+        }
+
+        private void HandleStream(byte[] bytes, double arrival, int generation)
         {
             // Event handlers may disconnect or reconnect; later fields belong to the old connection.
-            var generation = CurrentGeneration();
             var reader = new PbReader(bytes);
             while (!reader.Done)
             {
@@ -1329,7 +1403,7 @@ namespace GolemEngine.Unity
                     switch (tag.Field)
                     {
                         case ServerMessageSpaceChangedField:
-                            ApplySpaceChanged(payload);
+                            ApplySpaceChanged(payload, generation);
                             break;
                         case ServerMessageSpaceSettledField:
                             ApplySpaceSettled(payload, generation);
@@ -1342,8 +1416,22 @@ namespace GolemEngine.Unity
                 }
                 switch (tag.Field)
                 {
+                    case 7 when tag.Wire == 2:
+                        ObserveTick(reader.Bytes(), arrival, generation);
+                        break;
                     case 1:
-                        Entities.ApplyUpdate(_decodeEntityUpdate(reader.Bytes()));
+                        var update = _decodeEntityUpdate(reader.Bytes());
+                        if (Entities is ITimedEntityManager timed)
+                        {
+                            ulong tick;
+                            lock (_spaceGate)
+                            {
+                                if (generation != CurrentGeneration()) return;
+                                tick = _streamTick;
+                            }
+                            timed.ApplyTimedUpdate(update, tick);
+                        }
+                        else if (generation == CurrentGeneration()) Entities.ApplyUpdate(update);
                         break;
                     case 2:
                         if (World != null && _decodeWorldUpdate != null)
@@ -1372,21 +1460,17 @@ namespace GolemEngine.Unity
             }
         }
 
-        private int CurrentGeneration()
-        {
-            lock (_connectionGate)
-            {
-                return _connectionGeneration;
-            }
-        }
+        // Called inside _spaceGate. Never acquire _connectionGate in the opposite order.
+        private int CurrentGeneration() => System.Threading.Volatile.Read(ref _connectionGeneration);
 
         /// <summary>Opens or supersedes a transition and raises <see cref="SpaceChanged"/> before the following frames.</summary>
-        private void ApplySpaceChanged(byte[] payload)
+        private void ApplySpaceChanged(byte[] payload, int generation)
         {
             DecodeSpaceChanged(payload, out var space, out var transition);
             uint oldSpace;
             lock (_spaceGate)
             {
+                if (generation != CurrentGeneration()) return;
                 _spaceTransitionOpen = true;
                 _spaceTransition = transition;
                 _currentTransition = transition;
@@ -1411,6 +1495,7 @@ namespace GolemEngine.Unity
             List<byte[]> held;
             lock (_spaceGate)
             {
+                if (generation != CurrentGeneration()) return;
                 if (!_spaceTransitionOpen || _spaceTransition != transition)
                 {
                     return;
@@ -1418,14 +1503,7 @@ namespace GolemEngine.Unity
                 held = _heldBatches;
                 ClearSpaceTransitionLocked();
             }
-            foreach (var batch in held)
-            {
-                if (generation != CurrentGeneration())
-                {
-                    return;
-                }
-                HandleCompactStateBatch(batch, generation);
-            }
+            ReplayHeldBatches(held, generation);
             IGolemTransport transport;
             lock (_connectionGate)
             {
@@ -1439,7 +1517,7 @@ namespace GolemEngine.Unity
                 }
                 catch (Exception)
                 {
-                    FailControlSend("space_ack_send_failed", "golem-unity: SpaceAck send failed");
+                    FailControlSend(generation, "space_ack_send_failed", "golem-unity: SpaceAck send failed");
                 }
             }
         }
@@ -1462,7 +1540,9 @@ namespace GolemEngine.Unity
             var overflow = false;
             lock (_spaceGate)
             {
-                if (_spaceTransitionOpen)
+                if (generation != CurrentGeneration()) return;
+                // Wait for a full-width epoch when the first datagram overtakes the clock.
+                if (_spaceTransitionOpen || (IsTimed(bytes) && _clock.TickRate == 0))
                 {
                     if (_heldBatches.Count >= MaxHeldSpaceTransitionBatches ||
                         _heldBytes + bytes.Length > MaxHeldSpaceTransitionBytes)
@@ -1480,7 +1560,7 @@ namespace GolemEngine.Unity
             if (overflow)
             {
                 FailConnection(
-                    "space_transition_overflow",
+                    generation, "space_transition_overflow",
                     new InvalidOperationException("golem-unity: datagram batches held during a space transition exceed the limit"),
                     GolemDisconnectPhase.Receive,
                     GolemDisconnectCategory.Protocol);
@@ -1493,25 +1573,21 @@ namespace GolemEngine.Unity
         /// Fails the connection after a SpaceAck or EntityResync control frame could not be sent. The transport's
         /// exception is not forwarded, since its text may repeat the connection URL.
         /// </summary>
-        private void FailControlSend(string reason, string message)
+        private void FailControlSend(int generation, string reason, string message)
         {
-            FailConnection(reason, new InvalidOperationException(message), GolemDisconnectPhase.Send, GolemDisconnectCategory.TransportBackend);
+            FailConnection(generation, reason, new InvalidOperationException(message), GolemDisconnectPhase.Send, GolemDisconnectCategory.TransportBackend);
         }
 
         /// <summary>Closes the established connection after a client protocol failure and reports it once.</summary>
-        private void FailConnection(string reason, Exception error, GolemDisconnectPhase phase, GolemDisconnectCategory category)
+        private void FailConnection(int generation, string reason, Exception error, GolemDisconnectPhase phase, GolemDisconnectCategory category)
         {
             string transportName;
             lock (_connectionGate)
             {
-                if (_transport == null)
-                {
-                    return;
-                }
+                if (_connectionGeneration != generation || _transport == null) return;
                 transportName = _connectedTransport;
             }
-            ClearQueuedFrames();
-            ReplaceConnection(default, resetAffinity: false);
+            if (!TryReplaceConnection(default, false, generation, out _)) return;
             var info = new GolemDisconnectInfo(
                 false,
                 reason: reason,
@@ -1535,6 +1611,8 @@ namespace GolemEngine.Unity
         {
             lock (_spaceGate)
             {
+                _streamTick = 0;
+                _clock.Reset();
                 _space = 0;
                 _currentTransition = 0;
                 ClearSpaceTransitionLocked();
@@ -1645,6 +1723,32 @@ namespace GolemEngine.Unity
             {
                 throw new InvalidOperationException("golem-unity: EntityManager does not support compact state updates; regenerate the C# client code");
             }
+            if (IsTimed(bytes))
+            {
+                var end = bytes.Length - 4;
+                var batch = BatchTick(bytes, ServerTick ?? 0);
+                for (int i = 0; i < end;)
+                {
+                    if (generation != CurrentGeneration() || end - i < 4) return;
+                    int age = bytes[i] * 256 + bytes[i + 1];
+                    int n = (bytes[i + 2] & (i == 0 ? 127 : 255)) * 256 + bytes[i + 3];
+                    i += 4;
+                    if (n == 0 || n > end - i) return;
+                    if (Entities is ITimedEntityManager timed)
+                    {
+                        var sample = age == 0 || age == 65535 || (ulong)age > batch ? 0 : batch - (ulong)age + 1;
+                        timed.ApplyTimedCompactUpdate(bytes, i, n, age == 0 ? 0 : batch, sample);
+                    }
+                    else
+                    {
+                        var record = new byte[n];
+                        Buffer.BlockCopy(bytes, i, record, 0, n);
+                        compactEntities.ApplyCompactUpdate(record);
+                    }
+                    i += n;
+                }
+                return;
+            }
             GolemDatagramProtocol.DecodeLengthPrefixedFrames(bytes, frame =>
             {
                 if (generation != CurrentGeneration())
@@ -1663,6 +1767,18 @@ namespace GolemEngine.Unity
                 }
                 compactEntities.ApplyCompactUpdate(frame);
             });
+        }
+
+        private static bool IsTimed(byte[] data) => data.Length >= 8 && (data[2] & 128) != 0;
+
+        private static ulong BatchTick(byte[] data, ulong anchor)
+        {
+            var i = data.Length - 4;
+            var low = (uint)(data[i] << 24 | data[i + 1] << 16 | data[i + 2] << 8 | data[i + 3]);
+            if (anchor == 0) return low;
+            var delta = unchecked((int)(low - (uint)anchor));
+            if (delta < 0 && (ulong)-(long)delta > anchor) return 0;
+            return unchecked(anchor + (ulong)delta);
         }
 
         private static int ClientPacketEntrySize(byte[] frame)

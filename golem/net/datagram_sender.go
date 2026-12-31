@@ -97,13 +97,28 @@ func (p *datagramProtocolState) encodeEventualItemInto(item eventualDatagramItem
 		for _, sf := range item.slabFrames {
 			totalLen += int(sf.Len)
 		}
+		if item.timed {
+			totalLen += netwire.MovementTrailerBytes
+		}
 		if totalLen > maxEventualStateDatagramPayloadBytes {
 			return nil, fmt.Errorf("golem/net: eventual state datagram payload size %d exceeds max %d", totalLen, maxEventualStateDatagramPayloadBytes)
 		}
 		packet, off := netwire.PrepareEventualPacket(dst, p.nextPacketSeq, p.recvPackets.Snapshot(), item.token, totalLen)
+		start := off
 		slab := item.slab
-		for _, sf := range item.slabFrames {
-			off += copy(packet[off:], slab[sf.Off:sf.Off+sf.Len])
+		if item.legacyProjection {
+			for _, sf := range item.slabFrames {
+				n := copy(packet[off:], slab[sf.Off:sf.Off+sf.Len])
+				netwire.SetMovementAge(packet[off:], 0)
+				off += n
+			}
+		} else {
+			for _, sf := range item.slabFrames {
+				off += copy(packet[off:], slab[sf.Off:sf.Off+sf.Len])
+			}
+			if item.timed {
+				netwire.FinishMovementBatch(packet[start:off], uint64(item.batchTick))
+			}
 		}
 		p.nextPacketSeq++
 		p.ackDirty = false

@@ -36,6 +36,7 @@ type inboundDispatcher struct {
 	// (dispatcher-only). It survives SpaceSettled; datagram event records
 	// tagged with an older transition (untagged ones count as 0) are dropped.
 	transition uint64
+	streamTick uint64 // stream ordering is independent of the latest datagram
 }
 
 // newInboundDispatcher creates a paused serialized inbound event dispatcher.
@@ -641,6 +642,14 @@ func (c *GameClient) dispatchInboundEvent(dispatcher *inboundDispatcher, event i
 	case inboundEventStream:
 		c.handleMessage(dispatcher, event.data)
 	case inboundEventCompactState:
+		if _, low, timed := netwire.SplitMovementBatch(event.data); timed {
+			// The first datagram may precede the full-width stream anchor.
+			if dispatcher.streamTick == 0 {
+				c.holdCompactStateBatch(dispatcher, event.data)
+				return
+			}
+			c.observeMovement(dispatcher, low)
+		}
 		if dispatcher.space.open {
 			c.holdCompactStateBatch(dispatcher, event.data)
 			return
@@ -671,12 +680,19 @@ func (c *GameClient) handleMessage(d *inboundDispatcher, data []byte) {
 			c.applyWorldCleared(decodeWorldCleared(msg.Payload))
 		case serverMessageServerTickField:
 			c.applyServerTick(d, msg.Payload)
+			if d.streamTick != 0 && !d.space.open && len(d.space.held) > 0 {
+				c.replayHeldBatches(d)
+			}
 		case serverMessageEntityField:
 			// Entity, world and event fields with an empty payload carry nothing.
 			if len(msg.Payload) > 0 && c.decodeEntity != nil && c.entities != nil {
 				update, err := c.decodeEntity(msg.Payload)
 				if err == nil {
-					c.entities.ApplyUpdate(update)
+					if timed, ok := c.entities.(TimedEntityManager); ok && d != nil {
+						timed.ApplyTimedUpdate(update, d.streamTick)
+					} else {
+						c.entities.ApplyUpdate(update)
+					}
 				} else {
 					c.setLastErr(err)
 				}
@@ -704,6 +720,10 @@ func (c *GameClient) handleMessage(d *inboundDispatcher, data []byte) {
 // one belong to a space the session already left and are dropped, as are
 // malformed event records.
 func (c *GameClient) handleCompactStateBatch(d *inboundDispatcher, data []byte) {
+	if frames, low, timed := netwire.SplitMovementBatch(data); timed {
+		c.applyMovementFrames(d, frames, low)
+		return
+	}
 	_ = decodeLengthPrefixedFrames(data, func(frame []byte) {
 		if d != nil && d.isDone() {
 			return

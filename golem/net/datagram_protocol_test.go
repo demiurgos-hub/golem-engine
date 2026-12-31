@@ -211,11 +211,10 @@ func TestDatagramProtocolEventualStateLossFeedback(t *testing.T) {
 
 func TestEventualQueueFIFOAndReuse(t *testing.T) {
 	var q eventualQueue
-	now := time.UnixMilli(0)
 	push := func(first, last uint64) {
 		t.Helper()
 		for token := first; token <= last; token++ {
-			if ok, closed, _ := q.pushOwned(token, []byte{byte(token)}, now); !ok || closed {
+			if ok, closed, _ := q.pushOwned(token, []byte{byte(token)}); !ok || closed {
 				t.Fatalf("rejected token %d", token)
 			}
 		}
@@ -235,7 +234,7 @@ func TestEventualQueueFIFOAndReuse(t *testing.T) {
 		t.Fatalf("length after partial drain = %d", q.len())
 	}
 	push(71, sendBufSize+40) // wrap, then grow with a nonzero head
-	if ok, closed, _ := q.pushOwned(999, nil, now); ok || closed {
+	if ok, closed, _ := q.pushOwned(999, nil); ok || closed {
 		t.Fatal("full queue should reject before closing")
 	}
 	pop(41, 41)

@@ -15,7 +15,7 @@ type tickStamp struct {
 // goroutine queues it, so every message on the stream follows the stamp of
 // the tick it was queued in (or, between ticks, of the last tick that
 // began). frame must not be modified afterwards. A nil frame stops stamping.
-// Datagrams are never stamped.
+// Negotiated movement datagrams carry their own frozen batch tick.
 func (l *Listener) SetTickStamp(tick uint64, frame []byte) {
 	if frame == nil {
 		l.tickStamp.Store(nil)

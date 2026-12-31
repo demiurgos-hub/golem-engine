@@ -61,6 +61,8 @@ type Worker struct {
 	*Server
 	transitBroadcast  sync.Map // assigned sessions detached from active input and replication
 	progress          workerProgress
+	movementEpoch     time.Time     // shared origin, immutable while running
+	movementStep      atomic.Uint64 // scheduled tick for this whole simulation step
 	arrivals          migrationQueue
 	relocations       []*migration
 	departures        []*migration
@@ -365,7 +367,17 @@ func (s *Server) runSimulations(ctx context.Context) (result error) {
 	defer g.snapshots.writers.Wait()
 	defer s.markLifecycleStopping()
 	results := make(chan error, len(g.workers))
+	interval := time.Second / time.Duration(s.config.TickRate)
+	start := time.Now()
+	if s.config.SendMovementSamples {
+		// Publish a full-width anchor before any Worker can send a timed batch.
+		s.tick = 1
+		s.beginServerTick()
+	}
 	for i, w := range g.workers {
+		if s.config.SendMovementSamples {
+			w.movementEpoch = start
+		}
 		run := func() { results <- w.run(ctx) }
 		if threads != nil {
 			threads.slots[i] <- run
@@ -373,8 +385,6 @@ func (s *Server) runSimulations(ctx context.Context) (result error) {
 			go run()
 		}
 	}
-	interval := time.Second / time.Duration(s.config.TickRate)
-	start := time.Now()
 	clock := time.NewTicker(interval)
 	defer clock.Stop()
 	var first error
@@ -405,7 +415,11 @@ func (w *Worker) run(ctx context.Context) error {
 	interval := time.Second / time.Duration(w.config.TickRate)
 	// Spread initial ticks across one period to avoid simultaneous network bursts.
 	phase := min(interval, 50*time.Millisecond) * time.Duration(w.id) / time.Duration(len(w.gateway.workers))
-	deadline := time.Now().Add(interval + phase)
+	start := w.movementEpoch
+	if start.IsZero() {
+		start = time.Now()
+	}
+	deadline := start.Add(interval + phase)
 	ticker := time.NewTimer(time.Until(deadline))
 	defer ticker.Stop()
 	for {
@@ -420,6 +434,11 @@ func (w *Worker) run(ctx context.Context) error {
 			// at most one tick due immediately, never a backlog to replay.
 			if lag := time.Since(deadline); lag >= interval {
 				deadline = deadline.Add(lag / interval * interval)
+			}
+			if w.config.SendMovementSamples {
+				// Phase stays below one period. Coalesced periods advance the
+				// sample clock by their actual number, independently of dispatch lag.
+				w.movementStep.Store(uint64(deadline.Sub(start)/interval) + 1)
 			}
 			err := w.step(interval.Seconds(), interval)
 			deadline = deadline.Add(interval)
@@ -504,6 +523,14 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 	s.stepCollision(dt)
 
 	s.reconcileNavigation()
+	// Freeze after replica intake and simulation. The parent clock may advance
+	// independently while a partitioned Worker packs or queues the batch.
+	s.movementBatch = s.MovementTick()
+	if !w.movementEpoch.IsZero() {
+		// A neighbour can publish a later step during a slow simulation.
+		// Use the common epoch at freeze time so every received sample fits.
+		s.movementBatch = max(s.movementBatch, uint64(time.Since(w.movementEpoch)/interval)+1)
+	}
 	if s.interest != nil {
 		if err := s.runInterestTick(); err != nil {
 			return err

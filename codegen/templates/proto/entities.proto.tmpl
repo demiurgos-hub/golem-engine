@@ -46,6 +46,11 @@ message EntityRemoved {
 }
 
 message EntityUpdate {
+{{- if $envelopes.Entity.Movement}}
+  // Transient network metadata. A zero mask marks a full baseline.
+  uint64 movement_mask = 2046;
+  uint64 movement_tick = 2047;
+{{- end}}
   oneof payload {
 {{- range $envelopes.Entity.Variants}}
     {{.MessageType}} {{.SnakeName}} = {{.Tag}};
@@ -144,7 +149,7 @@ message WorldCleared {
 // The server's tick and ticks per second (ServerConfig.SendServerTicks).
 // Starts the first reliable stream message of each tick, so every stream
 // message follows the tick it was queued in; also sent alone about once per
-// second. Datagrams carry no tick.
+// second. {{if $envelopes.Entity.Movement}}Negotiated movement batches carry a separate tick.{{else}}Datagrams carry no tick.{{end}}
 message ServerTick {
   uint64 tick = 1;
   uint32 tick_rate = 2;

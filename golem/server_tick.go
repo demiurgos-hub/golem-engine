@@ -1,5 +1,12 @@
 package golem
 
+import "github.com/demiurgos-hub/golem-engine/golem/registry"
+
+// AppendMovementTime appends transient timing to a generated network envelope.
+func AppendMovementTime(data []byte, tick, mask uint64) []byte {
+	return registry.AppendMovement(data, tick, mask)
+}
+
 // WireTick returns the latest tick published for client ServerTick frames.
 // It is safe to read from any goroutine and returns zero before publication
 // or when SendServerTicks is off. Ordinary servers publish their simulation
@@ -11,6 +18,21 @@ func (s *Server) WireTick() uint64 {
 		return 0
 	}
 	return s.listener.WireTick()
+}
+
+// MovementTick is the authoritative wire time for generated movement writes.
+// A partitioned Worker uses its scheduled step in the shared wire clock
+// domain, including during long steps. Disabled timing returns zero.
+func (s *Server) MovementTick() uint64 {
+	if s == nil || !s.config.SendMovementSamples {
+		return 0
+	}
+	if s.worker != nil && s.worker.partition != nil {
+		if step := s.worker.movementStep.Load(); step != 0 {
+			return step
+		}
+	}
+	return s.WireTick()
 }
 
 // WireTick reads the Server's shared client clock, including across handoffs.

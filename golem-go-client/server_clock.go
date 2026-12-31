@@ -192,17 +192,20 @@ func (c *GameClient) applyServerTick(d *inboundDispatcher, payload []byte) {
 	now := c.now()
 	c.mu.Lock()
 	if c.inbound == d {
-		c.serverClock.Observe(tick, rate, now)
+		if rate > 0 && d != nil {
+			d.streamTick = tick
+		}
+		if !c.serverClock.known || rate != c.serverClock.rate || tick >= c.serverClock.tick {
+			c.serverClock.Observe(tick, rate, now)
+		}
 	}
 	c.mu.Unlock()
 }
 
-// ServerTick returns the tick of the last ServerTick received, and false
+// ServerTick returns the latest received clock tick, and false
 // before one arrived. A server with ServerConfig.SendServerTicks starts the
-// first reliable stream message of each tick with that tick, so while an
-// entity update, world update or event from the stream applies, this is the
-// tick the server queued it in. Datagrams carry no tick: compact state and
-// datagram-lane events apply under the last tick seen on the stream. Idle
+// first reliable stream message of each tick with that tick. Timed movement
+// batches also advance the clock. Use OnMovement for a sample's own time. Idle
 // sessions get the tick about once per second. It resets on connect and
 // disconnect, and stays false for servers that do not send ticks.
 func (c *GameClient) ServerTick() (uint64, bool) {

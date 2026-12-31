@@ -30,17 +30,31 @@ type pendingResync struct {
 	retries  int
 }
 
+{{if .HasMovement}}
+// MovementUpdate describes the just-applied state. Timed baselines continue history. A zero SampleTick resets it.
+type MovementUpdate struct {
+	SampleTick, BatchTick, ChangedMask uint64
+	Baseline bool
+}
+type heldMovement struct { data []byte; timing MovementUpdate }
+
+// OnMovement receives a coherent entity after applying a movement sample.
+func (m *EntityManager) OnMovement(fn func(SyncedEntity,MovementUpdate)) { m.onMovement=fn }
+{{end}}
 // EntityManager manages synced entities and dispatches incoming EntityUpdate messages.
 type EntityManager struct {
 	entities      map[int64]SyncedEntity
 	lastRevisions map[int64]uint64
-	heldCompact   map[int64][][]byte // compact records that arrived before their entity's spawn
+	heldCompact   map[int64][]{{if .HasMovement}}heldMovement{{else}}[]byte{{end}} // compact records that arrived before their entity's spawn
 	heldOrder     []int64            // IDs with held records, in the order their first record was held
 	heldCount     int
 	clearEpoch    uint64 // advanced by Clear so a callback that clears stops a replay
 	pendingResync map[int64]pendingResync
 	onSpawn       func(SyncedEntity)
 	onUpdate      func(SyncedEntity)
+{{- if .HasMovement}}
+	onMovement func(SyncedEntity,MovementUpdate)
+{{- end}}
 	onRemove      func(int64)
 	onResync      func(int64)
 {{- range .Entities}}
@@ -130,15 +144,26 @@ func (m *EntityManager) ApplyUpdate(update any) {
 
 // ApplyEntityUpdate processes a typed EntityUpdate from the server.
 func (m *EntityManager) ApplyEntityUpdate(update *EntityUpdate) {
+{{- if .HasMovement}}
+	m.applyTimed(update,0)
+}
+
+// ApplyTimedUpdate applies stream metadata from the same ordered batch.
+func (m *EntityManager) ApplyTimedUpdate(update any,batch uint64) {
+	if u,ok:=update.(*EntityUpdate);ok { m.applyTimed(u,batch) }
+}
+
+func (m *EntityManager) applyTimed(update *EntityUpdate,batch uint64) {
+{{- end}}
 	if update == nil {
 		return
 	}
 	switch p := update.Payload.(type) {
 {{- range .Entities}}
 	case *EntityUpdate_{{.Name}}State:
-		m.applyState{{.Name}}(p.{{.Name}}State)
+		m.applyState{{.Name}}(p.{{.Name}}State{{if .MovementMask}},MovementUpdate{SampleTick:update.MovementTick,BatchTick:batch,Baseline:true}{{end}})
 	case *EntityUpdate_{{.Name}}Delta:
-		m.applyDelta{{.Name}}(p.{{.Name}}Delta)
+		m.applyDelta{{.Name}}(p.{{.Name}}Delta{{if .MovementMask}},MovementUpdate{SampleTick:update.MovementTick,BatchTick:batch,ChangedMask:update.MovementMask}{{end}})
 {{- end}}
 	case *EntityUpdate_EntityRemoved:
 		if p.EntityRemoved == nil {
@@ -161,6 +186,17 @@ func (m *EntityManager) ApplyEntityUpdate(update *EntityUpdate) {
 // can overtake the reliable stream that carries the spawn. Held records newer
 // than the spawn are applied right after it.
 func (m *EntityManager) ApplyCompactUpdate(frame []byte) {
+{{- if .HasMovement}}
+	m.applyCompact(frame, MovementUpdate{})
+}
+
+// ApplyTimedCompactUpdate applies a compact record with its original sample time.
+func (m *EntityManager) ApplyTimedCompactUpdate(frame []byte,batch,sample uint64) {
+	m.applyCompact(frame, MovementUpdate{BatchTick:batch,SampleTick:sample})
+}
+
+func (m *EntityManager) applyCompact(frame []byte,timing MovementUpdate) {
+{{- end}}
 	r := pb.NewReader(frame)
 	id := r.Int64()
 	revision := r.Uint64()
@@ -170,7 +206,7 @@ func (m *EntityManager) ApplyCompactUpdate(frame []byte) {
 	}
 	entity := m.entities[id]
 	if entity == nil {
-		m.holdCompact(id, frame)
+		m.holdCompact(id, frame{{if .HasMovement}},timing{{end}})
 		return
 	}
 	body := r.Remaining()
@@ -183,7 +219,8 @@ func (m *EntityManager) ApplyCompactUpdate(frame []byte) {
 		}
 		d.EntityId = id
 		d.Revision = revision
-		m.applyDelta{{.Name}}(d)
+		{{if .MovementMask}}timing.ChangedMask=mask
+		{{end}}m.applyDelta{{.Name}}(d{{if .MovementMask}},timing{{end}})
 {{- end}}
 	}
 }
@@ -204,9 +241,9 @@ func (m *EntityManager) removeEntity(id int64) {
 
 // holdCompact keeps a copy of frame until id spawns. At the cap it evicts every
 // record of the entity held longest and reports that entity for a resync.
-func (m *EntityManager) holdCompact(id int64, frame []byte) {
+func (m *EntityManager) holdCompact(id int64, frame []byte{{if .HasMovement}},timing MovementUpdate{{end}}) {
 	if m.heldCompact == nil {
-		m.heldCompact = make(map[int64][][]byte)
+		m.heldCompact = make(map[int64][]{{if .HasMovement}}heldMovement{{else}}[]byte{{end}})
 	}
 	epoch := m.clearEpoch
 	for m.heldCount >= maxHeldCompactUpdates && len(m.heldOrder) > 0 {
@@ -229,15 +266,15 @@ func (m *EntityManager) holdCompact(id int64, frame []byte) {
 	if _, ok := m.heldCompact[id]; !ok {
 		m.heldOrder = append(m.heldOrder, id)
 	}
-	m.heldCompact[id] = append(m.heldCompact[id], append([]byte(nil), frame...))
+	m.heldCompact[id] = append(m.heldCompact[id], {{if .HasMovement}}heldMovement{append([]byte(nil), frame...),timing}{{else}}append([]byte(nil), frame...){{end}})
 	m.heldCount++
 }
 
 // heldRevision returns the newest revision among held compact records.
-func heldRevision(held [][]byte) uint64 {
+func heldRevision(held []{{if .HasMovement}}heldMovement{{else}}[]byte{{end}}) uint64 {
 	var newest uint64
 	for _, frame := range held {
-		r := pb.NewReader(frame)
+		r := pb.NewReader(frame{{if .HasMovement}}.data{{end}})
 		r.Int64()
 		newest = max(newest, r.Uint64())
 	}
@@ -302,7 +339,7 @@ func (m *EntityManager) replayHeldCompact(id int64) {
 		if m.clearEpoch != epoch {
 			return
 		}
-		m.ApplyCompactUpdate(frame)
+		{{if .HasMovement}}m.applyCompact(frame.data,frame.timing){{else}}m.ApplyCompactUpdate(frame){{end}}
 	}
 }
 
@@ -312,7 +349,7 @@ func (m *EntityManager) isStale(entityID int64, revision uint64) bool {
 }
 {{range .Entities}}
 
-func (m *EntityManager) applyState{{.Name}}(st *{{.Name}}State) {
+func (m *EntityManager) applyState{{.Name}}(st *{{.Name}}State{{if .MovementMask}},timing MovementUpdate{{end}}) {
 	if st == nil {
 		return
 	}
@@ -339,17 +376,25 @@ func (m *EntityManager) applyState{{.Name}}(st *{{.Name}}State) {
 		if m.onSpawn != nil {
 			m.onSpawn(entity)
 		}
-		if m.clearEpoch == epoch {
+		{{if .MovementMask}}if m.clearEpoch==epoch && m.onMovement!=nil {m.onMovement(entity,timing)}
+		{{end}}if m.clearEpoch == epoch {
 			m.replayHeldCompact(id)
 		}
 		return
 	}
+{{- if .MovementMask}}
+	if m.onMovement != nil {
+		epoch := m.clearEpoch
+		m.onMovement(entity, timing)
+		if m.clearEpoch != epoch { return }
+	}
+{{- end}}
 	if m.onUpdate != nil {
 		m.onUpdate(entity)
 	}
 }
 
-func (m *EntityManager) applyDelta{{.Name}}(d *{{.Name}}Delta) {
+func (m *EntityManager) applyDelta{{.Name}}(d *{{.Name}}Delta{{if .MovementMask}},timing MovementUpdate{{end}}) {
 	if d == nil {
 		return
 	}
@@ -364,6 +409,22 @@ func (m *EntityManager) applyDelta{{.Name}}(d *{{.Name}}Delta) {
 	}
 	entity.ApplyDelta(d)
 	m.lastRevisions[id] = revision
+{{- if .MovementMask}}
+	if m.onMovement != nil {
+		if timing.ChangedMask == 0 {
+			// Legacy stream deltas have no mask. Recover it from presence.
+{{- range .WireLayout.Delta}}{{if .Optional}}
+			if d.{{.GoName}} != nil { timing.ChangedMask |= 1 << {{.BitIndex}} }
+{{- end}}{{end}}
+		}
+		if timing.ChangedMask & {{.MovementMask}} != 0 {
+			epoch := m.clearEpoch
+			timing.Baseline = timing.SampleTick == 0
+			m.onMovement(entity, timing)
+			if m.clearEpoch != epoch { return }
+		}
+	}
+{{- end}}
 	if m.onUpdate != nil {
 		m.onUpdate(entity)
 	}

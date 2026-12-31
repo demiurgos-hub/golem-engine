@@ -7,6 +7,49 @@ import("testing";"reflect"; "github.com/demiurgos-hub/golem-engine/golem-go-clie
 type hookedActor struct { *SyncedActor; remove func() }
 func (a *hookedActor) OnSpawn() {}
 func (a *hookedActor) OnRemove() { a.remove() }
+func TestMovementWithoutStreamMask(t *testing.T) {
+ m:=NewEntityManager()
+ m.ApplyEntityUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorState{ActorState:&ActorState{EntityId:7,Revision:1,PosX:9}}})
+ var seen []MovementUpdate
+ m.OnMovement(func(e SyncedEntity,u MovementUpdate){
+  if e.(*SyncedActor).PosX()!=0 { t.Fatal("pose was not applied") }
+  seen=append(seen,u)
+ })
+ for _,tick:=range []uint64{0,15} {
+  for _,body:=range [][]byte{{8,7,21,0,0,0,0,192,62,2},{8,7,32,0,192,62,2}} {
+   var d ActorDelta
+   if err:=d.Unmarshal(body); err!=nil { t.Fatal(err) }
+   m.ApplyTimedUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorDelta{ActorDelta:&d},MovementTick:tick},16)
+  }
+ }
+ if !reflect.DeepEqual(seen,[]MovementUpdate{{0,16,1,true},{15,16,1,false}}){t.Fatal(seen)}
+}
+func TestMovementReplay(t *testing.T) {
+ m:=NewEntityManager()
+ var seen []MovementUpdate
+ m.OnMovement(func(_ SyncedEntity,u MovementUpdate){seen=append(seen,u)})
+ m.ApplyTimedCompactUpdate([]byte{7,2,1,21,0,0,128,63},12,11)
+ m.ApplyTimedUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorState{ActorState:&ActorState{EntityId:7,Revision:1}},MovementTick:8},10)
+ m.ApplyTimedCompactUpdate([]byte{7,1,1},13,12)
+ if !reflect.DeepEqual(seen,[]MovementUpdate{{8,10,0,true},{11,12,1,false}}){t.Fatal(seen)}
+ m.ApplyCompactUpdate([]byte{7,3,1})
+ m.ApplyCompactUpdate([]byte{7,4,4})
+ m.ApplyTimedCompactUpdate([]byte{7,5,1},0,0)
+ m.ApplyTimedUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorDelta{ActorDelta:&ActorDelta{EntityId:7,Revision:6}},MovementTick:15,MovementMask:1},16)
+ if !reflect.DeepEqual(seen[2:],[]MovementUpdate{{0,0,1,true},{0,0,1,true},{15,16,1,false}}){t.Fatal(seen)}
+ m.OnUpdate(func(SyncedEntity){t.Fatal("update after clear")})
+ m.OnMovement(func(SyncedEntity,MovementUpdate){m.Clear()})
+ m.ApplyCompactUpdate([]byte{7,7,1})
+ if m.Get(7)!=nil {t.Fatal("clear skipped")}
+ m.ApplyTimedCompactUpdate([]byte{7,9,1},10,9)
+ m.ApplyTimedCompactUpdate([]byte{7,10,1},11,10)
+ m.OnMovement(func(_ SyncedEntity,u MovementUpdate){
+  if u.SampleTick==9 {m.Clear()}
+  if u.SampleTick==10 {t.Fatal("replayed after clear")}
+ })
+ m.ApplyTimedUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorState{ActorState:&ActorState{EntityId:7,Revision:8}},MovementTick:8},10)
+ if m.Get(7)!=nil {t.Fatal("replay did not clear")}
+}
 func TestManagerLifecycle(t *testing.T) {
  m:=NewEntityManager(); var order []string
  m.RegisterActor(func(id int64) ActorClientEntity { return &hookedActor{NewSyncedActor(id),func(){if m.Get(id)!=nil {t.Fatal("membership during lifecycle")}; order=append(order,"hook")}} })
@@ -17,7 +60,7 @@ func TestManagerLifecycle(t *testing.T) {
  if !reflect.DeepEqual(order,[]string{"hook","listener"}) {t.Fatal(order)}
  remove(7,8);state(7,7);if m.Get(7)!=nil||len(order)!=2 {t.Fatal("tombstone")};state(7,8)
  updates:=0;m.OnUpdate(func(SyncedEntity){updates++})
- m.applyDeltaActor(&ActorDelta{EntityId:7,Revision:9});if len(m.Get(7).(*hookedActor).Items())!=1 {t.Fatal("absent collection")}
+ m.ApplyEntityUpdate(&EntityUpdate{Payload:&EntityUpdate_ActorDelta{ActorDelta:&ActorDelta{EntityId:7,Revision:9}}});if len(m.Get(7).(*hookedActor).Items())!=1 {t.Fatal("absent collection")}
  compact:=func(id int64,rev,mask uint64,body []byte){m.ApplyCompactUpdate((&pb.Writer{}).Int64(id).Uint64(rev).Uint64(mask).Raw(body).Finish())}
  compact(7,10,1,(&ActorDelta{EntityId:99,Revision:99,Items:[]Item{}}).Marshal())
  if updates!=2||m.Get(7).(*hookedActor).Revision()!=10||len(m.Get(7).(*hookedActor).Items())!=0 {t.Fatal("compact parity/header/presence")}
@@ -130,6 +173,39 @@ import { EntityManager } from './out/EntityManager.js';
 import { SyncedActor } from './out/ActorSynced.js';
 import { ActorState, ActorDelta } from './out/entities_pb.js';
 import { PbWriter } from 'golem-engine';
+{
+ const m = new EntityManager(), calls = [];
+ m.applyUpdate({actorState:Object.assign(new ActorState(),{entityId:7,revision:1,posX:9})});
+ m.onMovement((e,...args)=>calls.push([e.posX,...args]));
+ for(const movementTick of [0,15])
+   for(const body of [[8,7,21,0,0,0,0,192,62,2],[8,7,32,0,192,62,2]])
+     m.applyTimedUpdate({actorDelta:ActorDelta.decode(Uint8Array.from(body)),movementTick,movementMask:0n},16);
+ assert.deepEqual(calls,[[0,0,16,1n,true],[0,15,16,1n,false]]);
+}
+const timed = new EntityManager(), seen = [];
+timed.onMovement((entity, ...args)=>seen.push([entity.posX, ...args]));
+timed.applyTimedCompactUpdate(Uint8Array.of(7,2,1,21,0,0,128,63),12,11);
+timed.applyTimedUpdate({actorState:Object.assign(new ActorState(),{entityId:7,revision:1,posX:0}),movementTick:8},10);
+timed.applyTimedCompactUpdate(Uint8Array.of(7,1,1),13,12);
+assert.deepEqual(seen,[[0,8,10,0n,true],[1,11,12,1n,false]]);
+timed.applyCompactUpdate(Uint8Array.of(7,3,1));
+timed.applyCompactUpdate(Uint8Array.of(7,4,4));
+timed.applyTimedCompactUpdate(Uint8Array.of(7,5,1),0,0);
+timed.applyTimedUpdate({actorDelta:Object.assign(new ActorDelta(),{entityId:7,revision:6}),movementTick:15,movementMask:1n},16);
+timed.applyTimedCompactUpdate(Uint8Array.of(7,7,129,128,128,128,128,128,128,128,128,1),18,17);
+assert.deepEqual(seen.slice(2),[[1,0,0,1n,true],[1,0,0,1n,true],[1,15,16,1n,false],[1,17,18,(1n<<63n)|1n,false]]);
+timed.onMovement(()=>timed.clear());
+timed.onMovement(()=>assert.fail("second movement after clear"));
+timed.onUpdate(()=>assert.fail("update after clear"));
+timed.applyCompactUpdate(Uint8Array.of(7,8,1));
+assert.equal(timed.get(7),undefined);
+const clearing = new EntityManager();
+clearing.applyTimedCompactUpdate(Uint8Array.of(7,9,1),10,9);
+clearing.applyTimedCompactUpdate(Uint8Array.of(7,10,1),11,10);
+clearing.onMovement((e,s)=>{ if(s===9) clearing.clear(); assert.notEqual(s,10); });
+clearing.onUpdate(()=>assert.fail("update during cleared replay"));
+clearing.applyTimedUpdate({actorState:Object.assign(new ActorState(),{entityId:7,revision:8}),movementTick:8},10);
+assert.equal(clearing.get(7),undefined);
 const m = new EntityManager(); let order = [];
 class Actor extends SyncedActor { onRemove() { assert.equal(m.get(this.entityId),undefined); order.push('hook'); } }
 m.registerActor(Actor);
@@ -219,6 +295,40 @@ static class ManagerContract {
  class Actor : SyncedActor, IEntityLifecycle { public Action Remove; public Actor(long id,Action remove):base(id){Remove=remove;} public void OnSpawn(){} public void OnRemove(){Remove();} }
  static void Check(bool value,string message){if(!value)throw new Exception(message);}
  public static void Run(){
+ var legacy=new EntityManager();
+ legacy.ApplyUpdate(new EntityUpdate{ActorState=new ActorState{EntityId=7,Revision=1,PosX=9}});
+ var calls=new List<(float,ulong,ulong,ulong,bool)>();
+ legacy.OnMovement((e,s,b,mask,baseline)=>calls.Add((((SyncedActor)e).PosX,s,b,mask,baseline)));
+ foreach(ulong tick in new ulong[]{0,15})
+  foreach(var body in new[]{new byte[]{8,7,21,0,0,0,0,192,62,2},new byte[]{8,7,32,0,192,62,2}})
+   legacy.ApplyTimedUpdate(new EntityUpdate{ActorDelta=ActorDelta.Decode(body),MovementTick=tick},16);
+ Check(calls.Count==2 && calls[0]==(0f,0UL,16UL,1UL,true) && calls[1]==(0f,15UL,16UL,1UL,false),"legacy field presence");
+ var timed=new EntityManager();
+ var seen=new List<(float,ulong,ulong,ulong,bool)>();
+ timed.OnMovement((e,s,b,mask,baseline)=>seen.Add((((SyncedActor)e).PosX,s,b,mask,baseline)));
+ timed.ApplyTimedCompactUpdate(new byte[]{99,7,2,1,21,0,0,128,63,255},1,8,12,11);
+ timed.ApplyTimedUpdate(new EntityUpdate{ActorState=new ActorState{EntityId=7,Revision=1},MovementTick=8},10);
+ // A malformed float must stop at the record end even if the next record has enough bytes.
+ bool truncated=false;
+ try { timed.ApplyTimedCompactUpdate(new byte[]{7,3,1,21,0,0,128,63},0,5,13,12); }
+ catch (InvalidOperationException) { truncated=true; }
+ Check(truncated,"cross-record read");
+ timed.ApplyTimedCompactUpdate(new byte[]{7,1,1},0,3,13,12);
+ Check(seen.Count==2 && seen[0]==(0f,8UL,10UL,0UL,true) && seen[1]==(1f,11UL,12UL,1UL,false),"timed replay");
+ timed.ApplyCompactUpdate(new byte[]{7,3,1});
+ timed.ApplyCompactUpdate(new byte[]{7,4,4});
+ timed.ApplyTimedCompactUpdate(new byte[]{7,5,1},0,3,0,0);
+ timed.ApplyTimedUpdate(new EntityUpdate{ActorDelta=new ActorDelta{EntityId=7,Revision=6},MovementTick=15,MovementMask=1},16);
+ Check(seen.Count==5 && seen[2]==(1f,0UL,0UL,1UL,true) && seen[3]==seen[2] && seen[4]==(1f,15UL,16UL,1UL,false),"fallback");
+ timed.OnMovement((e,s,b,mask,baseline)=>timed.Clear());
+ timed.OnUpdate(_=>throw new Exception("update after clear"));
+ timed.ApplyCompactUpdate(new byte[]{7,7,1});
+ Check(timed.Get(7)==null,"clear skipped");
+ timed.ApplyTimedCompactUpdate(new byte[]{7,9,1},0,3,10,9);
+ timed.ApplyTimedCompactUpdate(new byte[]{7,10,1},0,3,11,10);
+ timed.OnMovement((e,s,b,mask,baseline)=>{if(s==9) timed.Clear();Check(s!=10,"replayed after clear");});
+ timed.ApplyTimedUpdate(new EntityUpdate{ActorState=new ActorState{EntityId=7,Revision=8},MovementTick=8},10);
+ Check(timed.Get(7)==null,"replay did not clear");
  var m=new EntityManager();var order=new List<string>();
  m.RegisterActor(id=>new Actor(id,()=>{Check(m.Get(id)==null,"membership during hook");order.Add("hook");}));
  m.OnRemove(id=>{Check(m.Get(id)==null,"membership during notification");order.Add("listener");});

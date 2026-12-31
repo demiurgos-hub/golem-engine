@@ -20,3 +20,5 @@ This standard-library-only package owns the shared Go wire representation and pu
 **Endpoint responsibilities:** do not move goroutines, locks, queue overflow, close policy, callback dispatch, retry/TTL scheduling, or ACK deadline consumption into this package. Server early ACK-loss detection and client timer retries intentionally differ. The server deduplicates unordered message IDs only; the client deduplicates IDs across both reliable lanes. Keep those differences explicit and covered by endpoint tests. ACK coalescing starts on first pending receipt; ordered gaps expire strictly after three seconds, including client idle scheduler ticks.
 
 The single-chunk budget in golem/net/payload.go must conservatively cover both transports and their framing overhead. Mixed, oversized or owner-specific batches require normal validation and chunk accounting.
+
+Timed movement v1 keeps the eventual lane and token. Compact prefixes use big-endian age+1 then length (two bytes each). Zero age code means absent, 65535 means reset. Bit 15 of the first length marks a trailing uint32 batch tick. Other lanes and raw payloads are unchanged.

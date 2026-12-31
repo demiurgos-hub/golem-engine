@@ -1,0 +1,186 @@
+package server
+
+import (
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/demiurgos-hub/golem-engine/golem"
+)
+
+type wrapper struct{ *SyncedMover }
+
+func processCPU() int64 {
+	var u syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
+		panic(err)
+	}
+	return u.Utime.Nano() + u.Stime.Nano()
+}
+
+func benchWorld(t testing.TB, n int, path string, ackTicks int, loss float64) (*golem.MovementBenchDriver, []*SyncedMover) {
+	t.Helper()
+	cfg := golem.ServerConfig{TickRate: 60, CellSize: 8, Transport: golem.TransportWebTransport, StateUpdateLane: golem.StateUpdateLaneDatagram, SendServerTicks: clock}
+	configure(&cfg)
+	s, _ := NewServer(cfg)
+	movers := make([]*SyncedMover, n)
+	for i := range movers {
+		e := new(SyncedMover)
+		e.ApplyState(&MoverState{EntityId: int64(65536 + i), Revision: 65536})
+		movers[i] = e
+		var entity golem.Entity = e
+		if path == "wrapped" {
+			entity = &wrapper{e}
+		}
+		if err := s.CreateEntity(entity); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return golem.NewMovementBenchDriver(s, timed, mixed, ackTicks, loss), movers
+}
+
+func TestMovementBenchRecovery(t *testing.T) {
+	if !hasPadding {
+		t.Skip("requires --oversized-field")
+	}
+	for _, path := range []string{"direct", "wrapped"} {
+		for _, delay := range []int{0, 4} {
+			d, movers := benchWorld(t, 4, path, delay, 0)
+			d.Report(60, func() {})
+			// Only one mover changes, so one packet per peer proves recovery.
+			e := movers[3]
+			for tick := range 24 {
+				packets, _ := d.Report(60, func() {
+					e.SetYaw(float32(tick + 1))
+					if tick%12 == 0 {
+						setPadding(e, make([]byte, 1200+tick))
+					}
+				})
+				wantACKs, wantPackets := 4*(tick/12), 0
+				if tick%12 >= delay {
+					wantACKs += 4
+					if tick%12 != 0 {
+						wantPackets = 4
+					}
+				}
+				if d.RefreshACKs != wantACKs || packets != wantPackets {
+					t.Fatalf("%s delay %d tick %d: receipts %d/%d packets %d/%d", path, delay, tick, d.RefreshACKs, wantACKs, packets, wantPackets)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkGenerated(b *testing.B) {
+	ackTicks := 0
+	if v := os.Getenv("GOLEM_ACK_TICKS"); v != "" {
+		var err error
+		ackTicks, err = strconv.Atoi(v)
+		if err != nil || ackTicks < 0 || ackTicks > 60 {
+			b.Fatal("GOLEM_ACK_TICKS must be 0..60")
+		}
+	}
+	sparse := os.Getenv("GOLEM_SPARSE") == "1"
+	oversized := os.Getenv("GOLEM_OVERSIZED") == "1"
+	if oversized && !hasPadding {
+		b.Fatal("oversized reports require --oversized-field")
+	}
+	var loss float64
+	if v := os.Getenv("GOLEM_LOSS_PERCENT"); v != "" {
+		var err error
+		loss, err = strconv.ParseFloat(v, 64)
+		if err != nil || !(loss >= 0 && loss <= 100) {
+			b.Fatal("GOLEM_LOSS_PERCENT must be 0..100")
+		}
+	}
+	for _, path := range []string{"direct", "wrapped"} {
+		for _, hz := range []int{20, 60} {
+			for _, n := range []int{50, 100, 200} {
+				b.Run(fmt.Sprintf("%s/%dHz/%d", path, hz, n), func(b *testing.B) {
+					d, movers := benchWorld(b, n, path, ackTicks, loss)
+					x := float32(1)
+					report := 0
+					padding := [2][]byte{make([]byte, 1200), make([]byte, 1201)}
+					move := func() {
+						report++
+						x = 3 - x
+						for i, e := range movers {
+							e.SetPosition3D(x, x, x)
+							// The fallback probe repeats its whole movement mask so
+							// the first report after a receipt can use a datagram.
+							if !sparse || i == n-1 || (i+report)%3 == 0 {
+								e.SetYaw(x)
+							}
+							if sparse && i != n-1 && (i+report)%5 == 0 {
+								e.SetA(x)
+							}
+						}
+						if oversized && report%20 == 0 {
+							setPadding(movers[n-1], padding[(report/20)%2])
+						}
+					}
+					for range max(64, ackTicks+8) {
+						d.Report(hz, move)
+					}
+					packets, bytes := d.Report(hz, move)
+					want := (n + 35) / 36
+					timedPeers := 0
+					if timed {
+						timedPeers = 4
+					}
+					if mixed {
+						timedPeers = 2
+					}
+					if !sparse && !oversized && loss == 0 && (packets != 4*want || bytes != 4*(n*32+want*30)+4*want*timedPeers) {
+						b.Fatalf("unexpected packing %d %d", packets, bytes)
+					}
+					if ackTicks > 60/hz && d.MaskBuilds() == 0 && loss == 0 {
+						b.Fatal("missing overlap")
+					}
+					indexes := d.MaskBuilds()
+					d.StreamBytes, d.Lost, d.RefreshACKs = 0, 0, 0
+					b.ReportAllocs()
+					b.ResetTimer()
+					startCPU := processCPU()
+					packets, bytes = 0, 0
+					for i := 0; i < b.N; i++ {
+						p, l := d.Report(hz, move)
+						packets += p
+						bytes += l
+					}
+					cpu := processCPU() - startCPU
+					b.StopTimer()
+					if oversized && loss == 0 && ackTicks < 20*60/hz && b.N%20 == 0 && d.RefreshACKs != 4*(b.N/20) {
+						b.Fatalf("expected one receipt per fallback per peer, got %d in %d reports", d.RefreshACKs, b.N)
+					}
+					b.ReportMetric(float64(cpu)/float64(b.N), "cpu-ns/op")
+					b.ReportMetric(float64(d.MaskBuilds()-indexes)/float64(b.N), "indexes/op")
+					b.ReportMetric(float64(d.StreamBytes*hz)/float64(b.N*4), "stream-B/s/client")
+					b.ReportMetric(float64(d.RefreshACKs)/float64(b.N*4), "refresh-acks/op/client")
+					b.ReportMetric(100*float64(d.Lost)/float64(packets), "loss-%")
+					b.ReportMetric(float64(unsafe.Sizeof(SyncedMover{})), "B/entity")
+					b.ReportMetric(float64(bytes*hz)/float64(b.N*4), "B/s/client")
+					b.ReportMetric(float64(packets*hz)/float64(b.N*4), "packets/s/client")
+					if os.Getenv("GOLEM_REPORT_LATENCY") == "1" {
+						// Time a separate pass so the per-report clock stays outside ns/op.
+						samples := make([]time.Duration, 10000)
+						for i := range samples {
+							start := time.Now()
+							d.Report(hz, move)
+							samples[i] = time.Since(start)
+						}
+						slices.Sort(samples)
+						for _, p := range []int{50, 95, 99} {
+							b.ReportMetric(float64(samples[p*len(samples)/100-1]), fmt.Sprintf("p%d-ns", p))
+						}
+					}
+				})
+			}
+		}
+	}
+}

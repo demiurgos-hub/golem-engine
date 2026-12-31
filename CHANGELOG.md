@@ -8,6 +8,12 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Smooth remote motion in Go, JS and Unity with `PlaybackClock`, `MovementSample` and `MovementInterpolator`. Use one clock for a group of entities with the same reporting interval. Each entity keeps its own 16-sample history with velocity-aware interpolation and at most 50 ms of extrapolation. Pass movement callbacks to `PlaybackClock.Apply` to preserve timed refreshes, smooth starts and stops and preserve motion through brief packet loss. A late first timed step blends from the last rendered pose after an untimed spawn. Repeated late reports build headroom gradually so one delayed packet cannot freeze the group.
+
+- Use the Unity server tick clock and generated `OnMovement` / `onMovement` callbacks in C#, Go and JavaScript. Append `golem_movement=1` to the WebTransport URL for compact timing. Other clients keep legacy datagram framing. When movement changes without timing, the callback reports a zero sample tick. Timed full states preserve playback history. Early timed datagrams wait for a server clock anchor even across a space change. Unity discards pending clock and movement updates from a superseded connection.
+
+- Declare `movement_sample: [yaw, moving]` (or `[]` for position alone) on an entity and enable `ServerConfig.SendMovementSamples` for authoritative movement timing. Regenerate bindings together. The optional reliable metadata uses EntityUpdate tags 2046 and 2047. Partitioned Workers use scheduled step time and keep movement ticks nondecreasing across handoffs. Enabling ticks preserves parallel stream submission. Save data and schema fingerprints are unchanged.
+
 - Use `Worker.OnSnapshotPrepare` and `Worker.OnSnapshotCapture` to save game data on the same local ticks as persistent entities. Check `Snapshotting()` under the game's exchange admission lock, drain both sides of outstanding transactions, and stage external records by capture ID. `CaptureSnapshotWithID` and `CaptureSnapshotOnTickWithID` return that ID with the bytes. Regenerate Go server bindings for the matching runtime helpers.
 - Add named binary game data with `SnapshotCapture.PutBlock` and register `Server.OnSnapshotRestore` before loading. Saves with blocks use format 4 and require a block-aware reader. Files without blocks retain their earlier formats. Hooked live captures have a ten-second preparation and capture deadline by default, configurable with `ServerConfig.SnapshotCaptureTimeout`.
 - Use `BindAvatar` to attach a session to a live character that stays in the world on disconnect. `UnbindAvatar` keeps the character. `TakeOverAvatar` transfers control from an expected session and removes its view while leaving the connection open. `SpawnAvatar` retains its automatic deletion policy.
@@ -47,6 +53,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- WebTransport interest replication skips rebuilding the unacknowledged field index when a client has no visible deltas. Pending retries and reliable refreshes still run on quiet ticks.
 - **Breaking for custom partitioned 3D detectors.** Add `CaptureRetirement(id int64) func()`. The returned function removes only the registration it captured. Replace the registration identity on `Add` or `Set` and preserve it on `Update`. The built-in SimpleBackend implements this contract. Ordinary collision backends are unchanged.
 - Groups finish game-controlled navigation traversals on their current Worker. Cross-Worker teleports return `ErrWorkerBusy` while a member is traversing. Finish the action or stop navigation before retrying.
 - After an automatic crossing is refused, moving entities retry after at least 250 ms and stationary entities after one second, rounded up to simulation ticks. A different destination or admission policy allows an earlier attempt. A recalled crossing waits for the stalled destination to complete a tick.

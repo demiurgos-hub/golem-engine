@@ -1,0 +1,6 @@
+{
+  "Replace": {
+    "golem/movement_overlay_test.go": "golem/testdata/movementbench/bench.go",
+    "golem/net/movement_overlay.go": "golem/testdata/movementbench/session.go"
+  }
+}

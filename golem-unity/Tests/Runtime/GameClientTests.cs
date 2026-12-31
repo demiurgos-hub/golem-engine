@@ -7,6 +7,97 @@ namespace GolemEngine.Unity.Tests
     public sealed partial class GameClientTests
     {
         [Test]
+        public void MovementWaitsForClockEpochAndPreservesAge()
+        {
+            var manager = new RecordingCompactEntityManager();
+            var client = new GameClient(manager, bytes => bytes, _ => Array.Empty<byte>(),
+                _ => Array.Empty<byte>(), _ => new RecordingTransport());
+            InvokeBatch(client, "ReceiveCompactStateBatch", new byte[] { 0, 4, 128, 1, 7, 0, 0, 0, 2 });
+            Assert.IsNull(manager.LastCompactUpdate);
+            InvokePrivate(client, "HandleMessage", new byte[] { 34, 0, 42, 0 });
+            Assert.IsNull(manager.LastCompactUpdate);
+            var stamp = new PbWriter().Tag(1, 0).Uint64(4294967294UL).Tag(2, 0).Uint32(60).Finish();
+            InvokePrivate(client, "HandleMessage", new PbWriter().Tag(7, 2).Bytes(stamp).Finish());
+            Assert.AreEqual(60, client.ServerTickRate);
+            Assert.AreEqual(4294967298UL, manager.Batch);
+            Assert.AreEqual(4294967295UL, manager.Sample);
+            CollectionAssert.AreEqual(new byte[] { 7 }, manager.LastCompactUpdate);
+        }
+
+        [Test]
+        public void SupersededReceiveCannotJoinTheNewClockOrSpace()
+        {
+            var manager = new RecordingCompactEntityManager();
+            var client = new GameClient(manager, bytes => bytes, _ => Array.Empty<byte>(),
+                _ => Array.Empty<byte>(), _ => new RecordingTransport());
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            client.Connect("https://example.invalid/first");
+            var old = typeof(GameClient).GetMethod("CurrentGeneration", flags).Invoke(client, Array.Empty<object>());
+            client.Connect("https://example.invalid/second");
+
+            // Resume old actions immediately after their dispatcher check.
+            var batch = new byte[] { 0, 4, 128, 1, 7, 0, 0, 0, 42 };
+            var stamp = new PbWriter().Tag(7, 2).Bytes(new byte[] { 8, 41, 16, 60 }).Finish();
+            typeof(GameClient).GetMethod("ReceiveCompactStateBatch", flags).Invoke(client, new[] { batch, old });
+            typeof(GameClient).GetMethod("HandleStream", flags).Invoke(client,
+                new object[] { Concat(stamp, SpaceChangedField(3, 1)), ServerTickClock.NowMs, old });
+            Assert.IsNull(client.ServerTick);
+            Assert.AreEqual(0u, client.Space);
+            InvokePrivate(client, "HandleMessage", stamp);
+            Assert.IsNull(manager.LastCompactUpdate);
+            InvokeBatch(client, "ReceiveCompactStateBatch", batch);
+            Assert.AreEqual(39UL, manager.Sample);
+            client.Disconnect();
+        }
+
+        [Test]
+        public void MovementClockSmoothsAndReanchors()
+        {
+            var clock = new ServerTickClock();
+            Assert.IsNull(clock.Estimate(0));
+            clock.Observe(40, 20, 1000);
+            clock.Observe(41, 20, 1050);
+            Assert.AreEqual(42, clock.Estimate(1100).Value, 0.001);
+            Assert.AreEqual(1050, clock.TickTime(41).Value, 0.001);
+            Assert.IsTrue(clock.Stale(3050));
+            Assert.AreEqual(81, clock.Estimate(4000).Value, 0.001);
+            clock.Observe(42, 20, 4100);
+            Assert.AreEqual(42, clock.Estimate(4100).Value, 0.001);
+            clock.Observe(10, 20, 6100);
+            Assert.AreEqual(10, clock.Estimate(6100).Value, 0.001);
+            clock.Observe(5, 20, 5800);
+            Assert.AreEqual(5, clock.Estimate(5800).Value, 0.001);
+            clock.Reset();
+            Assert.IsTrue(clock.Stale(4100));
+        }
+
+        [Test]
+        public void MovementClockReadsDuringReplacementStayFinite()
+        {
+            var client = new GameClient(new RecordingCompactEntityManager(), bytes => bytes, _ => Array.Empty<byte>(),
+                _ => Array.Empty<byte>(), _ => new RecordingTransport());
+            var stamp = new PbWriter().Tag(7, 2).Bytes(new byte[] { 8, 40, 16, 60 }).Finish();
+            var reader = System.Threading.Tasks.Task.Run(() =>
+            {
+                for (int i = 0; i < 10000; i++)
+                {
+                    var estimate = client.EstimateServerTick() ?? 0;
+                    var time = client.ServerTickTime(40) ?? 0;
+                    if (double.IsNaN(estimate) || double.IsInfinity(estimate) ||
+                        double.IsNaN(time) || double.IsInfinity(time)) return false;
+                }
+                return true;
+            });
+            for (int i = 0; i < 100; i++)
+            {
+                InvokePrivate(client, "HandleMessage", stamp);
+                client.Disconnect();
+            }
+            Assert.IsTrue(reader.Result);
+            Assert.IsNull(client.ServerTick);
+        }
+
+        [Test]
         public void DispatchesServerMessageToEntityManager()
         {
             var manager = new RecordingEntityManager();
@@ -801,8 +892,17 @@ namespace GolemEngine.Unity.Tests
             public object Get(long entityId) { return null; }
         }
 
-        private sealed class RecordingCompactEntityManager : IEntityManager, ICompactEntityManager
+        private sealed class RecordingCompactEntityManager : IEntityManager, ICompactEntityManager, ITimedEntityManager
         {
+            public ulong Batch, Sample;
+            public void ApplyTimedUpdate(object update, ulong batch) { LastUpdate = update; Batch = batch; }
+            public void ApplyTimedCompactUpdate(byte[] bytes, int offset, int length, ulong batch, ulong sample)
+            {
+                Batch = batch;
+                Sample = sample;
+                LastCompactUpdate = new byte[length];
+                Buffer.BlockCopy(bytes, offset, LastCompactUpdate, 0, length);
+            }
             public object LastUpdate { get; private set; }
             public byte[] LastCompactUpdate { get; private set; }
             public void ApplyUpdate(object update) { LastUpdate = update; }
@@ -838,6 +938,8 @@ namespace GolemEngine.Unity.Tests
             public event Action<byte[]> EventualStateMessageEvent;
             public event Action<GolemDisconnectInfo> DisconnectedEvent;
             public Exception SendFailure { get; set; }
+            public void ReceiveStream(byte[] bytes) => MessageEvent?.Invoke(bytes);
+            public void ReceiveEventual(byte[] bytes) => EventualStateMessageEvent?.Invoke(bytes);
             public void Connect(string url) { ConnectedEvent?.Invoke(); }
             public void Send(byte[] bytes)
             {

@@ -74,6 +74,8 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 `, filepath.ToSlash(root), filepath.ToSlash(filepath.Join(root, "golem/collision")), filepath.ToSlash(filepath.Join(root, "golem/nav")), filepath.ToSlash(filepath.Join(root, "golem/physics3d"))))
 	for _, target := range []string{"server", "client"} {
 		pd := resolutionFixture(2)
+		pd.Entities[0].MovementMask = 3
+		pd.Layout.Entity.Movement = true
 		types := map[string]schema.CustomTypeData{"Item": pd.CustomTypes[0]}
 		worlds := append(pd.WorldTypes,
 			schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "TiledMap", Source: &schema.WorldSourceDef{Format: "tiled", Extract: []schema.WorldExtractDef{{Name: "speed", Type: "float"}}}}, types),
@@ -138,7 +140,7 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 	out := filepath.Join(dir, "scalar")
 	const imp = "github.com/demiurgos-hub/golem-engine/golem"
 	tag := 40
-	counter := schema.BuildEntityData(schema.SchemaFile{Entity: "Counter", Tag: &tag, Vars: map[string]schema.SchemaVarDef{
+	counter := schema.BuildEntityData(schema.SchemaFile{Entity: "Counter", Tag: &tag, MovementSample: []string{"score"}, Vars: map[string]schema.SchemaVarDef{
 		"score": {Type: "sint32", Tag: 1}, "balance": {Type: "int64", Tag: 16, Visibility: "owner"},
 	}}, 2, nil)
 	pd := schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: 2}}, []schema.EntityData{counter}, nil, nil, nil, nil)
@@ -149,6 +151,51 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 	counter.GoPackage, counter.GolemImport = "generated", imp
 	renderConsumerTemplate(t, out, "go_server/server.go.tmpl", "counter_synced.go", counter)
 	writeConsumerFile(t, out, "scalar_test.go", goScalarFlushContract)
+	writeConsumerFile(t, out, "movement_test.go", `package generated
+
+import (
+ "context"
+ "testing"
+ "time"
+ "github.com/demiurgos-hub/golem-engine/golem"
+ "github.com/demiurgos-hub/golem-engine/golem/registry"
+)
+
+func TestMovement(t *testing.T) {
+ srv:=golem.NewServer(golem.ServerConfig{TickRate:60,SendMovementSamples:true})
+ ctx,cancel:=context.WithTimeout(context.Background(),3*time.Second)
+ defer cancel()
+ c:=NewSyncedCounter(0,0,0,0,17)
+ c.BindServer(srv)
+ var sample uint64
+ check:=func(raw []byte, tick,mask uint64){
+  var m EntityUpdate
+  if err:=m.Unmarshal(raw);err!=nil || m.MovementTick!=tick || m.MovementMask!=mask {t.Fatalf("%v: %+v wanted %d/%d",err,m,tick,mask)}
+ }
+ srv.OnTick(func(_ float64,s *golem.Server){
+  if sample==0 {
+   c.SetPosition(1,0)
+   c.SetScore(2)
+   sample=s.WireTick()
+   data,_:=c.FlushUpdate()
+   check(data,sample,1|counterFieldScore)
+   return
+  }
+  c.SetBalance(3)
+  data,_:=c.FlushUpdate()
+  check(data,0,0)
+  retry,_:=c.MarshalDeltaMask(counterFieldScore)
+  check(retry,sample,counterFieldScore)
+  full,_:=registry.ReplicationFull(c,true)
+  check(full,sample,0)
+  check(c.Golem_AppendFullUpdate(nil,false),sample,0)
+  persisted,_:=c.FullUpdate()
+  check(persisted,0,0)
+  cancel()
+ })
+ if err:=srv.Run(ctx);err!=context.Canceled || sample==0 {t.Fatal(err)}
+}
+`)
 	runConsumer(t, dir, "go", "mod", "tidy")
 	args := []string{"test", "-count=1", "./..."}
 	if os.Getenv("GOLEM_CONSUMER_RACE") == "1" {
@@ -300,6 +347,8 @@ func TestResolutionGeneratedJSConsumer(t *testing.T) {
 	}
 	dir := t.TempDir()
 	pd := resolutionFixture(2)
+	pd.Entities[0].MovementMask = 3
+	pd.Layout.Entity.Movement = true
 	pd.Events = append(pd.Events,
 		schema.BuildEventData(schema.EventSchemaFile{Event: "Pulse", Target: "entity", EntityType: "Beacon"}, nil),
 		schema.BuildEventData(schema.EventSchemaFile{Event: "Private", Target: "session"}, nil))
@@ -349,6 +398,8 @@ func TestResolutionGeneratedCSharpConsumer(t *testing.T) {
 	}
 	dir := t.TempDir()
 	pd := resolutionFixture(2)
+	pd.Entities[0].MovementMask = 3
+	pd.Layout.Entity.Movement = true
 	if err := generateCSharpProto(dir, "GolemEngine.Unity", "Generated", pd.Entities, pd.Commands, pd.WorldTypes, pd.Events, pd); err != nil {
 		t.Fatal(err)
 	}

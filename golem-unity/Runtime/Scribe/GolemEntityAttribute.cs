@@ -18,6 +18,9 @@ namespace GolemEngine.Unity
         /// <summary>When false, the entity type is omitted from world snapshots. Defaults to true.</summary>
         public bool Persistent { get; set; } = true;
 
+        /// <summary>Public tick variables (YAML names) sampled with position. Empty means position only, null disables timing.</summary>
+        public string[] MovementSample { get; set; }
+
         /// <summary>Creates a Golem entity attribute with an explicit stable entity name.</summary>
         public GolemEntityAttribute(string name)
         {

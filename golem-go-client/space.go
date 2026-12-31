@@ -81,13 +81,9 @@ func (c *GameClient) applySpaceSettled(d *inboundDispatcher, transition uint64) 
 	if !d.space.open || d.space.transition != transition {
 		return
 	}
-	held := d.space.held
-	d.space = spaceTransitionState{}
-	for _, batch := range held {
-		if d.isDone() {
-			return
-		}
-		c.handleCompactStateBatch(d, batch)
+	c.replayHeldBatches(d)
+	if d.isDone() {
+		return
 	}
 	c.mu.Lock()
 	channel := c.channel
@@ -98,6 +94,23 @@ func (c *GameClient) applySpaceSettled(d *inboundDispatcher, transition uint64) 
 	}
 	if err := channel.Send(netwire.AppendSpaceAckControl(nil, transition)); err != nil {
 		c.failConnection(d, sanitizeURLError(err))
+	}
+}
+
+func (c *GameClient) replayHeldBatches(d *inboundDispatcher) {
+	held := d.space.held
+	d.space = spaceTransitionState{}
+	for _, batch := range held {
+		if d.isDone() {
+			return
+		}
+		if d.streamTick == 0 {
+			if _, _, timed := netwire.SplitMovementBatch(batch); timed {
+				c.holdCompactStateBatch(d, batch)
+				continue
+			}
+		}
+		c.handleCompactStateBatch(d, batch)
 	}
 }
 
