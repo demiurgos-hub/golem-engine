@@ -1111,6 +1111,89 @@ func TestMovementRetainedView(t *testing.T) {
 	}
 }
 
+func TestMovementThawKeepsCompactPass(t *testing.T) {
+	for _, paced := range []bool{false, true} {
+		s, _ := server.NewServer(config(t))
+		e := &server.SyncedPaced{}
+		e.SetEntityID(3)
+		var entity golem.Entity = server.NewSyncedRunner(0, 0, 0, 0, nil, 3)
+		if paced {
+			entity = e
+		}
+		if err := s.CreateEntity(entity); err != nil {
+			t.Fatal(err)
+		}
+		a, b := s.MovementTestPeer(1), s.MovementTestPeer(2)
+		for i, anchor := range []int64{3, 999, 3} {
+			s.MovementTestClock(uint64(i + 1))
+			s.AssignFOI(1, anchor, 16, 2)
+			if paced && i == 0 {
+				e.ResetMovementInterpolation()
+			}
+			before := s.MovementTestCompactPass()
+			if err := s.MovementTestFlush(); err != nil {
+				t.Fatal(err)
+			}
+			if s.MovementTestCompactPass() == before {
+				t.Fatal("one resuming viewer disabled compact replication", paced, i)
+			}
+			s.MovementTestDrain(a)
+			s.MovementTestDrain(b)
+		}
+	}
+}
+
+func TestMovementLostBeforeFreeze(t *testing.T) {
+	for _, callback := range []bool{false, true} {
+		s, _ := server.NewServer(config(t))
+		if callback {
+			s.OnUpdates(func([][]byte) {})
+		}
+		e := &server.SyncedPaced{}
+		e.SetEntityID(3)
+		if err := s.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		peer := s.MovementTestPeer(1)
+		var lost uint64
+		for tick := uint64(1); tick <= 7; tick++ {
+			s.MovementTestClock(tick)
+			switch tick {
+			case 3:
+				e.SetPosition(1, 0)
+			case 4:
+				s.AssignFOI(1, 999, 16, 2)
+				e.SetPosition(8, 0)
+				e.ResetMovementInterpolation()
+			case 5:
+				s.MovementTestAck(1, lost)
+			case 6:
+				s.AssignFOI(1, 3, 16, 2)
+			}
+			if err := s.MovementTestFlush(); err != nil {
+				t.Fatal(err)
+			}
+			n, stream, marker, token := s.MovementTestDrain(peer)
+			switch tick {
+			case 3:
+				if n != 1 || token == 0 {
+					t.Fatal("missing original packet")
+				}
+				lost = token
+			case 4, 5, 7:
+				if n != 0 || stream != 0 {
+					t.Fatalf("unexpected delivery on tick %d: %d packets, %d stream bytes", tick, n, stream)
+				}
+			case 6:
+				if n != 0 || !marker || s.MovementTestCursor(1, 3) == 0 {
+					t.Fatal("missing ordered recovery on thaw")
+				}
+				s.MovementTestAck(1, 0)
+			}
+		}
+	}
+}
+
 func TestMovementChipmunk(t *testing.T) {
 	s, _ := server.NewServer(config(t))
 	b := collisioncp.New()
@@ -1593,6 +1676,75 @@ func TestMovementTransferredView(t *testing.T) {
 		})
 		if err != nil || !found || b.MovementTestCursor(1, 3) == 0 || a.MovementTestCursor(1, 3) != 0 {
 			t.Fatal("wrong transferred baseline", missed, found, err)
+		}
+	}
+}
+
+func TestMovementReplicaLifetimeDuringReuse(t *testing.T) {
+	root := partition(t, config(t))
+	a, b := root.Workers()[0], root.Workers()[1]
+	create := func() *server.SyncedPaced {
+		e := &server.SyncedPaced{}
+		e.ApplyState(&server.PacedState{EntityId: 3, PosX: -2})
+		if err := a.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	e := create()
+	peer := b.MovementTestRoute(1)
+	if err := b.AssignFOI(1, 3, 10, 1); err != nil {
+		t.Fatal(err)
+	}
+	b.OnTick(func(_ float64, w *golem.Worker) {
+		if w.MovementTick() == 3 {
+			// A reclaims the ID after B ingests the old reset but before
+			// B records the frame it is about to send.
+			a.DeleteEntity(3)
+			e = create()
+			for range 10 {
+				e.BumpStateRevision()
+			}
+		}
+	})
+	for tick := uint64(1); tick <= 5; tick++ {
+		switch tick {
+		case 2, 3, 4:
+			e.ResetMovementInterpolation()
+		case 5:
+			e.SetPosition(-4, 0)
+			e.ForceMovementSample()
+			if err := b.AssignFOI(1, 3, 10, 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, w := range []*golem.Worker{a, b} {
+			if err := w.MovementTestStep(tick, tick); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if tick == 5 {
+			want, err := e.PublicFullUpdate()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var snap bool
+			peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
+				snap = snap || bytes.Equal(frame, golem.WrapEntityUpdate(want))
+			})
+			if !snap || b.MovementTestCursor(1, 3) != 2 {
+				t.Fatal("old replica masked replacement's first reset", snap, b.MovementTestCursor(1, 3))
+			}
+			return
+		}
+		if _, _, marker, _ := b.MovementTestDrain(peer); marker {
+			b.MovementTestAck(1, 0)
+		}
+		if tick == 3 {
+			if b.MovementTestCursor(1, 3) != 3 {
+				t.Fatal("old reset was not recorded")
+			}
+			b.RemoveFOI(1)
 		}
 	}
 }

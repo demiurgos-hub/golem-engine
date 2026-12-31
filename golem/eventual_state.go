@@ -44,6 +44,7 @@ type eventualStateTracker struct {
 
 	refreshes                     map[int64]streamRefresh
 	receiptNeeded, receiptPending bool
+	frozenRetries                 bool // snapshot for this pass, only while dirty
 	receiptTransition             uint64
 
 	// srv and sid register this tracker in Server.eventualDirtyTrackers only
@@ -1005,6 +1006,9 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 }
 
 func (s *Server) sendEventualState(sessionID int64, t *eventualStateTracker, cache *eventualStateTickCache) (eventualStateSendStats, error) {
+	if t.frozenRetries && t.hasDirty() {
+		s.discardFrozenRetries(sessionID, t)
+	}
 	scratch := &s.eventualScratch
 	changes := t.dirtyChangesInto(scratch.dirtyChanges)
 	scratch.dirtyChanges = changes

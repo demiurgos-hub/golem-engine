@@ -84,6 +84,9 @@ func (w *Worker) MovementTestStep(step, wire uint64) error {
 // MovementTestCursor returns the last ordered reset submitted for the view.
 func (s *Server) MovementTestCursor(sid, id int64) uint64 { return s.movementViews[sid][id].reset }
 
+// MovementTestCompactPass counts passes through the compact interest arena.
+func (s *Server) MovementTestCompactPass() uint32 { return s.compactTickGen }
+
 // MovementTestEncoding exercises the same resolver used after OnUpdates.
 func (s *Server) MovementTestEncoding(e Entity, mask uint64, compact bool) ([]byte, uint64, uint64, error) {
 	data, fields, tick, _, err := registry.EncodeMovement(e, nil, mask, compact)

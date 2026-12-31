@@ -2941,6 +2941,11 @@ func (s *Server) endInterestPass(diffs map[int64]*interest.Diff) {
 	if s.Partitioned() {
 		s.worker.prepareAudiences(diffs)
 	}
+	// Freeze retry eligibility with the diff, before OnUpdates or a
+	// concurrent RemoveFOI can change the live session membership.
+	for sid, tracker := range s.eventualDirtyTrackers {
+		tracker.frozenRetries = s.interest.ViewFrozen(sid)
+	}
 	s.interestMu.Unlock()
 }
 
@@ -2971,7 +2976,7 @@ func (s *Server) runInterestTick() (err error) {
 		allow = s.visibility.Allows
 	}
 	spacesActive := s.spacesActiveLocked()
-	resuming := s.interest.ResumingViews()
+	resuming := s.interest.ResumingViewsWhere(s.needsMovementRepair)
 	hasOrphans := len(s.foiOrphanKnown) > 0 || s.Partitioned() && len(s.worker.restoreKnown) > 0
 	if len(resuming) == 0 && !spacesActive && (!hasOrphans || s.onlyWorkerArrivals()) {
 		ownershipPending := s.snapshotOwnershipRefreshLocked()

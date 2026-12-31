@@ -79,6 +79,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 ### Fixed
 
 - WebTransport can resume datagrams after a reset even when health changes every tick and the next pose is scheduled later. Custom movement serializers that repeatedly change the entity now return a replication error instead of retrying indefinitely.
+- Frozen views now hold back retries that would reveal a missed teleport. Restoring an anchor keeps optimized replication active when no reset was missed. Reusing an entity ID across Workers no longer carries the previous entity's reset history into the new view.
 - A teleport on spawn or Worker arrival now snaps once. Returning viewers recover missed resets, including after a frozen field of interest or a session move. Consecutive resets complete even if the world goes quiet.
 - Movement retries and owner projections keep the sample time and pose coherent when a setter runs during replication.
 - Successful Chipmunk dynamic-body teleports reset interpolation after position and rotation readback on rate-enabled entities. Update the Chipmunk module alongside the engine to enable this behavior.

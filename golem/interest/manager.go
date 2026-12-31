@@ -1293,15 +1293,36 @@ func (m *Manager) anchorSpace(id int64) (registry.SpaceID, bool) {
 // ResumingViews returns frozen views whose spatial anchor is valid again.
 // Call after UpdateGrid and before computing the new diff.
 func (m *Manager) ResumingViews() []int64 {
+	return m.ResumingViewsWhere(nil)
+}
+
+// ResumingViewsWhere thaws all resolved views, returning only those with a
+// matching known entity. A nil predicate selects every resolved view.
+func (m *Manager) ResumingViewsWhere(match func(int64, int64) bool) []int64 {
 	var ids []int64
 	for sid := range m.frozen {
 		ss := m.sessions[sid]
 		if slot, ok := m.slotByID[ss.foi.EntityID]; ok && !m.entSlots[slot].global {
-			ids = append(ids, sid)
 			delete(m.frozen, sid)
+			if match == nil {
+				ids = append(ids, sid)
+				continue
+			}
+			for _, entry := range ss.knownList {
+				if match(sid, entry.id) {
+					ids = append(ids, sid)
+					break
+				}
+			}
 		}
 	}
 	return ids
+}
+
+// ViewFrozen reports whether local members are held without a spatial anchor.
+func (m *Manager) ViewFrozen(sid int64) bool {
+	_, frozen := m.frozen[sid]
+	return frozen
 }
 
 func (m *Manager) freeze(ss *sessionState) {

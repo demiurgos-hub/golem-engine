@@ -18,7 +18,7 @@ alwaysApply: false
 
 When a session follows a moving target, reuse its detached view across offers. Preserve known IDs, orphan revisions, feedback and visibility until terminal installation. Avoid a transient source replication pass.
 
-Call ResumingViews after grid updates. Keep frozen local members out of delivered reset history. On thaw promote only missed resets from stayed to retained enters after visibility filtering. Preserve per-view reset history across RemoveFOI and repeated Worker moves, and retire it on exit or disconnect.
+Call ResumingViewsWhere after grid updates. Only a missed reset requires switching out of the arena path on thaw. Snapshot frozen status for dirty trackers with the diff. Suppress stale retries for frozen local members awaiting a repair. On thaw promote only missed resets from stayed to retained enters after visibility filtering. Preserve per-view reset history across RemoveFOI and repeated Worker moves, and retire it on exit or disconnect.
 
 During a Worker handoff export known IDs with RemoveFOI, then RestoreKnown only after the destination grid update, preserving hysteresis and inverse membership. Keep missing prior IDs for exit reconciliation. Grid slots are local to the receiving Manager. Resolve zero orphan revisions from the source registry before transfer. Preserve the first deletion across ID reuse and repeated moves. Consume forced avatar exits in both arrival paths so later ordinary FOI removal freezes the new view.
 

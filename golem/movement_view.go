@@ -17,6 +17,11 @@ type movementDelivery struct {
 }
 
 func (s *Server) movementCursor(e Entity) movementCursor {
+	if r, ok := e.(*replica); ok {
+		// The authority directory may already name a replacement by the
+		// time this Worker submits the previous lifetime's final update.
+		return movementCursor{r.sample.resetLifetime, r.sample.lastReset}
+	}
 	m, ok := e.(registry.MovementPublication)
 	if !ok {
 		return movementCursor{}
@@ -36,6 +41,21 @@ func (s *Server) movementCursor(e Entity) movementCursor {
 func (s *Server) missedMovementReset(sid, id int64, c movementCursor) bool {
 	prev := s.movementViews[sid][id]
 	return c.reset != 0 && (prev.lifetime != c.lifetime || prev.reset < c.reset)
+}
+
+func (s *Server) needsMovementRepair(sid, id int64) bool {
+	e, ok := s.reg.Get(id)
+	return ok && s.missedMovementReset(sid, id, s.movementCursor(e))
+}
+
+// A retry reads current values, even if the lost packet predates a teleport.
+// The retained full state on thaw supersedes the entire retry for that entity.
+func (s *Server) discardFrozenRetries(sid int64, t *eventualStateTracker) {
+	for id := range t.dirtySet {
+		if e, ok := s.reg.Get(id); ok && !e.IsGlobal() && s.missedMovementReset(sid, id, s.movementCursor(e)) {
+			t.clearDirty(id)
+		}
+	}
 }
 
 // Commit after submissions. RemoveFOI can run between deciding membership
@@ -136,7 +156,7 @@ func (s *Server) resumeMovementView(sid int64, d *interest.Diff) {
 	}
 	keep := d.Stayed[:0]
 	for _, id := range d.Stayed {
-		if e, ok := s.reg.Get(id); ok && s.missedMovementReset(sid, id, s.movementCursor(e)) {
+		if s.needsMovementRepair(sid, id) {
 			d.Entered = append(d.Entered, id)
 			if s.foiOrphanKnown[sid] == nil {
 				s.foiOrphanKnown[sid] = make(map[int64]uint64)
