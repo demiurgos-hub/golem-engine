@@ -12,12 +12,13 @@ import (
 
 // SchemaFile is the YAML model for one entity schema (e.g. schemas/entities/player.yaml).
 type SchemaFile struct {
-	Entity         string       `yaml:"entity"`
-	Tag            *int         `yaml:"tag"`                       // optional EntityUpdate state tag; delta uses tag+1
-	Global         bool         `yaml:"global"`                    // true = always replicated to every client (bypasses FOI)
-	Persistent     *bool        `yaml:"persistent,omitempty"`      // nil = default true; false = omit from snapshots
-	Collider       *ColliderDef `yaml:"collider,omitempty"`        // optional; bake-time / runtime only (not on the wire)
-	MovementSample []string     `yaml:"movement_sample,omitempty"` // presence includes native position
+	Entity                  string       `yaml:"entity"`
+	Tag                     *int         `yaml:"tag"`                       // optional EntityUpdate state tag; delta uses tag+1
+	Global                  bool         `yaml:"global"`                    // true = always replicated to every client (bypasses FOI)
+	Persistent              *bool        `yaml:"persistent,omitempty"`      // nil = default true; false = omit from snapshots
+	Collider                *ColliderDef `yaml:"collider,omitempty"`        // optional; bake-time / runtime only (not on the wire)
+	MovementSample          []string     `yaml:"movement_sample,omitempty"` // presence includes native position
+	MovementReplicationRate MovementRate `yaml:"movement_replication_rate,omitempty"`
 	// SnapshotReuse lets snapshot captures reuse the encoded state of an
 	// unchanged entity of this type (golem.ServerConfig.ReuseSnapshotRecords).
 	// Only persistent types may set it; their generated code then copies
@@ -101,27 +102,28 @@ func (v VarInfo) CSConvert(src string) string {
 
 // EntityData is the fully-resolved template data for one entity type.
 type EntityData struct {
-	Wire            *EntityWireLayout
-	Name            string
-	UpdateTag       int // optional EntityUpdate state tag; delta uses UpdateTag+1
-	LowerName       string
-	Dimensions      int
-	Is3D            bool
-	Global          bool                // always replicated to every client (bypasses FOI)
-	Persistent      bool                // false = omit this entity type from world snapshots
-	SnapshotReuse   bool                // generated entity implements snapshot.ReusableRecord
-	Collider        *ColliderData       // optional schema collider; not part of wire/snapshot state
-	MovementMask    uint64              // public movement fields, including position, or zero when disabled
-	Physics         *PhysicsBindingData // optional physics writer bindings to ordinary explicit vars
-	AllVars         []VarInfo
-	TickVars        []VarInfo
-	OnceVars        []VarInfo
-	UsedCustomTypes []CustomTypeData // deduplicated custom types referenced by this entity's vars
-	CustomTypeNames []string         // deduplicated custom type names referenced by this entity's vars
-	Events          []EventData      // server events targeting this entity type
-	ProtocolImport  string
-	GolemImport     string
-	GoPackage       string // Go package name for generated *_synced.go (e.g. "generated")
+	Wire                    *EntityWireLayout
+	Name                    string
+	UpdateTag               int // optional EntityUpdate state tag; delta uses UpdateTag+1
+	LowerName               string
+	Dimensions              int
+	Is3D                    bool
+	Global                  bool                // always replicated to every client (bypasses FOI)
+	Persistent              bool                // false = omit this entity type from world snapshots
+	SnapshotReuse           bool                // generated entity implements snapshot.ReusableRecord
+	Collider                *ColliderData       // optional schema collider; not part of wire/snapshot state
+	MovementReplicationRate int                 // server-only default Hz, zero disables scheduling
+	MovementMask            uint64              // public movement fields, including position, or zero when disabled
+	Physics                 *PhysicsBindingData // optional physics writer bindings to ordinary explicit vars
+	AllVars                 []VarInfo
+	TickVars                []VarInfo
+	OnceVars                []VarInfo
+	UsedCustomTypes         []CustomTypeData // deduplicated custom types referenced by this entity's vars
+	CustomTypeNames         []string         // deduplicated custom type names referenced by this entity's vars
+	Events                  []EventData      // server events targeting this entity type
+	ProtocolImport          string
+	GolemImport             string
+	GoPackage               string // Go package name for generated *_synced.go (e.g. "generated")
 }
 
 // HasOwnerVars reports whether any var uses visibility: owner.
@@ -547,6 +549,9 @@ func LoadSchemas(schemasDir string, dimensions int, customTypes map[string]Custo
 		if err := validateExplicitEnvelopeTag("entity", sf.Entity, sf.Tag); err != nil {
 			return fmt.Errorf("%s: %w", filename, err)
 		}
+		if err := validateMovementRate(sf); err != nil {
+			return fmt.Errorf("%s: %w", filename, err)
+		}
 		entities = append(entities, BuildEntityData(sf, dimensions, customTypes))
 		return nil
 	})
@@ -736,6 +741,10 @@ func BuildEntityData(sf SchemaFile, dimensions int, customTypes map[string]Custo
 		ed.CustomTypeNames = append(ed.CustomTypeNames, name)
 	}
 
+	if err := validateMovementRate(sf); err != nil {
+		log.Fatal(err)
+	}
+	ed.MovementReplicationRate = int(sf.MovementReplicationRate)
 	ed.MovementMask, err = movementMask(ed, sf.MovementSample)
 	if err != nil {
 		log.Fatal(err)

@@ -66,3 +66,31 @@ func TestMovementUnsupportedFields(t *testing.T) {
 		t.Fatal("65 bits")
 	}
 }
+
+func TestMovementRate(t *testing.T) {
+	for _, raw := range []string{"0", "-2", "1.5", "20.0", "true", "'20'"} {
+		var f SchemaFile
+		if yaml.Unmarshal([]byte("movement_replication_rate: "+raw), &f) == nil {
+			t.Fatal(raw)
+		}
+	}
+	var f SchemaFile
+	if err := yaml.Unmarshal([]byte("entity: Pawn\nmovement_replication_rate: 20"), &f); err != nil {
+		t.Fatal(err)
+	}
+	if validateMovementRate(f) == nil {
+		t.Fatal("missing movement_sample")
+	}
+	f.MovementSample = []string{}
+	if e := BuildEntityData(f, 2, nil); e.MovementReplicationRate != 20 || e.MovementMask != 3 {
+		t.Fatal(e)
+	}
+	f.Vars = map[string]SchemaVarDef{"movement_replication_rate": {Type: "int32", Tag: 1}}
+	if validateMovementRate(f) == nil {
+		t.Fatal("setter collision")
+	}
+	f.MovementReplicationRate = 0
+	if validateMovementRate(f) != nil {
+		t.Fatal("legacy setter rejected")
+	}
+}

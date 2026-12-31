@@ -71,6 +71,11 @@ type Synced{{.Name}} struct {
 	revision      uint64
 {{- if .MovementMask}}
 	golem_movementTick uint64
+{{- if .MovementReplicationRate}}
+	golem_movementRate int
+	golem_forceMovement bool
+	golem_resetMovement bool
+{{- end}}
 {{- end}}
 {{- range .TickVars}}
 	{{.FieldName}} {{.GoType}}
@@ -197,6 +202,40 @@ func (s *Synced{{.Name}}) golem_markDirty(mask uint64) {
 }
 {{- if .MovementMask}}
 
+{{- if .MovementReplicationRate}}
+// SetMovementReplicationRate overrides this entity's rate in Hz. Rates above
+// the simulation frequency publish every tick. Nonpositive rates panic.
+func (s *Synced{{.Name}}) SetMovementReplicationRate(hz int) {
+	if hz <= 0 { panic("movement replication rate must be positive") }
+	s.mu.Lock()
+	s.golem_movementRate = hz
+	s.mu.Unlock()
+}
+
+// ResetMovementReplicationRate restores the schema default of {{.MovementReplicationRate}} Hz.
+func (s *Synced{{.Name}}) ResetMovementReplicationRate() {
+	s.mu.Lock()
+	s.golem_movementRate = 0
+	s.mu.Unlock()
+}
+
+// ForceMovementSample publishes the whole pose at the next flush without changing cadence.
+func (s *Synced{{.Name}}) ForceMovementSample() { s.golem_forcePose(false) }
+
+// ResetMovementInterpolation requests an ordered snap at the next flush.
+func (s *Synced{{.Name}}) ResetMovementInterpolation() { s.golem_forcePose(true) }
+
+func (s *Synced{{.Name}}) golem_forcePose(reset bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.golem_forceMovement {
+		s.golem_forceMovement = true
+		s.golem_markDirty({{.MovementMask}})
+		s.revision++
+	}
+	s.golem_resetMovement = s.golem_resetMovement || reset
+}
+{{end}}
 // Golem_MovementTime reads the tick and revision together for replication.
 // Pending group changes omitted from a partial retry must not advance playback.
 func (s *Synced{{.Name}}) Golem_MovementTime(mask uint64) (uint64, uint64) {
@@ -1095,6 +1134,10 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.revision = st.Revision
 {{- if .MovementMask}}
 	s.golem_movementTick = 0
+{{- if .MovementReplicationRate}}
+	s.golem_movementRate = 0
+	s.golem_forceMovement, s.golem_resetMovement = false, false
+{{- end}}
 {{- end}}
 {{- range .AllVars}}
 {{- if .IsBytes}}
