@@ -239,6 +239,8 @@ const eventualFeedbackRetainCap = 16384
 // Server runs the core game loop and, when Addr is configured, an integrated
 // transport server for client connections.
 type Server struct {
+	movementViews        map[int64]movementView // tick-owned, follows the session
+	movementDeliveries   []movementDelivery
 	gateway              *Gateway
 	worker               *Worker
 	idCounter            int64 // atomically incremented; 0 is reserved as "unassigned"
@@ -2937,7 +2939,8 @@ func (s *Server) endInterestPass(diffs map[int64]*interest.Diff) {
 }
 
 // runInterestTick performs per-session interest-filtered sends.
-func (s *Server) runInterestTick() error {
+func (s *Server) runInterestTick() (err error) {
+	defer func() { s.finishMovementViews(err == nil) }()
 	// Registered first so it runs last, after the replication observers.
 	defer s.releaseHeldSessionEvents()
 	// Taken before the diffs: every request names an entity the session knew
@@ -2961,8 +2964,9 @@ func (s *Server) runInterestTick() error {
 		allow = s.visibility.Allows
 	}
 	spacesActive := s.spacesActiveLocked()
+	resuming := s.interest.ResumingViews()
 	hasOrphans := len(s.foiOrphanKnown) > 0 || s.Partitioned() && len(s.worker.restoreKnown) > 0
-	if !spacesActive && (!hasOrphans || s.onlyWorkerArrivals()) {
+	if len(resuming) == 0 && !spacesActive && (!hasOrphans || s.onlyWorkerArrivals()) {
 		ownershipPending := s.snapshotOwnershipRefreshLocked()
 		needStayedIDs := len(ownershipPending) > 0 || len(resyncs) > 0
 		if s.usesDatagramStateUpdates() && (s.onUpdates != nil || s.listener.HasWebSocketSessions()) {
@@ -2990,6 +2994,9 @@ func (s *Server) runInterestTick() error {
 	}
 
 	computed := s.interest.ComputeDiffsFiltered(allow)
+	for _, sid := range resuming {
+		s.resumeMovementView(sid, computed[sid])
+	}
 	// A displaced player must forget the old view even in a lobby with no FOI.
 	for sid := range s.exitAvatarView {
 		if computed[sid] == nil {
@@ -3065,6 +3072,7 @@ func (s *Server) runInterestTick() error {
 		} else if revisions := orphanRevisions[sid]; revisions != nil {
 			plan.orphanRevisions = revisions
 		}
+		s.stageMovementDiff(sid, diff.Exited, result.MovementResets, diff.Stayed, nil)
 		sent, disconnected, err := s.deliverReplicationDiff(sid, transport, *diff, tick, ownershipPending, replicationFOI, plan)
 		total.add(sent)
 		if err != nil {
@@ -3302,6 +3310,9 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		if stayedSlots == nil && span.StayStart < span.StayEnd {
 			stayedSlots = arena.StayedSlots[span.StayStart:span.StayEnd]
 		}
+		if span.ExitStart != span.ExitEnd || len(result.MovementResets) != 0 {
+			s.stageMovementDiff(sid, arena.Exited[span.ExitStart:span.ExitEnd], result.MovementResets, nil, stayedSlots)
+		}
 
 		// Spawns need the full view. For deltas, skip the quiet prefix before
 		// indexing in-flight packets, including when only other views changed.
@@ -3425,7 +3436,8 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 						tracker.clearEntity(id)
 					}
 				}
-				data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+				_, retained := arrivals[sid][id]
+				data, ok, err := s.movementFull(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab, retained)
 				if err != nil {
 					return fmt.Errorf("full update for entity %d entering %s: %w", id, replicationFOI, err)
 				}
@@ -3721,7 +3733,7 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 		var raw []byte
 		var err error
 		if d, ok := e.(registry.ReplicationDeltaEntity); ok && mask != 0 {
-			raw, err = d.MarshalDeltaMask(mask)
+			raw, err = registry.MovementDelta(e, d, mask)
 		} else {
 			raw, err = registry.ReplicationFull(e, false)
 		}
@@ -3748,7 +3760,7 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 			publicCache[entityID] = nil
 			return nil, false, nil
 		}
-		raw, err = d.MarshalDeltaMask(pubMask)
+		raw, err = registry.MovementDelta(e, d, pubMask)
 	} else {
 		raw, err = registry.ReplicationFull(e, true)
 	}
@@ -3916,6 +3928,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				Stayed:  arena.Stayed[span.StayStart:span.StayEnd],
 				Exited:  arena.Exited[span.ExitStart:span.ExitEnd],
 			}
+			s.stageMovementDiff(sid, diff.Exited, result.MovementResets, diff.Stayed, nil)
 			plan := sessionSpacePlan{orphanRevisions: arrivals[sid]}
 			sent, disconnected, err := s.deliverReplicationDiff(sid, entries[i].Transport, diff, tick, ownershipPending, replicationFOI, plan)
 			total.add(sent)
@@ -4054,6 +4067,9 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		if stayedSlots == nil && span.StayStart < span.StayEnd {
 			stayedSlots = arena.StayedSlots[span.StayStart:span.StayEnd]
 		}
+		if span.ExitStart != span.ExitEnd || len(result.MovementResets) != 0 {
+			s.stageMovementDiff(sid, arena.Exited[span.ExitStart:span.ExitEnd], result.MovementResets, nil, stayedSlots)
+		}
 
 		// Zero-copy pointer-free SlabFrame fast path for steady-state sessions
 		// with only stayed updates.
@@ -4126,7 +4142,8 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 
 		if span.EnterStart < span.EnterEnd {
 			for _, id := range arena.Entered[span.EnterStart:span.EnterEnd] {
-				data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+				_, retained := arrivals[sid][id]
+				data, ok, err := s.movementFull(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab, retained)
 				if err != nil {
 					return fmt.Errorf("full update for entity %d entering %s: %w", id, replicationFOI, err)
 				}

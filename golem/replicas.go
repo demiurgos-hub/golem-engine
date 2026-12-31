@@ -77,6 +77,7 @@ type replica struct {
 	handle             *registry.DirtyHandle
 	dirty, incremental bool
 	suppressPublic     bool
+	flushedSnap        bool
 	snapPending        bool // sticky through multiple deliveries before the registry flush
 	reason             replicaReason
 	local              localBody
@@ -136,6 +137,11 @@ func (r *replica) StateRevision() uint64             { return r.sample.Revision 
 func (r *replica) FullUpdate() ([]byte, error)       { return r.sample.full, nil }
 func (r *replica) PublicFullUpdate() ([]byte, error) { return r.sample.State, nil }
 
+// Golem_MovementPublication exposes reset history for retained viewers.
+func (r *replica) Golem_MovementPublication() (uint64, uint64, bool) {
+	return r.sample.clientSequence, r.sample.lastReset, r.flushedSnap
+}
+
 // Stream full states have no schema mask. These selectors are local to the
 // direct stream encoder and must never enter the eventual-state tracker.
 const replicaPublic uint64 = 1
@@ -173,7 +179,11 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 		queued.ClearQueued()
 		return dst, 0, nil
 	}
+	r.flushedSnap = r.snapPending
 	r.dirty, r.snapPending = false, false
+	if r.flushedSnap {
+		queued.MovementReset()
+	}
 	full, public := r.sample.full, r.sample.State
 	if r.incremental {
 		full, public = r.sample.delta, r.sample.publicDelta
@@ -208,6 +218,7 @@ func (r *replica) FlushUpdate() ([]byte, error) {
 	if !r.dirty {
 		return nil, nil
 	}
+	r.flushedSnap = r.snapPending
 	r.dirty, r.snapPending = false, false
 	if r.incremental {
 		return r.sample.delta, nil
@@ -307,6 +318,11 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 		return nil
 	}
 	s.mask = fields.LastFlushMask()
+	if m, ok := e.(interface {
+		Golem_MovementEncoding(uint64) (uint64, uint64, uint64)
+	}); ok {
+		s.mask, _, _ = m.Golem_MovementEncoding(s.mask)
+	}
 	if s.mask == 0 {
 		return nil
 	}
@@ -346,6 +362,22 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 }
 
 func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
+	// All four projections, including their sample time, must describe the
+	// same revision even when a setter races a wrapper codec.
+	if m, ok := e.(scheduledMovement); ok {
+		revision := m.(registry.StateRevisioner)
+		for {
+			before := revision.StateRevision()
+			v, err := w.captureRevision(e, gen, prev)
+			if err != nil || before == revision.StateRevision() {
+				return v, err
+			}
+		}
+	}
+	return w.captureRevision(e, gen, prev)
+}
+
+func (w *Worker) captureRevision(e Entity, gen uint64, prev *sample) (*sample, error) {
 	id := e.EntityID()
 	s := &sample{ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
 	if spatial, ok := e.(registry.Spatial3DEntity); ok {
@@ -704,6 +736,7 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 		if r.firstFlush != 0 && r.firstFlush == w.tick {
 			// The registry consumes the latest full state on this pass and
 			// suppresses dirty reporters for new registrations.
+			r.flushedSnap = r.snapPending
 			r.dirty, r.snapPending = false, false
 		}
 		if r.dirty {

@@ -275,7 +275,7 @@ func (s *Server) streamDeltaForSession(sessionID, entityID int64, authDelta []by
 		publicCache[entityID] = wrapped
 		return wrapped, true, nil
 	}
-	raw, err := deltaEnt.MarshalDeltaMask(pubMask)
+	raw, err := registry.MovementDelta(e, deltaEnt, pubMask)
 	if err != nil {
 		return nil, false, fmt.Errorf("public delta for entity %d: %w", entityID, err)
 	}
@@ -300,9 +300,27 @@ func (s *Server) wrappedFullForSession(
 }
 
 func (s *Server) wrappedFullInSlab(sessionID, entityID int64, spawnData, authCache, publicCache map[int64][]byte, slab *tickSlab) ([]byte, bool, error) {
+	return s.movementFull(sessionID, entityID, spawnData, authCache, publicCache, slab, false)
+}
+
+func (s *Server) movementFull(sessionID, entityID int64, spawnData, authCache, publicCache map[int64][]byte, slab *tickSlab, retained bool) ([]byte, bool, error) {
 	e, ok := s.reg.Get(entityID)
 	if !ok {
 		return nil, false, nil
+	}
+	if s.interest != nil {
+		c := s.movementCursor(e)
+		if c.reset != 0 || s.movementViews[sessionID][entityID].reset != 0 {
+			s.movementDeliveries = append(s.movementDeliveries, movementDelivery{sessionID, entityID, c})
+			if retained && s.missedMovementReset(sessionID, entityID, c) {
+				// Never strip timing in a shared frame or skip the owner recheck.
+				raw, err := s.fullUpdateForSession(e, sessionID)
+				if err != nil {
+					return nil, false, err
+				}
+				return s.listener.Wrap(snapBaseline(raw)), true, nil
+			}
+		}
 	}
 	view := s.viewForSession(sessionID, e)
 	cache := fullFrameCache{authoritative: authCache, public: publicCache, slab: slab}

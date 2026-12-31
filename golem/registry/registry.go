@@ -11,6 +11,7 @@ import (
 // SpawnIDs[i] and DeltaIDs[i] correspond to Spawns[i] and Deltas[i] respectively,
 // allowing the interest system to map serialized data back to entity IDs.
 type FlushResult struct {
+	MovementResets   []int64  // reset deltas only, spawns carry their own full state
 	SpawnIDs         []int64  // entity IDs corresponding 1:1 with Spawns
 	Spawns           [][]byte // FullUpdate for entities added since last flush
 	DeltaIDs         []int64  // entity IDs corresponding 1:1 with Deltas
@@ -60,6 +61,7 @@ type FlushedDeltaMeta struct {
 
 // Reset clears the slices in FlushResult while retaining backing capacity.
 func (r *FlushResult) Reset() {
+	r.MovementResets = r.MovementResets[:0]
 	clear(r.Spawns)
 	clear(r.Deltas)
 	r.SpawnIDs = r.SpawnIDs[:0]
@@ -483,7 +485,7 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 	for _, e := range r.spawned {
 		id := e.EntityID()
 		spawnedIDs[id] = true
-		data, err := ReplicationFull(e, false)
+		data, err := spawnFull(e)
 		if err != nil {
 			return result, fmt.Errorf("spawning entity %d (%s): %w", id, e.TypeName(), err)
 		}
@@ -505,6 +507,7 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 			return result, flushError(id, e, err)
 		}
 		if data != nil {
+			result.recordReset(e, id)
 			result.DeltaIDs = append(result.DeltaIDs, id)
 			result.Deltas = append(result.Deltas, data)
 		}
@@ -567,7 +570,7 @@ func (r *Registry) FlushAllWrappedInto(
 	for _, e := range r.spawned {
 		id := e.EntityID()
 		spawnedIDs[id] = true
-		data, err := ReplicationFull(e, false)
+		data, err := spawnFull(e)
 		if err != nil {
 			return slab, metaOut, 0, fmt.Errorf("spawning entity %d (%s): %w", id, e.TypeName(), err)
 		}
@@ -590,6 +593,7 @@ func (r *Registry) FlushAllWrappedInto(
 			return slab, metaOut, flushedCount, flushError(id, e, err)
 		}
 		if data != nil {
+			result.recordReset(e, id)
 			var authOff, authLen, pubOff, pubLen uint32
 			var hasOwnerDiff, hasPub bool
 			slab, authOff, authLen, pubOff, pubLen, hasOwnerDiff, hasPub, err = r.preparePolledDeltaLocked(id, e, data, slab, wrapField)
@@ -673,7 +677,7 @@ func (r *Registry) FlushAllCompactAt(
 	for _, e := range r.spawned {
 		id := e.EntityID()
 		spawnedIDs[id] = true
-		data, err := ReplicationFull(e, false)
+		data, err := spawnFull(e)
 		if err != nil {
 			return slab, metaOut, 0, fmt.Errorf("spawning entity %d (%s): %w", id, e.TypeName(), err)
 		}
@@ -696,6 +700,7 @@ func (r *Registry) FlushAllCompactAt(
 			return slab, metaOut, flushedCount, flushError(id, e, err)
 		}
 		if data != nil {
+			result.recordReset(e, id)
 			mask := compactFallbackMask(e)
 			if populateDeltaIDs {
 				result.DeltaIDs = append(result.DeltaIDs, id)

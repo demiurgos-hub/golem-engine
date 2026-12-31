@@ -19,6 +19,65 @@ type MovementPublication interface {
 	Golem_MovementPublication() (sequence, reset uint64, snap bool)
 }
 
+// A spawn also publishes the landing pose of transferred entities. Clear
+// requests before capture so a write racing the full encoder is never erased.
+func spawnFull(e Entity) ([]byte, error) {
+	if m, ok := e.(interface{ Golem_BeginMovementSpawn() }); ok {
+		m.Golem_BeginMovementSpawn()
+	}
+	return ReplicationFull(e, false)
+}
+
+type movementEncoder interface {
+	Golem_MovementEncoding(uint64) (mask, tick, revision uint64)
+	Golem_AppendMovementDelta([]byte, uint64, bool) ([]byte, uint64, uint64)
+	Golem_MovementMask() uint64
+}
+
+// EncodeMovement re-encodes a scheduled movement group at one revision. The
+// caller retains the original tracking mask. Custom wrappers keep their codecs.
+func EncodeMovement(e Entity, dst []byte, mask uint64, compact bool) (out []byte, resolved, tick uint64, handled bool, err error) {
+	m, ok := e.(movementEncoder)
+	if !ok || mask&m.Golem_MovementMask() == 0 {
+		return dst, mask, 0, false, nil
+	}
+	if a, ok := e.(DirectFlushEntity); ok && a.Golem_DirectFlushSelf() == any(e) {
+		out, resolved, tick = m.Golem_AppendMovementDelta(dst, mask, compact)
+		return out, resolved, tick, true, nil
+	}
+	for {
+		fields, sample, rev := m.Golem_MovementEncoding(mask)
+		var data []byte
+		if compact {
+			d, ok := e.(CompactReplicationDeltaEntity)
+			if !ok {
+				return dst, mask, 0, false, nil
+			}
+			data, err = d.MarshalCompactDeltaMask(fields)
+		} else {
+			d, ok := e.(ReplicationDeltaEntity)
+			if !ok {
+				return dst, mask, 0, false, nil
+			}
+			data, err = d.MarshalDeltaMask(fields)
+		}
+		if err != nil {
+			return dst, mask, 0, true, err
+		}
+		if _, _, after := m.Golem_MovementEncoding(mask); after == rev {
+			return append(dst, data...), fields, sample, true, nil
+		}
+	}
+}
+
+// MovementDelta preserves the ordinary mask codec for non-movement updates.
+func MovementDelta(e Entity, d ReplicationDeltaEntity, mask uint64) ([]byte, error) {
+	if out, _, _, ok, err := EncodeMovement(e, nil, mask, false); ok {
+		return out, err
+	}
+	return d.MarshalDeltaMask(mask)
+}
+
 // Compact fallback uses a zero mask for full states. Resolve this once per
 // wrapper or polled entity, before the per-recipient slot walk.
 func compactFallbackMask(e Entity) uint64 {
@@ -55,6 +114,7 @@ func AppendMovement(data []byte, tick, mask uint64) []byte {
 // out of FullUpdate, which also supplies persistent records.
 func ReplicationFull(e Entity, public bool) ([]byte, error) {
 	timer, timed := e.(MovementTimer)
+retry:
 	var tick, rev uint64
 	if timed {
 		tick, rev = timer.Golem_MovementTime(0)
@@ -70,6 +130,8 @@ func ReplicationFull(e Entity, public bool) ([]byte, error) {
 		if _, after := timer.Golem_MovementTime(0); after == rev {
 			// A wrapper may return borrowed, immutable storage.
 			data = AppendMovement(data[:len(data):len(data)], tick, 0)
+		} else if _, paced := e.(movementEncoder); paced {
+			goto retry
 		}
 	}
 	return data, err
@@ -99,4 +161,11 @@ func CompactMovementTick(e Entity, mask uint64, record []byte) uint64 {
 
 func stampCompact(e Entity, batch, mask uint64, frame []byte) {
 	netwire.SetMovementAge(frame, netwire.MovementAge(batch, CompactMovementTick(e, mask, frame[4:])))
+}
+
+func appendPublicDelta(h *DirtyHandle, dst []byte, mask uint64) ([]byte, error) {
+	if out, _, _, ok, err := EncodeMovement(h.entity, dst, mask, false); ok {
+		return out, err
+	}
+	return h.direct.Golem_AppendDeltaMask(dst, mask)
 }

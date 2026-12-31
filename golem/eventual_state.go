@@ -928,10 +928,28 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 		}
 	}
 
-	mask = coherentMovementMask(e, mask)
+	var sample uint64
+	var handled bool
 	var compact []byte
 	var err error
-	if !ch.stream && cache != nil {
+	if !ch.stream {
+		var buf []byte
+		if cache != nil {
+			buf = cache.compactBuf
+		}
+		var out []byte
+		out, _, sample, handled, err = registry.EncodeMovement(e, buf, mask, true)
+		if err != nil {
+			return eventualStateFrame{}, true, err
+		}
+		if handled && len(out) > len(buf) {
+			compact = out[len(buf):len(out):len(out)]
+			if cache != nil {
+				cache.compactBuf = out
+			}
+		}
+	}
+	if !handled && !ch.stream && cache != nil {
 		start := len(cache.compactBuf)
 		var hasCompact bool
 		cache.compactBuf, hasCompact, err = appendCompactDeltaForEntity(e, ch.id, mask, cache.compactBuf)
@@ -942,7 +960,7 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 			end := len(cache.compactBuf)
 			compact = cache.compactBuf[start:end:end]
 		}
-	} else if !ch.stream {
+	} else if !handled && !ch.stream {
 		compact, err = compactDeltaForEntity(e, ch.id, mask)
 		if err != nil {
 			return eventualStateFrame{}, true, err
@@ -957,7 +975,10 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 				fitsDatagram: true,
 			}
 			if s.movementBatch != 0 {
-				f.age = golemnet.MovementAge(s.movementBatch, registry.CompactMovementTick(e, mask, compact))
+				if !handled {
+					sample = registry.CompactMovementTick(e, mask, compact)
+				}
+				f.age = golemnet.MovementAge(s.movementBatch, sample)
 			}
 			return f, true, nil
 		}
@@ -965,7 +986,7 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 
 	var data []byte
 	if delta, ok := e.(registry.ReplicationDeltaEntity); ok {
-		data, err = delta.MarshalDeltaMask(mask)
+		data, err = registry.MovementDelta(e, delta, mask)
 		if err != nil {
 			return eventualStateFrame{}, true, fmt.Errorf("delta update for eventual entity %d: %w", ch.id, err)
 		}

@@ -39,6 +39,7 @@ type DirtyReporter interface {
 type DirtyHandle struct {
 	inQueue         atomic.Bool
 	retired         atomic.Bool
+	reset           bool
 	deferred        bool // set and consumed only by the direct flush goroutine
 	isDirect        bool
 	isDirectCompact bool
@@ -151,6 +152,24 @@ func PackSlotCompactFlags(authLen uint32, fallback, hasOwnerDiff, hasPub bool) u
 // Entity returns the entity as it was registered, which is the wrapper when a
 // wrapper type embeds the reporting entity.
 func (h *DirtyHandle) Entity() Entity { return h.entity }
+
+// MovementReset flags an ordered reset from the active direct encoder.
+func (h *DirtyHandle) MovementReset() { h.reset = true }
+
+func (r *FlushResult) recordReset(e Entity, id int64) {
+	if m, ok := e.(MovementPublication); ok {
+		if _, _, snap := m.Golem_MovementPublication(); snap {
+			r.MovementResets = append(r.MovementResets, id)
+		}
+	}
+}
+
+func (r *FlushResult) directReset(h *DirtyHandle) {
+	if h.reset {
+		r.MovementResets = append(r.MovementResets, h.id)
+		h.reset = false
+	}
+}
 
 // DeferFlush keeps a direct reporter queued when all changes were deferred.
 // Only the registry-supplied handle for this flush may be passed here.
@@ -408,6 +427,7 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 			return flushError(h.id, h.entity, err)
 		}
 		if data != nil {
+			result.recordReset(h.entity, h.id)
 			result.DeltaIDs = append(result.DeltaIDs, h.id)
 			result.Deltas = append(result.Deltas, data)
 			requeue = append(requeue, h)
@@ -502,7 +522,7 @@ func (r *Registry) flushReportersWrappedLocked(
 							pStart := len(slab)
 							slab = append(slab, byte(wrapField<<3|2), 0)
 							pEntStart := len(slab)
-							slab, err = h.direct.Golem_AppendDeltaMask(slab, pubMask)
+							slab, err = appendPublicDelta(h, slab, pubMask)
 							if err != nil {
 								slab = slab[:pStart]
 								goto flushErr
@@ -549,7 +569,7 @@ func (r *Registry) flushReportersWrappedLocked(
 						hasOwnerDiff = true
 						if pubMask != 0 {
 							pStart := len(slab)
-							slab, err = h.direct.Golem_AppendDeltaMask(slab, pubMask)
+							slab, err = appendPublicDelta(h, slab, pubMask)
 							if err != nil {
 								slab = slab[:pStart]
 								goto flushErr
@@ -581,6 +601,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				clearedRequeue = append(clearedRequeue, h)
 				goto flushErr
 			}
+			result.recordReset(h.entity, h.id)
 			if populateDeltas {
 				result.DeltaIDs = append(result.DeltaIDs, h.id)
 				result.Deltas = append(result.Deltas, rawDelta)
@@ -615,6 +636,7 @@ func (r *Registry) flushReportersWrappedLocked(
 			continue
 		}
 
+		result.directReset(h)
 		if populateDeltas {
 			result.DeltaIDs = append(result.DeltaIDs, h.id)
 			end := rawStart + rawLen
@@ -711,7 +733,7 @@ func (r *Registry) preparePolledDeltaLocked(
 	if pubMask == 0 {
 		return slab, authOff, authLen, 0, 0, true, false, nil
 	}
-	pubRaw, err := deltaEnt.MarshalDeltaMask(pubMask)
+	pubRaw, err := MovementDelta(e, deltaEnt, pubMask)
 	if err != nil {
 		return slab, 0, 0, 0, 0, false, false, err
 	}
@@ -783,6 +805,7 @@ func (r *Registry) flushReportersCompactLocked(
 				slab = slab[:start]
 				continue
 			}
+			result.directReset(h)
 			compactLen := len(slab) - recStart
 			framedLen := 4 + compactLen
 			var (
@@ -817,7 +840,12 @@ func (r *Registry) flushReportersCompactLocked(
 							pStart := len(slab)
 							slab = append(slab, 0, 0, 0, 0)
 							pRecStart := len(slab)
-							slab, err = h.directCompact.Golem_AppendCompactDeltaMask(slab, pubMask)
+							var sample uint64
+							var handled bool
+							slab, pubMask, sample, handled, err = EncodeMovement(h.entity, slab, pubMask, true)
+							if !handled {
+								slab, err = h.directCompact.Golem_AppendCompactDeltaMask(slab, pubMask)
+							}
 							if err != nil {
 								slab = slab[:pStart]
 								goto flushErr
@@ -826,7 +854,9 @@ func (r *Registry) flushReportersCompactLocked(
 							pFramedLen := 4 + pCompactLen
 							if pCompactLen > 0 && pFramedLen <= maxPayloadBytes {
 								binary.BigEndian.PutUint32(slab[pStart:pRecStart], uint32(pCompactLen))
-								if batchTick != 0 {
+								if batchTick != 0 && handled {
+									netwire.SetMovementAge(slab[pStart:pRecStart], netwire.MovementAge(batchTick, sample))
+								} else if batchTick != 0 {
 									stampCompact(h.entity, batchTick, pubMask, slab[pStart:])
 								}
 								pubOff = uint32(pStart)
@@ -894,6 +924,7 @@ func (r *Registry) flushReportersCompactLocked(
 			if rawDelta == nil {
 				continue
 			}
+			result.recordReset(h.entity, h.id)
 			mask := compactFallbackMask(h.entity)
 			if populateDeltaIDs {
 				result.DeltaIDs = append(result.DeltaIDs, h.id)

@@ -151,6 +151,7 @@ func (s *Server) clearSessionSpaceLocked(sessionID int64) {
 	delete(s.spaceAnnouncing, sessionID)
 	delete(s.foiOrphanKnown, sessionID)
 	delete(s.exitAvatarView, sessionID)
+	delete(s.movementViews, sessionID)
 }
 
 // releaseSpaceGate ends stream-only delta and event delivery for a session
@@ -325,7 +326,8 @@ func (s *Server) queueSpaceTransition(sessionID int64, transport golemnet.Transp
 		if datagramCapable {
 			s.clearEventualEntity(sessionID, id)
 		}
-		data, ok, err := s.wrappedFullForSession(sessionID, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull)
+		_, retained := plan.orphanRevisions[id]
+		data, ok, err := s.movementFull(sessionID, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, nil, retained)
 		if err != nil {
 			return fmt.Errorf("full update for entity %d %s space %d: %w", id, what, plan.space, err)
 		}

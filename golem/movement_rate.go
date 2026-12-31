@@ -23,26 +23,6 @@ type scheduledMovement interface {
 	registry.MovementPublication
 }
 
-// A retry for an older pose reads current values. Include the whole group,
-// even if only one axis was lost, without draining the scheduled dirty bits.
-func coherentMovementMask(e Entity, mask uint64) uint64 {
-	m, ok := e.(scheduledMovement)
-	if !ok {
-		return mask
-	}
-	group := m.Golem_MovementMask()
-	fields := mask & group
-	if fields == 0 || fields == group {
-		return mask
-	}
-	// Wrappers also come through here for ordinary compact records. Keep
-	// those sparse when the flush already covers every requested pose bit.
-	if d, ok := e.(registry.ReplicationDeltaEntity); ok && fields&^d.LastFlushMask() == 0 {
-		return mask
-	}
-	return mask | group
-}
-
 // A lost final sample may be the only remaining work in blind broadcast.
 func (s *Server) pendingMovementRetry() bool {
 	for _, t := range s.eventualDirtyTrackers {

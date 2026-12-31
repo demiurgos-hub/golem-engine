@@ -816,8 +816,19 @@ func TestGroupTeleportSchedule(t *testing.T) {
 	done := a.Teleport(1, golem.TeleportTarget{Position: p.Vec3{X: 4}})
 	step(a, 3)
 	step(b, 3)
+	for _, e := range actors {
+		if _, r, snap := e.Golem_MovementPublication(); r == 0 || !snap {
+			t.Fatal("missing reset on landing", e.EntityID(), r)
+		}
+		e.SetYaw(4)
+	}
 	step(a, 4)
 	step(b, 4)
+	for _, e := range actors {
+		if tick, _ := e.Golem_MovementTime(0); tick == 0 {
+			t.Fatal("second snap after landing", e.EntityID())
+		}
+	}
 	select {
 	case err := <-done:
 		if err != nil {
@@ -976,4 +987,114 @@ func TestQuietBroadcastRetry(t *testing.T) {
 	s.MovementTestDelivered(peer.ID, retry)
 	step(5, 0)
 	step(6, 0)
+}
+
+func TestMovementSpawnAndReencode(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		s, _ := server.NewServer(config(t))
+		e := &server.SyncedPaced{}
+		e.SetEntityID(3)
+		var entity golem.Entity = e
+		if wrapped {
+			entity = &wrappedPaced{e}
+		}
+		if err := s.CreateEntity(entity); err != nil {
+			t.Fatal(err)
+		}
+		r := s.MovementTestClock(1)
+		e.SetPosition(2, 0)
+		e.ResetMovementInterpolation()
+		raw, _ := entity.FullUpdate()
+		if _, err := registry.ReplicationFull(entity, false); err != nil {
+			t.Fatal(err)
+		}
+		result, err := r.FlushAll()
+		if err != nil || len(result.Spawns) != 1 || !bytes.Equal(result.Spawns[0], raw) {
+			t.Fatal(result, err)
+		}
+		seq, reset, snap := e.Golem_MovementPublication()
+		if seq != 2 || reset != seq || !snap {
+			t.Fatal(seq, reset, snap)
+		}
+		s.MovementTestClock(2)
+		e.SetPosition(3, 0)
+		if result, err = r.FlushAll(); err != nil || len(result.Deltas) != 0 {
+			t.Fatal("duplicate snap", result, err)
+		}
+		s.MovementTestClock(3)
+		if result, err = r.FlushAll(); err != nil || len(result.Deltas) != 1 || e.LastFlushMask() != 1 {
+			t.Fatal("scheduled axis", result, err)
+		}
+		e.SetYaw(42)
+		for _, compact := range []bool{true, false} {
+			data, fields, tick, err := s.MovementTestEncoding(entity, 1, compact)
+			expected, _ := e.MarshalDeltaMask(7)
+			if compact {
+				expected, _ = e.MarshalCompactDeltaMask(7)
+			}
+			if err != nil || fields != 7 || tick != 3 || !bytes.Equal(data, expected) {
+				t.Fatal("incoherent re-encoding", data, expected, fields, tick, err)
+			}
+		}
+		s.MovementTestClock(6)
+		if result, err = r.FlushAll(); err != nil || len(result.Deltas) != 1 || e.LastFlushMask() != 4 {
+			t.Fatal("pending yaw consumed", result, err)
+		}
+	}
+}
+
+func TestMovementRetainedView(t *testing.T) {
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
+		for _, freeze := range []bool{false, true} {
+			cfg := config(t)
+			cfg.StateUpdateLane = lane
+			s, _ := server.NewServer(cfg)
+			e := &server.SyncedPaced{}
+			e.SetEntityID(3)
+			if err := s.CreateEntity(e); err != nil {
+				t.Fatal(err)
+			}
+			a, b := s.MovementTestPeer(1), s.MovementTestPeer(2)
+			step := func(tick uint64, fn func()) (int, int) {
+				t.Helper()
+				s.MovementTestClock(tick)
+				fn()
+				if err := s.MovementTestFlush(); err != nil {
+					t.Fatal(err)
+				}
+				_, x, m, _ := s.MovementTestDrain(a)
+				if m {
+					s.MovementTestAck(a.ID, 0)
+				}
+				_, y, m, _ := s.MovementTestDrain(b)
+				if m {
+					s.MovementTestAck(b.ID, 0)
+				}
+				return x, y
+			}
+			step(1, func() {})
+			if freeze {
+				s.AssignFOI(1, 999, 16, 2)
+			} else {
+				s.RemoveFOI(1)
+			}
+			step(2, func() { e.SetPosition(5, 0); e.ResetMovementInterpolation() })
+			if s.MovementTestCursor(1, 3) != 0 || s.MovementTestCursor(2, 3) == 0 {
+				t.Fatal("reset delivery", freeze, lane)
+			}
+			step(3, func() { e.SetPosition(6, 0) })
+			x, y := step(4, func() { s.AssignFOI(1, 3, 16, 2) })
+			if x == 0 || y != 0 || s.MovementTestCursor(1, 3) != s.MovementTestCursor(2, 3) {
+				t.Fatal("missed recovery", freeze, lane, x, y)
+			}
+			step(5, func() { s.AssignFOI(1, 999, 16, 2) })
+			if x, _ := step(6, func() { s.AssignFOI(1, 3, 16, 2) }); x != 0 {
+				t.Fatal("repeated snap", x)
+			}
+			step(7, func() { s.DeleteEntity(3) })
+			if s.MovementTestCursor(1, 3) != 0 || s.MovementTestCursor(2, 3) != 0 {
+				t.Fatal("stale cursor")
+			}
+		}
+	}
 }
