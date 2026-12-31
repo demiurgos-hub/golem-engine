@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"github.com/demiurgos-hub/golem-engine/golem"
 	gc "github.com/demiurgos-hub/golem-engine/golem-go-client"
 	p "github.com/demiurgos-hub/golem-engine/golem/physics3d"
+	"github.com/demiurgos-hub/golem-engine/golem/registry"
 	"movementtest/client"
 	"movementtest/server"
 )
@@ -470,5 +472,143 @@ func TestMovementHandoff(t *testing.T) {
 	}
 	if u := move(a, -4); u.SampleTick <= after.SampleTick {
 		t.Fatal("stalled after viewer handoff", u)
+	}
+}
+
+type wrappedPaced struct{ *server.SyncedPaced }
+type polledPaced struct{ *server.SyncedPaced }
+
+func (*polledPaced) BindDirtyHandle(*golem.DirtyHandle) bool { return false }
+
+func TestScheduledFlush(t *testing.T) {
+	for _, path := range []string{"plain", "stream", "compact", "wrapped", "polled", "untimed"} {
+		t.Run(path, func(t *testing.T) {
+			cfg := config(t)
+			cfg.SendMovementSamples = path != "untimed"
+			s, _ := server.NewServer(cfg)
+			e := &server.SyncedPaced{}
+			e.SetEntityID(3)
+			var entity golem.Entity = e
+			switch path {
+			case "wrapped":
+				entity = &wrappedPaced{e}
+			case "polled":
+				entity = &polledPaced{e}
+			}
+			if err := s.CreateEntity(entity); err != nil {
+				t.Fatal(err)
+			}
+			var result registry.FlushResult
+			clock := func(tick uint64) { s.MovementTestClock(tick) }
+			r := s.MovementTestClock(0)
+			if _, err := r.FlushAll(); err != nil {
+				t.Fatal(err)
+			}
+			flush := func(tick uint64, want uint64) {
+				t.Helper()
+				var err error
+				var n int
+				switch path {
+				case "plain":
+					result, err = r.FlushAll()
+					n = len(result.Deltas)
+				case "stream":
+					_, _, n, err = r.FlushAllWrappedInto(&result, nil, 1, false, nil, nil, nil)
+				default:
+					_, _, n, err = r.FlushAllCompactAt(&result, nil, 1100, true, uint32(tick), nil, nil, nil, s.MovementTick())
+				}
+				if err != nil || (n != 0) != (want != 0) || e.LastFlushMask() != want {
+					t.Fatalf("tick %d n %d mask %x want %x err %v", tick, n, e.LastFlushMask(), want, err)
+				}
+			}
+			group := e.Golem_MovementMask()
+			clock(1)
+			e.SetPosition(1, 2)
+			flush(1, 0)
+			if x, y := e.Position(); x != 1 || y != 2 {
+				t.Fatal("stale simulation", x, y)
+			}
+			clock(2)
+			e.SetHealth(2)
+			e.SetYaw(42)
+			flush(2, 8)
+			got, err := s.MovementTestRetry(entity, 1)
+			want, _ := e.MarshalCompactDeltaMask(group)
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("incoherent retry %x vs %x %v", got, want, err)
+			}
+			clock(3)
+			flush(3, group)
+			if tick, _ := e.Golem_MovementTime(group); tick != sTick(cfg, 2) {
+				t.Fatal("incorrect source tick", tick)
+			}
+			clock(4)
+			flush(4, 0)
+			clock(5)
+			e.SetPosition(7, 2)
+			flush(5, 0)
+			clock(6)
+			flush(6, 1)
+			clock(7)
+			flush(7, 0)
+			clock(8)
+			e.ForceMovementSample()
+			flush(8, group)
+			clock(9)
+			e.SetYaw(2)
+			flush(9, group&^3)
+			clock(10)
+			e.SetMovementReplicationRate(90)
+			e.SetPosition(8, 2)
+			flush(10, 1)
+			clock(11)
+			e.ResetMovementReplicationRate()
+			e.SetPosition(9, 2)
+			flush(11, 0)
+			clock(12)
+			flush(12, 1)
+			clock(13)
+			e.SetMovementReplicationRate(60)
+			e.ForceMovementSample()
+			e.ApplyState(e.FullState())
+			e.SetPosition(10, 2)
+			flush(13, 0)
+			clock(14)
+			flush(14, 0)
+			clock(15)
+			flush(15, 1)
+		})
+	}
+}
+
+func sTick(cfg golem.ServerConfig, tick uint64) uint64 {
+	if cfg.SendMovementSamples {
+		return tick
+	}
+	return 0
+}
+
+func TestMovementStagger(t *testing.T) {
+	s, _ := server.NewServer(config(t))
+	for _, rate := range []int{1, 10, 15, 20, 24, 30, 59, 60, 120} {
+		var totals [60]int
+		for tick := 1; tick <= 60; tick++ {
+			s.MovementTestClock(uint64(tick))
+			count := 0
+			for i := range totals {
+				if s.MovementSampleDue(int64(i+1), rate) {
+					totals[i]++
+					count++
+				}
+			}
+			if count != min(rate, 60) {
+				t.Fatal(tick, rate, count)
+			}
+		}
+		for _, n := range totals {
+			if n != min(rate, 60) {
+				t.Fatal(rate, n)
+			}
+		}
 	}
 }

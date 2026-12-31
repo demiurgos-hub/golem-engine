@@ -925,6 +925,7 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 		}
 	}
 
+	mask = coherentMovementMask(e, mask)
 	var compact []byte
 	var err error
 	if !ch.stream && cache != nil {

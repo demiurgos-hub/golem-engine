@@ -2500,7 +2500,7 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 		s.clearEventualEntities(result.Removals)
 	}
 
-	if len(updates) == 0 {
+	if len(updates) == 0 && !s.pendingMovementRetry() {
 		s.cleanupVisibilityForRemovals(result.Removals)
 		s.storeReplicationSnapshot(0, 0, 0, 0, deltasFlushed)
 		return nil
@@ -2510,7 +2510,7 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 	for i, update := range updates {
 		wrappedUpdates[i] = s.listener.Wrap(update)
 	}
-	if s.onUpdates != nil {
+	if s.onUpdates != nil && len(updates) != 0 {
 		s.publishUpdates(updates)
 	}
 	sessionIDs := s.sessionIDs()

@@ -230,10 +230,45 @@ func (s *Synced{{.Name}}) golem_forcePose(reset bool) {
 	defer s.mu.Unlock()
 	if !s.golem_forceMovement {
 		s.golem_forceMovement = true
-		s.golem_markDirty({{.MovementMask}})
+		if s.dirty & {{.MovementMask}} == 0 {
+			s.golem_markDirty({{.MovementMask}})
+		} else {
+			s.dirty |= {{.MovementMask}} // preserve the pending pose's source tick
+		}
 		s.revision++
 	}
 	s.golem_resetMovement = s.golem_resetMovement || reset
+}
+
+// Golem_MovementMask identifies the public group for coherent loss recovery.
+func (s *Synced{{.Name}}) Golem_MovementMask() uint64 { return {{.MovementMask}} }
+
+// golem_takeFlushLocked drains only publishable bits. A fully deferred flush
+// has no bytes to tell the registry to visit this entity again.
+func (s *Synced{{.Name}}) golem_takeFlushLocked(queued *golem.DirtyHandle) uint64 {
+	mask := s.dirty
+	if mask & {{.MovementMask}} != 0 {
+		rate := s.golem_movementRate
+		if rate == 0 { rate = {{.MovementReplicationRate}} }
+		if !s.golem_forceMovement && !s.srv.MovementSampleDue(s.entityID, rate) {
+			mask &^= {{.MovementMask}}
+		}
+	}
+	s.lastFlushMask = mask
+	s.dirty &^= mask
+	s.golem_forceMovement = false
+	if mask == 0 {
+		if s.dirty != 0 {
+			if queued != nil {
+				queued.DeferFlush()
+			} else if s.golem_dirtyHandle != nil {
+				s.golem_dirtyHandle.Mark()
+			}
+		} else if queued != nil && queued == s.golem_dirtyHandle {
+			queued.ClearQueued()
+		}
+	}
+	return mask
 }
 {{end}}
 // Golem_MovementTime reads the tick and revision together for replication.
@@ -759,14 +794,18 @@ func (s *Synced{{.Name}}) deltaFromMaskLocked(mask uint64) *{{.Name}}Delta {
 func (s *Synced{{.Name}}) golem_flushDeltaShared() *{{.Name}}Delta {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+{{- if .MovementReplicationRate}}
+	return s.deltaFromMaskLocked(s.golem_takeFlushLocked(nil))
+{{- else}}
 	mask := s.dirty
 	s.lastFlushMask = mask
 	d := s.deltaFromMaskLocked(mask)
 	s.dirty = 0
 	return d
+{{- end}}
 }
 
-// FlushDelta returns and clears the fields changed since the previous flush.
+// FlushDelta returns and clears {{if .MovementReplicationRate}}only changes due for publication{{else}}the fields changed since the previous flush{{end}}.
 // Its {{if .SnapshotReuse}}bytes, lists, dicts and custom values{{else}}bytes{{end}} are copies the caller owns.
 func (s *Synced{{.Name}}) FlushDelta() *{{.Name}}Delta {
 	d := s.golem_flushDeltaShared()
@@ -817,15 +856,19 @@ func (s *Synced{{.Name}}) FullState() *{{.Name}}State {
 }
 {{- else}}
 
-// FlushDelta returns and clears the fields changed since the previous flush.
+// FlushDelta returns and clears {{if .MovementReplicationRate}}only changes due for publication{{else}}the fields changed since the previous flush{{end}}.
 func (s *Synced{{.Name}}) FlushDelta() *{{.Name}}Delta {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+{{- if .MovementReplicationRate}}
+	return s.deltaFromMaskLocked(s.golem_takeFlushLocked(nil))
+{{- else}}
 	mask := s.dirty
 	s.lastFlushMask = mask
 	d := s.deltaFromMaskLocked(mask)
 	s.dirty = 0
 	return d
+{{- end}}
 }
 
 func (s *Synced{{.Name}}) FullState() *{{.Name}}State {
@@ -892,6 +935,10 @@ func (s *Synced{{.Name}}) golem_appendDeltaLocked(_dst []byte, _mask uint64) []b
 // Only the registry may pass its currently dequeued handle.
 func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
 	s.mu.Lock()
+{{- if .MovementReplicationRate}}
+	_mask := s.golem_takeFlushLocked(_queued)
+	if _mask == 0 {
+{{- else}}
 	_mask := s.dirty
 	s.lastFlushMask = _mask
 	s.dirty = 0
@@ -899,6 +946,7 @@ func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.Di
 		if _queued != nil && _queued == s.golem_dirtyHandle {
 			_queued.ClearQueued()
 		}
+{{- end}}
 		s.mu.Unlock()
 		return _dst, 0, nil
 	}
@@ -1011,6 +1059,10 @@ func (s *Synced{{.Name}}) Golem_AppendCompactFlushUpdate(_dst []byte, _queued *g
 func (s *Synced{{.Name}}) Golem_AppendMovementFlush(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, uint64, error) {
 {{- end}}
 	s.mu.Lock()
+{{- if .MovementReplicationRate}}
+	_mask := s.golem_takeFlushLocked(_queued)
+	if _mask == 0 {
+{{- else}}
 	_mask := s.dirty
 	s.lastFlushMask = _mask
 	s.dirty = 0
@@ -1018,6 +1070,7 @@ func (s *Synced{{.Name}}) Golem_AppendMovementFlush(_dst []byte, _queued *golem.
 		if _queued != nil && _queued == s.golem_dirtyHandle {
 			_queued.ClearQueued()
 		}
+{{- end}}
 		s.mu.Unlock()
 		return _dst, 0, {{if .MovementMask}}0, {{end}}nil
 	}

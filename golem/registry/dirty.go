@@ -39,6 +39,7 @@ type DirtyReporter interface {
 type DirtyHandle struct {
 	inQueue         atomic.Bool
 	retired         atomic.Bool
+	deferred        bool // set and consumed only by the direct flush goroutine
 	isDirect        bool
 	isDirectCompact bool
 	isOwnerScoped   bool
@@ -150,6 +151,18 @@ func PackSlotCompactFlags(authLen uint32, fallback, hasOwnerDiff, hasPub bool) u
 // Entity returns the entity as it was registered, which is the wrapper when a
 // wrapper type embeds the reporting entity.
 func (h *DirtyHandle) Entity() Entity { return h.entity }
+
+// DeferFlush keeps a direct reporter queued when all changes were deferred.
+// Only the registry-supplied handle for this flush may be passed here.
+func (h *DirtyHandle) DeferFlush() { h.deferred = true }
+
+func (h *DirtyHandle) requeueDeferred(queue []*DirtyHandle) []*DirtyHandle {
+	if h.deferred {
+		h.deferred = false
+		return append(queue, h)
+	}
+	return queue
+}
 
 // ClearQueued clears the handle's queued flag. DirectFlushEntity
 // implementations call this while holding their entity mutex when a flush sees
@@ -466,6 +479,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				}
 				payloadLen := len(slab) - entStart
 				if payloadLen == 0 {
+					requeue = h.requeueDeferred(requeue)
 					slab = slab[:start]
 					continue
 				}
@@ -520,6 +534,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				}
 				payloadLen := len(slab) - entStart
 				if payloadLen == 0 {
+					requeue = h.requeueDeferred(requeue)
 					continue
 				}
 				authOff = uint32(entStart)
@@ -764,6 +779,7 @@ func (r *Registry) flushReportersCompactLocked(
 				goto flushErr
 			}
 			if mask == 0 {
+				requeue = h.requeueDeferred(requeue)
 				slab = slab[:start]
 				continue
 			}

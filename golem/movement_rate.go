@@ -1,0 +1,46 @@
+package golem
+
+// MovementSampleDue reports whether generated replication should publish this
+// entity's pending movement now. Detached entities retain manual flush semantics.
+func (s *Server) MovementSampleDue(id int64, hz int) bool {
+	if s == nil || hz >= s.config.TickRate {
+		return true
+	}
+	tick := s.replicationTick.Load()
+	if tick == 0 {
+		return true
+	}
+	// Offset the periodic integer accumulator by ID. Consecutive IDs
+	// distribute evenly over all ticks, including at non-divisor rates.
+	sim := uint64(s.config.TickRate)
+	return ((tick+uint64(id))%sim)*uint64(hz)%sim < uint64(hz)
+}
+
+type scheduledMovement interface {
+	Golem_MovementMask() uint64
+}
+
+// A retry for an older pose reads current values. Include the whole group,
+// even if only one axis was lost, without draining the scheduled dirty bits.
+func coherentMovementMask(e Entity, mask uint64) uint64 {
+	if m, ok := e.(scheduledMovement); ok {
+		if group := m.Golem_MovementMask(); mask&group != 0 {
+			mask |= group
+		}
+	}
+	return mask
+}
+
+// A lost final sample may be the only remaining work in blind broadcast.
+func (s *Server) pendingMovementRetry() bool {
+	for _, t := range s.eventualDirtyTrackers {
+		for id, ch := range t.dirtySet {
+			if e, ok := s.reg.Get(id); ok {
+				if m, ok := e.(scheduledMovement); ok && (ch.full || ch.mask&m.Golem_MovementMask() != 0) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}

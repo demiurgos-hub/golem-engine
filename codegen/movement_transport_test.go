@@ -59,7 +59,24 @@ vars:
 		t.Fatal(err)
 	}
 	writeConsumerFile(t, dir, "step.go", `package golem
-import "time"
+import (
+ "time"
+ "github.com/demiurgos-hub/golem-engine/golem/registry"
+)
+
+// MovementTestClock advances just the two clocks for registry tests.
+func (s *Server) MovementTestClock(tick uint64) *registry.Registry {
+ s.tick=tick
+ s.replicationTick.Store(tick)
+ s.beginServerTick()
+ return s.reg
+}
+
+// MovementTestRetry builds an early recovery frame for a single recipient.
+func (s *Server) MovementTestRetry(e Entity, mask uint64) ([]byte,error) {
+ f,_,err:=s.eventualFrameForEntity(e,eventualStateChange{id:e.EntityID(),mask:mask,retry:true})
+ return f.datagram,err
+}
 
 // MovementTestStep simulates a scheduled step, with a possibly newer shared wire clock.
 func (w *Worker) MovementTestStep(step, wire uint64) error {

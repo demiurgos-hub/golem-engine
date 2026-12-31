@@ -36,6 +36,7 @@ type workerSimulation struct {
 	triggerPairs         contactPairs
 	solidPairs           contactPairs
 	tick                 uint64
+	replicationTick      atomic.Uint64     // local cadence, independent of optional wire timestamps
 	tickStats            tickStatsRecorder // off-thread TickStats record (written by the tick goroutine)
 	onTickStart          []func(tick uint64)
 	onTickEnd            []func(tick uint64, wall time.Duration)
@@ -468,6 +469,7 @@ func (w *Worker) step(dt float64, interval time.Duration) error {
 		return w.fault
 	}
 	s.tick++
+	s.replicationTick.Store(s.tick)
 	if w.partition == nil {
 		s.beginServerTick()
 	} else {
