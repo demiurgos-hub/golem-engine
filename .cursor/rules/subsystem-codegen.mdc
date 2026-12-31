@@ -1,5 +1,5 @@
 ---
-description: codegen — server-only Worker commands, wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, movement scheduling, Go append encoders and generated Worker gameplay and parent snapshot bindings, capture ID helpers and session continuations.
+description: codegen — server-only Worker commands, wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, movement scheduling and coherent pose re-encoding, Go append encoders and generated Worker gameplay and parent snapshot bindings, capture ID helpers and session continuations.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -11,7 +11,7 @@ alwaysApply: false
 
 # `codegen`
 
-For rate-enabled types drain the eligible mask under the setter lock in every flush encoder. Retain the latest mutation time. Clear scheduling state in ApplyState. Keep the four rate, force and reset methods opt-in. Explicit masks and full snapshots read current values.
+For rate-enabled types drain the eligible mask under the setter lock in every flush encoder. Retain the latest mutation time. Clear scheduling state in ApplyState. Keep the four rate, force and reset methods opt-in. Explicit masks and full snapshots read current values. Capture the deferred mask at flush. Resolve re-encoded pose fields, revision and time under the setter lock. Reserve spawn request consumption for the registry lifecycle path.
 
 The generated Go runtime delegates both capture-ID methods to its Server with the baked schema fingerprint. Keep decoded player payloads owned across login relocation, including the rest of the same stream packet. Recheck the generated host consumer with blocks and a changed layout.
 

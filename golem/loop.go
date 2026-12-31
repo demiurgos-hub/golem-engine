@@ -242,6 +242,7 @@ type Server struct {
 	movementCovers       map[int64]movementCover // reused only for overlapping transmissions
 	movementViews        map[int64]movementView  // tick-owned, follows the session
 	movementDeliveries   []movementDelivery
+	resetBatch           movementResetBatch
 	gateway              *Gateway
 	worker               *Worker
 	idCounter            int64 // atomically incremented; 0 is reserved as "unassigned"
@@ -2946,9 +2947,9 @@ func (s *Server) endInterestPass(diffs map[int64]*interest.Diff) {
 // runInterestTick performs per-session interest-filtered sends.
 func (s *Server) runInterestTick() (err error) {
 	clear(s.movementCovers)
-	defer func() { s.finishMovementViews(err == nil) }()
 	// Registered first so it runs last, after the replication observers.
 	defer s.releaseHeldSessionEvents()
+	defer func() { s.finishMovementViews(err == nil) }()
 	// Taken before the diffs: every request names an entity the session knew
 	// no later than this pass's known-set decision.
 	resyncs := s.takeEntityResyncs()

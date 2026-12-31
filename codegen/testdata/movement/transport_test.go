@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"net/http/httptest"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -1287,5 +1288,392 @@ func TestMovementDelayedACK(t *testing.T) {
 				t.Fatal("stale pose after stop", actor)
 			}
 		})
+	}
+}
+
+func TestLiveRateTransports(t *testing.T) {
+	for _, name := range []string{"WebSocket", "WebTransportStream", "WebTransportDatagram", "MixedWrapped"} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config(t)
+			opts := gc.ConnectOptions{Transport: gc.TransportWebTransport, URL: "https://" + cfg.Addr + "/wt?golem_movement=1", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+			if name != "WebTransportDatagram" && name != "MixedWrapped" {
+				cfg.StateUpdateLane = golem.StateUpdateLaneStream
+			}
+			if name == "WebSocket" {
+				cfg.Transport = golem.TransportWebSocket
+				cfg.DevSelfSignedCert = false
+				l, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.Addr = l.Addr().String()
+				l.Close()
+				opts = gc.ConnectOptions{Transport: gc.TransportWebSocket, URL: "ws://" + cfg.Addr + "/ws"}
+			}
+			s, _ := server.NewServer(cfg)
+			e := &server.SyncedPaced{}
+			e.SetEntityID(3)
+			var entity golem.Entity = e
+			if name == "MixedWrapped" {
+				entity = &wrappedPaced{e}
+			}
+			if err := s.CreateEntity(entity); err != nil {
+				t.Fatal(err)
+			}
+			s.OnConnect(func(sess *golem.Session) { s.AssignFOI(sess.ID, 3, 16, 2) })
+			var active atomic.Bool
+			var writes int
+			first := make(chan uint64, 1)
+			s.OnTick(func(_ float64, s *golem.Server) {
+				if !active.Load() || writes >= 61 {
+					return
+				}
+				if writes == 0 {
+					if s.Tick()%3 != 1 {
+						return
+					}
+					first <- s.Tick()
+				}
+				writes++
+				e.SetPosition(float32(writes), 0)
+				e.SetYaw(float32(writes * 2))
+			})
+			ctx := start(t, s)
+			connectPeer := func(opts gc.ConnectOptions) <-chan received {
+				c := client.CreateClient()
+				seen := make(chan received, 128)
+				c.Entities.OnMovement(func(ent client.SyncedEntity, u client.MovementUpdate) {
+					actor := ent.(*client.SyncedPaced)
+					seen <- received{MovementUpdate: u, x: actor.PosX(), yaw: actor.Yaw()}
+				})
+				if err := c.Connect(ctx, opts); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { c.Disconnect() })
+				next(t, ctx, seen, 0)
+				return seen
+			}
+			peers := []<-chan received{connectPeer(opts)}
+			if name == "MixedWrapped" {
+				ws := httptest.NewServer(s.WebSocketHandler())
+				t.Cleanup(ws.Close)
+				peers = append(peers, connectPeer(gc.ConnectOptions{Transport: gc.TransportWebSocket, URL: "ws" + ws.URL[4:] + "/ws"}))
+			}
+			active.Store(true)
+			var base uint64
+			select {
+			case base = <-first:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			check := func(x int, tick uint64) {
+				t.Helper()
+				for _, seen := range peers {
+					select {
+					case u := <-seen:
+						if u.x != float32(x) || u.yaw != float32(2*x) || u.SampleTick != tick || u.Baseline != (tick == 0) {
+							t.Fatalf("want x=%d tick=%d, got %+v", x, tick, u)
+						}
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+				}
+			}
+			for x := 3; x <= 60; x += 3 {
+				check(x, base+uint64(x)-1)
+			}
+			check(61, base+60)
+			for i := 62; i <= 64; i++ {
+				x := i
+				sent := make(chan uint64, 1)
+				if err := s.Post(func(s *golem.Server) {
+					e.SetPosition(float32(x), 0)
+					e.SetYaw(float32(2 * x))
+					if x == 63 {
+						e.ResetMovementInterpolation()
+						sent <- 0
+					} else {
+						e.ForceMovementSample()
+						sent <- s.Tick()
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case tick := <-sent:
+					check(x, tick)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			t.Log("20 scheduled samples for 60 writes, final pose with original tick, force, reset and resumed timing passed")
+		})
+	}
+}
+
+func TestMovementClientWorkerTeleport(t *testing.T) {
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneDatagram, golem.StateUpdateLaneStream} {
+		cfg := config(t)
+		cfg.StateUpdateLane = lane
+		root := partition(t, cfg)
+		a, b := root.Workers()[0], root.Workers()[1]
+		actor := &server.SyncedPaced{}
+		actor.ApplyState(&server.PacedState{EntityId: 3, PosX: -2, Secret: []byte("private")})
+		if err := a.CreateEntity(actor); err != nil {
+			t.Fatal(err)
+		}
+		a.OnConnect(func(sess *golem.Session) {
+			viewer := server.NewSyncedRunner(-1, 0, 0, 0, nil, 100+sess.ID)
+			if err := a.SpawnAvatar(sess, viewer, golem.AvatarOptions{FOIRadius: 10}); err != nil {
+				t.Error(err)
+			}
+		})
+		ctx := start(t, root)
+		c := client.CreateClient()
+		seen := make(chan received, 64)
+		c.Entities.OnMovement(func(ent client.SyncedEntity, u client.MovementUpdate) {
+			if e, ok := ent.(*client.SyncedPaced); ok {
+				seen <- received{MovementUpdate: u, x: e.PosX(), size: len(e.Secret())}
+			}
+		})
+		if err := c.Connect(ctx, gc.ConnectOptions{Transport: gc.TransportWebTransport, URL: "https://" + cfg.Addr + "/wt?golem_movement=1", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}); err != nil {
+			t.Fatal(err)
+		}
+		defer c.Disconnect()
+		next(t, ctx, seen, -2)
+		posted := make(chan (<-chan error), 1)
+		if err := a.Post(func(*golem.Server) { posted <- a.Teleport(3, golem.TeleportTarget{Position: p.Vec3{X: 4}}) }); err != nil {
+			t.Fatal(err)
+		}
+		var done <-chan error
+		select {
+		case done = <-posted:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		if snap := next(t, ctx, seen, 4); snap.SampleTick != 0 || snap.size != 0 {
+			t.Fatal("invalid landing", snap)
+		}
+		if err := b.Post(func(*golem.Server) { actor.SetPosition(6, 0); actor.ForceMovementSample() }); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case u := <-seen:
+			if u.x != 6 || u.SampleTick == 0 || u.size != 0 {
+				t.Fatal("movement after teleport", lane, u)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}
+
+func TestMovementTransferredView(t *testing.T) {
+	for _, missed := range []bool{false, true} {
+		root := partition(t, config(t))
+		a, b := root.Workers()[0], root.Workers()[1]
+		e := &server.SyncedPaced{}
+		e.ApplyState(&server.PacedState{EntityId: 3, PosX: -2, Secret: []byte("private")})
+		if err := a.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		peer := a.MovementTestRoute(1)
+		if err := a.AssignFOI(1, 3, 10, 1); err != nil {
+			t.Fatal(err)
+		}
+		step := func(tick uint64) {
+			t.Helper()
+			for _, w := range []*golem.Worker{a, b} {
+				if err := w.MovementTestStep(tick, tick); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		step(1)
+		a.MovementTestDrain(peer)
+		if missed {
+			a.RemoveFOI(1)
+		}
+		e.ResetMovementInterpolation()
+		step(2)
+		if _, _, marker, _ := a.MovementTestDrain(peer); marker {
+			a.MovementTestAck(1, 0)
+		}
+		a.RemoveFOI(1)
+		e.SetPosition(-4, 0)
+		e.ForceMovementSample()
+		step(3)
+		for _, pair := range [][2]*golem.Worker{{a, b}, {b, a}, {a, b}} {
+			if err := pair[0].MovementTestTransfer(1, pair[1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := b.AssignFOI(1, 3, 10, 1); err != nil {
+			t.Fatal(err)
+		}
+		step(4)
+		raw, err := e.PublicFullUpdate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !missed {
+			raw, err = registry.ReplicationFull(e, true)
+		}
+		want := golem.WrapEntityUpdate(raw)
+		found := false
+		peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
+			if bytes.Equal(frame, want) {
+				found = true
+			}
+			if bytes.Contains(frame, []byte("private")) {
+				t.Fatal("owner bytes exposed")
+			}
+		})
+		if err != nil || !found || b.MovementTestCursor(1, 3) == 0 || a.MovementTestCursor(1, 3) != 0 {
+			t.Fatal("wrong transferred baseline", missed, found, err)
+		}
+	}
+}
+
+func TestMovementResetBeforeOrdinaryCrossing(t *testing.T) {
+	root := partition(t, config(t))
+	a, b := root.Workers()[0], root.Workers()[1]
+	e := &server.SyncedPaced{}
+	e.ApplyState(&server.PacedState{EntityId: 3, PosX: -2})
+	if err := a.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	a.OnTick(func(_ float64, w *golem.Worker) {
+		if w.MovementTick() == 2 {
+			e.SetPosition(2, 0)
+			e.ResetMovementInterpolation()
+		}
+	})
+	for tick := uint64(1); tick <= 2; tick++ {
+		for _, w := range []*golem.Worker{a, b} {
+			if err := w.MovementTestStep(tick, tick); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, r, snap := e.Golem_MovementPublication(); e.Server() != b.Server || r == 0 || snap {
+		t.Fatal("stale snap on ordinary arrival", r, snap)
+	}
+	if tick, _ := e.Golem_MovementTime(0); tick != 2 {
+		t.Fatal("lost crossing time", tick)
+	}
+}
+
+func TestMovementResetBatchAndReuse(t *testing.T) {
+	s, _ := server.NewServer(config(t))
+	peer := s.MovementTestPeer(1)
+	var movers [8]server.SyncedPaced
+	for i := range movers {
+		movers[i].SetEntityID(int64(i + 3))
+		if err := s.CreateEntity(&movers[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	step := func(tick uint64) {
+		s.MovementTestClock(tick)
+		if err := s.MovementTestFlush(); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, marker, _ := s.MovementTestDrain(peer); marker {
+			s.MovementTestAck(peer.ID, 0)
+		}
+	}
+	step(1)
+	for i := range movers {
+		movers[i].ResetMovementInterpolation()
+	}
+	step(2)
+	for i := range movers {
+		if s.MovementTestCursor(1, int64(i+3)) == 0 {
+			t.Fatal("missing cursor", i)
+		}
+	}
+	s.DeleteEntity(4)
+	replacement := &server.SyncedPaced{}
+	replacement.SetEntityID(4)
+	if err := s.CreateEntity(replacement); err != nil {
+		t.Fatal(err)
+	}
+	step(3)
+	if s.MovementTestCursor(1, 4) != 0 {
+		t.Fatal("ID reuse inherited reset")
+	}
+}
+
+// A setter finishes after the wrapper captured its bytes and before the
+// registry can stamp the record. A lock across the callback would deadlock.
+type changingPaced struct {
+	*server.SyncedPaced
+	afterFull, afterCompact func()
+}
+
+func (e *changingPaced) FullUpdate() ([]byte, error) {
+	data, err := e.SyncedPaced.FullUpdate()
+	if fn := e.afterFull; fn != nil {
+		e.afterFull = nil
+		fn()
+	}
+	return data, err
+}
+
+func (e *changingPaced) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
+	data, err := e.SyncedPaced.MarshalCompactDeltaMask(mask)
+	if fn := e.afterCompact; fn != nil {
+		e.afterCompact = nil
+		fn()
+	}
+	return data, err
+}
+
+func TestMovementWriteAfterCapture(t *testing.T) {
+	s, _ := server.NewServer(config(t))
+	e := &changingPaced{SyncedPaced: &server.SyncedPaced{}}
+	e.SetEntityID(3)
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	r := s.MovementTestClock(1)
+	e.ResetMovementInterpolation()
+	e.afterFull = func() {
+		e.SetPosition(2, 0)
+		e.ForceMovementSample()
+	}
+	if _, err := r.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
+	s.MovementTestClock(2)
+	if out, err := r.FlushAll(); err != nil || len(out.Deltas) != 1 {
+		t.Fatal("lost concurrent force", err)
+	}
+	if tick, _ := e.Golem_MovementTime(0); tick != 1 {
+		t.Fatal("stale spawn reset", tick)
+	}
+	s.MovementTestClock(3)
+	e.SetPosition(3, 0)
+	if _, err := r.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
+	e.afterCompact = func() {
+		done := make(chan struct{})
+		go func() { e.SetYaw(42); close(done) }()
+		<-done
+	}
+	data, mask, tick, err := s.MovementTestEncoding(e, 1, true)
+	want, _ := e.SyncedPaced.MarshalCompactDeltaMask(7)
+	if err != nil || mask != 7 || tick != 3 || !bytes.Equal(data, want) {
+		t.Fatal("stale revision or untimed pose", mask, tick, data, err)
 	}
 }

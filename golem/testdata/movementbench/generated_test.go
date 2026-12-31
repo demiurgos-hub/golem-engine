@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"slices"
@@ -32,7 +33,21 @@ func benchAudience(t testing.TB, n int, path string, ackTicks int, loss float64,
 	t.Helper()
 	cfg := golem.ServerConfig{TickRate: 60, CellSize: 8, Transport: golem.TransportWebTransport, StateUpdateLane: golem.StateUpdateLaneDatagram, SendServerTicks: clock}
 	configure(&cfg)
-	s, _ := NewServer(cfg)
+	var s, receiving *golem.Server
+	var source *golem.Worker
+	if path == "neighbor" {
+		root, err := golem.NewPartitionedServer(cfg, golem.PartitionConfig{Bounds: golem.Bounds{Min: golem.Point{X: -50, Y: -50}, Max: golem.Point{X: 50, Y: 50}}, Sites: []golem.Point{{X: -25}, {X: 25}}, WorkerFOI: 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		source = root.Workers()[1]
+		NewWorkerRuntime(source)
+		NewWorkerRuntime(root.Workers()[0])
+		s, receiving = source.Server, root.Workers()[0].Server
+	} else {
+		s, _ = NewServer(cfg)
+		receiving = s
+	}
 	movers := make([]*SyncedMover, n)
 	for i := range movers {
 		e := new(SyncedMover)
@@ -46,7 +61,9 @@ func benchAudience(t testing.TB, n int, path string, ackTicks int, loss float64,
 			t.Fatal(err)
 		}
 	}
-	return golem.NewMovementBenchAudience(s, timed, mixed, ackTicks, loss, peers), movers
+	d := golem.NewMovementBenchAudience(receiving, timed, mixed, ackTicks, loss, peers)
+	d.Source = source
+	return d, movers
 }
 
 func TestMovementBenchRecovery(t *testing.T) {
@@ -313,6 +330,142 @@ func TestMovementBenchSchedulingAllocations(t *testing.T) {
 		})
 		if allocations != 0 {
 			t.Fatalf("%d Hz: %f allocations", hz, allocations)
+		}
+	}
+}
+
+// Count encoded pose and health fields, including ordered fallback frames.
+// Every subject writes XYZ, yaw and (when enabled) health every simulation step.
+type deliveryCounts struct{ poses, health, stream int }
+
+func (c *deliveryCounts) record(data []byte, _ uint64, sample uint64) {
+	_, n := binary.Uvarint(data)
+	_, k := binary.Uvarint(data[n:])
+	mask, _ := binary.Uvarint(data[n+k:])
+	if mask&(moverFieldPosX|moverFieldPosY|moverFieldPosZ|moverFieldYaw) != 0 {
+		if sample == 0 {
+			panic("untimed movement")
+		}
+		c.poses++
+	}
+	if mask&moverFieldHealth != 0 {
+		c.health++
+	}
+}
+func (c *deliveryCounts) reliable(frame []byte) {
+	if len(frame) == 0 || frame[0] != 10 {
+		return
+	}
+	size, n := binary.Uvarint(frame[1:])
+	var u EntityUpdate
+	if err := u.Unmarshal(frame[1+n : 1+n+int(size)]); err != nil {
+		panic(err)
+	}
+	c.stream++
+	switch p := u.Payload.(type) {
+	case *EntityUpdate_MoverState:
+		c.poses++
+		c.health++
+	case *EntityUpdate_MoverDelta:
+		d := p.MoverDelta
+		if d.PosX != nil || d.PosY != nil || d.PosZ != nil || d.Yaw != nil {
+			c.poses++
+		}
+		if d.Health != nil {
+			c.health++
+		}
+	}
+}
+
+func deliveryTrial(t testing.TB, path string, n, peers, hz, delay int, loss float64, reorder bool) (*golem.MovementBenchDriver, func(), *deliveryCounts) {
+	d, movers := benchAudience(t, n, path, delay, loss, peers)
+	for _, e := range movers {
+		setRate(e, hz)
+	}
+	c := new(deliveryCounts)
+	d.Record, d.Reliable, d.Reorder = c.record, c.reliable, reorder
+	tick := 0
+	move := func() {
+		tick++
+		x := 1 + float32(tick%64)/64
+		for _, e := range movers {
+			e.SetPosition3D(x, x, x)
+			e.SetYaw(x)
+			e.SetHealth(x)
+		}
+	}
+	for range 24 {
+		d.Report(60, move)
+	}
+	*c = deliveryCounts{}
+	d.StreamBytes, d.Lost = 0, 0
+	return d, move, c
+}
+
+func TestMovementBenchDelivery(t *testing.T) {
+	if !paced {
+		t.Skip("requires paced bindings")
+	}
+	for _, path := range []string{"direct", "wrapped", "neighbor"} {
+		for _, delay := range []int{3, 6} {
+			d, move, c := deliveryTrial(t, path, 60, 4, 20, delay, 0, true)
+			for range 60 {
+				d.Report(60, move)
+			}
+			if c.poses != 20*60*4 || c.health != 60*60*4 || c.stream != 0 {
+				t.Fatal(path, delay, *c)
+			}
+		}
+	}
+}
+
+func BenchmarkMovementDelivery(b *testing.B) {
+	if !paced || hasPadding {
+		b.Skip("requires paced scalar bindings")
+	}
+	const peers, n = 64, 2048
+	for _, trial := range []struct {
+		path    string
+		delay   int
+		loss    float64
+		reorder bool
+	}{
+		{"direct", 3, 0, false}, {"direct", 6, 0, false}, {"wrapped", 6, 0, false}, {"neighbor", 6, 0, false},
+		{"direct", 6, 0, true}, {"direct", 6, 1, false}, {"neighbor", 6, 1, false},
+	} {
+		for _, hz := range []int{10, 15, 20, 30, 60} {
+			b.Run(fmt.Sprintf("%s/ack%d/loss%g/reorder%t/%dHz", trial.path, trial.delay, trial.loss, trial.reorder, hz), func(b *testing.B) {
+				d, move, c := deliveryTrial(b, trial.path, n, peers, hz, trial.delay, trial.loss, trial.reorder)
+				times := make([]time.Duration, b.N)
+				packets, size := 0, 0
+				b.ReportAllocs()
+				b.ResetTimer()
+				cpu := processCPU()
+				for i := range b.N {
+					before := time.Now()
+					k, l := d.Report(60, move)
+					times[i] = time.Since(before)
+					packets += k
+					size += l
+				}
+				cpu = processCPU() - cpu
+				b.StopTimer()
+				if trial.loss == 0 && (c.health != n*peers*b.N || c.stream != 0 || b.N%60 == 0 && c.poses != n*peers*hz*(b.N/60)) {
+					b.Fatalf("unexpected delivery %+v", c)
+				}
+				slices.Sort(times)
+				factor := 60 / float64(peers*b.N)
+				b.ReportMetric(float64(cpu)/float64(b.N), "cpu-ns/tick")
+				b.ReportMetric(float64(times[(b.N-1)*95/100]), "p95-ns")
+				b.ReportMetric(float64(times[(b.N-1)*99/100]), "p99-ns")
+				b.ReportMetric(float64(c.poses)*factor/n, "poses/s/mover")
+				b.ReportMetric(float64(c.health)*factor/n, "health/s/mover")
+				b.ReportMetric(float64(c.stream)*factor, "reliable/s/peer")
+				b.ReportMetric(float64(size+d.StreamBytes)*factor, "B/s/peer")
+				b.ReportMetric(float64(packets)*factor, "packets/s/peer")
+				b.ReportMetric(float64(d.Lost)*factor, "lost/s/peer")
+				b.ReportMetric(float64(d.TrackingBytes()), "tracker-B/peer")
+			})
 		}
 	}
 }

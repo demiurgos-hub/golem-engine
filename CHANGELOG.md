@@ -56,6 +56,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- Regenerate rate-enabled Go server bindings to spread regularly spaced entity IDs across ticks. WebTransport keeps movement on schedule during unrelated updates when the next sample is guaranteed to cover every outstanding pose field. Loss recovery can still send an early pose to the affected client.
 - WebTransport interest replication skips rebuilding the unacknowledged field index when a client has no visible deltas. Pending retries and reliable refreshes still run on quiet ticks.
 - **Breaking for custom partitioned 3D detectors.** Add `CaptureRetirement(id int64) func()`. The returned function removes only the registration it captured. Replace the registration identity on `Add` or `Set` and preserve it on `Update`. The built-in SimpleBackend implements this contract. Ordinary collision backends are unchanged.
 - Groups finish game-controlled navigation traversals on their current Worker. Cross-Worker teleports return `ErrWorkerBusy` while a member is traversing. Finish the action or stop navigation before retrying.
@@ -77,6 +78,9 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- A teleport on spawn or Worker arrival now snaps once. Returning viewers recover missed resets, including after a frozen field of interest or a session move. Consecutive resets complete even if the world goes quiet.
+- Movement retries and owner projections keep the sample time and pose coherent when a setter runs during replication.
+- Successful Chipmunk dynamic-body teleports reset interpolation after position and rotation readback on rate-enabled entities. Update the Chipmunk module alongside the engine to enable this behavior.
 - Box3D keeps simulating when a sliding mesh platform passes a parked body and the exact contact time cannot be resolved. As with rotating platforms, it checks contact at the physics sample boundary. Parking on uneven terrain preserves resting contacts, and a refused crossing no longer causes expensive replay of dynamic contacts.
 - Immediate reversals, replacement IDs and replica updates no longer collide with old parked assemblies or lose their new registrations. Box3D protects private shapes and publishes query-ready worlds before callbacks.
 - A recoverable suspension failure restores source access before return hooks. An irrecoverable physics restoration stops the Worker and prevents a final entity save from replacing the last good snapshot.

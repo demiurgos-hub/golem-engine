@@ -3,6 +3,8 @@ package golem
 
 import (
 	"math/rand/v2"
+	"time"
+	"unsafe"
 
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 )
@@ -10,6 +12,10 @@ import (
 // MovementBenchDriver holds in-memory sessions and deterministic feedback counters.
 type MovementBenchDriver struct {
 	server      *Server
+	Source      *Worker
+	Record      func([]byte, uint64, uint64)
+	Reliable    func([]byte)
+	Reorder     bool
 	peers       []*Session
 	loss        float64
 	random      []*rand.Rand
@@ -41,6 +47,9 @@ func NewMovementBenchAudience(s *Server, timed, mixed bool, ackTicks int, lossPe
 		sid := int64(i + 1)
 		d.random[i] = rand.New(rand.NewPCG(42, uint64(sid)))
 		d.peers[i] = s.listener.MovementBenchPeer(sid, timed && (!mixed || i%2 == 0))
+		if s.Partitioned() {
+			s.worker.routeSession(&sessionRoute{session: d.peers[i]})
+		}
 		s.AssignFOI(sid, int64(65536+i), 16, 2)
 	}
 	return d
@@ -71,41 +80,65 @@ func (d *MovementBenchDriver) Report(hz int, move func()) (int, int) {
 	s := d.server
 	packets, bytes := 0, 0
 	for step := range 60 / hz {
-		s.tick++
-		s.replicationTick.Store(s.tick)
+		tick := s.tick + 1
+		if d.Source == nil {
+			s.tick = tick
+			s.replicationTick.Store(tick)
+		}
 		var due *[]feedback
 		if len(d.pending) > 0 {
-			due = &d.pending[s.tick%uint64(len(d.pending))]
+			due = &d.pending[tick%uint64(len(d.pending))]
 			for _, f := range *due {
 				d.apply(f)
 			}
 			*due = (*due)[:0]
 		}
-		s.beginServerTick()
+		if d.Source != nil {
+			root := s.gateway.root
+			root.tick = tick
+			root.beginServerTick()
+			d.Source.movementStep.Store(tick)
+			s.worker.movementStep.Store(tick)
+		} else {
+			s.beginServerTick()
+		}
 		if step == 0 {
 			move()
 		}
-		s.movementBatch = s.MovementTick()
-		if err := s.runInterestTick(); err != nil {
-			panic(err)
+		if d.Source != nil {
+			if err := d.Source.step(1.0/60, time.Second/60); err != nil {
+				panic(err)
+			}
+			if err := s.worker.step(1.0/60, time.Second/60); err != nil {
+				panic(err)
+			}
+		} else {
+			s.movementBatch = s.MovementTick()
+			if err := s.runInterestTick(); err != nil {
+				panic(err)
+			}
+			s.sendServerTickHeartbeats()
 		}
-		s.sendServerTickHeartbeats()
 		for i, peer := range d.peers {
 			tracker := s.eventualTracker(peer.ID)
 			queue := func(f feedback) {
 				if due == nil {
 					d.apply(f)
+				} else if d.Reorder && !f.refresh && tick%12 == 0 {
+					// Hold a batch for two additional ticks. Its successor is acknowledged first.
+					later := &d.pending[(tick+2)%uint64(len(d.pending))]
+					*later = append(*later, f)
 				} else {
 					*due = append(*due, f)
 				}
 			}
-			k, l, stream, marker := peer.MovementBenchDrainAll(func(tok uint64) {
+			k, l, stream, marker := peer.MovementBenchInspect(func(tok uint64) {
 				delivered := d.loss == 0 || d.random[i].Float64() >= d.loss
 				if !delivered {
 					d.Lost++
 				}
 				queue(feedback{tracker: tracker, result: golemnet.EventualStateDelivery{Token: tok, Delivered: delivered}})
-			}, defaultRefreshMarker)
+			}, defaultRefreshMarker, d.Record, d.Reliable)
 			if marker {
 				queue(feedback{tracker: tracker, refresh: true, transition: tracker.receiptTransition})
 			}
@@ -115,4 +148,10 @@ func (d *MovementBenchDriver) Report(hz int, move func()) (int, int) {
 		}
 	}
 	return packets, bytes
+}
+
+// TrackingBytes reports retained token and field arrays on the first peer.
+func (d *MovementBenchDriver) TrackingBytes() int {
+	t := d.server.eventualTracker(d.peers[0].ID)
+	return cap(t.inFlight)*int(unsafe.Sizeof(eventualInFlightEntry{})) + cap(t.inFlightBuf)*int(unsafe.Sizeof(eventualStateChange{}))
 }

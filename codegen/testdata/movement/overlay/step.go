@@ -92,3 +92,23 @@ func (s *Server) MovementTestEncoding(e Entity, mask uint64, compact bool) ([]by
 
 // MovementTestReadBack advances real collision bodies before the replication pass.
 func (s *Server) MovementTestReadBack() { s.stepCollision2D(1.0 / 60) }
+
+// MovementTestRoute installs a connected in-memory session on one Worker.
+func (w *Worker) MovementTestRoute(sid int64) *Session {
+	peer := w.listener.MovementBenchPeer(sid, true)
+	route := &sessionRoute{session: peer}
+	w.gateway.routes.Store(sid, route)
+	w.routeSession(route)
+	return peer
+}
+
+// MovementTestTransfer completes a session relocation before the next diff.
+func (w *Worker) MovementTestTransfer(sid int64, dst *Worker) error {
+	outcome := ErrWorkerUnavailable
+	if err := w.MoveSession(sid, dst.ID(), func(_ *Worker, _ *Session, err error) { outcome = err }); err != nil {
+		return err
+	}
+	w.publishSessions()
+	dst.drainArrivals(time.Second / 60)
+	return outcome
+}

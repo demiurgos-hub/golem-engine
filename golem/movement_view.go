@@ -1,9 +1,10 @@
 package golem
 
 import (
+	"slices"
+
 	"github.com/demiurgos-hub/golem-engine/golem/interest"
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
-	"slices"
 )
 
 // Only entities with a published reset need a cursor. Authority generations
@@ -63,6 +64,17 @@ func (s *Server) finishMovementViews(success bool) {
 		}
 	}
 	s.movementDeliveries = s.movementDeliveries[:0]
+	if len(s.resetBatch.byID) > 0 {
+		clear(s.resetBatch.byID)
+		clear(s.resetBatch.bySlot)
+	}
+}
+
+// Index a burst of simultaneous resets once. Looking up each reset in every
+// recipient's entire stayed list would be quadratic for group teleports.
+type movementResetBatch struct {
+	byID   map[int64]movementCursor
+	bySlot map[uint32]int64
 }
 
 func (s *Server) stageMovementDiff(sid int64, exited, resets, stayed []int64, slots []uint32) {
@@ -72,6 +84,34 @@ func (s *Server) stageMovementDiff(sid int64, exited, resets, stayed []int64, sl
 				s.movementDeliveries = append(s.movementDeliveries, movementDelivery{sid, id, movementCursor{}})
 			}
 		}
+	}
+	if len(resets) > 4 {
+		batch := &s.resetBatch
+		if batch.byID == nil {
+			batch.byID = make(map[int64]movementCursor)
+			batch.bySlot = make(map[uint32]int64)
+		}
+		if len(batch.byID) == 0 {
+			for _, id := range resets {
+				if e, ok := s.reg.Get(id); ok {
+					batch.byID[id] = s.movementCursor(e)
+					if slot, ok := s.interest.LookupSlot(id); ok {
+						batch.bySlot[slot] = id
+					}
+				}
+			}
+		}
+		for _, id := range stayed {
+			if c, ok := batch.byID[id]; ok {
+				s.movementDeliveries = append(s.movementDeliveries, movementDelivery{sid, id, c})
+			}
+		}
+		for _, slot := range slots {
+			if id, ok := batch.bySlot[slot]; ok {
+				s.movementDeliveries = append(s.movementDeliveries, movementDelivery{sid, id, batch.byID[id]})
+			}
+		}
+		return
 	}
 	for _, id := range resets {
 		if slots != nil {

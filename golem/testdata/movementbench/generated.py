@@ -35,7 +35,7 @@ integrations:
         "entity: Mover\n" + ("movement_sample: [yaw]\n" if sampled else "")
         + ("movement_replication_rate: 20\n" if paced else "")
         + "vars:\n" + "".join(f"  {field}: {{type: float, tag: {i}}}\n"
-                              for i, field in enumerate(("a", "b", "c", "d", "yaw"), 1))
+                              for i, field in enumerate(("a", "health", "c", "d", "yaw"), 1))
         + ("  padding: {type: bytes, tag: 6}\n" if padding else "")
     )
     run(work / "bake")
@@ -64,7 +64,14 @@ integrations:
             if sampled:
                 raise ValueError("sampled modes require movement support")
             source = "".join(line for line in source.splitlines(True)
-                             if "s.movementBatch" not in line and "s.movement =" not in line)
+                             if "s.movementBatch" not in line and "s.movement =" not in line
+                             and ".movementStep.Store" not in line)
+            # Pre-timing engines have no v1 record reader. Their legacy
+            # benchmarks only measure packet sizes and never request inspection.
+            if file == "session.go":
+                source = source.replace(f'"{MODULE}/internal/netwire"', "")
+                start = source.index("if record != nil {")
+                source = source[:start] + source[source.index("s.packetScratch = p", start):]
         (work / file).write_text(source)
         overlay[str(root / package / "movement_overlay.go")] = str(work / file)
     (work / "overlay.json").write_text(json.dumps({"Replace": overlay}))

@@ -366,8 +366,10 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 	// All four projections, including their sample time, must describe the
 	// same revision even when a setter races a wrapper codec.
-	if m, ok := e.(scheduledMovement); ok {
-		revision := m.(registry.StateRevisioner)
+	if revision, ok := e.(interface {
+		scheduledMovement
+		registry.StateRevisioner
+	}); ok {
 		for {
 			before := revision.StateRevision()
 			v, err := w.captureRevision(e, gen, prev)
