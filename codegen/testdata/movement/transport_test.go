@@ -549,6 +549,11 @@ func TestScheduledFlush(t *testing.T) {
 			flush(5, 0)
 			clock(6)
 			flush(6, 1)
+			axis, err := s.MovementTestRetry(entity, 1)
+			one, _ := e.MarshalCompactDeltaMask(1)
+			if err != nil || !bytes.Equal(axis, one) {
+				t.Fatalf("ordinary position change expanded %x vs %x: %v", axis, one, err)
+			}
 			clock(7)
 			flush(7, 0)
 			clock(8)
@@ -899,4 +904,76 @@ func TestRecoveryIsRecipientLocal(t *testing.T) {
 	if x != 1 || y != 1 || e.LastFlushMask() != 4 {
 		t.Fatal("scheduled yaw consumed by recovery", x, y, e.LastFlushMask())
 	}
+}
+
+func TestConcurrentMovementAndHealth(t *testing.T) {
+	s, _ := server.NewServer(config(t))
+	e := &server.SyncedPaced{}
+	e.SetEntityID(3)
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	r := s.MovementTestClock(0)
+	if _, err := r.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; i <= 2000; i++ {
+			e.SetHealth(int32(i))
+		}
+	}()
+	var lastHealth int32
+	for i := 1; i <= 600; i++ {
+		s.MovementTestClock(uint64(i))
+		e.SetPosition(float32(i), 0)
+		d := e.FlushDelta()
+		if (d != nil && d.PosX != nil) != (i%3 == 0) {
+			t.Fatal("wrong cadence", i, d)
+		}
+		if d != nil && d.Health != nil {
+			lastHealth = *d.Health
+		}
+	}
+	<-done
+	if d := e.FlushDelta(); d != nil && d.Health != nil {
+		lastHealth = *d.Health
+	}
+	if lastHealth != 2000 {
+		t.Fatal("lost health", lastHealth)
+	}
+}
+
+func TestQuietBroadcastRetry(t *testing.T) {
+	cfg := config(t)
+	cfg.CellSize = 0
+	s, _ := server.NewServer(cfg)
+	e := &server.SyncedPlainMover{}
+	e.SetEntityID(3)
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	peer := s.MovementTestPeer(1)
+	step := func(tick uint64, packets int) uint64 {
+		t.Helper()
+		s.MovementTestClock(tick)
+		if err := s.MovementTestFlush(); err != nil {
+			t.Fatal(err)
+		}
+		n, _, _, token := s.MovementTestDrain(peer)
+		if n != packets {
+			t.Fatalf("tick %d sent %d packets, wanted %d", tick, n, packets)
+		}
+		return token
+	}
+	step(1, 0)
+	e.SetPosition(10, 10)
+	step(2, 0)
+	token := step(3, 1)
+	s.MovementTestAck(peer.ID, token)
+	retry := step(4, 1)
+	s.MovementTestDelivered(peer.ID, retry)
+	step(5, 0)
+	step(6, 0)
 }

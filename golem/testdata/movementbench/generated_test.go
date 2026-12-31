@@ -25,6 +25,11 @@ func processCPU() int64 {
 
 func benchWorld(t testing.TB, n int, path string, ackTicks int, loss float64) (*golem.MovementBenchDriver, []*SyncedMover) {
 	t.Helper()
+	return benchAudience(t, n, path, ackTicks, loss, 4)
+}
+
+func benchAudience(t testing.TB, n int, path string, ackTicks int, loss float64, peers int) (*golem.MovementBenchDriver, []*SyncedMover) {
+	t.Helper()
 	cfg := golem.ServerConfig{TickRate: 60, CellSize: 8, Transport: golem.TransportWebTransport, StateUpdateLane: golem.StateUpdateLaneDatagram, SendServerTicks: clock}
 	configure(&cfg)
 	s, _ := NewServer(cfg)
@@ -41,11 +46,11 @@ func benchWorld(t testing.TB, n int, path string, ackTicks int, loss float64) (*
 			t.Fatal(err)
 		}
 	}
-	return golem.NewMovementBenchDriver(s, timed, mixed, ackTicks, loss), movers
+	return golem.NewMovementBenchAudience(s, timed, mixed, ackTicks, loss, peers), movers
 }
 
 func TestMovementBenchRecovery(t *testing.T) {
-	if !hasPadding {
+	if !hasPadding || paced {
 		t.Skip("requires --oversized-field")
 	}
 	for _, path := range []string{"direct", "wrapped"} {
@@ -77,6 +82,9 @@ func TestMovementBenchRecovery(t *testing.T) {
 }
 
 func BenchmarkGenerated(b *testing.B) {
+	if paced {
+		b.Skip("use BenchmarkMovementRate for scheduled publication")
+	}
 	ackTicks := 0
 	if v := os.Getenv("GOLEM_ACK_TICKS"); v != "" {
 		var err error
@@ -181,6 +189,128 @@ func BenchmarkGenerated(b *testing.B) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// Tests a complete cycle with real generated XYZ records and production ACKs.
+func TestMovementBenchCadence(t *testing.T) {
+	if !paced {
+		t.Skip("requires paced bindings")
+	}
+	for _, path := range []string{"direct", "wrapped"} {
+		for _, hz := range []int{10, 15, 20, 24, 30, 60} {
+			d, movers := benchWorld(t, 60, path, 4, 0)
+			d.Report(60, func() {})
+			for _, e := range movers {
+				setRate(e, hz)
+			}
+			for tick := 1; tick <= 60; tick++ {
+				d.Report(60, func() {
+					x := float32(tick) / 60
+					for _, e := range movers {
+						e.SetPosition3D(x, x, x)
+						e.SetYaw(x)
+					}
+				})
+				if count := movers[0].Server().ReplicationStats().DeltasFlushed; count != hz {
+					t.Fatalf("%s %d Hz tick %d: %d records", path, hz, tick, count)
+				}
+			}
+		}
+	}
+}
+
+// Every iteration performs one 60 Hz simulation tick. The legacy timed mode
+// supplies the unthrottled baseline with the same setters, audience and clock.
+func BenchmarkMovementRate(b *testing.B) {
+	if !timed || mixed || hasPadding {
+		b.Skip("use timed or paced")
+	}
+	rates := []int{60}
+	if paced {
+		rates = []int{10, 15, 20, 30, 60}
+	}
+	for _, path := range []string{"direct", "wrapped"} {
+		for _, world := range []struct{ n, peers int }{{200, 4}, {2048, 64}} {
+			for _, hz := range rates {
+				b.Run(fmt.Sprintf("%s/%dmovers/%dpeers/%dHz", path, world.n, world.peers, hz), func(b *testing.B) {
+					d, movers := benchAudience(b, world.n, path, 0, 0, world.peers)
+					s := movers[0].Server()
+					for _, e := range movers {
+						setRate(e, hz)
+					}
+					tick := 0
+					move := func() {
+						tick++
+						x := 1 + float32(tick%64)/64
+						for _, e := range movers {
+							e.SetPosition3D(x, x, x)
+							e.SetYaw(x)
+						}
+					}
+					for range 64 {
+						d.Report(60, move)
+					}
+					times := make([]time.Duration, b.N)
+					low, high, records, packets, bytes := world.n, 0, 0, 0, 0
+					b.ReportAllocs()
+					b.ResetTimer()
+					start := processCPU()
+					for i := range b.N {
+						before := time.Now()
+						p, l := d.Report(60, move)
+						times[i] = time.Since(before)
+						count := s.ReplicationStats().DeltasFlushed
+						low, high = min(count, low), max(count, high)
+						records += count
+						packets += p
+						bytes += l
+					}
+					cpu := processCPU() - start
+					b.StopTimer()
+					if high-low > 1 || b.N%60 == 0 && records != b.N/60*world.n*hz {
+						b.Fatalf("publication distribution %d..%d total %d", low, high, records)
+					}
+					slices.Sort(times)
+					for _, p := range []int{50, 95, 99} {
+						b.ReportMetric(float64(times[(b.N-1)*p/100]), fmt.Sprintf("p%d-ns", p))
+					}
+					b.ReportMetric(float64(cpu)/float64(b.N), "cpu-ns/tick")
+					b.ReportMetric(float64(low), "min-records/tick")
+					b.ReportMetric(float64(high), "max-records/tick")
+					b.ReportMetric(float64(records)/float64(b.N), "records/tick")
+					b.ReportMetric(float64(unsafe.Sizeof(SyncedMover{})), "B/entity")
+					b.ReportMetric(float64(bytes*60)/float64(b.N*world.peers), "B/s/client")
+					b.ReportMetric(float64(packets*60)/float64(b.N*world.peers), "packets/s/client")
+				})
+			}
+		}
+	}
+}
+
+func TestMovementBenchSchedulingAllocations(t *testing.T) {
+	if !paced {
+		t.Skip("requires paced bindings")
+	}
+	d, movers := benchWorld(t, 4, "direct", 0, 0)
+	d.Report(60, func() {})
+	// Probe the generated scheduler and encoder independently of transport queues.
+	var buf [256]byte
+	x := float32(0)
+	for _, hz := range []int{1, 60} {
+		e := movers[0]
+		setRate(e, hz)
+		allocations := testing.AllocsPerRun(1000, func() {
+			x++
+			e.SetPosition3D(x, x, x)
+			_, mask, err := e.Golem_AppendCompactFlushUpdate(buf[:0], nil)
+			if err != nil || (mask != 0) != (hz == 60) {
+				panic("unexpected scheduled mask")
+			}
+		})
+		if allocations != 0 {
+			t.Fatalf("%d Hz: %f allocations", hz, allocations)
 		}
 	}
 }

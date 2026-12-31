@@ -171,3 +171,40 @@ Packet sizes were checked after encoding. Rates multiply those counts by the mod
 ### Client playback
 
 One push and one sample 70 ms behind a 20 Hz linear input, five runs of one million iterations per runtime, yielded medians of 147.6 ns in Go, 97.7 ns in .NET 8 Release and 43.9 ns in Node 22.16.0. Go measured 1,752 bytes per interpolator and zero allocations per operation. The portable C# loop measured zero steady-state managed bytes. JavaScript reused preallocated inputs and outputs, but runtime heap allocations were not measured. These results exclude protocol decoding, callbacks and rendering. Mono, IL2CPP and browser frame-time costs require separate profiling.
+
+## Independent publication frequency
+
+Use `paced` for the rate-enabled bindings and `timed` for the unchanged schema. Both modes in `BenchmarkMovementRate` write XYZ and yaw on **every** tick at a simulated 60 Hz. Each iteration advances one tick. The older `BenchmarkGenerated` cases advance a reporting period and skip the intervening writes.
+
+```sh
+out=$(mktemp -d)
+for mode in timed paced; do
+    python3 golem/testdata/movementbench/generated.py . "$mode" "$out/$mode.test"
+    taskset -c 2 "$out/$mode.test" -test.run='^$' -test.bench='^BenchmarkMovementRate$' \
+        -test.benchmem -test.cpu=1 -test.benchtime=120x -test.count=3
+done
+```
+
+The build also runs the generated fixture tests. Use `GOFLAGS=-race` for a separate correctness build. The tests exercise 3D direct and wrapped entities with four-tick feedback delay, a non-divisor rate and allocation checks on the generated scheduler and compact encoder.
+
+### Linux qualification
+
+Ubuntu 26.04 on WSL2, kernel 6.18.33.2, Intel Core Ultra 9 275HX, Go 1.26.12 linux/amd64, one CPU pinned. The timing trials used runtime ed2544d8. A confirming run after the sparse field correction matched the cadence, packet sizes, counts and allocation counts in all 20 cases. Medians of three trials of 120 ticks after 64 warmup ticks. Each of 64 in-memory WebTransport peers saw all 2,048 movers. The driver drained production queues and encoded packets with immediate ACKs. CPU and elapsed time include setters, interest, serialization, fan-out and packet assembly. Traffic excludes clock heartbeats, QUIC/IP headers and network I/O. There is no game simulation or renderer in the fixture.
+
+| Hz | Records/tick | B/s/client | Packets/s/client | Direct CPU ms/tick | Direct p95 ms | Wrapped CPU ms/tick | Wrapped p95 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 341–342 | 675,760 | 600 | 0.54 | 1.15 | 2.23 | 3.66 |
+| 15 | 512 | 1,013,640 | 900 | 0.76 | 1.62 | 3.13 | 4.69 |
+| 20 | 682–683 | 1,349,480 | 1,140 | 0.87 | 1.95 | 4.54 | 7.16 |
+| 30 | 1,024 | 2,025,240 | 1,740 | 1.17 | 1.97 | 6.49 | 8.68 |
+| 60 | 2,048 | 4,048,440 | 3,420 | 2.43 | 4.75 | 23.82 | 35.93 |
+
+The generated mover grew from 104 to 136 bytes when opted in. Direct delivery held at 40 B and two allocations per tick across all five rates, matching the unpaced baseline. The scheduler and compact encoder alone measured zero allocations. Wrapped delivery at 20 Hz used 72,181 B and 1,378 allocations per tick. The 60 Hz wrapped workload exceeded the 16.67 ms tick budget and used about 25 MB per tick even on the reference build. Its per-recipient fallback records fill a 4 MiB slab before capacity growth, beyond the pool's retention limit. This allocation threshold makes the large wrapped speedup workload-specific.
+
+The smaller 200-mover, four-peer case used 132,080 B/s/client at 20 Hz and 396,240 at 60 Hz. Direct CPU was 16 and 24 µs/tick respectively, wrapped CPU 44 and 125 µs/tick. WSL2 scheduling and host load affected timings across runs. Use the record counts and encoded sizes as deterministic checks.
+
+### Default-path control
+
+With no rate declared, compare the same `timed` benchmark against an archive of `develop` at `9fd18e15`. Packet sizes, counts and allocations matched. Four alternating 240-tick runs at 2,048 movers and 64 peers gave median CPU times of 2.12 ms on the reference and 2.17 ms on the candidate for direct delivery. Wrapped delivery measured 21.09 and 21.00 ms respectively.
+
+With 200 movers and four peers the short trials were noisy. Across 24 alternating pairs of 6,000 direct ticks, median CPU was 31.2 µs on the reference and 32.8 µs on the candidate. Individual runs ranged from 24 to 51 µs. A small default-path CPU cost remains possible. Six alternating pairs of 10,020 wrapped ticks measured 147 and 138 µs respectively.

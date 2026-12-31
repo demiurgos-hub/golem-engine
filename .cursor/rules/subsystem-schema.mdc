@@ -1,10 +1,12 @@
 ---
-description: schema — server-only Worker command declarations, YAML loading, resolved wire/catalog metadata, separate portable content inputs, opt-in physics bindings, protocol layouts and naming helpers.
+description: schema — server-only Worker command declarations, YAML loading, resolved wire/catalog metadata, separate portable content inputs, opt-in movement rates and physics bindings, protocol layouts and naming helpers.
 globs: schema/**/*.go
 alwaysApply: false
 ---
 
 # `schema`
+
+movement_replication_rate requires movement_sample and positive integer Hz. Validate generated method collisions only on types declaring the rate. Keep this option out of wire and persistent identity.
 
 Resolve the optional worker_command_schema directory separately from player commands. Its default is schemas/worker_commands/. Validate destinations, optional entity types, fields, reply fields and generated names. Reject misplaced Worker commands in command_schema. Keep the resolved data out of protocol tags, Inspector and fingerprints.
 

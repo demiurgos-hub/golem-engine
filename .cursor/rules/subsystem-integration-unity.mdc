@@ -1,5 +1,5 @@
 ---
-description: integration/unity - Unity/C# runtime, definition-based presentation, explicit Scribe content export sets and portable sources, transactional writes and bounded live integration tests.
+description: integration/unity - Unity/C# runtime, definition-based presentation, Scribe movement rates, explicit Scribe content export sets and portable sources, transactional writes and bounded live integration tests.
 globs:
   - golem-unity/**/*
   - codegen/templates/csharp/**/*.tmpl
@@ -18,6 +18,8 @@ alwaysApply: false
 ---
 
 # `integration/unity`
+
+GolemEntityAttribute.MovementReplicationRate exports movement_replication_rate only when explicitly supplied. Validate positive Hz and require MovementSample, including an empty array for position only. Keep the existing zero-tick interpolation reset.
 
 Navigation `Settings.ClearancePrecision` is omitted for legacy binary64 arithmetic and set to `binary32` by Unity Scribe because its profile/cell fields are authored as floats. Quantize height/radius upward and climb downward after rounding operands and quotient in the selected precision; do not use epsilon snapping. Validation, tile padding, baking and artifact validation share this policy. Binary32 artifacts require feature bit 1; default artifact/fingerprint bytes stay compatible. C# validation forces stored IEEE binary32 values even on Mono. This setting never changes geometry, transforms, terrain samples or map coverage.
 

@@ -1,12 +1,15 @@
 ---
-description: golem runtime — tick loop, shared wire timestamps, replication logging, bounded Worker messaging, multi-subscriber replication observers, entity spaces, session spaces and space transitions, per-space runtimes (collision, spatial queries, 2D navigation, physics, surface navigation) and attached-entity space transfer, provisional entity setup, coordinated partitioned snapshots and strict entity restoration, staged native physics safety/metrics, attachments and timed trajectories, paired versioned recovery, geometry publication, replication and networking, pooled interest replication and partitioned independent Worker ticks, owned migration payloads, Gateway and Partitioner, game-owned capture data, retained avatar control and progress.
+description: golem runtime — tick loop, shared wire timestamps, movement publication and ordered resets, replication logging, bounded Worker messaging, multi-subscriber replication observers, entity spaces, session spaces and space transitions, per-space runtimes (collision, spatial queries, 2D navigation, physics, surface navigation) and attached-entity space transfer, provisional entity setup, coordinated partitioned snapshots and strict entity restoration, staged native physics safety/metrics, attachments and timed trajectories, paired versioned recovery, geometry publication, replication and networking, pooled interest replication and partitioned independent Worker ticks, owned migration payloads, Gateway and Partitioner, game-owned capture data, retained avatar control and progress.
 globs:
   - golem/*.go
+  - golem/testdata/movementbench/**/*
   - examples/partition/**/*
 alwaysApply: false
 ---
 
 # `golem` (runtime)
+
+Movement cadence follows local simulation ticks even with timing disabled. Stagger by entity ID and defer only the public movement mask, including starts and stops. Preserve full-speed positions and unrelated deltas. When ACK recovery intersects movement, publish a coherent pose for that recipient and keep scheduled bits pending. Zero-tick snaps use the reliable refresh receipt and supersede earlier masks. Exercise every setter tick in BenchmarkMovementRate.
 
 Use `BindAvatar` for existing entities and `SpawnAvatar` for automatic disconnect deletion. Release only matching grants. Use the existing ownership refresh and revision machinery for takeover. Retire a displaced session's known view through reliable exits. Keep ordinary `RemoveFOI` freeze semantics separate. Share only locked view detachment. Carry unresolved exit revisions through relocation after consulting the source registry. Process settlements, claimed arrivals and teleport completions before gameplay. Resume logins before session input. After replication and stream joins, process the snapshot boundary before suspending new departures. Sample successful progress after end hooks. See the partitioning and snapshot rules for lifecycle and callback contracts.
 

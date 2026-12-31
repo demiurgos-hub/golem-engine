@@ -1,5 +1,5 @@
 ---
-description: Single-process partitioning with independent Worker ticks, asynchronous migration with fair suspension queues and generation-fenced reversible parking, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion.
+description: Single-process partitioning with independent Worker ticks, asynchronous migration with fair suspension queues and generation-fenced reversible parking, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, scheduled movement, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion.
 globs:
   - golem/partition*.go
   - golem/snapshot*.go
@@ -17,6 +17,8 @@ alwaysApply: false
 ---
 
 # Single-process partitioning
+
+Scheduled types carry a separate client publication sequence and last reset across Worker projections. Keep simulation views current every step. Coalescing simulation-only messages must preserve the previous immutable client delta. Recover missed resets with an untimed full state. Only committed teleports reset every opted-in member. Ordinary handoffs retain overrides and source time.
 
 An existing avatar binding retains its entity on disconnect. Transfer the disconnect policy with both avatar indexes. Takeover must compare the old session, change ownership once and retire the old view even without a replacement FOI. Keep both connections alive until the game chooses otherwise.
 

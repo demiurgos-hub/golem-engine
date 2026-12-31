@@ -1,5 +1,5 @@
 ---
-description: physics3d — independent float32 contracts, native Box3D stepping and targeted CCD, retained controller/support trajectories, staged frame safety, per-space root worlds and attached-body space transfer, recovery/debug captures, Unity dynamics comparisons and actual-server qualification and per-Worker assembly export, reversible parking, indexed joint assemblies and correction, contact continuity and parked shape ownership.
+description: physics3d — independent float32 contracts, native Box3D stepping and targeted CCD, retained controller/support trajectories, teleport interpolation resets, staged frame safety, per-space root worlds and attached-body space transfer, recovery/debug captures, Unity dynamics comparisons and actual-server qualification and per-Worker assembly export, reversible parking, indexed joint assemblies and correction, contact continuity and parked shape ownership.
 globs:
   - golem/physics3d/**/*
   - golem/physics*.go
@@ -16,6 +16,8 @@ alwaysApply: false
 ---
 
 # Physics 3D
+
+After successful TeleportPhysics placement and binding writes, request a snap for entities with scheduled movement. Worker teleports perform the same step for each committed member. Rejection and normal simulation preserve interpolation history.
 
 Capture affected confirmed solid pairs once per assembly before changing motion type. Recheck pair geometry and motion while parked, including genuine exits and re-entry. Fence private retiring shapes on collider creation and replacement. Synchronize migration mutations before game queries, including settlement projections and inherited surroundings. Fault the Worker and services if rollback or restoration fails.
 

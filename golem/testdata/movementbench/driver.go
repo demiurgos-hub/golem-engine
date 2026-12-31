@@ -7,12 +7,12 @@ import (
 	golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
 )
 
-// MovementBenchDriver holds four sessions and deterministic feedback counters.
+// MovementBenchDriver holds in-memory sessions and deterministic feedback counters.
 type MovementBenchDriver struct {
 	server      *Server
-	peers       [4]*Session
+	peers       []*Session
 	loss        float64
-	random      [4]*rand.Rand
+	random      []*rand.Rand
 	pending     [][]feedback
 	StreamBytes int
 	Lost        int
@@ -28,7 +28,12 @@ type feedback struct {
 
 // NewMovementBenchDriver attaches peers to the first four generated entities.
 func NewMovementBenchDriver(s *Server, timed, mixed bool, ackTicks int, lossPercent float64) *MovementBenchDriver {
-	d := &MovementBenchDriver{server: s, loss: lossPercent / 100, pending: make([][]feedback, ackTicks)}
+	return NewMovementBenchAudience(s, timed, mixed, ackTicks, lossPercent, 4)
+}
+
+// NewMovementBenchAudience attaches one observer per consecutive entity.
+func NewMovementBenchAudience(s *Server, timed, mixed bool, ackTicks int, lossPercent float64, peers int) *MovementBenchDriver {
+	d := &MovementBenchDriver{server: s, peers: make([]*Session, peers), random: make([]*rand.Rand, peers), loss: lossPercent / 100, pending: make([][]feedback, ackTicks)}
 	for i := range d.pending {
 		d.pending[i] = make([]feedback, 0, 64)
 	}
@@ -67,6 +72,7 @@ func (d *MovementBenchDriver) Report(hz int, move func()) (int, int) {
 	packets, bytes := 0, 0
 	for step := range 60 / hz {
 		s.tick++
+		s.replicationTick.Store(s.tick)
 		var due *[]feedback
 		if len(d.pending) > 0 {
 			due = &d.pending[s.tick%uint64(len(d.pending))]
