@@ -1826,28 +1826,33 @@ func testMovementCrossing(t *testing.T, cfg golem.ServerConfig, callback bool) {
 
 func requireMovementSnap(t *testing.T, peer *golem.Session, e *server.SyncedPaced) {
 	t.Helper()
+	requireMovementFull(t, peer, e, 0)
+}
+
+func requireMovementFull(t *testing.T, peer *golem.Session, e *server.SyncedPaced, tick uint64) {
+	t.Helper()
 	raw, err := e.PublicFullUpdate()
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := golem.WrapEntityUpdate(raw)
-	snaps := 0
+	want := golem.WrapEntityUpdate(registry.AppendMovement(raw, tick, 0))
+	full := 0
 	n, _, _, _ := peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
 		if bytes.Equal(frame, want) {
-			snaps++
+			full++
 		}
 		if frame[0] == want[0] && !bytes.Equal(frame, want) || bytes.Contains(frame, []byte("private")) {
-			t.Fatalf("unexpected landing frame %x", frame)
+			t.Fatalf("unexpected frame %x, want %x", frame, want)
 		}
 	})
-	if n != 0 || snaps != 1 {
-		t.Fatal("wanted one ordered public snap", n, snaps)
+	if n != 0 || full != 1 {
+		t.Fatal("wanted one ordered public state", tick, n, full)
 	}
 }
 
 func TestMovementPhysicalSettlement(t *testing.T) {
 	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
-		for _, order := range []string{"coalesced", "early", "changed"} {
+		for _, order := range []string{"coalesced", "early", "changed", "nextPose", "nextPrivate"} {
 			cfg := config(t)
 			cfg.StateUpdateLane = lane
 			root := partition(t, cfg)
@@ -1887,13 +1892,22 @@ func TestMovementPhysicalSettlement(t *testing.T) {
 					a.MovementTestAck(1, 0)
 				}
 			}
+			overtaken := order == "nextPose" || order == "nextPrivate"
 			if order != "coalesced" {
 				// Let the source settle after installation but before the destination flush.
 				b.OnTick(func(_ float64, w *golem.Worker) {
-					if w.MovementTick() == 3 {
+					switch w.MovementTick() {
+					case 3:
 						landed()
-						if order == "changed" {
+						if order == "changed" || overtaken {
 							e.SetHealth(7)
+						}
+					case 4:
+						if order == "nextPose" {
+							e.SetYaw(21)
+							e.ForceMovementSample()
+						} else if order == "nextPrivate" {
+							e.SetSecret([]byte("private2"))
 						}
 					}
 				})
@@ -1910,33 +1924,103 @@ func TestMovementPhysicalSettlement(t *testing.T) {
 			if order == "coalesced" {
 				landed()
 			}
+			next := uint64(4)
+			if overtaken {
+				// Replace the unread health correction in the source inbox.
+				step(b, next)
+				next++
+			}
 			step(a, 4)
-			if order == "changed" {
-				raw, err := e.PublicFullUpdate()
-				if err != nil {
-					t.Fatal(err)
+			if order == "changed" || overtaken {
+				source := uint64(3)
+				if order == "nextPose" {
+					source = 4
 				}
-				want := golem.WrapEntityUpdate(registry.AppendMovement(raw, 3, 0))
-				found := false
-				peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
-					found = found || bytes.Equal(frame, want)
-				})
-				if !found {
-					t.Fatal("missing timed health correction", lane)
-				}
+				requireMovementFull(t, peer, e, source)
 				a.MovementTestAck(1, 0)
 			} else if n, stream, _, _ := a.MovementTestDrain(peer); n != 0 || stream != 0 {
 				t.Fatal("duplicate landing", lane, order, n, stream)
 			}
 			e.SetYaw(42)
 			e.ForceMovementSample()
-			step(b, 4)
+			step(b, next)
 			step(a, 5)
 			_, incremental, _ := a.MovementTestReplica(3)
 			if !incremental {
 				t.Fatal("first ordinary move repeated the snap", lane, order)
 			}
 			a.MovementTestDrain(peer)
+		}
+	}
+}
+
+func TestMovementProjectedCallback(t *testing.T) {
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
+		for _, change := range []string{"pose", "private", "unchanged"} {
+			t.Run(string(lane)+"/"+change, func(t *testing.T) {
+				cfg := config(t)
+				cfg.StateUpdateLane = lane
+				root := partition(t, cfg)
+				a, b := root.Workers()[0], root.Workers()[1]
+				peer := b.MovementTestRoute(1)
+				if err := b.AssignFOI(1, 3, 10, 1); err != nil {
+					t.Fatal(err)
+				}
+				e := &server.SyncedPaced{}
+				e.ApplyState(&server.PacedState{EntityId: 3, PosX: -2})
+				if err := a.CreateEntity(e); err != nil {
+					t.Fatal(err)
+				}
+				a.OnUpdates(func([][]byte) {
+					if a.MovementTick() == 2 {
+						e.SetPosition(-4, 0)
+						e.ResetMovementInterpolation()
+					}
+				})
+				a.OnTick(func(_ float64, w *golem.Worker) {
+					switch w.MovementTick() {
+					case 2:
+						e.SetHealth(2)
+					case 3:
+						if change != "unchanged" {
+							e.SetHealth(7)
+						}
+					case 4:
+						if change == "pose" {
+							e.SetYaw(42)
+							e.ForceMovementSample()
+						} else {
+							e.SetSecret([]byte("private"))
+						}
+					}
+				})
+				step := func(w *golem.Worker, tick uint64) {
+					t.Helper()
+					if err := w.MovementTestStep(tick, tick); err != nil {
+						t.Fatal(err)
+					}
+				}
+				step(a, 1)
+				step(b, 1)
+				b.MovementTestDrain(peer)
+				step(a, 2)
+				step(b, 2)
+				requireMovementSnap(t, peer, e)
+				b.MovementTestAck(1, 0)
+				step(a, 3)
+				step(a, 4)
+				step(b, 4)
+				switch change {
+				case "pose":
+					requireMovementFull(t, peer, e, 4)
+				case "private":
+					requireMovementFull(t, peer, e, 2)
+				case "unchanged":
+					if n, stream, _, _ := b.MovementTestDrain(peer); n != 0 || stream != 0 {
+						t.Fatal("private-only change reached a public viewer", n, stream)
+					}
+				}
+			})
 		}
 	}
 }

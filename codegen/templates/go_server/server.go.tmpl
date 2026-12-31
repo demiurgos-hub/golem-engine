@@ -79,6 +79,7 @@ type Synced{{.Name}} struct {
 	golem_lastSnap bool
 	golem_publication uint64
 	golem_lastReset uint64
+	golem_projectedRevision uint64
 {{- end}}
 {{- end}}
 {{- range .TickVars}}
@@ -269,12 +270,13 @@ func (s *Synced{{.Name}}) Golem_MovementPublication() (sequence, reset uint64, s
 	return s.golem_publication+1, s.golem_lastReset, s.golem_lastSnap
 }
 
-// Golem_MovementProjection identifies a reset captured before the next flush.
-// The forced pose already owns the next publication, even on a quiet tick.
+// Golem_MovementProjection reserves the next publication for a pending reset.
+// Remember the first revision a peer could see until the reset is flushed.
 func (s *Synced{{.Name}}) Golem_MovementProjection() (sequence, reset, sourceTick uint64, pending bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.golem_resetMovement {
+		if s.golem_projectedRevision == 0 { s.golem_projectedRevision = s.revision }
 		next := s.golem_publication+2
 		return next, next, s.golem_movementTick, true
 	}
@@ -351,6 +353,12 @@ func (s *Synced{{.Name}}) golem_takeFlushLocked(queued *golem.DirtyHandle) uint6
 		s.golem_publication++
 		if s.golem_lastSnap {
 			s.golem_lastReset = s.golem_publication+1
+			// A correction can be overtaken in a peer's inbox. Give it its
+			// own publication so a later delta cannot hide the missed state.
+			if s.golem_projectedRevision != 0 && s.golem_projectedRevision != s.revision {
+				s.golem_publication++
+			}
+			s.golem_projectedRevision = 0
 			if queued != nil { queued.MovementReset() }
 		}
 	}
@@ -1295,6 +1303,7 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.golem_movementRate = 0
 	s.golem_forceMovement, s.golem_resetMovement, s.golem_lastSnap = false, false, false
 	s.golem_publication, s.golem_lastReset = 0, 0
+	s.golem_projectedRevision = 0
 	s.golem_deferredMovement = 0
 {{- end}}
 {{- end}}

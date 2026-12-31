@@ -335,8 +335,10 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 			return nil
 		}
 		s.baseSequence = prev.clientSequence
-		if s.lastReset != prev.lastReset || s.clientSequence != prev.clientSequence+1 {
-			return nil // the receiver must get a full state
+		if prev.pendingReset || s.lastReset != prev.lastReset || s.clientSequence != prev.clientSequence+1 {
+			// A correction to an early reset needs the timed full state.
+			// The flushed delta still represents the untimed local snap.
+			return nil
 		}
 	} else if s.Revision == prev.Revision {
 		s.publicRevision = prev.publicRevision
@@ -743,8 +745,7 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 		(!r.sample.pendingReset || r.sample.Revision == s.Revision) &&
 		r.sample.Generation == s.Generation && r.sample.owner == s.owner && r.sample.Type == s.Type {
 		// The grid, gameplay and physical projection consume every update.
-		// An early landing and its flush share a serial. Deliver any change
-		// made between them as a timed correction, never a second reset.
+		// An unchanged early landing and its flush share a publication.
 		r.sample = s
 	} else {
 		prev := r.sample
