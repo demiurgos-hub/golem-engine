@@ -231,6 +231,7 @@ func (s *Synced{{.Name}}) ResetMovementReplicationRate() {
 func (s *Synced{{.Name}}) ForceMovementSample() { s.golem_forcePose(false) }
 
 // ResetMovementInterpolation requests an ordered snap at the next flush.
+// Requests coalesce until a Worker captures the pending pose for its peers.
 func (s *Synced{{.Name}}) ResetMovementInterpolation() { s.golem_forcePose(true) }
 
 func (s *Synced{{.Name}}) golem_forcePose(reset bool) {
@@ -243,6 +244,12 @@ func (s *Synced{{.Name}}) golem_forcePose(reset bool) {
 		} else {
 			s.dirty |= {{.MovementMask}} // preserve the pending pose's source tick
 		}
+		s.revision++
+	} else if reset && s.golem_projectedRevision != 0 {
+		// A neighbour may already have snapped to the reserved pose. Retire
+		// its serial so the next reset cannot look like a timed correction.
+		s.golem_publication++
+		s.golem_projectedRevision = 0
 		s.revision++
 	} else if reset && !s.golem_resetMovement {
 		// Upgrading a force changes the network pose even at the same position.

@@ -78,7 +78,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
-- Regenerate Go server bindings to keep health and other changes made during a teleport visible when a later Worker update overtakes them.
+- Regenerate Go server bindings to keep health and other changes made during a teleport visible when a later Worker update overtakes them. A second teleport now snaps for viewers on neighbouring Workers even if they saw the first before the same tick finished.
 - WebTransport can resume datagrams after a reset even when health changes every tick and the next pose is scheduled later. Custom movement serializers that repeatedly change the entity now return a replication error instead of retrying indefinitely.
 - Frozen views now hold back retries that would reveal a missed teleport. Restoring an anchor keeps optimized replication active when no reset was missed. Reusing an entity ID across Workers no longer carries the previous entity's reset history into the new view.
 - A teleport on spawn or Worker arrival now snaps once. Returning viewers recover missed resets, including after a frozen field of interest or a session move. Consecutive resets complete even if the world goes quiet.

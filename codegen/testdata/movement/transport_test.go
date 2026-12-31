@@ -1852,7 +1852,7 @@ func requireMovementFull(t *testing.T, peer *golem.Session, e *server.SyncedPace
 
 func TestMovementPhysicalSettlement(t *testing.T) {
 	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
-		for _, order := range []string{"coalesced", "early", "changed", "nextPose", "nextPrivate"} {
+		for _, order := range []string{"coalesced", "early", "changed", "nextPose", "nextPrivate", "secondTeleport"} {
 			cfg := config(t)
 			cfg.StateUpdateLane = lane
 			root := partition(t, cfg)
@@ -1901,6 +1901,10 @@ func TestMovementPhysicalSettlement(t *testing.T) {
 						landed()
 						if order == "changed" || overtaken {
 							e.SetHealth(7)
+						} else if order == "secondTeleport" {
+							if err := dst.TryTeleportBody(3, 8, 0); err != nil {
+								t.Fatal(err)
+							}
 						}
 					case 4:
 						if order == "nextPose" {
@@ -1931,7 +1935,13 @@ func TestMovementPhysicalSettlement(t *testing.T) {
 				next++
 			}
 			step(a, 4)
-			if order == "changed" || overtaken {
+			if order == "secondTeleport" {
+				if x, _ := e.Position(); x != 8 {
+					t.Fatal("second teleport did not reach the entity", x)
+				}
+				requireMovementSnap(t, peer, e)
+				a.MovementTestAck(1, 0)
+			} else if order == "changed" || overtaken {
 				source := uint64(3)
 				if order == "nextPose" {
 					source = 4
@@ -1956,7 +1966,7 @@ func TestMovementPhysicalSettlement(t *testing.T) {
 
 func TestMovementProjectedCallback(t *testing.T) {
 	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
-		for _, change := range []string{"pose", "private", "unchanged"} {
+		for _, change := range []string{"pose", "private", "unchanged", "reset", "resetOvertaken"} {
 			t.Run(string(lane)+"/"+change, func(t *testing.T) {
 				cfg := config(t)
 				cfg.StateUpdateLane = lane
@@ -1982,11 +1992,14 @@ func TestMovementProjectedCallback(t *testing.T) {
 					case 2:
 						e.SetHealth(2)
 					case 3:
-						if change != "unchanged" {
+						if change == "reset" || change == "resetOvertaken" {
+							e.SetPosition(-8, 0)
+							e.ResetMovementInterpolation()
+						} else if change != "unchanged" {
 							e.SetHealth(7)
 						}
 					case 4:
-						if change == "pose" {
+						if change == "pose" || change == "resetOvertaken" {
 							e.SetYaw(42)
 							e.ForceMovementSample()
 						} else {
@@ -2006,11 +2019,21 @@ func TestMovementProjectedCallback(t *testing.T) {
 				step(a, 2)
 				step(b, 2)
 				requireMovementSnap(t, peer, e)
+				first := b.MovementTestCursor(1, 3)
 				b.MovementTestAck(1, 0)
 				step(a, 3)
-				step(a, 4)
-				step(b, 4)
+				if change == "reset" {
+					step(b, 3)
+				} else {
+					step(a, 4)
+					step(b, 4)
+				}
 				switch change {
+				case "reset", "resetOvertaken":
+					requireMovementSnap(t, peer, e)
+					if second := b.MovementTestCursor(1, 3); first == 0 || second <= first {
+						t.Fatal("viewer cannot distinguish consecutive resets", first, second)
+					}
 				case "pose":
 					requireMovementFull(t, peer, e, 4)
 				case "private":
@@ -2022,6 +2045,33 @@ func TestMovementProjectedCallback(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestMovementResetReservation(t *testing.T) {
+	e := &server.SyncedPaced{}
+	e.SetEntityID(3)
+	e.ResetMovementInterpolation()
+	rev := e.StateRevision()
+	e.ResetMovementInterpolation()
+	if e.StateRevision() != rev {
+		t.Fatal("unobserved requests should coalesce")
+	}
+	first, _, _, _ := e.Golem_MovementProjection()
+	e.ForceMovementSample()
+	if seq, _, _, _ := e.Golem_MovementProjection(); seq != first {
+		t.Fatal("ordinary force changed the pending reset")
+	}
+	e.ResetMovementInterpolation()
+	second, _, _, _ := e.Golem_MovementProjection()
+	if second != first+1 || e.StateRevision() != rev+1 {
+		t.Fatal("same-position reset reused an exposed revision", first, second, rev, e.StateRevision())
+	}
+	e.ApplyState(&server.PacedState{EntityId: 3})
+	e.ResetMovementInterpolation()
+	e.FlushDelta()
+	if seq, reset, snap := e.Golem_MovementPublication(); seq != 2 || reset != seq || !snap {
+		t.Fatal("restored a transient reset reservation", seq, reset, snap)
 	}
 }
 

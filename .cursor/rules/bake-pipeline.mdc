@@ -28,7 +28,7 @@ alwaysApply: false
 
 # `bake` pipeline
 
-Trace optional movement_replication_rate through Scribe, YAML, schema validation and generated Go server bindings. Keep spawn consumption, deferred masks, pending Worker reset projections and coherent pose encoding exclusive to scheduled types. Preserve client layouts, fingerprints and snapshot data.
+Trace optional movement_replication_rate through Scribe, YAML, schema validation and generated Go server bindings. Keep spawn consumption, deferred masks, pending Worker reset projections and coherent pose encoding exclusive to scheduled types. Exercise early Worker projections with both a timed correction and a second teleport. Preserve client layouts, fingerprints and snapshot data.
 
 Expose capture IDs only in the Go server runtime. Named game data belongs to snapshot callbacks. Keep schema, fingerprints, wire encoders and client output unchanged. Verify the generated parent host and both partition consumer bakes.
 
