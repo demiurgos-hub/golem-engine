@@ -305,7 +305,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 				if datagramCapable {
 					tracker.refreshEntity(id)
 				}
-				data, ok, err := s.wrappedFullForSession(sessionID, id, spawnData, wrappedFull, wrappedPublicFull)
+				data, ok, err := s.movementFull(sessionID, id, spawnData, wrappedFull, wrappedPublicFull, nil, true)
 				if err != nil {
 					return stats, false, err
 				}

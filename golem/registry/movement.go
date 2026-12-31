@@ -56,6 +56,9 @@ func EncodeMovement(e Entity, dst []byte, mask uint64, compact bool) (out []byte
 	}
 	for range MovementEncodeAttempts {
 		fields, sample, rev := m.Golem_MovementEncoding(mask)
+		if fields == 0 {
+			return dst, 0, 0, true, nil
+		}
 		var data []byte
 		if compact {
 			d, ok := e.(CompactReplicationDeltaEntity)

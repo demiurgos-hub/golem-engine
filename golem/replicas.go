@@ -59,6 +59,7 @@ type sample struct {
 
 	group                      string
 	global                     bool
+	pendingReset               bool // early projection of the next forced publication
 	full, delta, publicDelta   []byte
 	compact, publicCompact     []byte
 	mask, publicMask           uint64
@@ -286,7 +287,24 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 	}
 	s.publicRevision = s.Revision
 	if m, ok := e.(scheduledMovement); ok {
-		s.clientSequence, s.lastReset, _ = m.Golem_MovementPublication()
+		if projection, ok := e.(interface {
+			Golem_MovementProjection() (uint64, uint64, uint64, bool)
+		}); ok {
+			var sourceTick uint64
+			s.clientSequence, s.lastReset, sourceTick, s.pendingReset = projection.Golem_MovementProjection()
+			if sourceTick != 0 {
+				// Worker baselines retain the source time. Only receivers that
+				// missed this serial strip it, including a coalesced landing.
+				s.full = registry.AppendMovement(s.full, sourceTick, 0)
+				if scoped != nil {
+					s.State = registry.AppendMovement(s.State, sourceTick, 0)
+				} else {
+					s.State = s.full
+				}
+			}
+		} else {
+			s.clientSequence, s.lastReset, _ = m.Golem_MovementPublication()
+		}
 		if s.lastReset != 0 {
 			if prev != nil && prev.Generation == s.Generation && prev.resetLifetime != 0 {
 				s.resetLifetime = prev.resetLifetime
@@ -504,7 +522,7 @@ func (w *Worker) publishEntity(e Entity) error {
 		old = pub.last
 	}
 	unchanged := false
-	if old != nil && old.physical == nil && w.physics == nil &&
+	if old != nil && !old.pendingReset && old.physical == nil && w.physics == nil &&
 		w.space0.collision == nil && w.space0.collision3D == nil && old.Position == q && old.global == e.IsGlobal() {
 		if v, ok := e.(registry.StateRevisioner); ok && old.Revision == v.StateRevision() {
 			w.interestMu.Lock()
@@ -705,7 +723,9 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 	}
 	register := r == nil
 	metadataChanged := register || r.sample.owner != s.owner || r.sample.group != s.group
-	if !register && (r.snapPending || s.lastReset != r.sample.lastReset && s.lastReset != 0) {
+	landing := !register && r.firstFlush != 0 && r.firstFlush == w.tick
+	if !register && (r.snapPending || landing && r.flushedSnap ||
+		s.lastReset != r.sample.lastReset && s.lastReset != 0) {
 		// A coalesced update can already have a newer timed pose. Snap to
 		// that pose if this peer never delivered the reset to its audience.
 		snap := *s
@@ -719,10 +739,12 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 			return err
 		}
 		w.replicas[id] = r
-	} else if s.clientSequence != 0 && r.sample.clientSequence == s.clientSequence &&
+	} else if !landing && s.clientSequence != 0 && r.sample.clientSequence == s.clientSequence &&
+		(!r.sample.pendingReset || r.sample.Revision == s.Revision) &&
 		r.sample.Generation == s.Generation && r.sample.owner == s.owner && r.sample.Type == s.Type {
 		// The grid, gameplay and physical projection consume every update.
-		// Only the client delta queue follows the publication sequence.
+		// An early landing and its flush share a serial. Deliver any change
+		// made between them as a timed correction, never a second reset.
 		r.sample = s
 	} else {
 		prev := r.sample
@@ -746,7 +768,7 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 		}
 		r.dirty = r.dirty || prev.clientSequence != s.clientSequence || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
 		r.sample = s
-		if r.firstFlush != 0 && r.firstFlush == w.tick {
+		if landing {
 			// The registry consumes the latest full state on this pass and
 			// suppresses dirty reporters for new registrations.
 			r.flushedSnap = r.snapPending

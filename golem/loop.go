@@ -3468,7 +3468,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 							if isWT {
 								tracker.refreshEntity(id)
 							}
-							data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+							data, ok, err := s.movementFull(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab, true)
 							if err != nil {
 								return err
 							}
@@ -4211,7 +4211,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				if hasStayedSpawns && spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
 						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
-							data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+							data, ok, err := s.movementFull(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab, true)
 							if err != nil {
 								return err
 							}

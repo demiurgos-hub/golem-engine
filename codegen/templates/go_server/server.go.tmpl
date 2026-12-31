@@ -243,6 +243,9 @@ func (s *Synced{{.Name}}) golem_forcePose(reset bool) {
 			s.dirty |= {{.MovementMask}} // preserve the pending pose's source tick
 		}
 		s.revision++
+	} else if reset && !s.golem_resetMovement {
+		// Upgrading a force changes the network pose even at the same position.
+		s.revision++
 	}
 	s.golem_resetMovement = s.golem_resetMovement || reset
 }
@@ -266,8 +269,21 @@ func (s *Synced{{.Name}}) Golem_MovementPublication() (sequence, reset uint64, s
 	return s.golem_publication+1, s.golem_lastReset, s.golem_lastSnap
 }
 
+// Golem_MovementProjection identifies a reset captured before the next flush.
+// The forced pose already owns the next publication, even on a quiet tick.
+func (s *Synced{{.Name}}) Golem_MovementProjection() (sequence, reset, sourceTick uint64, pending bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.golem_resetMovement {
+		next := s.golem_publication+2
+		return next, next, s.golem_movementTick, true
+	}
+	if s.golem_lastSnap { sourceTick = s.golem_movementTick }
+	return s.golem_publication+1, s.golem_lastReset, sourceTick, false
+}
+
 func (s *Synced{{.Name}}) golem_sampleTimeLocked() uint64 {
-	if s.golem_lastSnap { return 0 }
+	if s.golem_lastSnap || s.golem_resetMovement { return 0 }
 	return s.golem_movementTick
 }
 
@@ -294,6 +310,9 @@ func (s *Synced{{.Name}}) Golem_MovementEncoding(mask uint64) (uint64, uint64, u
 func (s *Synced{{.Name}}) golem_poseLocked(mask uint64) (uint64, uint64) {
 	fields := mask & {{.MovementMask}}
 	if fields == 0 { return mask, 0 }
+	// A reset requested after the flush owns the live pose. A retry or
+	// callback re-encode can still publish unrelated fields this tick.
+	if s.golem_resetMovement { return mask &^ {{.MovementMask}}, 0 }
 	if fields &^ s.lastFlushMask != 0 || s.dirty & {{.MovementMask}} &^ mask != 0 {
 		mask |= {{.MovementMask}}
 	}
@@ -305,6 +324,7 @@ func (s *Synced{{.Name}}) Golem_AppendMovementDelta(dst []byte, mask uint64, com
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	mask, tick := s.golem_poseLocked(mask)
+	if mask == 0 { return dst, 0, 0 }
 	if compact {
 		return s.golem_appendCompactDeltaLocked(dst, mask), mask, tick
 	}

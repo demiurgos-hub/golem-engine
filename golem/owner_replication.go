@@ -296,11 +296,7 @@ func (s *Server) wrappedFullForSession(
 	spawnData map[int64][]byte,
 	authCache, publicCache map[int64][]byte,
 ) ([]byte, bool, error) {
-	return s.wrappedFullInSlab(sessionID, entityID, spawnData, authCache, publicCache, nil)
-}
-
-func (s *Server) wrappedFullInSlab(sessionID, entityID int64, spawnData, authCache, publicCache map[int64][]byte, slab *tickSlab) ([]byte, bool, error) {
-	return s.movementFull(sessionID, entityID, spawnData, authCache, publicCache, slab, false)
+	return s.movementFull(sessionID, entityID, spawnData, authCache, publicCache, nil, false)
 }
 
 func (s *Server) movementFull(sessionID, entityID int64, spawnData, authCache, publicCache map[int64][]byte, slab *tickSlab, retained bool) ([]byte, bool, error) {

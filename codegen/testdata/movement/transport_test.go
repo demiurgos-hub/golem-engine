@@ -1750,8 +1750,28 @@ func TestMovementReplicaLifetimeDuringReuse(t *testing.T) {
 }
 
 func TestMovementResetBeforeOrdinaryCrossing(t *testing.T) {
-	root := partition(t, config(t))
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
+		cfg := config(t)
+		cfg.StateUpdateLane = lane
+		testMovementCrossing(t, cfg, false)
+		testMovementCrossing(t, cfg, true)
+	}
+}
+
+func testMovementCrossing(t *testing.T, cfg golem.ServerConfig, callback bool) {
+	root := partition(t, cfg)
 	a, b := root.Workers()[0], root.Workers()[1]
+	if callback {
+		b.OnUpdates(func([][]byte) {})
+	}
+	peer := b.MovementTestRoute(1)
+	if err := b.AssignFOI(1, 3, 10, 1); err != nil {
+		t.Fatal(err)
+	}
+	original := a.MovementTestRoute(2)
+	if err := a.AssignFOI(2, 3, 10, 1); err != nil {
+		t.Fatal(err)
+	}
 	e := &server.SyncedPaced{}
 	e.ApplyState(&server.PacedState{EntityId: 3, PosX: -2})
 	if err := a.CreateEntity(e); err != nil {
@@ -1769,12 +1789,217 @@ func TestMovementResetBeforeOrdinaryCrossing(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		if tick == 1 {
+			a.MovementTestDrain(original)
+			if _, n, _, _ := b.MovementTestDrain(peer); n == 0 {
+				t.Fatal("viewer must know replica before crossing")
+			}
+		}
 	}
+	requireMovementSnap(t, peer, e)
 	if _, r, snap := e.Golem_MovementPublication(); e.Server() != b.Server || r == 0 || snap {
 		t.Fatal("stale snap on ordinary arrival", r, snap)
 	}
 	if tick, _ := e.Golem_MovementTime(0); tick != 2 {
 		t.Fatal("lost crossing time", tick)
+	}
+	if _, n, marker, _ := a.MovementTestDrain(original); n == 0 || a.MovementTestCursor(2, 3) == 0 {
+		t.Fatal("original viewer missed reset")
+	} else if marker {
+		a.MovementTestAck(2, 0)
+	}
+	if err := a.MovementTestStep(3, 3); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := registry.ReplicationFull(e, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timed := false
+	original.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
+		timed = timed || bytes.Equal(frame, golem.WrapEntityUpdate(raw))
+	})
+	if !timed {
+		t.Fatal("original viewer snapped twice")
+	}
+}
+
+func requireMovementSnap(t *testing.T, peer *golem.Session, e *server.SyncedPaced) {
+	t.Helper()
+	raw, err := e.PublicFullUpdate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := golem.WrapEntityUpdate(raw)
+	snaps := 0
+	n, _, _, _ := peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
+		if bytes.Equal(frame, want) {
+			snaps++
+		}
+		if frame[0] == want[0] && !bytes.Equal(frame, want) || bytes.Contains(frame, []byte("private")) {
+			t.Fatalf("unexpected landing frame %x", frame)
+		}
+	})
+	if n != 0 || snaps != 1 {
+		t.Fatal("wanted one ordered public snap", n, snaps)
+	}
+}
+
+func TestMovementPhysicalSettlement(t *testing.T) {
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
+		for _, order := range []string{"coalesced", "early", "changed"} {
+			cfg := config(t)
+			cfg.StateUpdateLane = lane
+			root := partition(t, cfg)
+			a, b := root.Workers()[0], root.Workers()[1]
+			src, dst := collisioncp.New(), collisioncp.New()
+			a.SetCollisionBackend(src)
+			b.SetCollisionBackend(dst)
+			e := &server.SyncedPaced{}
+			e.ApplyState(&server.PacedState{EntityId: 3, PosX: -2, Secret: []byte("private")})
+			if err := a.CreateEntity(e); err != nil {
+				t.Fatal(err)
+			}
+			src.AddDynamic(3, collision.Circle{R: 1}, 1, 1, false, 1, 1, -2, 0)
+			peer := a.MovementTestRoute(1)
+			if err := a.AssignFOI(1, 3, 10, 1); err != nil {
+				t.Fatal(err)
+			}
+			step := func(w *golem.Worker, tick uint64) {
+				t.Helper()
+				if err := w.MovementTestStep(tick, tick); err != nil {
+					t.Fatal(err)
+				}
+			}
+			step(a, 1)
+			step(b, 1)
+			a.MovementTestDrain(peer)
+			done := a.Teleport(3, golem.TeleportTarget{Position: p.Vec3{X: 4}})
+			step(a, 2)
+			a.MovementTestDrain(peer)
+			landed := func() {
+				step(a, 3)
+				if v, ok := a.Replica(3); !ok || v.Position.X != 4 {
+					t.Fatal("missing physics projection", v)
+				}
+				requireMovementSnap(t, peer, e)
+				if lane == golem.StateUpdateLaneDatagram {
+					a.MovementTestAck(1, 0)
+				}
+			}
+			if order != "coalesced" {
+				// Let the source settle after installation but before the destination flush.
+				b.OnTick(func(_ float64, w *golem.Worker) {
+					if w.MovementTick() == 3 {
+						landed()
+						if order == "changed" {
+							e.SetHealth(7)
+						}
+					}
+				})
+			}
+			step(b, 3)
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				t.Fatal("transfer did not land")
+			}
+			if order == "coalesced" {
+				landed()
+			}
+			step(a, 4)
+			if order == "changed" {
+				raw, err := e.PublicFullUpdate()
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := golem.WrapEntityUpdate(registry.AppendMovement(raw, 3, 0))
+				found := false
+				peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
+					found = found || bytes.Equal(frame, want)
+				})
+				if !found {
+					t.Fatal("missing timed health correction", lane)
+				}
+				a.MovementTestAck(1, 0)
+			} else if n, stream, _, _ := a.MovementTestDrain(peer); n != 0 || stream != 0 {
+				t.Fatal("duplicate landing", lane, order, n, stream)
+			}
+			e.SetYaw(42)
+			e.ForceMovementSample()
+			step(b, 4)
+			step(a, 5)
+			_, incremental, _ := a.MovementTestReplica(3)
+			if !incremental {
+				t.Fatal("first ordinary move repeated the snap", lane, order)
+			}
+			a.MovementTestDrain(peer)
+		}
+	}
+}
+
+func TestMovementCallbackTeleport(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		s, _ := server.NewServer(config(t))
+		e := &server.SyncedPaced{}
+		e.SetEntityID(3)
+		var entity golem.Entity = e
+		if wrapped {
+			entity = &wrappedPaced{e}
+		}
+		if err := s.CreateEntity(entity); err != nil {
+			t.Fatal(err)
+		}
+		peer := s.MovementTestPeer(1)
+		s.OnUpdates(func([][]byte) {
+			if s.Tick() == 3 {
+				e.SetPosition(10, 0)
+				e.ResetMovementInterpolation()
+			}
+		})
+		for tick := uint64(1); tick <= 5; tick++ {
+			s.MovementTestClock(tick)
+			if tick == 3 {
+				e.SetPosition(1, 0)
+				e.SetHealth(5)
+			}
+			if err := s.MovementTestFlush(); err != nil {
+				t.Fatal(err)
+			}
+			switch tick {
+			case 3:
+				for _, compact := range []bool{true, false} {
+					data, mask, _, err := s.MovementTestEncoding(entity, 1, compact)
+					if err != nil || len(data) != 0 || mask != 0 {
+						t.Fatal("movement-only retry exposed a pending reset", data, mask, err)
+					}
+				}
+				want, err := e.MarshalCompactDeltaMask(8)
+				if err != nil {
+					t.Fatal(err)
+				}
+				n, _, stream, _ := peer.MovementBenchInspect(func(token uint64) { s.MovementTestDelivered(1, token) }, nil, func(data []byte, _, sample uint64) {
+					if sample != 0 || !bytes.Equal(data, want) {
+						t.Fatalf("unpublished teleport leaked into health update %x (tick %d)", data, sample)
+					}
+				}, nil)
+				if n != 1 || stream != 0 {
+					t.Fatal("missing health record", n, stream)
+				}
+			case 4:
+				requireMovementSnap(t, peer, e)
+				s.MovementTestAck(1, 0)
+			case 5:
+				if n, stream, _, _ := s.MovementTestDrain(peer); n != 0 || stream != 0 {
+					t.Fatal("repeated callback snap")
+				}
+			default:
+				s.MovementTestDrain(peer)
+			}
+		}
 	}
 }
 
