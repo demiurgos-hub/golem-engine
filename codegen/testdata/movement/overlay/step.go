@@ -90,6 +90,12 @@ func (s *Server) MovementTestEncoding(e Entity, mask uint64, compact bool) ([]by
 	return data, fields, tick, err
 }
 
+// MovementTestCapture runs the Worker projection encoder without sending it.
+func (w *Worker) MovementTestCapture(e Entity) error {
+	_, err := w.capture(e, w.AuthorityGeneration(e.EntityID()), nil)
+	return err
+}
+
 // MovementTestReadBack advances real collision bodies before the replication pass.
 func (s *Server) MovementTestReadBack() { s.stepCollision2D(1.0 / 60) }
 

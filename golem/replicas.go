@@ -370,13 +370,14 @@ func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
 		scheduledMovement
 		registry.StateRevisioner
 	}); ok {
-		for {
+		for range registry.MovementEncodeAttempts {
 			before := revision.StateRevision()
 			v, err := w.captureRevision(e, gen, prev)
 			if err != nil || before == revision.StateRevision() {
 				return v, err
 			}
 		}
+		return nil, fmt.Errorf("entity %d changed during all %d Worker projection attempts", e.EntityID(), registry.MovementEncodeAttempts)
 	}
 	return w.captureRevision(e, gen, prev)
 }

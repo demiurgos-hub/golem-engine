@@ -33,11 +33,19 @@ func (t *eventualStateTracker) needsStream(id int64, mask uint64) bool {
 		return false
 	}
 	r, ok := t.refreshes[id]
-	return ok && (r.phase != refreshReceived || r.fields&^mask != 0)
+	if !ok || r.phase != refreshReceived {
+		return ok
+	}
+	if r.fields&^mask == 0 {
+		return false
+	}
+	// A health-only update can overtake a streamed pose after the receipt
+	// only if the next scheduled publication will replace every omitted bit.
+	return t.srv == nil || t.srv.movementOverlap(id, mask, r.fields)&^mask != 0
 }
 
 // While awaiting a receipt, keep only the affected entities on the stream.
-// A later compact may resume if it covers all fields sent after the marker.
+// A later compact must cover fields sent after the marker or guarantee replacement.
 func (t *eventualStateTracker) streamed(ch eventualStateChange) {
 	if ch.stream && !ch.full {
 		r := t.refreshes[ch.id]

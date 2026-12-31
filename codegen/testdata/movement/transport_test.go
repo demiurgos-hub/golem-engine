@@ -1291,6 +1291,60 @@ func TestMovementDelayedACK(t *testing.T) {
 	}
 }
 
+func TestMovementResumeAfterReceipt(t *testing.T) {
+	for _, delay := range []uint64{3, 6} {
+		for _, path := range []string{"direct", "wrapped", "broadcast", "stopped"} {
+			cfg := config(t)
+			if path == "broadcast" {
+				cfg.CellSize = 0
+			}
+			s, _ := server.NewServer(cfg)
+			e := &server.SyncedPaced{}
+			e.SetEntityID(3) // due at 3, 6, 9...
+			var entity golem.Entity = e
+			if path == "wrapped" {
+				entity = &wrappedPaced{e}
+			}
+			if err := s.CreateEntity(entity); err != nil {
+				t.Fatal(err)
+			}
+			peer := s.MovementTestPeer(1)
+			receipt := 4 + delay
+			for tick := uint64(1); tick <= receipt+2; tick++ {
+				s.MovementTestClock(tick)
+				if tick == receipt {
+					s.MovementTestAck(peer.ID, 0)
+				}
+				if tick >= 4 {
+					e.SetHealth(int32(tick))
+					if path != "stopped" || tick < receipt {
+						e.SetPosition(float32(tick), 0)
+					}
+				}
+				if tick == 4 {
+					e.ResetMovementInterpolation()
+				}
+				if err := s.MovementTestFlush(); err != nil {
+					t.Fatal(err)
+				}
+				if tick < receipt || path == "stopped" {
+					n, _, marker, _ := s.MovementTestDrain(peer)
+					if n != 0 || marker != (tick == 4 || tick == receipt) {
+						t.Fatalf("%s delay %d tick %d: packets %d marker %t", path, delay, tick, n, marker)
+					}
+					continue
+				}
+				var sample uint64
+				n, _, stream, _ := peer.MovementBenchInspect(func(token uint64) { s.MovementTestDelivered(peer.ID, token) }, nil,
+					func(_ []byte, _, when uint64) { sample = when }, nil)
+				if n != 1 || stream != 0 || tick%3 == 0 && sample != tick || tick%3 != 0 && sample != 0 {
+					t.Fatalf("%s delay %d tick %d: packets %d stream %d sample %d", path, delay, tick, n, stream, sample)
+				}
+			}
+		}
+	}
+}
+
 func TestLiveRateTransports(t *testing.T) {
 	for _, name := range []string{"WebSocket", "WebTransportStream", "WebTransportDatagram", "MixedWrapped"} {
 		t.Run(name, func(t *testing.T) {
@@ -1618,6 +1672,69 @@ func TestMovementResetBatchAndReuse(t *testing.T) {
 type changingPaced struct {
 	*server.SyncedPaced
 	afterFull, afterCompact func()
+}
+
+type unstablePaced struct {
+	*server.SyncedPaced
+	t      *testing.T
+	writes int
+}
+
+func (e *unstablePaced) mutate() {
+	e.writes++
+	if e.writes > 100 {
+		e.t.Fatal("unbounded serialization retries")
+	}
+	e.BumpStateRevision()
+}
+
+func (e *unstablePaced) FullUpdate() ([]byte, error) {
+	e.mutate()
+	return e.SyncedPaced.FullUpdate()
+}
+
+func (e *unstablePaced) MarshalCompactDeltaMask(mask uint64) ([]byte, error) {
+	e.mutate()
+	return e.SyncedPaced.MarshalCompactDeltaMask(mask)
+}
+
+func (e *unstablePaced) MarshalDeltaMask(mask uint64) ([]byte, error) {
+	e.mutate()
+	return e.SyncedPaced.MarshalDeltaMask(mask)
+}
+
+func TestMovementUnstableEncoder(t *testing.T) {
+	for _, path := range []string{"full", "compact", "stream", "replica"} {
+		t.Run(path, func(t *testing.T) {
+			e := &unstablePaced{SyncedPaced: &server.SyncedPaced{}, t: t}
+			e.SetEntityID(3)
+			var err error
+			if path == "replica" {
+				// With timing disabled for this capture the outer projection
+				// fence alone must catch the changing full-state override.
+				w := partition(t, config(t)).Workers()[0]
+				if err := w.CreateEntity(e); err != nil {
+					t.Fatal(err)
+				}
+				err = w.MovementTestCapture(e)
+			} else {
+				s, _ := server.NewServer(config(t))
+				if err := s.CreateEntity(e); err != nil {
+					t.Fatal(err)
+				}
+				s.MovementTestClock(1)
+				e.SetPosition(-1, 0)
+				if path == "full" {
+					_, err = registry.ReplicationFull(e, false)
+				} else {
+					_, _, _, err = s.MovementTestEncoding(e, 1, path == "compact")
+				}
+			}
+			if err == nil || e.writes != registry.MovementEncodeAttempts {
+				t.Fatal("wanted bounded retries and error", e.writes, err)
+			}
+		})
+	}
 }
 
 func (e *changingPaced) FullUpdate() ([]byte, error) {

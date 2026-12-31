@@ -12,7 +12,7 @@ alwaysApply: false
 
 # `golem/registry`
 
-Direct reporters with only deferred movement call DirtyHandle.DeferFlush while holding their lock. Requeue them in the existing batch. Wrappers can mark again from FlushUpdate. A nonzero compact flush mask with no payload requests reliable full fallback. Resolve wrapper snaps before recipient traversal. Consume pending movement requests only in the spawn pass. Report reset deltas separately for retained views. Fence wrapper re-encoding by revision and preserve explicit mask semantics.
+Direct reporters with only deferred movement call DirtyHandle.DeferFlush while holding their lock. Requeue them in the existing batch. Wrappers can mark again from FlushUpdate. A nonzero compact flush mask with no payload requests reliable full fallback. Resolve wrapper snaps before recipient traversal. Consume pending movement requests only in the spawn pass. Report reset deltas separately for retained views. Fence wrapper re-encoding by revision and preserve explicit mask semantics. Bound retries with MovementEncodeAttempts across deltas, full states and Worker captures. Return an error if no consistent capture is possible.
 
 `CommitProvisionalBatches` validates every distinct registry's batch before publishing any. Serialize multi-registry lock acquisition and keep all registry locks until publication completes. The runtime owns Worker placement, claims, final group membership and rollback of staged state.
 

@@ -2,10 +2,19 @@ package registry
 
 import (
 	"encoding/binary"
+	"fmt"
 
 	"github.com/demiurgos-hub/golem-engine/golem/pb"
 	"github.com/demiurgos-hub/golem-engine/internal/netwire"
 )
+
+// MovementEncodeAttempts limits revision retries across custom serializers and
+// Worker projections. A serializer that mutates its entity can never converge.
+const MovementEncodeAttempts = 32
+
+func unstableMovement(e Entity) error {
+	return fmt.Errorf("registry: entity %d changed during all %d movement encoding attempts, check for setters in serializers", e.EntityID(), MovementEncodeAttempts)
+}
 
 // Only a concrete direct reporter can opt into this method. The ordinary
 // compact interface remains sufficient for wrappers and older bindings.
@@ -45,7 +54,7 @@ func EncodeMovement(e Entity, dst []byte, mask uint64, compact bool) (out []byte
 		out, resolved, tick = m.Golem_AppendMovementDelta(dst, mask, compact)
 		return out, resolved, tick, true, nil
 	}
-	for {
+	for range MovementEncodeAttempts {
 		fields, sample, rev := m.Golem_MovementEncoding(mask)
 		var data []byte
 		if compact {
@@ -68,6 +77,7 @@ func EncodeMovement(e Entity, dst []byte, mask uint64, compact bool) (out []byte
 			return append(dst, data...), fields, sample, true, nil
 		}
 	}
+	return dst, mask, 0, true, unstableMovement(e)
 }
 
 // MovementDelta preserves the ordinary mask codec for non-movement updates.
@@ -114,27 +124,30 @@ func AppendMovement(data []byte, tick, mask uint64) []byte {
 // out of FullUpdate, which also supplies persistent records.
 func ReplicationFull(e Entity, public bool) ([]byte, error) {
 	timer, timed := e.(MovementTimer)
-retry:
-	var tick, rev uint64
-	if timed {
-		tick, rev = timer.Golem_MovementTime(0)
-	}
-	var data []byte
-	var err error
-	if public {
-		data, err = e.(OwnerScopedEntity).PublicFullUpdate()
-	} else {
-		data, err = e.FullUpdate()
-	}
-	if tick != 0 && err == nil && len(data) > 0 {
+	for range MovementEncodeAttempts {
+		var tick, rev uint64
+		if timed {
+			tick, rev = timer.Golem_MovementTime(0)
+		}
+		var data []byte
+		var err error
+		if public {
+			data, err = e.(OwnerScopedEntity).PublicFullUpdate()
+		} else {
+			data, err = e.FullUpdate()
+		}
+		if tick == 0 || err != nil || len(data) == 0 {
+			return data, err
+		}
 		if _, after := timer.Golem_MovementTime(0); after == rev {
 			// A wrapper may return borrowed, immutable storage.
-			data = AppendMovement(data[:len(data):len(data)], tick, 0)
-		} else if _, paced := e.(movementEncoder); paced {
-			goto retry
+			return AppendMovement(data[:len(data):len(data)], tick, 0), nil
+		}
+		if _, paced := e.(movementEncoder); !paced {
+			return data, nil
 		}
 	}
-	return data, err
+	return nil, unstableMovement(e)
 }
 
 // CompactMovementTick fences custom wrappers and concurrent mutations against
