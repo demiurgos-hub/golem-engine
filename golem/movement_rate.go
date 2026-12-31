@@ -12,10 +12,14 @@ func (s *Server) MovementSampleDue(id int64, hz int) bool {
 	if tick == 0 {
 		return true
 	}
-	// Offset the periodic integer accumulator by ID. Consecutive IDs
-	// distribute evenly over all ticks, including at non-divisor rates.
+	// SplitMix64 breaks up regular strides (e.g. every third ID is a
+	// monster) before phasing the integer frequency accumulator.
+	x := uint64(id) + 0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	phase := x ^ (x >> 31)
 	sim := uint64(s.config.TickRate)
-	return ((tick+uint64(id))%sim)*uint64(hz)%sim < uint64(hz)
+	return ((tick%sim+phase%sim)%sim)*uint64(hz)%sim < uint64(hz)
 }
 
 type scheduledMovement interface {
@@ -53,4 +57,41 @@ func movementSnap(e Entity) bool {
 		return snap
 	}
 	return false
+}
+
+type movementCover struct{ pending, group uint64 }
+
+func deferredMovement(e Entity) movementCover {
+	if m, ok := e.(interface{ Golem_DeferredMovement() (uint64, uint64) }); ok {
+		pending, group := m.Golem_DeferredMovement()
+		return movementCover{pending, group}
+	}
+	if r, ok := e.(*replica); ok && r.incremental {
+		return r.sample.cover
+	}
+	return movementCover{}
+}
+
+// A newer health revision may overtake an older pose, even when both
+// packets are acknowledged. Omit only movement guaranteed to be published
+// again, even if the entity stops now. Never subtract from the actual change
+// (including a loss retry). Read one immutable flush decision per entity.
+func (s *Server) movementOverlap(id int64, mask, outstanding uint64) uint64 {
+	if outstanding&^mask == 0 {
+		return outstanding
+	}
+	cover, hit := s.movementCovers[id]
+	if !hit {
+		if e, ok := s.reg.Get(id); ok {
+			cover = deferredMovement(e)
+		}
+		if s.movementCovers == nil {
+			s.movementCovers = make(map[int64]movementCover)
+		}
+		s.movementCovers[id] = cover
+	}
+	if mask&cover.group == 0 && (outstanding&cover.group)&^cover.pending == 0 {
+		return outstanding &^ cover.group
+	}
+	return outstanding
 }

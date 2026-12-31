@@ -205,6 +205,7 @@ func TestMovementBenchCadence(t *testing.T) {
 			for _, e := range movers {
 				setRate(e, hz)
 			}
+			total := 0
 			for tick := 1; tick <= 60; tick++ {
 				d.Report(60, func() {
 					x := float32(tick) / 60
@@ -213,9 +214,10 @@ func TestMovementBenchCadence(t *testing.T) {
 						e.SetYaw(x)
 					}
 				})
-				if count := movers[0].Server().ReplicationStats().DeltasFlushed; count != hz {
-					t.Fatalf("%s %d Hz tick %d: %d records", path, hz, tick, count)
-				}
+				total += movers[0].Server().ReplicationStats().DeltasFlushed
+			}
+			if total != len(movers)*hz {
+				t.Fatalf("%s %d Hz: %d records", path, hz, total)
 			}
 		}
 	}
@@ -269,7 +271,7 @@ func BenchmarkMovementRate(b *testing.B) {
 					}
 					cpu := processCPU() - start
 					b.StopTimer()
-					if high-low > 1 || b.N%60 == 0 && records != b.N/60*world.n*hz {
+					if world.n >= 2048 && high*6000 > world.n*hz*115 || b.N%60 == 0 && records != b.N/60*world.n*hz {
 						b.Fatalf("publication distribution %d..%d total %d", low, high, records)
 					}
 					slices.Sort(times)

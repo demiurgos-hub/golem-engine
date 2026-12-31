@@ -52,6 +52,7 @@ func (r *replica) view() ReplicaView {
 type sample struct {
 	ReplicaView
 	owner                     int64
+	cover                     movementCover
 	movementTick              uint64 // source time of the immutable movement delta
 	clientSequence, lastReset uint64 // zero sequence for unpaced entities
 
@@ -285,6 +286,7 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 	s.publicRevision = s.Revision
 	if m, ok := e.(scheduledMovement); ok {
 		s.clientSequence, s.lastReset, _ = m.Golem_MovementPublication()
+		s.cover = deferredMovement(e)
 		s.publicRevision = s.clientSequence
 	}
 	if prev == nil || prev.Generation != s.Generation || prev.Authority != s.Authority ||

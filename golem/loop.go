@@ -239,7 +239,8 @@ const eventualFeedbackRetainCap = 16384
 // Server runs the core game loop and, when Addr is configured, an integrated
 // transport server for client connections.
 type Server struct {
-	movementViews        map[int64]movementView // tick-owned, follows the session
+	movementCovers       map[int64]movementCover // reused only for overlapping transmissions
+	movementViews        map[int64]movementView  // tick-owned, follows the session
 	movementDeliveries   []movementDelivery
 	gateway              *Gateway
 	worker               *Worker
@@ -2422,6 +2423,7 @@ func (s *Server) runTick(dt float64, interval time.Duration) error {
 // known-set diffs (enter/stay/exit). A visibility mutation after this decision
 // takes effect on the next pass; interestMu is never held across sends.
 func (s *Server) runBroadcastTick() error {
+	clear(s.movementCovers)
 	// Registered first so it runs last, after the replication observers.
 	defer s.releaseHeldSessionEvents()
 	result, err := s.reg.FlushAll()
@@ -2943,6 +2945,7 @@ func (s *Server) endInterestPass(diffs map[int64]*interest.Diff) {
 
 // runInterestTick performs per-session interest-filtered sends.
 func (s *Server) runInterestTick() (err error) {
+	clear(s.movementCovers)
 	defer func() { s.finishMovementViews(err == nil) }()
 	// Registered first so it runs last, after the replication observers.
 	defer s.releaseHeldSessionEvents()
@@ -3390,7 +3393,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				flags := sh.AuthLenFlags
 				fLen := int(flags & registry.SlotDeltaLenMask)
 				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 ||
-					outstanding.mask(sh.ID)&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) {
+					outstanding != nil && s.movementOverlap(sh.ID, sh.Mask, outstanding.mask(sh.ID))&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) {
 					// Keep the unpublished prefix. This path has no visibility or
 					// ownership changes to reconcile before packing the suffix.
 					stayedSlots = stayedSlots[i:]
@@ -3585,7 +3588,11 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 			flags := sh.AuthLenFlags
-			overlap := outstanding.mask(sh.ID)
+			pendingMask := outstanding.mask(sh.ID)
+			overlap := pendingMask
+			if pendingMask&^sh.Mask != 0 {
+				overlap = s.movementOverlap(sh.ID, sh.Mask, pendingMask)
+			}
 			if flags&registry.SlotCompactFallback == 0 && overlap&^sh.Mask == 0 && !tracker.needsStream(sh.ID, sh.Mask) {
 				var sf golemnet.SlabFrame
 				var ch eventualStateChange
@@ -3629,7 +3636,14 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				ch.mask |= overlap
 			}
 			ch.stream = tracker.needsStream(ch.id, ch.mask)
+			if ch.stream && !ch.full {
+				ch.mask |= pendingMask
+			}
 			frame, live, err := s.eventualCache.frame(s, ch)
+			if err == nil && live && frame.stream != nil && !ch.full && pendingMask&^ch.mask != 0 {
+				ch.mask |= pendingMask
+				frame, live, err = s.eventualCache.frame(s, ch)
+			}
 			if err != nil {
 				return err
 			}

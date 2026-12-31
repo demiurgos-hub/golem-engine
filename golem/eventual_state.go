@@ -1112,13 +1112,30 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 			ch = changes[i]
 		}
 		original := ch.mask
-		if !ch.full {
-			ch.mask |= outstanding.mask(ch.id)
+		var pendingMask uint64
+		if !ch.full && outstanding != nil {
+			pendingMask = outstanding.mask(ch.id)
+			ch.mask |= s.movementOverlap(ch.id, ch.mask, pendingMask)
 		}
 		ch.stream = t.needsStream(ch.id, ch.mask)
+		if ch.stream {
+			ch.mask |= pendingMask
+		}
 		if prepared != nil && !ch.stream && original == ch.mask {
 			frame, live = prepared[i].frame, prepared[i].live
 		} else {
+			if cache == nil {
+				cache = newEventualStateTickCache()
+			}
+			var err error
+			frame, live, err = cache.frame(s, ch)
+			if err != nil {
+				return stats, err
+			}
+		}
+		if live && frame.stream != nil && pendingMask&^ch.mask != 0 {
+			// Ordered fallback retires the older tokens, so cover them all.
+			ch.mask |= pendingMask
 			if cache == nil {
 				cache = newEventualStateTickCache()
 			}

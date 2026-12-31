@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"math"
 	"net"
@@ -597,24 +598,32 @@ func sTick(cfg golem.ServerConfig, tick uint64) uint64 {
 
 func TestMovementStagger(t *testing.T) {
 	s, _ := server.NewServer(config(t))
-	for _, rate := range []int{1, 10, 15, 20, 24, 30, 59, 60, 120} {
-		var totals [60]int
-		for tick := 1; tick <= 60; tick++ {
-			s.MovementTestClock(uint64(tick))
-			count := 0
-			for i := range totals {
-				if s.MovementSampleDue(int64(i+1), rate) {
-					totals[i]++
-					count++
+	for _, stride := range []int{1, 2, 3, 4} {
+		for _, rate := range []int{1, 10, 15, 20, 24, 30, 59, 60, 120} {
+			var totals, last [2048]int
+			hz := min(rate, 60)
+			for tick := 1; tick <= 120; tick++ {
+				s.MovementTestClock(uint64(tick))
+				count := 0
+				for i := range totals {
+					if s.MovementSampleDue(int64(1+stride*i), rate) {
+						if gap := tick - last[i]; last[i] != 0 && (gap < 60/hz || gap > (60+hz-1)/hz) {
+							t.Fatal(gap, rate)
+						}
+						last[i] = tick
+						totals[i]++
+						count++
+					}
+				}
+				avg := float64(len(totals)*hz) / 60
+				if hz >= 10 && math.Abs(float64(count)-avg) > 4*math.Sqrt(avg*(1-float64(hz)/60)) {
+					t.Fatal(tick, rate, stride, count)
 				}
 			}
-			if count != min(rate, 60) {
-				t.Fatal(tick, rate, count)
-			}
-		}
-		for _, n := range totals {
-			if n != min(rate, 60) {
-				t.Fatal(rate, n)
+			for _, n := range totals {
+				if n != 2*hz {
+					t.Fatal(rate, n)
+				}
 			}
 		}
 	}
@@ -1175,4 +1184,108 @@ func TestMovementQuietReceipt(t *testing.T) {
 	step(4, false, true)
 	s.MovementTestAck(p.ID, 0)
 	step(5, false, false)
+}
+
+func TestMovementDelayedACK(t *testing.T) {
+	for _, path := range []string{"direct", "wrapped", "broadcast", "callback", "loss"} {
+		t.Run(path, func(t *testing.T) {
+			cfg := config(t)
+			if path == "broadcast" {
+				cfg.CellSize = 0
+			}
+			s, _ := server.NewServer(cfg)
+			e := &server.SyncedPaced{}
+			e.SetEntityID(3)
+			var entity golem.Entity = e
+			if path == "wrapped" {
+				entity = &wrappedPaced{e}
+			}
+			if err := s.CreateEntity(entity); err != nil {
+				t.Fatal(err)
+			}
+			peer := s.MovementTestPeer(1)
+			if path == "callback" {
+				s.OnUpdates(func(_ [][]byte) {
+					if s.Tick() == 3 {
+						e.SetYaw(42)
+					}
+				})
+			}
+			manager := client.NewEntityManager()
+			manager.ApplyEntityUpdate(&client.EntityUpdate{Payload: &client.EntityUpdate_PacedState{PacedState: &client.PacedState{EntityId: 3}}})
+			type packet struct {
+				data                     []byte
+				batch, tick, token, mask uint64
+			}
+			send := func(tick uint64, move, health bool) packet {
+				t.Helper()
+				s.MovementTestClock(tick)
+				if move {
+					e.SetPosition(float32(tick), 0)
+				}
+				if health {
+					e.SetHealth(int32(tick))
+				}
+				if err := s.MovementTestFlush(); err != nil {
+					t.Fatal(err)
+				}
+				var p packet
+				peer.MovementBenchInspect(func(tok uint64) { p.token = tok }, nil, func(data []byte, batch, sample uint64) {
+					p.data = bytes.Clone(data)
+					p.tick, p.batch = sample, batch
+					_, n := binary.Uvarint(data)
+					_, k := binary.Uvarint(data[n:])
+					p.mask, _ = binary.Uvarint(data[n+k:])
+				}, nil)
+				return p
+			}
+			send(1, false, false)
+			old := send(3, true, true)
+			if path == "callback" {
+				if old.tick != 3 || old.mask != 15 {
+					t.Fatal("OnUpdates split the pose", old)
+				}
+				return
+			}
+			if old.tick != 3 || old.mask != 9 {
+				t.Fatal("missing initial pose", old)
+			}
+			newer := send(4, true, true)
+			if newer.mask != 8 || newer.tick != 0 {
+				t.Fatal("health flushed a pending pose", newer)
+			}
+			// Receipt precedes application. The manager discards the older revision.
+			s.MovementTestDelivered(1, newer.token)
+			if path == "loss" {
+				s.MovementTestAck(1, old.token)
+			} else {
+				s.MovementTestDelivered(1, old.token)
+			}
+			manager.ApplyTimedCompactUpdate(newer.data, newer.batch, newer.tick)
+			if path != "loss" {
+				manager.ApplyTimedCompactUpdate(old.data, old.batch, old.tick)
+			}
+			actor := manager.Get(3).(*client.SyncedPaced)
+			if actor.PosX() != 0 || actor.Health() != 4 {
+				t.Fatal("reordering fixture", actor)
+			}
+			retry := send(5, false, false)
+			if path == "loss" {
+				if retry.tick != 4 || retry.mask&7 != 7 {
+					t.Fatal("missing immediate recovery", retry)
+				}
+				s.MovementTestDelivered(1, retry.token)
+			} else if retry.mask != 0 {
+				t.Fatal("unexpected repeat", retry)
+			}
+			final := send(6, false, false)
+			if final.tick != 4 || final.mask != 1 {
+				t.Fatal("lost final pose", final)
+			}
+			manager.ApplyTimedCompactUpdate(final.data, final.batch, final.tick)
+			if actor.PosX() != 4 || actor.Health() != 4 {
+				t.Fatal("stale pose after stop", actor)
+			}
+		})
+	}
 }
