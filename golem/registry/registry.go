@@ -696,10 +696,7 @@ func (r *Registry) FlushAllCompactAt(
 			return slab, metaOut, flushedCount, flushError(id, e, err)
 		}
 		if data != nil {
-			var mask uint64
-			if d, ok := e.(ReplicationDeltaEntity); ok {
-				mask = d.LastFlushMask()
-			}
+			mask := compactFallbackMask(e)
 			if populateDeltaIDs {
 				result.DeltaIDs = append(result.DeltaIDs, id)
 			}

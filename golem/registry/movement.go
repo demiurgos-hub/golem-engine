@@ -13,6 +13,26 @@ type movementFlusher interface {
 	Golem_AppendMovementFlush([]byte, *DirtyHandle) ([]byte, uint64, uint64, error)
 }
 
+// MovementPublication identifies generated client flushes independently of
+// live revisions. A snap must be resolved as a reliable full state.
+type MovementPublication interface {
+	Golem_MovementPublication() (sequence, reset uint64, snap bool)
+}
+
+// Compact fallback uses a zero mask for full states. Resolve this once per
+// wrapper or polled entity, before the per-recipient slot walk.
+func compactFallbackMask(e Entity) uint64 {
+	if m, ok := e.(MovementPublication); ok {
+		if _, _, snap := m.Golem_MovementPublication(); snap {
+			return 0
+		}
+	}
+	if d, ok := e.(ReplicationDeltaEntity); ok {
+		return d.LastFlushMask()
+	}
+	return 0
+}
+
 // MovementTimer is implemented by generated entities with a movement_sample.
 // A zero mask requests full state. The revision fences concurrent writes.
 type MovementTimer interface {

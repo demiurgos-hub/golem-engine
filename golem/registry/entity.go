@@ -133,7 +133,8 @@ type DirectFlushEntity interface {
 // Golem_DirectFlushSelf returns the concrete *Synced* receiver so the registry
 // enables direct compact flushing only when the registered entity IS that
 // concrete type (not an embedding wrapper that may override FlushUpdate or
-// MarshalCompactDeltaMask).
+// MarshalCompactDeltaMask). A nonzero flush mask with no appended payload
+// requests a reliable full state for this publication.
 type DirectCompactFlushEntity interface {
 	Golem_DirectFlushSelf() any
 	Golem_AppendCompactFlushUpdate(dst []byte, queued *DirtyHandle) (out []byte, mask uint64, err error)

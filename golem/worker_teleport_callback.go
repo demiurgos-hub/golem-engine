@@ -6,6 +6,7 @@ import (
 )
 
 // TeleportOnTick requests a lead and its complete group move from this tick.
+// Successful placements reset interpolation on each rate-enabled member.
 // A cross-Worker request during a group traversal returns ErrWorkerBusy.
 // Admission errors schedule no callback. While running, done runs once after
 // success on the destination tick, or after rejection on the source tick.

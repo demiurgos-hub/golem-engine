@@ -1,6 +1,7 @@
 package golem
 
 import (
+	"encoding/binary"
 	"fmt"
 	"iter"
 	"slices"
@@ -50,8 +51,9 @@ func (r *replica) view() ReplicaView {
 
 type sample struct {
 	ReplicaView
-	owner        int64
-	movementTick uint64 // source time of the immutable movement delta
+	owner                     int64
+	movementTick              uint64 // source time of the immutable movement delta
+	clientSequence, lastReset uint64 // zero sequence for unpaced entities
 
 	group                      string
 	global                     bool
@@ -75,6 +77,7 @@ type replica struct {
 	handle             *registry.DirtyHandle
 	dirty, incremental bool
 	suppressPublic     bool
+	snapPending        bool // sticky through multiple deliveries before the registry flush
 	reason             replicaReason
 	local              localBody
 }
@@ -100,6 +103,10 @@ func (r *replica) classify(s *sample) replicaReason {
 	if prev.replayOf != 0 {
 		baseline = prev.replayOf
 	}
+	if s.clientSequence != 0 {
+		// Live revisions and source ticks also advance on unpublished poses.
+		baseline = prev.clientSequence
+	}
 	switch {
 	case prev.Generation != s.Generation || prev.Authority != s.Authority:
 		return replicaAuthority
@@ -107,12 +114,12 @@ func (r *replica) classify(s *sample) replicaReason {
 		return replicaOwnership
 	case r.dirty || s.baseSequence != 0 && baseline != s.baseSequence:
 		return replicaCoalesced
-	case prev.Type != s.Type || baseline != s.baseSequence || prev.Revision != s.base ||
+	case prev.Type != s.Type || baseline != s.baseSequence || s.clientSequence == 0 && prev.Revision != s.base ||
 		prev.publicRevision != s.publicBase:
 		return replicaBaseline
 	case s.mask == 0 || len(s.delta) == 0 || s.publicMask != 0 && len(s.publicDelta) == 0:
 		return replicaUnsupported
-	case s.Revision <= s.base:
+	case s.clientSequence == 0 && s.Revision <= s.base:
 		return replicaBaseline
 	default:
 		return replicaDelta
@@ -166,7 +173,7 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 		queued.ClearQueued()
 		return dst, 0, nil
 	}
-	r.dirty = false
+	r.dirty, r.snapPending = false, false
 	full, public := r.sample.full, r.sample.State
 	if r.incremental {
 		full, public = r.sample.delta, r.sample.publicDelta
@@ -201,7 +208,7 @@ func (r *replica) FlushUpdate() ([]byte, error) {
 	if !r.dirty {
 		return nil, nil
 	}
-	r.dirty = false
+	r.dirty, r.snapPending = false, false
 	if r.incremental {
 		return r.sample.delta, nil
 	}
@@ -265,6 +272,10 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 		s.publicFields = scoped.PublicReplicationMask(s.publicFields)
 	}
 	s.publicRevision = s.Revision
+	if m, ok := e.(scheduledMovement); ok {
+		s.clientSequence, s.lastReset, _ = m.Golem_MovementPublication()
+		s.publicRevision = s.clientSequence
+	}
 	if prev == nil || prev.Generation != s.Generation || prev.Authority != s.Authority ||
 		prev.owner != s.owner || prev.Type != s.Type || prev.Sequence >= s.Sequence {
 		return nil
@@ -272,11 +283,27 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 	// Sequence is a source tick, not a publication count. Quiet ticks can
 	// be skipped. A skipped publication, even at equal revision, is a gap.
 	s.baseSequence, s.base, s.publicBase = prev.Sequence, prev.Revision, prev.publicRevision
-	if s.Revision == prev.Revision {
+	if s.clientSequence != 0 {
+		if s.clientSequence == prev.clientSequence {
+			// Retain the last immutable delta if the inbox replaces it with a
+			// simulation-only update. Never substitute the live pose in it.
+			s.baseSequence, s.base, s.publicBase = prev.baseSequence, prev.base, prev.publicBase
+			s.publicRevision = prev.publicRevision
+			s.mask, s.publicMask = prev.mask, prev.publicMask
+			s.delta, s.publicDelta = prev.delta, prev.publicDelta
+			s.compact, s.publicCompact = prev.compact, prev.publicCompact
+			s.movementTick = prev.movementTick
+			return nil
+		}
+		s.baseSequence = prev.clientSequence
+		if s.lastReset != prev.lastReset || s.clientSequence != prev.clientSequence+1 {
+			return nil // the receiver must get a full state
+		}
+	} else if s.Revision == prev.Revision {
 		s.publicRevision = prev.publicRevision
 	}
 	fields, ok := e.(interface{ LastFlushMask() uint64 })
-	if !ok || s.Revision <= prev.Revision {
+	if !ok || s.clientSequence == 0 && s.Revision <= prev.Revision {
 		return nil
 	}
 	s.mask = fields.LastFlushMask()
@@ -440,6 +467,10 @@ func (w *Worker) publishEntity(e Entity) error {
 			owner, _ := w.reg.Owner(id)
 			w.interestMu.Unlock()
 			unchanged = old.owner == owner && old.group == group
+			if unchanged && old.clientSequence != 0 {
+				seq, _, _ := e.(scheduledMovement).Golem_MovementPublication()
+				unchanged = seq == old.clientSequence
+			}
 			if unchanged && pub.retry.empty() && w.footprint.changed.empty() {
 				return nil
 			}
@@ -587,6 +618,24 @@ func (w *Worker) receiveReplicas() error {
 	return nil
 }
 
+// Generated full states are one framed field plus an optional movement
+// timestamp. Keep the immutable state and drop only that trailing metadata.
+func snapBaseline(data []byte) []byte {
+	tag, n := binary.Uvarint(data)
+	if n <= 0 || tag&7 != 2 {
+		return data
+	}
+	size, k := binary.Uvarint(data[n:])
+	if k <= 0 || size > uint64(len(data)-n-k) {
+		return data
+	}
+	end := n + k + int(size)
+	if next, _ := binary.Uvarint(data[end:]); next == 2047<<3 {
+		return data[:end:end]
+	}
+	return data
+}
+
 func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 	if revoked.Load() {
 		return nil
@@ -611,31 +660,51 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 	}
 	register := r == nil
 	metadataChanged := register || r.sample.owner != s.owner || r.sample.group != s.group
+	if !register && (r.snapPending || s.lastReset != r.sample.lastReset && s.lastReset != 0) {
+		// A coalesced update can already have a newer timed pose. Snap to
+		// that pose if this peer never delivered the reset to its audience.
+		snap := *s
+		snap.full, snap.State = snapBaseline(s.full), snapBaseline(s.State)
+		s = &snap
+		r.snapPending = true
+	}
 	if register {
 		r = &replica{sample: s, reason: replicaAuthority}
 		if err := w.reg.AddWithoutSpawn(r); err != nil {
 			return err
 		}
 		w.replicas[id] = r
+	} else if s.clientSequence != 0 && r.sample.clientSequence == s.clientSequence &&
+		r.sample.Generation == s.Generation && r.sample.owner == s.owner && r.sample.Type == s.Type {
+		// The grid, gameplay and physical projection consume every update.
+		// Only the client delta queue follows the publication sequence.
+		r.sample = s
 	} else {
 		prev := r.sample
 		r.reason = r.classify(s)
 		r.incremental = r.reason == replicaDelta
 		// Several private-only publications may have collapsed to one full
 		// owner refresh. A skipped public change still needs public recovery.
-		privateOnly := s.publicRevision < s.Revision && prev.publicRevision == s.publicRevision
+		latest := s.Revision
+		if s.clientSequence != 0 {
+			latest = s.clientSequence
+		}
+		privateOnly := s.publicRevision < latest && prev.publicRevision == s.publicRevision
 		if s.Revision == 0 && prev.Revision == 0 {
 			// A legacy reporter may provide no revision or field information.
 			privateOnly = slices.Equal(prev.State, s.State)
 		}
 		r.suppressPublic = prev.Generation == s.Generation && prev.owner == s.owner &&
 			privateOnly && (!r.dirty || r.suppressPublic)
-		r.dirty = r.dirty || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
+		if r.snapPending {
+			r.incremental, r.suppressPublic = false, false
+		}
+		r.dirty = r.dirty || prev.clientSequence != s.clientSequence || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
 		r.sample = s
 		if r.firstFlush != 0 && r.firstFlush == w.tick {
 			// The registry consumes the latest full state on this pass and
 			// suppresses dirty reporters for new registrations.
-			r.dirty = false
+			r.dirty, r.snapPending = false, false
 		}
 		if r.dirty {
 			r.handle.Mark()

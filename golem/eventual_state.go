@@ -771,6 +771,9 @@ func (s *Server) eventualChangeForDelta(id int64) eventualStateChange {
 	if !ok {
 		return eventualStateChange{id: id, full: true}
 	}
+	if movementSnap(e) {
+		return eventualStateChange{id: id, full: true}
+	}
 	if r, ok := e.(*replica); ok && r.incremental {
 		return eventualStateChange{id: id, mask: r.sample.mask}
 	}

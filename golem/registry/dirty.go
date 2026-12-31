@@ -795,7 +795,10 @@ func (r *Registry) flushReportersCompactLocked(
 				hasPub       bool
 				fallback     bool
 			)
-			if framedLen <= maxPayloadBytes {
+			if compactLen == 0 {
+				// A forced reliable full state supersedes every outstanding mask.
+				slab, mask, fallback = slab[:start], 0, true
+			} else if framedLen <= maxPayloadBytes {
 				binary.BigEndian.PutUint32(slab[start:recStart], uint32(compactLen))
 				if flusher != nil {
 					netwire.SetMovementAge(slab[start:recStart], netwire.MovementAge(batchTick, sample))
@@ -891,10 +894,7 @@ func (r *Registry) flushReportersCompactLocked(
 			if rawDelta == nil {
 				continue
 			}
-			var mask uint64
-			if d, ok := h.entity.(ReplicationDeltaEntity); ok {
-				mask = d.LastFlushMask()
-			}
+			mask := compactFallbackMask(h.entity)
 			if populateDeltaIDs {
 				result.DeltaIDs = append(result.DeltaIDs, h.id)
 			}

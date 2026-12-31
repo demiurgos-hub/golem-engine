@@ -1,5 +1,7 @@
 package golem
 
+import "github.com/demiurgos-hub/golem-engine/golem/registry"
+
 // MovementSampleDue reports whether generated replication should publish this
 // entity's pending movement now. Detached entities retain manual flush semantics.
 func (s *Server) MovementSampleDue(id int64, hz int) bool {
@@ -18,6 +20,7 @@ func (s *Server) MovementSampleDue(id int64, hz int) bool {
 
 type scheduledMovement interface {
 	Golem_MovementMask() uint64
+	registry.MovementPublication
 }
 
 // A retry for an older pose reads current values. Include the whole group,
@@ -41,6 +44,24 @@ func (s *Server) pendingMovementRetry() bool {
 				}
 			}
 		}
+	}
+	return false
+}
+
+// Only rate-enabled generated bindings participate in automatic resets.
+func resetTeleportedMovement(e Entity) {
+	if m, ok := e.(interface {
+		scheduledMovement
+		ResetMovementInterpolation()
+	}); ok {
+		m.ResetMovementInterpolation()
+	}
+}
+
+func movementSnap(e Entity) bool {
+	if m, ok := e.(scheduledMovement); ok {
+		_, _, snap := m.Golem_MovementPublication()
+		return snap
 	}
 	return false
 }

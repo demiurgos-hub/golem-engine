@@ -61,6 +61,7 @@ vars:
 	writeConsumerFile(t, dir, "step.go", `package golem
 import (
  "time"
+ golemnet "github.com/demiurgos-hub/golem-engine/golem/net"
  "github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
@@ -78,6 +79,48 @@ func (s *Server) MovementTestRetry(e Entity, mask uint64) ([]byte,error) {
  return f.datagram,err
 }
 
+// MovementTestPeer uses the benchmark's synchronous WebTransport queue.
+func (s *Server) MovementTestPeer(id int64) *Session {
+ p:=s.listener.MovementBenchPeer(id,true)
+ s.AssignFOI(id,3,16,2)
+ return p
+}
+
+// MovementTestFlush runs the real compact pass, leaving delivery under test control.
+func (s *Server) MovementTestFlush() error {
+ s.movementBatch=s.MovementTick()
+ return s.runInterestTick()
+}
+
+// MovementTestDrain consumes the queues without sending receipts.
+func (s *Server) MovementTestDrain(p *Session) (packets, stream int, marker bool, token uint64) {
+ packets,_,stream,marker=p.MovementBenchDrainAll(func(t uint64){token=t},defaultRefreshMarker)
+ return
+}
+
+// MovementTestAck simulates a delayed stream receipt or a lost datagram.
+func (s *Server) MovementTestAck(id int64, lost uint64) {
+ if lost==0 {s.applySpaceAck(id,0);return}
+ s.eventualTracker(id).applySingleFeedback(golemnet.EventualStateDelivery{Token:lost},s.reg,nil,nil)
+}
+
+// MovementTestTraffic measures per-recipient packet payloads.
+func (s *Server) MovementTestTraffic(p *Session) (packets,size int,marker bool,token uint64) {
+ packets,size,_,marker=p.MovementBenchDrainAll(func(t uint64){token=t},defaultRefreshMarker)
+ return
+}
+
+// MovementTestDelivered retires a delivered token for just one client.
+func (s *Server) MovementTestDelivered(id int64, token uint64) {
+ s.eventualTracker(id).applySingleFeedback(golemnet.EventualStateDelivery{Token:token,Delivered:true},s.reg,nil,nil)
+}
+
+// MovementTestReplica reports the last delta selected for the local audience.
+func (w *Worker) MovementTestReplica(id int64) (uint64,bool,[]byte) {
+ r:=w.replicas[id]
+ return r.sample.clientSequence,r.incremental,r.sample.State
+}
+
 // MovementTestStep simulates a scheduled step, with a possibly newer shared wire clock.
 func (w *Worker) MovementTestStep(step, wire uint64) error {
 	parent := w.gateway.root
@@ -89,7 +132,8 @@ func (w *Worker) MovementTestStep(step, wire uint64) error {
 }
 `)
 	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
-		filepath.Join(root, "golem", "movement_step_overlay.go"): filepath.Join(dir, "step.go"),
+		filepath.Join(root, "golem", "movement_step_overlay.go"):           filepath.Join(dir, "step.go"),
+		filepath.Join(root, "golem", "net", "movement_session_overlay.go"): filepath.Join(root, "golem", "testdata", "movementbench", "session.go"),
 	}})
 	if err != nil {
 		t.Fatal(err)
