@@ -1680,6 +1680,125 @@ func TestMovementTransferredView(t *testing.T) {
 	}
 }
 
+func TestMovementCrossingResetHistory(t *testing.T) {
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
+		for _, path := range []string{"sameTick", "delayed", "owner", "newReset"} {
+			t.Run(string(lane)+"/"+path, func(t *testing.T) {
+				cfg := config(t)
+				cfg.StateUpdateLane = lane
+				root := partition(t, cfg)
+				a, b := root.Workers()[0], root.Workers()[1]
+				arriving, resident := a.MovementTestRoute(1), b.MovementTestRoute(2)
+				player := server.NewSyncedRunner(-0.2, 0, 0, 0, nil, 1)
+				if err := a.SpawnAvatar(arriving, player, golem.AvatarOptions{FOIRadius: 10}); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.AssignFOI(2, 3, 10, 1); err != nil {
+					t.Fatal(err)
+				}
+				e := &server.SyncedPaced{}
+				e.ApplyState(&server.PacedState{EntityId: 3, PosX: -2, Secret: []byte("private")})
+				owner := int64(2)
+				if path == "owner" {
+					owner = 1
+					b.OnUpdates(func([][]byte) {}) // exercise the general delivery path
+				}
+				if err := a.CreateEntity(e, owner); err != nil {
+					t.Fatal(err)
+				}
+				cross := uint64(4)
+				if path == "sameTick" {
+					cross = 3
+				}
+				a.OnTick(func(_ float64, w *golem.Worker) {
+					switch w.MovementTick() {
+					case 3:
+						e.SetPosition(-6, 0)
+						e.ResetMovementInterpolation()
+					case 4:
+						e.SetPosition(-5.5, 0)
+					case 5:
+						e.SetPosition(-8, 0)
+						e.ResetMovementInterpolation()
+					}
+					if w.MovementTick() == cross {
+						player.SetPosition(0.2, 0)
+					}
+				})
+				step := func(w *golem.Worker, tick uint64) {
+					t.Helper()
+					if err := w.MovementTestStep(tick, tick); err != nil {
+						t.Fatal(err)
+					}
+				}
+				step(a, 1)
+				step(b, 1)
+				step(a, 2)
+				step(b, 2)
+				a.MovementTestDrain(arriving)
+				b.MovementTestDrain(resident)
+
+				// Both viewers know the entity. Only the crossing player sees
+				// the snap before B processes its coalesced replica inbox.
+				step(a, 3)
+				if _, n, _, _ := a.MovementTestDrain(arriving); n == 0 {
+					t.Fatal("source did not send the reset")
+				}
+				if cross == 4 {
+					a.MovementTestAck(1, 0)
+					step(a, 4)
+					a.MovementTestDrain(arriving)
+				}
+				arrival, wantTick := cross, cross
+				if path == "newReset" {
+					step(a, 5)
+					arrival, wantTick = 5, 0
+				}
+				step(b, arrival)
+				if player.Server() != b.Server {
+					t.Fatal("player did not cross")
+				}
+				x, _ := e.Position()
+				requireCrossingPose(t, arriving, x, wantTick, owner == 1)
+				requireCrossingPose(t, resident, x, 0, owner == 2)
+			})
+		}
+	}
+}
+
+func requireCrossingPose(t *testing.T, peer *golem.Session, x float32, tick uint64, owner bool) {
+	t.Helper()
+	var count int
+	peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
+		if frame[0] != 10 { // ServerMessage.entity
+			return
+		}
+		size, n := binary.Uvarint(frame[1:])
+		if n <= 0 || size != uint64(len(frame)-1-n) {
+			t.Fatalf("invalid entity frame %x", frame)
+		}
+		var update client.EntityUpdate
+		if err := update.Unmarshal(frame[1+n:]); err != nil {
+			t.Fatal(err)
+		}
+		state, ok := update.Payload.(*client.EntityUpdate_PacedState)
+		if !ok {
+			return
+		}
+		count++
+		wantSecret := ""
+		if owner {
+			wantSecret = "private"
+		}
+		if update.MovementTick != tick || state.PacedState.PosX != x || string(state.PacedState.Secret) != wantSecret {
+			t.Fatalf("viewer %d got tick %d state %+v, want tick %d x %v owner %t", peer.ID, update.MovementTick, state.PacedState, tick, x, owner)
+		}
+	})
+	if count != 1 {
+		t.Fatalf("viewer %d received %d full poses", peer.ID, count)
+	}
+}
+
 func TestMovementReplicaLifetimeDuringReuse(t *testing.T) {
 	root := partition(t, config(t))
 	a, b := root.Workers()[0], root.Workers()[1]
@@ -1852,7 +1971,7 @@ func requireMovementFull(t *testing.T, peer *golem.Session, e *server.SyncedPace
 
 func TestMovementPhysicalSettlement(t *testing.T) {
 	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
-		for _, order := range []string{"coalesced", "early", "changed", "nextPose", "nextPrivate", "secondTeleport"} {
+		for _, order := range []string{"coalesced", "early", "changed", "nextPose", "nextPrivate", "secondTeleport", "moveViewer"} {
 			cfg := config(t)
 			cfg.StateUpdateLane = lane
 			root := partition(t, cfg)
@@ -1899,7 +2018,11 @@ func TestMovementPhysicalSettlement(t *testing.T) {
 					switch w.MovementTick() {
 					case 3:
 						landed()
-						if order == "changed" || overtaken {
+						if order == "moveViewer" {
+							if err := a.MovementTestTransfer(1, b); err != nil {
+								t.Fatal(err)
+							}
+						} else if order == "changed" || overtaken {
 							e.SetHealth(7)
 						} else if order == "secondTeleport" {
 							if err := dst.TryTeleportBody(3, 8, 0); err != nil {
@@ -1927,6 +2050,10 @@ func TestMovementPhysicalSettlement(t *testing.T) {
 			}
 			if order == "coalesced" {
 				landed()
+			}
+			if order == "moveViewer" {
+				requireMovementFull(t, peer, e, 3)
+				continue
 			}
 			next := uint64(4)
 			if overtaken {

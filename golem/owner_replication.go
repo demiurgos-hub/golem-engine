@@ -316,6 +316,16 @@ func (s *Server) movementFull(sessionID, entityID int64, spawnData, authCache, p
 				}
 				return s.listener.Wrap(snapBaseline(raw)), true, nil
 			}
+			if retained && c.reset != 0 && s.config.SendMovementSamples && s.Partitioned() &&
+				s.movementViews[sessionID][entityID] == c {
+				raw, err := s.continuedMovementFull(e, sessionID, c.reset)
+				if err != nil {
+					return nil, false, err
+				}
+				if raw != nil {
+					return s.listener.Wrap(raw), true, nil
+				}
+			}
 		}
 	}
 	view := s.viewForSession(sessionID, e)
@@ -335,6 +345,46 @@ func (s *Server) movementFull(sessionID, entityID int64, spawnData, authCache, p
 		return nil, false, fmt.Errorf("full update for entity %d: %w", entityID, err)
 	}
 	return frame, true, nil
+}
+
+// A retained viewer that already snapped must still receive the full handoff
+// state. Keep its timed variant out of the caches shared with other viewers.
+func (s *Server) continuedMovementFull(e Entity, sid int64, reset uint64) ([]byte, error) {
+	if r, ok := e.(*replica); ok {
+		v := r.timed
+		if v == nil {
+			return nil, nil
+		}
+		if v.owner == sid && s.sessionOwnsEntity(sid, v.ID) {
+			return v.full, nil
+		}
+		return v.State, nil
+	}
+
+	// A physical landing can reach the source before the destination's
+	// spawn flush. Fence the original time against concurrent pose changes.
+	p, ok := e.(interface {
+		movementProjector
+		registry.StateRevisioner
+	})
+	if !ok || !movementSnap(e) {
+		return nil, nil
+	}
+	for range registry.MovementEncodeAttempts {
+		rev := p.StateRevision()
+		_, serial, tick, pending := p.Golem_MovementProjection()
+		if pending || serial != reset || tick == 0 {
+			return nil, nil
+		}
+		raw, err := s.fullUpdateForSession(e, sid)
+		if err != nil || len(raw) == 0 {
+			return raw, err
+		}
+		if p.StateRevision() == rev {
+			return registry.AppendMovement(raw[:len(raw):len(raw)], tick, 0), nil
+		}
+	}
+	return nil, fmt.Errorf("entity %d changed during all %d movement handoff attempts", e.EntityID(), registry.MovementEncodeAttempts)
 }
 
 // appendOwnershipRefreshFrames appends public/auth full-state frames for a

@@ -75,6 +75,7 @@ type sample struct {
 type replica struct {
 	firstFlush         uint64 // pending full registration of a suspended projection
 	sample             *sample
+	timed              *sample // original while sample carries a local untimed reset
 	revoked            *authorityFence
 	ignoreExitsThrough uint64
 	handle             *registry.DirtyHandle
@@ -279,6 +280,10 @@ func (w *Worker) replicaCompact(e Entity, mask uint64) ([]byte, error) {
 	return w.sealReplica(b), nil
 }
 
+type movementProjector interface {
+	Golem_MovementProjection() (sequence, reset, sourceTick uint64, pending bool)
+}
+
 func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerScopedEntity) error {
 	s.publicFields = ^uint64(0)
 	if scoped != nil {
@@ -287,9 +292,7 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 	}
 	s.publicRevision = s.Revision
 	if m, ok := e.(scheduledMovement); ok {
-		if projection, ok := e.(interface {
-			Golem_MovementProjection() (uint64, uint64, uint64, bool)
-		}); ok {
+		if projection, ok := e.(movementProjector); ok {
 			var sourceTick uint64
 			s.clientSequence, s.lastReset, sourceTick, s.pendingReset = projection.Golem_MovementProjection()
 			if sourceTick != 0 {
@@ -726,12 +729,16 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 	register := r == nil
 	metadataChanged := register || r.sample.owner != s.owner || r.sample.group != s.group
 	landing := !register && r.firstFlush != 0 && r.firstFlush == w.tick
+	var timed *sample
 	if !register && (r.snapPending || landing && r.flushedSnap ||
 		s.lastReset != r.sample.lastReset && s.lastReset != 0) {
-		// A coalesced update can already have a newer timed pose. Snap to
-		// that pose if this peer never delivered the reset to its audience.
+		// Residents need the snap. An arriving viewer may already have
+		// received it elsewhere and needs the original timed pose instead.
 		snap := *s
 		snap.full, snap.State = snapBaseline(s.full), snapBaseline(s.State)
+		if len(snap.full) != len(s.full) || len(snap.State) != len(s.State) {
+			timed = s
+		}
 		s = &snap
 		r.snapPending = true
 	}
@@ -785,6 +792,7 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 			w.retireReplicaFeedback(id)
 		}
 	}
+	r.timed = timed
 	r.revoked = revoked
 	if metadataChanged {
 		w.interestMu.Lock()
