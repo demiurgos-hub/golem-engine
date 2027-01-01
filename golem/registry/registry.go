@@ -15,7 +15,7 @@ type FlushResult struct {
 	SpawnIDs         []int64  // entity IDs corresponding 1:1 with Spawns
 	Spawns           [][]byte // FullUpdate for entities added since last flush
 	DeltaIDs         []int64  // entity IDs corresponding 1:1 with Deltas
-	Deltas           [][]byte // FlushUpdate for dirty pre-existing entities
+	Deltas           [][]byte // dirty updates, including full states for movement resets
 	Removals         []int64  // IDs removed since last flush
 	RemovalRevisions []uint64 // removal revisions corresponding 1:1 with Removals
 	// Moves lists published entities whose space changed since the last flush,
@@ -469,8 +469,8 @@ func (r *Registry) trackTickerLocked(id int64, e Entity) {
 // deltas into a FlushResult, then resets the tracking state.
 // The returned removal IDs and revisions remain valid across later deletions.
 // Spawned entities get FullUpdate (skipping FlushUpdate to avoid redundancy).
-// Pre-existing entities get FlushUpdate as before, except that an entity that
-// reports its changes (see DirtyReporter) is only asked when it may have some.
+// Pre-existing entities get FlushUpdate, with wrapper movement resets resolved
+// through FullUpdate. DirtyReporter entities are only asked when needed.
 func (r *Registry) FlushAll() (FlushResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -502,12 +502,11 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 		if spawnedIDs[id] {
 			continue
 		}
-		data, err := e.FlushUpdate()
+		data, err := result.flushStream(e, id)
 		if err != nil {
 			return result, flushError(id, e, err)
 		}
 		if data != nil {
-			result.recordReset(e, id)
 			result.DeltaIDs = append(result.DeltaIDs, id)
 			result.Deltas = append(result.Deltas, data)
 		}
@@ -588,12 +587,11 @@ func (r *Registry) FlushAllWrappedInto(
 		if spawnedIDs != nil && spawnedIDs[id] {
 			continue
 		}
-		data, err := e.FlushUpdate()
+		data, err := result.flushStream(e, id)
 		if err != nil {
 			return slab, metaOut, flushedCount, flushError(id, e, err)
 		}
 		if data != nil {
-			result.recordReset(e, id)
 			var authOff, authLen, pubOff, pubLen uint32
 			var hasOwnerDiff, hasPub bool
 			slab, authOff, authLen, pubOff, pubLen, hasOwnerDiff, hasPub, err = r.preparePolledDeltaLocked(id, e, data, slab, wrapField)

@@ -1429,6 +1429,57 @@ func TestMovementResumeAfterReceipt(t *testing.T) {
 	}
 }
 
+type customPaced struct {
+	*server.SyncedPaced
+	polled bool
+}
+
+func (e *customPaced) BindDirtyHandle(h *golem.DirtyHandle) bool {
+	return !e.polled && e.SyncedPaced.BindDirtyHandle(h)
+}
+
+func (e *customPaced) FullUpdate() ([]byte, error) {
+	st := e.FullState()
+	st.Secret = []byte("custom")
+	return (&server.EntityUpdate{Payload: &server.EntityUpdate_PacedState{PacedState: st}}).Marshal(), nil
+}
+
+func TestMovementCustomReset(t *testing.T) {
+	for _, polled := range []bool{false, true} {
+		s, _ := server.NewServer(config(t))
+		e := &customPaced{SyncedPaced: &server.SyncedPaced{}, polled: polled}
+		e.ApplyState(&server.PacedState{EntityId: 3, Secret: []byte("original")})
+		if err := s.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		r := s.MovementTestClock(1)
+		if _, err := r.FlushAll(); err != nil {
+			t.Fatal(err)
+		}
+		for _, stream := range []bool{false, true} {
+			e.ResetMovementInterpolation()
+			want, err := registry.ReplicationFull(e, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result registry.FlushResult
+			if stream {
+				var slab []byte
+				var meta []registry.FlushedDeltaMeta
+				slab, meta, _, err = r.FlushAllWrappedInto(&result, nil, 0, true, nil, nil, nil)
+				if err != nil || len(meta) != 1 || !bytes.Equal(slab[:meta[0].AuthLen], want) {
+					t.Fatal("wrong stream baseline", polled, meta, err)
+				}
+			} else {
+				result, err = r.FlushAll()
+			}
+			if err != nil || len(result.MovementResets) != 1 || len(result.Deltas) != 1 || !bytes.Equal(result.Deltas[0], want) {
+				t.Fatal("wrong reset baseline", polled, stream, result, err)
+			}
+		}
+	}
+}
+
 func TestLiveRateTransports(t *testing.T) {
 	for _, name := range []string{"WebSocket", "WebTransportStream", "WebTransportDatagram", "MixedWrapped"} {
 		t.Run(name, func(t *testing.T) {
@@ -1453,12 +1504,18 @@ func TestLiveRateTransports(t *testing.T) {
 			e.SetEntityID(3)
 			var entity golem.Entity = e
 			if name == "MixedWrapped" {
-				entity = &wrappedPaced{e}
+				e.ApplyState(&server.PacedState{EntityId: 3, Secret: []byte("original")})
+				entity = &customPaced{SyncedPaced: e}
 			}
 			if err := s.CreateEntity(entity); err != nil {
 				t.Fatal(err)
 			}
-			s.OnConnect(func(sess *golem.Session) { s.AssignFOI(sess.ID, 3, 16, 2) })
+			s.OnConnect(func(sess *golem.Session) {
+				if name == "MixedWrapped" && sess.TransportKind() == golem.TransportWebSocket {
+					s.SetOwner(3, sess.ID)
+				}
+				s.AssignFOI(sess.ID, 3, 16, 2)
+			})
 			var active atomic.Bool
 			var writes int
 			first := make(chan uint64, 1)
@@ -1482,6 +1539,15 @@ func TestLiveRateTransports(t *testing.T) {
 				seen := make(chan received, 128)
 				c.Entities.OnMovement(func(ent client.SyncedEntity, u client.MovementUpdate) {
 					actor := ent.(*client.SyncedPaced)
+					if name == "MixedWrapped" {
+						want := ""
+						if opts.Transport == gc.TransportWebSocket {
+							want = "custom"
+						}
+						if string(actor.Secret()) != want {
+							t.Errorf("%v at x=%v: got secret %q, want %q", opts.Transport, actor.PosX(), actor.Secret(), want)
+						}
+					}
 					seen <- received{MovementUpdate: u, x: actor.PosX(), yaw: actor.Yaw()}
 				})
 				if err := c.Connect(ctx, opts); err != nil {

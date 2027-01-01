@@ -156,12 +156,27 @@ func (h *DirtyHandle) Entity() Entity { return h.entity }
 // MovementReset flags an ordered reset from the active direct encoder.
 func (h *DirtyHandle) MovementReset() { h.reset = true }
 
-func (r *FlushResult) recordReset(e Entity, id int64) {
+func (r *FlushResult) recordReset(e Entity, id int64) bool {
 	if m, ok := e.(MovementPublication); ok {
 		if _, _, snap := m.Golem_MovementPublication(); snap {
 			r.MovementResets = append(r.MovementResets, id)
+			return true
 		}
 	}
+	return false
+}
+
+// A promoted FlushUpdate drains the embedded entity's dirty fields but cannot
+// call the wrapper's FullUpdate. Resolve that view once for all stream peers.
+func (r *FlushResult) flushStream(e Entity, id int64) ([]byte, error) {
+	data, err := e.FlushUpdate()
+	if err != nil || data == nil || !r.recordReset(e, id) {
+		return data, err
+	}
+	if a, ok := e.(DirectFlushEntity); ok && a.Golem_DirectFlushSelf() == any(e) {
+		return data, nil
+	}
+	return ReplicationFull(e, false)
 }
 
 func (r *FlushResult) directReset(h *DirtyHandle) {
@@ -414,7 +429,7 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 			continue
 		}
 		h.inQueue.Store(false)
-		data, err := h.entity.FlushUpdate()
+		data, err := result.flushStream(h.entity, h.id)
 		if err != nil {
 			requeue = append(requeue, h)
 			for _, rest := range batch[i+1:] {
@@ -427,7 +442,6 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 			return flushError(h.id, h.entity, err)
 		}
 		if data != nil {
-			result.recordReset(h.entity, h.id)
 			result.DeltaIDs = append(result.DeltaIDs, h.id)
 			result.Deltas = append(result.Deltas, data)
 			requeue = append(requeue, h)
@@ -588,7 +602,7 @@ func (r *Registry) flushReportersWrappedLocked(
 		} else {
 			h.inQueue.Store(false)
 			var rawDelta []byte
-			rawDelta, err = h.entity.FlushUpdate()
+			rawDelta, err = result.flushStream(h.entity, h.id)
 			if err != nil {
 				clearedRequeue = append(clearedRequeue, h)
 				goto flushErr
@@ -601,7 +615,6 @@ func (r *Registry) flushReportersWrappedLocked(
 				clearedRequeue = append(clearedRequeue, h)
 				goto flushErr
 			}
-			result.recordReset(h.entity, h.id)
 			if populateDeltas {
 				result.DeltaIDs = append(result.DeltaIDs, h.id)
 				result.Deltas = append(result.Deltas, rawDelta)

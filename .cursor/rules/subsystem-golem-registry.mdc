@@ -34,4 +34,4 @@ Publish structural changes with the registry lock held. FlushAllWrappedInto acce
 
 Both flush paths use `finishFlushLocked` after successful encoding. Copy removal IDs and revisions in order, including repeated IDs, before resetting lifecycle state. A subsequent deletion must preserve those results. `PendingRemovalRevision` returns the first deletion since the last successful flush without consuming it. `ExitRevision` prefers that deletion over a live replacement and calls the entity's revision reader outside the registry lock. `ReadStructEvents` appends to its destination and preserves its prefix even on a gap in the bounded log.
 
-ReplicationFull preserves wrapper overrides and fences timing by revision. FullUpdate remains persistence-safe. Never hold the entity mutex over a wrapper callback.
+ReplicationFull preserves wrapper overrides and fences timing by revision. When a wrapper flush reports a movement reset, resolve the authoritative stream payload through ReplicationFull once before fan-out. FullUpdate remains persistence-safe. Never hold the entity mutex over a wrapper callback.
