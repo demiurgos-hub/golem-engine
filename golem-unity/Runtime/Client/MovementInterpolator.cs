@@ -252,8 +252,25 @@ namespace GolemEngine.Unity
             return true;
         }
 
-        // A stop has a zero tangent. Check the last moving segment before
-        // compressing a recovery pose into a single restart step.
+        // A small physics adjustment can end a stop tick. Compare its speed with
+        // the last moving segment before it, without borrowing an older sprint.
+        private double PreStopSpeedSquared()
+        {
+            double speed2 = 0;
+            for (int i = _count - 1; i > 0; i--)
+            {
+                ref var a = ref At(i - 1);
+                ref var b = ref At(i);
+                if (a.Stop) break;
+                double x = b.X - a.X, y = b.Y - a.Y, z = b.Z - a.Z;
+                double scale = 1000 / (b.TimeMs - a.TimeMs);
+                double travel2 = x*x + y*y + z*z;
+                speed2 = Math.Max(speed2, travel2 * scale * scale);
+                if (!b.Stop && travel2 > 0) break;
+            }
+            return speed2;
+        }
+
         private bool IdleRestart(in MovementSample s, double interval, bool baseline)
         {
             var p = Endpoint(_count - 1);
@@ -263,15 +280,7 @@ namespace GolemEngine.Unity
             if (At(_count - 1).Stop)
             {
                 span = 1.25 * interval / 1000;
-                for (int i = _count - 1; i > 0 && speed2 == 0; i--)
-                {
-                    ref var a = ref At(i - 1);
-                    ref var b = ref At(i);
-                    if (a.Stop) break;
-                    double x = b.X - a.X, y = b.Y - a.Y, z = b.Z - a.Z;
-                    double scale = 1000 / (b.TimeMs - a.TimeMs);
-                    speed2 = (x*x + y*y + z*z) * scale * scale;
-                }
+                if (speed2 == 0) speed2 = PreStopSpeedSquared();
             }
             // An isolated repair gives no evidence that the whole gap was idle.
             if (speed2 == 0) return !baseline;
@@ -304,13 +313,23 @@ namespace GolemEngine.Unity
             {
                 s.HasVelocity = true;
                 s.VX = s.VY = s.VZ = 0;
-                if (_holdingFrom == 0 || s.TimeMs < _holdingFrom) _holdingFrom = s.TimeMs;
             }
             ref var key = ref At(_count - 1);
             if (latest == s.TimeMs && key.X == s.X && key.Y == s.Y && key.Z == s.Z && key.Stop == stop &&
                 key.HasVelocity == s.HasVelocity && key.VX == s.VX && key.VY == s.VY && key.VZ == s.VZ) return true;
             key = new PositionKey { TimeMs = s.TimeMs, X = s.X, Y = s.Y, Z = s.Z, VX = s.VX, VY = s.VY, VZ = s.VZ,
                 HasVelocity = s.HasVelocity, Stop = stop };
+            if (stop)
+            {
+                // Consume a late stop now so a restart in this batch blends from the hold.
+                if (_rendered && _last.TimeMs >= s.TimeMs)
+                {
+                    _last.X = s.X; _last.Y = s.Y; _last.Z = s.Z;
+                    _correcting = false;
+                    return true;
+                }
+                if (_holdingFrom == 0 || s.TimeMs < _holdingFrom) _holdingFrom = s.TimeMs;
+            }
             // Derived tangents and same-time replacements can also revise the rendered segment.
             if (_rendered && (_last.TimeMs > At(Math.Max(0, _count - 3)).TimeMs || _count == 1))
             {

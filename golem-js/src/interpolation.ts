@@ -256,8 +256,22 @@ export class MovementInterpolator {
     this.insert(slot);
   }
 
-  // A stop has a zero tangent. Check the last moving segment before
-  // compressing a recovery pose into a single restart step.
+  // A small physics adjustment can end a stop tick. Compare its speed with
+  // the last moving segment before it, without borrowing an older sprint.
+  private preStopSpeedSquared(): number {
+    let speed2 = 0;
+    for (let i = this.count - 1; i > 0; i--) {
+      const a = this.at(i - 1), b = this.at(i);
+      if (a.stop) break;
+      const x = b.x - a.x, y = b.y - a.y, z = b.z - a.z;
+      const scale = 1000 / (b.timeMs - a.timeMs);
+      const travel2 = x*x + y*y + z*z;
+      speed2 = Math.max(speed2, travel2 * scale * scale);
+      if (!b.stop && travel2 > 0) break;
+    }
+    return speed2;
+  }
+
   private idleRestart(s: MovementSample, interval: number, baseline: boolean): boolean {
     const p = this.actual;
     this.endpoint(this.count - 1, p);
@@ -267,13 +281,7 @@ export class MovementInterpolator {
     let span = 2 * interval / 1000;
     if (this.at(this.count - 1).stop) {
       span = 1.25 * interval / 1000;
-      for (let i = this.count - 1; i > 0 && speed2 === 0; i--) {
-        const a = this.at(i - 1), b = this.at(i);
-        if (a.stop) break;
-        const x = b.x - a.x, y = b.y - a.y, z = b.z - a.z;
-        const scale = 1000 / (b.timeMs - a.timeMs);
-        speed2 = (x*x + y*y + z*z) * scale * scale;
-      }
+      if (speed2 === 0) speed2 = this.preStopSpeedSquared();
     }
     // An isolated repair gives no evidence that the whole gap was idle.
     if (speed2 === 0) return !baseline;
@@ -296,7 +304,6 @@ export class MovementInterpolator {
     const slot = this.at(this.count - 1);
     if (s.timeMs === latest && slot.stop) stop = true;
     if (stop) {
-      if (!this.holdingFrom || s.timeMs < this.holdingFrom) this.holdingFrom = s.timeMs;
       s.hasVelocity = true;
       s.vx = s.vy = s.vz = 0;
     }
@@ -304,6 +311,15 @@ export class MovementInterpolator {
         s.hasVelocity === slot.hasVelocity && s.vx === slot.vx && s.vy === slot.vy && s.vz === slot.vz) return true;
     copy(slot, s);
     slot.stop = stop;
+    if (stop) {
+      // Consume a late stop now so a restart in this batch blends from the hold.
+      if (this.rendered && this.last.timeMs >= s.timeMs) {
+        this.last.x = s.x; this.last.y = s.y; this.last.z = s.z;
+        this.correcting = false;
+        return true;
+      }
+      if (!this.holdingFrom || s.timeMs < this.holdingFrom) this.holdingFrom = s.timeMs;
+    }
     // Derived tangents and same-time replacements can also revise the rendered segment.
     if (this.rendered && (this.last.timeMs > this.at(Math.max(0, this.count - 3)).timeMs || this.count === 1)) {
       this.evaluate(this.last.timeMs, this.actual);

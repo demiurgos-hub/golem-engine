@@ -188,8 +188,26 @@ func (m *MovementInterpolator) seed(s MovementSample, ms float64) {
 	m.insert(s, false)
 }
 
-// A stop has a zero tangent. Use the last moving segment to distinguish a
-// single restart step from several reports coalesced into a recovery pose.
+// A small physics adjustment can end a stop tick. Compare its speed with
+// the last moving segment before it, without borrowing an older sprint.
+func (m *MovementInterpolator) preStopSpeedSquared() float64 {
+	speed2 := 0.0
+	for i := m.count - 1; i > 0; i-- {
+		a, b := m.at(i-1), m.at(i)
+		if a.stop {
+			break
+		}
+		x, y, z := b.X-a.X, b.Y-a.Y, b.Z-a.Z
+		scale := 1000 / (b.TimeMs - a.TimeMs)
+		travel2 := x*x + y*y + z*z
+		speed2 = max(speed2, travel2*scale*scale)
+		if !b.stop && travel2 > 0 {
+			break
+		}
+	}
+	return speed2
+}
+
 func (m *MovementInterpolator) idleRestart(s MovementSample, interval float64, baseline bool) bool {
 	p := m.endpoint(m.count - 1)
 	speed2 := p.VX*p.VX + p.VY*p.VY + p.VZ*p.VZ
@@ -200,14 +218,8 @@ func (m *MovementInterpolator) idleRestart(s MovementSample, interval float64, b
 	span := 2 * interval / 1000
 	if m.at(m.count - 1).stop {
 		span = 1.25 * interval / 1000
-		for i := m.count - 1; i > 0 && speed2 == 0; i-- {
-			a, b := m.at(i-1), m.at(i)
-			if a.stop {
-				break
-			}
-			x, y, z := b.X-a.X, b.Y-a.Y, b.Z-a.Z
-			scale := 1000 / (b.TimeMs - a.TimeMs)
-			speed2 = (x*x + y*y + z*z) * scale * scale
+		if speed2 == 0 {
+			speed2 = m.preStopSpeedSquared()
 		}
 	}
 	// An isolated repair gives no evidence that the whole gap was idle.
@@ -353,15 +365,24 @@ func (m *MovementInterpolator) insert(s MovementSample, stop bool) bool {
 	if stop {
 		s.HasVelocity = true
 		s.VX, s.VY, s.VZ = 0, 0, 0
-		if m.holdingFrom == 0 || s.TimeMs < m.holdingFrom {
-			m.holdingFrom = s.TimeMs
-		}
 	}
 	key := positionKey{s.TimeMs, s.X, s.Y, s.Z, s.VX, s.VY, s.VZ, s.HasVelocity, stop}
 	if replace && *m.at(m.count - 1) == key {
 		return true
 	}
 	*m.at(m.count - 1) = key
+	if stop {
+		// Consume a late stop now. A restart in the same batch must blend
+		// from the hold, without carrying forward any pre-stop prediction.
+		if m.rendered && m.last.TimeMs >= s.TimeMs {
+			m.last.X, m.last.Y, m.last.Z = s.X, s.Y, s.Z
+			m.correcting = false
+			return true
+		}
+		if m.holdingFrom == 0 || s.TimeMs < m.holdingFrom {
+			m.holdingFrom = s.TimeMs
+		}
+	}
 	// A replacement or a newly derived tangent can change the last rendered segment.
 	if m.rendered && (m.last.TimeMs > m.at(max(0, m.count-3)).TimeMs || m.count == 1) {
 		actual := m.evaluate(m.last.TimeMs)

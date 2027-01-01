@@ -368,3 +368,71 @@ frame,100,1,0,0,0,0,0,1
 frame,3600,15,0,0,0,0,0,1
 sample,1850,8,0
 sample,3650,15.2,0
+# A forced pose repeats a rendered stop just before a late restart.
+reset
+clock,50
+frame,100,0,0,1,0,0,0,0
+frame,150,1,0,1,0,0,0,0
+frame,200,2,0,0,0,200,2,1
+sample,250,2,0
+frame,260,2,45,3,120,0,0,0
+frame,270,3,45,1,0,0,0,0
+sample,250,2,0
+frame,0,3,90,2,0,0,0,0
+sample,258,2.2867435303610293,0,0,0,0,0.7071067811865475,0.7071067811865476
+# A recovery pose repeats the hold with several steps of travel.
+reset
+frame,100,0,0,1,0,0,0,0
+frame,150,0.235,0,1,0,0,0,0
+frame,160,0.235,0,0,0,160,0.235,1
+sample,330,0.235,0
+frame,400,0.94,0,0,0,160,0.235,1
+sample,330,0.235,0
+# A late stop arrives for the first time with a restart. Discard the
+# pre-stop prediction, then smooth the restart from the held position.
+reset
+frame,100,0,0,1,0,0,0,0
+frame,150,0.235,0,1,0,0,0,0
+sample,200,0.47,0
+frame,220,0.47,0,0,0,160,0.235,1
+sample,200,0.235,0
+sample,220,0.3906072937475389,0
+# Receiving the restart early must still cancel prediction at a future stop.
+reset
+frame,100,0,0,1,0,0,0,0
+frame,150,1,0,1,0,0,0,0
+sample,175,1.5,0
+frame,250,2.25,0,0,0,200,1.25,1
+sample,200,1.25,0
+sample,250,2.25,0
+# A same-time correction after a displayed hold replaces the held position.
+frame,260,2.25,0,0,0,260,2.25,1
+sample,280,2.25,0
+frame,260,2.252,0,0,0,260,2.252,1
+sample,281,2.252,0
+# A 2 mm correction on the stop tick cannot make a 20 Hz step start early.
+reset
+frame,100,0,0,1,0,0,0,0
+frame,150,0.235,0,1,0,0,0,0
+frame,167,0.237,0,0,0,167,0.237,1
+sample,1130,0.237,0
+frame,1200,0.472,0,1,0,0,0,0
+sample,1150,0.237,0
+sample,1200,0.472,0
+frame,1250,0.707,0,1,0,0,0,0
+sample,1250,0.707,0
+# A past sprint cannot turn three recovered walking steps into one.
+reset
+frame,50,-1,0,1,0,0,0,0
+frame,100,0,0,1,0,0,0,0
+frame,150,0.235,0,1,0,0,0,0
+frame,167,0.237,0,0,0,167,0.237,1
+frame,317,0.942,0,1,0,0,0,0
+sample,242,0.501375,0
+# A supplied restart speed takes priority over faster travel before the stop.
+reset
+frame,100,-1,0,1,0,0,0,0
+frame,150,0,0,1,0,0,0,0
+frame,167,0,0,0,0,167,0,1
+frame,317,0.705,0,1,0,0,0,0,4.7
+sample,242,0.264375,0

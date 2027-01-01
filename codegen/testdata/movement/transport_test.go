@@ -3036,28 +3036,55 @@ func TestWorkerCoalescedStopAndRestart(t *testing.T) {
 	}
 	a.OnTick(func(_ float64, w *golem.Worker) {
 		switch w.MovementTick() {
-		case 2:
+		case 1:
 			e.SetPosition(-2, 0)
+		case 2:
 			e.StopTranslation()
 		case 3:
 			e.SetPosition(-3, 0)
 			e.SetYaw(42)
 		}
 	})
+	manager := client.NewEntityManager()
+	var history gc.MovementInterpolator
+	var clock gc.PlaybackClock
+	var now float64
+	manager.OnMovementFrame(func(_ client.SyncedEntity, f client.MovementFrame) {
+		if !clock.ApplyFrame(&history, f, 60, now) {
+			t.Fatal("rejected replica", f)
+		}
+	})
+	// Playback has passed the stop by the time the combined full state arrives.
+	const render = 2.5 * 1000 / 60
 	for tick := uint64(1); tick <= 3; tick++ {
 		if err := a.MovementTestStep(tick, tick); err != nil {
 			t.Fatal(err)
 		}
-		if tick != 2 {
-			if err := b.MovementTestStep(tick, tick); err != nil {
-				t.Fatal(err)
+		if tick == 2 {
+			continue
+		}
+		if err := b.MovementTestStep(tick, tick); err != nil {
+			t.Fatal(err)
+		}
+		_, incremental, raw := b.MovementTestReplica(3)
+		var u client.EntityUpdate
+		if err := u.Unmarshal(raw); err != nil || incremental || u.MovementReset != 0 {
+			t.Fatalf("expected full replica, incremental %v, %v %+v", incremental, err, u)
+		}
+		now = float64(tick) * 1000 / 60
+		if tick == 3 {
+			if u.StopTick != 2 || u.StopX != -2 || u.MovementTick != 3 {
+				t.Fatal("missed ordered hold", u)
 			}
+			now = render + clock.DelayMs()
+		}
+		manager.ApplyTimedUpdate(&u, tick)
+		if p, ok := history.Sample(render); !ok || p.X != -2 {
+			t.Fatal("jump on coalesced restart", tick, p)
 		}
 	}
-	_, incremental, raw := b.MovementTestReplica(3)
-	var u client.EntityUpdate
-	if err := u.Unmarshal(raw); err != nil || incremental || u.MovementReset != 0 || u.StopTick != 2 || u.StopX != -2 || u.MovementTick != 3 {
-		t.Fatalf("missed ordered hold, incremental %v, %v %+v", incremental, err, u)
+	if p, ok := history.Sample(render + 8); !ok || p.X >= -2 || p.X <= -3 {
+		t.Fatal("restart did not blend", p)
 	}
 }
 
@@ -3103,22 +3130,23 @@ func TestStopReadbackPlayback(t *testing.T) {
 			})
 		}
 		srv.MovementTestClock(1)
-		e.SetPosition(1, 0)
+		e.SetPosition(1, 1)
 		e.SetYaw(10)
 		flush(1)
 		srv.MovementTestClock(4)
-		e.SetPosition(2, 0)
+		e.SetPosition(2, 0.999)
 		flush(4)
 		srv.MovementTestClock(7)
 		e.StopTranslation()
 		// Collision readback uses the ordinary position writer after OnTick.
 		var writer registry.PositionWriter = e
-		writer.SetPosition(2.5, 1)
+		const held = float64(float32(2.002))
+		writer.SetPosition(float32(held), 1)
 		flush(7)
-		if !last.Baseline || last.StopTick != 7 || last.PositionTick != 7 || last.StopX != 2.5 || last.StopY != 1 {
+		if !last.Baseline || last.StopTick != 7 || last.PositionTick != 7 || last.StopX != held || last.StopY != 1 {
 			t.Fatalf("lane %v lost corrected stop: %+v", lane, last)
 		}
-		if p, ok := history.Sample(140); !ok || p.X != 2.5 || p.Y != 1 {
+		if p, ok := history.Sample(140); !ok || p.X != held || p.Y != 1 {
 			t.Fatal("extrapolated through stop", p)
 		}
 		seq, barrier, _ := e.Golem_MovementPublication()
@@ -3132,12 +3160,15 @@ func TestStopReadbackPlayback(t *testing.T) {
 		srv.MovementTestClock(12)
 		e.SetYaw(60)
 		flush(12)
-		if p, ok := history.Sample(200); !ok || p.X != 2.5 || p.Y != 1 || math.Abs(p.QY-.5) > 1e-8 {
+		if p, ok := history.Sample(200); !ok || p.X != held || p.Y != 1 || math.Abs(p.QY-.5) > 1e-8 {
 			t.Fatal("turning during a hold", p, last)
 		}
 		srv.MovementTestClock(16)
 		e.SetPosition(3, 1)
 		flush(16)
+		if p, ok := history.Sample(210); !ok || p.X != held {
+			t.Fatal("moved before the first restart step", p, last)
+		}
 		if p, ok := history.Sample(16 * (1000.0 / 60)); !ok || math.Abs(p.X-3) > 1e-8 {
 			t.Fatal("restart", p, last)
 		}
