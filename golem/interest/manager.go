@@ -1,6 +1,8 @@
 package interest
 
 import (
+	"iter"
+	"maps"
 	"math"
 	"sort"
 	"sync/atomic"
@@ -1318,6 +1320,10 @@ func (m *Manager) ResumingViewsWhere(match func(int64, int64) bool) []int64 {
 	}
 	return ids
 }
+
+// FrozenViews iterates sessions whose spatial members are held without an anchor.
+// Consume the iterator before modifying the manager.
+func (m *Manager) FrozenViews() iter.Seq[int64] { return maps.Keys(m.frozen) }
 
 // ViewFrozen reports whether local members are held without a spatial anchor.
 func (m *Manager) ViewFrozen(sid int64) bool {

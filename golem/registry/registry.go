@@ -11,7 +11,7 @@ import (
 // SpawnIDs[i] and DeltaIDs[i] correspond to Spawns[i] and Deltas[i] respectively,
 // allowing the interest system to map serialized data back to entity IDs.
 type FlushResult struct {
-	MovementResets   []int64  // reset deltas only, spawns carry their own full state
+	MovementResets   []int64  // reset publications for existing entities, excluding spawns
 	SpawnIDs         []int64  // entity IDs corresponding 1:1 with Spawns
 	Spawns           [][]byte // FullUpdate for entities added since last flush
 	DeltaIDs         []int64  // entity IDs corresponding 1:1 with Deltas

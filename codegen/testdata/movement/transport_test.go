@@ -667,8 +667,8 @@ func TestOrderedSnap(t *testing.T) {
 		step(2, func() { e.SetPosition(1, 0) }, 0, false, false)
 		old := step(3, func() {}, 1, false, false)
 		step(4, func() { e.SetPosition(5, 0); e.ResetMovementInterpolation(); e.SetSecret([]byte{7}) }, 0, true, true)
-		if tick, _ := e.Golem_MovementTime(0); tick != 0 {
-			t.Fatal("timed snap", tick)
+		if tick, reset, _ := e.Golem_MovementBaseline(); tick != 4 || reset == 0 {
+			t.Fatal("lost reset time or ID", tick, reset)
 		}
 		s.MovementTestAck(a.ID, old)
 		step(5, func() { e.SetPosition(6, 0); e.ForceMovementSample() }, 0, true, false)
@@ -786,7 +786,7 @@ func TestScheduledWorker(t *testing.T) {
 			t.Fatalf("tick %d client publication %d incremental %t", tick, seq, incremental)
 		}
 		if tick == 10 {
-			raw, _ := e.PublicFullUpdate()
+			raw, _ := registry.ReplicationFull(e, true)
 			if incremental || !bytes.Equal(state, raw) {
 				t.Fatalf("missed snap: %x vs %x", state, raw)
 			}
@@ -1016,16 +1016,19 @@ func TestMovementSpawnAndReencode(t *testing.T) {
 		r := s.MovementTestClock(1)
 		e.SetPosition(2, 0)
 		e.ResetMovementInterpolation()
-		raw, _ := entity.FullUpdate()
-		if _, err := registry.ReplicationFull(entity, false); err != nil {
-			t.Fatal(err)
+		persistent, _ := entity.FullUpdate()
+		raw, err := registry.ReplicationFull(entity, false)
+		var stored, wire client.EntityUpdate
+		if err != nil || stored.Unmarshal(persistent) != nil || wire.Unmarshal(raw) != nil ||
+			stored.MovementReset != 0 || stored.MovementTick != 0 || wire.MovementTick != 1 || wire.MovementReset == 0 {
+			t.Fatal("snapshot or baseline metadata", stored, wire, err)
 		}
 		result, err := r.FlushAll()
 		if err != nil || len(result.Spawns) != 1 || !bytes.Equal(result.Spawns[0], raw) {
 			t.Fatal(result, err)
 		}
 		seq, reset, snap := e.Golem_MovementPublication()
-		if seq != 2 || reset != seq || !snap {
+		if seq != 2 || reset == 0 || !snap {
 			t.Fatal(seq, reset, snap)
 		}
 		s.MovementTestClock(2)
@@ -1090,22 +1093,20 @@ func TestMovementRetainedView(t *testing.T) {
 			} else {
 				s.RemoveFOI(1)
 			}
-			step(2, func() { e.SetPosition(5, 0); e.ResetMovementInterpolation() })
-			if s.MovementTestCursor(1, 3) != 0 || s.MovementTestCursor(2, 3) == 0 {
-				t.Fatal("reset delivery", freeze, lane)
+			if x, y := step(2, func() { e.SetPosition(5, 0); e.ResetMovementInterpolation() }); x != 0 || y == 0 {
+				t.Fatal("reset delivery", freeze, lane, x, y)
 			}
 			step(3, func() { e.SetPosition(6, 0) })
 			x, y := step(4, func() { s.AssignFOI(1, 3, 16, 2) })
-			if x == 0 || y != 0 || s.MovementTestCursor(1, 3) != s.MovementTestCursor(2, 3) {
+			if x == 0 || y != 0 {
 				t.Fatal("missed recovery", freeze, lane, x, y)
 			}
 			step(5, func() { s.AssignFOI(1, 999, 16, 2) })
 			if x, _ := step(6, func() { s.AssignFOI(1, 3, 16, 2) }); x != 0 {
 				t.Fatal("repeated snap", x)
 			}
-			step(7, func() { s.DeleteEntity(3) })
-			if s.MovementTestCursor(1, 3) != 0 || s.MovementTestCursor(2, 3) != 0 {
-				t.Fatal("stale cursor")
+			if x, y := step(7, func() { s.DeleteEntity(3) }); x == 0 || y == 0 {
+				t.Fatal("missing removal")
 			}
 		}
 	}
@@ -1185,7 +1186,7 @@ func TestMovementLostBeforeFreeze(t *testing.T) {
 					t.Fatalf("unexpected delivery on tick %d: %d packets, %d stream bytes", tick, n, stream)
 				}
 			case 6:
-				if n != 0 || !marker || s.MovementTestCursor(1, 3) == 0 {
+				if n != 0 || !marker {
 					t.Fatal("missing ordered recovery on thaw")
 				}
 				s.MovementTestAck(1, 0)
@@ -1224,7 +1225,7 @@ func TestMovementChipmunk(t *testing.T) {
 		t.Fatal(d, err)
 	}
 	x, _ := e.Position()
-	if seq, reset, snap := e.Golem_MovementPublication(); seq != 2 || reset != seq || !snap || x != 10 {
+	if seq, reset, snap := e.Golem_MovementPublication(); seq != 2 || reset == 0 || !snap || x != 10 {
 		t.Fatal(seq, reset, snap, x)
 	}
 	b.SetVelocity(3, 60, 0)
@@ -1613,6 +1614,57 @@ func TestMovementClientWorkerTeleport(t *testing.T) {
 	}
 }
 
+// Decode the actual queues with a persistent generated manager. Keep equal
+// revisions, redactions and the distinction between wire time and playback.
+type poseTrace struct {
+	m            *client.EntityManager
+	ids          map[int64]uint64
+	snaps, poses int
+	x            float32
+	tick         uint64
+	secret       string
+}
+
+func (r *poseTrace) read(t *testing.T, peer *golem.Session, batch uint64) {
+	t.Helper()
+	if r.m == nil {
+		r.m = client.NewEntityManager()
+		r.m.OnMovement(func(ent client.SyncedEntity, u client.MovementUpdate) {
+			e, ok := ent.(*client.SyncedPaced)
+			if !ok || e.EntityID() != 3 {
+				return
+			}
+			if u.SampleTick == 0 && r.poses != 0 {
+				r.snaps++
+			}
+			r.poses++
+			r.tick, r.x, r.secret = u.SampleTick, e.PosX(), string(e.Secret())
+		})
+	}
+	r.ids = map[int64]uint64{}
+	peer.MovementBenchInspect(func(uint64) {}, nil, func(data []byte, b, s uint64) {
+		r.m.ApplyTimedCompactUpdate(data, b, s)
+	}, func(frame []byte) {
+		if frame[0] != 10 {
+			return
+		}
+		size, n := binary.Uvarint(frame[1:])
+		if n <= 0 || size != uint64(len(frame)-1-n) {
+			t.Fatalf("invalid frame %x", frame)
+		}
+		var msg client.EntityUpdate
+		if err := msg.Unmarshal(frame[1+n:]); err != nil {
+			t.Fatal(err)
+		}
+		if st, ok := msg.Payload.(*client.EntityUpdate_PacedState); ok {
+			r.ids[st.PacedState.EntityId] = msg.MovementReset
+		} else if msg.MovementReset != 0 {
+			t.Fatalf("reset in delta: %+v", msg)
+		}
+		r.m.ApplyTimedUpdate(&msg, batch)
+	})
+}
+
 func TestMovementTransferredView(t *testing.T) {
 	for _, missed := range []bool{false, true} {
 		root := partition(t, config(t))
@@ -1634,14 +1686,16 @@ func TestMovementTransferredView(t *testing.T) {
 				}
 			}
 		}
+		var trace poseTrace
 		step(1)
-		a.MovementTestDrain(peer)
+		trace.read(t, peer, 1)
 		if missed {
 			a.RemoveFOI(1)
 		}
 		e.ResetMovementInterpolation()
 		step(2)
-		if _, _, marker, _ := a.MovementTestDrain(peer); marker {
+		trace.read(t, peer, 2)
+		if !missed {
 			a.MovementTestAck(1, 0)
 		}
 		a.RemoveFOI(1)
@@ -1657,25 +1711,9 @@ func TestMovementTransferredView(t *testing.T) {
 			t.Fatal(err)
 		}
 		step(4)
-		raw, err := e.PublicFullUpdate()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !missed {
-			raw, err = registry.ReplicationFull(e, true)
-		}
-		want := golem.WrapEntityUpdate(raw)
-		found := false
-		peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
-			if bytes.Equal(frame, want) {
-				found = true
-			}
-			if bytes.Contains(frame, []byte("private")) {
-				t.Fatal("owner bytes exposed")
-			}
-		})
-		if err != nil || !found || b.MovementTestCursor(1, 3) == 0 || a.MovementTestCursor(1, 3) != 0 {
-			t.Fatal("wrong transferred baseline", missed, found, err)
+		trace.read(t, peer, 4)
+		if trace.snaps != 1 || trace.secret != "" || trace.x != -4 || (trace.tick == 0) != missed || trace.ids[3] == 0 {
+			t.Fatal("wrong transferred baseline", missed, trace)
 		}
 	}
 }
@@ -1735,67 +1773,327 @@ func TestMovementCrossingResetHistory(t *testing.T) {
 				step(b, 1)
 				step(a, 2)
 				step(b, 2)
-				a.MovementTestDrain(arriving)
-				b.MovementTestDrain(resident)
+				var moving, staying poseTrace
+				moving.read(t, arriving, 2)
+				staying.read(t, resident, 2)
 
 				// Both viewers know the entity. Only the crossing player sees
 				// the snap before B processes its coalesced replica inbox.
 				step(a, 3)
-				if _, n, _, _ := a.MovementTestDrain(arriving); n == 0 {
+				moving.read(t, arriving, 3)
+				if moving.snaps != 1 || moving.ids[3] == 0 {
 					t.Fatal("source did not send the reset")
 				}
 				if cross == 4 {
 					a.MovementTestAck(1, 0)
 					step(a, 4)
-					a.MovementTestDrain(arriving)
+					moving.read(t, arriving, 4)
 				}
-				arrival, wantTick := cross, cross
+				arrival := cross
 				if path == "newReset" {
 					step(a, 5)
-					arrival, wantTick = 5, 0
+					arrival = 5
 				}
 				step(b, arrival)
 				if player.Server() != b.Server {
 					t.Fatal("player did not cross")
 				}
 				x, _ := e.Position()
-				requireCrossingPose(t, arriving, x, wantTick, owner == 1)
-				requireCrossingPose(t, resident, x, 0, owner == 2)
+				moving.read(t, arriving, arrival)
+				staying.read(t, resident, arrival)
+				want := 1
+				if path == "newReset" {
+					want = 2
+				}
+				if moving.snaps != want || staying.snaps != 1 || moving.x != x || staying.x != x ||
+					moving.ids[3] == 0 || moving.ids[3] != staying.ids[3] ||
+					(moving.secret == "private") != (owner == 1) || (staying.secret == "private") != (owner == 2) {
+					t.Fatal("unexpected crossing result", moving, staying)
+				}
 			})
 		}
 	}
 }
 
-func requireCrossingPose(t *testing.T, peer *golem.Session, x float32, tick uint64, owner bool) {
+func stepWorker(t *testing.T, w *golem.Worker, tick uint64) {
 	t.Helper()
-	var count int
-	peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
-		if frame[0] != 10 { // ServerMessage.entity
-			return
-		}
-		size, n := binary.Uvarint(frame[1:])
-		if n <= 0 || size != uint64(len(frame)-1-n) {
-			t.Fatalf("invalid entity frame %x", frame)
-		}
-		var update client.EntityUpdate
-		if err := update.Unmarshal(frame[1+n:]); err != nil {
+	if err := w.MovementTestStep(tick, tick); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The session arrives after B has drained its replica inbox. Its stale
+// arrival refresh must not cause another reset when the pose catches up.
+func TestMovementArrivalBeforeReplica(t *testing.T) {
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
+		cfg := config(t)
+		cfg.StateUpdateLane = lane
+		root := partition(t, cfg)
+		a, b := root.Workers()[0], root.Workers()[1]
+		incoming, resident := a.MovementTestRoute(1), b.MovementTestRoute(2)
+		player := server.NewSyncedRunner(-0.2, 0, 0, 0, nil, 1)
+		if err := a.SpawnAvatar(incoming, player, golem.AvatarOptions{FOIRadius: 10}); err != nil {
 			t.Fatal(err)
 		}
-		state, ok := update.Payload.(*client.EntityUpdate_PacedState)
-		if !ok {
-			return
+		if err := b.AssignFOI(2, 3, 10, 1); err != nil {
+			t.Fatal(err)
 		}
-		count++
-		wantSecret := ""
-		if owner {
-			wantSecret = "private"
+		e := &server.SyncedPaced{}
+		e.ApplyState(&server.PacedState{EntityId: 3, PosX: -2})
+		if err := a.CreateEntity(e); err != nil {
+			t.Fatal(err)
 		}
-		if update.MovementTick != tick || state.PacedState.PosX != x || string(state.PacedState.Secret) != wantSecret {
-			t.Fatalf("viewer %d got tick %d state %+v, want tick %d x %v owner %t", peer.ID, update.MovementTick, state.PacedState, tick, x, owner)
+		if err := a.CreateEntity(server.NewSyncedRunner(-30, 0, 0, 0, nil, 6)); err != nil {
+			t.Fatal(err)
 		}
-	})
-	if count != 1 {
-		t.Fatalf("viewer %d received %d full poses", peer.ID, count)
+		a.OnTick(func(_ float64, w *golem.Worker) {
+			switch w.MovementTick() {
+			case 3:
+				e.SetPosition(-6, 0)
+				e.ResetMovementInterpolation()
+				player.SetPosition(.2, 0)
+			case 4:
+				e.SetPosition(-5.5, 0)
+			case 5:
+				e.SetPosition(-8, 0)
+				e.ResetMovementInterpolation()
+			}
+		})
+		var moving, staying poseTrace
+		stepWorker(t, a, 1)
+		stepWorker(t, b, 1)
+		a.Teleport(6, golem.TeleportTarget{Position: p.Vec3{X: 33}})
+		stepWorker(t, a, 2)
+		moving.read(t, incoming, 2)
+		staying.read(t, resident, 2)
+		b.OnArrival(func(ent golem.Entity, _ golem.WorkerID) {
+			if ent.EntityID() == 6 {
+				stepWorker(t, a, 3)
+				moving.read(t, incoming, 3)
+			}
+		})
+		stepWorker(t, b, 3)
+		moving.read(t, incoming, 3)
+		staying.read(t, resident, 3)
+		if player.Server() != b.Server || moving.snaps != 1 || moving.x != -6 || staying.snaps != 0 {
+			t.Fatal("expected session ahead of replica", lane, moving, staying)
+		}
+		for tick := uint64(4); tick <= 5; tick++ {
+			b.MovementTestAck(1, 0)
+			b.MovementTestAck(2, 0)
+			stepWorker(t, a, tick)
+			stepWorker(t, b, tick)
+			moving.read(t, incoming, tick)
+			staying.read(t, resident, tick)
+			x, _ := e.Position()
+			if moving.snaps != int(tick-3) || moving.snaps != staying.snaps || moving.x != x || staying.x != x {
+				t.Fatal("reset replay or missed teleport", lane, tick, moving, staying)
+			}
+		}
+	}
+}
+
+// C still has the old replica when the viewer leaves A. B has already
+// exposed the landing to A but has not stepped its dynamic body yet.
+func TestMovementThirdWorkerDuringLanding(t *testing.T) {
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
+		cfg := config(t)
+		cfg.StateUpdateLane = lane
+		root, err := golem.NewPartitionedServer(cfg, golem.PartitionConfig{
+			Connect: func(*golem.Session) golem.WorkerID { return 0 },
+			Bounds:  golem.Bounds{Min: golem.Point{X: -50, Y: -50}, Max: golem.Point{X: 50, Y: 50}},
+			Sites:   []golem.Point{{X: -25}, {X: 25}, {Y: 25}}, WorkerFOI: 15})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, b, c := root.Workers()[0], root.Workers()[1], root.Workers()[2]
+		src, dst := collisioncp.New(), collisioncp.New()
+		for _, w := range root.Workers() {
+			server.NewWorkerRuntime(w)
+		}
+		a.SetCollisionBackend(src)
+		b.SetCollisionBackend(dst)
+		c.SetCollisionBackend(collisioncp.New())
+		e := &server.SyncedPaced{}
+		e.ApplyState(&server.PacedState{EntityId: 3, PosX: -2})
+		if err := a.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		src.AddDynamic(3, collision.Circle{R: 1}, 1, 1, false, 1, 1, -2, 0)
+		peer := a.MovementTestRoute(1)
+		if err := a.AssignFOI(1, 3, 10, 1); err != nil {
+			t.Fatal(err)
+		}
+		var trace poseTrace
+		for _, w := range root.Workers() {
+			stepWorker(t, w, 1)
+		}
+		trace.read(t, peer, 1)
+		stepWorker(t, b, 2)
+		done := a.Teleport(3, golem.TeleportTarget{Position: p.Vec3{X: 4}})
+		stepWorker(t, a, 2)
+		stepWorker(t, c, 2)
+		trace.read(t, peer, 2)
+		if _, ok := c.Replica(3); !ok {
+			t.Fatal("missing third replica")
+		}
+		a.OnTick(func(_ float64, w *golem.Worker) {
+			if err := a.MoveSession(1, c.ID(), func(dest *golem.Worker, _ *golem.Session, err error) {
+				if err != nil || dest != c {
+					t.Fatal("session move", err)
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+		b.OnTick(func(_ float64, w *golem.Worker) {
+			stepWorker(t, a, 3)
+			trace.read(t, peer, 3)
+			if trace.x != 4 || trace.snaps != 1 {
+				t.Fatal("missing early landing", trace)
+			}
+			stepWorker(t, c, 3)
+			trace.read(t, peer, 3)
+			dst.SetVelocity(3, 60, 0)
+		})
+		stepWorker(t, b, 3)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("missing teleport result")
+		}
+		c.MovementTestAck(1, 0)
+		stepWorker(t, c, 4)
+		trace.read(t, peer, 4)
+		if trace.snaps != 1 || trace.x != 5 || trace.tick != 3 {
+			t.Fatal("landing correction", lane, trace)
+		}
+	}
+}
+
+func TestMovementArrivalCallbackAndOwnershipRefresh(t *testing.T) {
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
+		for _, callback := range []bool{false, true} {
+			cfg := config(t)
+			cfg.StateUpdateLane = lane
+			root := partition(t, cfg)
+			a, b := root.Workers()[0], root.Workers()[1]
+			incoming, resident := a.MovementTestRoute(1), b.MovementTestRoute(2)
+			player := server.NewSyncedRunner(-0.2, 0, 0, 0, nil, 1)
+			if err := a.SpawnAvatar(incoming, player, golem.AvatarOptions{FOIRadius: 10}); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.AssignFOI(2, 3, 10, 1); err != nil {
+				t.Fatal(err)
+			}
+			e := &server.SyncedPaced{}
+			e.ApplyState(&server.PacedState{EntityId: 3, PosX: 2, Secret: []byte("private")})
+			if err := b.CreateEntity(e); err != nil {
+				t.Fatal(err)
+			}
+			var moving, staying poseTrace
+			for tick := uint64(1); tick <= 2; tick++ {
+				stepWorker(t, b, tick)
+				stepWorker(t, a, tick)
+				moving.read(t, incoming, tick)
+				staying.read(t, resident, tick)
+			}
+			a.OnTick(func(_ float64, w *golem.Worker) {
+				if w.MovementTick() == 3 {
+					player.SetPosition(.2, 0)
+				}
+			})
+			reset := func() { e.SetPosition(6, 0); e.ResetMovementInterpolation() }
+			b.OnTick(func(_ float64, w *golem.Worker) {
+				switch w.MovementTick() {
+				case 3:
+					if callback {
+						e.SetHealth(2)
+					} else {
+						reset()
+						if !b.SetOwner(3, 2) {
+							t.Fatal("owner change")
+						}
+					}
+				case 4:
+					e.SetPosition(6.5, 0)
+				case 5:
+					e.SetPosition(7, 0)
+					e.ForceMovementSample()
+				}
+			})
+			if callback {
+				b.OnUpdates(func([][]byte) {
+					if b.MovementTick() == 3 {
+						reset()
+					}
+				})
+			}
+			for tick := uint64(3); tick <= 5; tick++ {
+				stepWorker(t, a, tick)
+				stepWorker(t, b, tick)
+				moving.read(t, incoming, tick)
+				staying.read(t, resident, tick)
+				if tick == 3 && (player.Server() != b.Server || moving.snaps != 1 || moving.x != 6) {
+					t.Fatal("missing initial arrival reset", lane, callback, moving)
+				}
+				if moving.secret != "" || (staying.secret == "private") != (!callback) {
+					t.Fatal("wrong ownership view", lane, callback, moving, staying)
+				}
+			}
+			if moving.snaps != 1 || staying.snaps != 1 || moving.x != 7 || staying.x != 7 || moving.tick != 5 || staying.tick != 5 {
+				t.Fatal("expected one snap followed by timed movement", lane, callback, moving, staying)
+			}
+		}
+	}
+}
+
+// A and B pause on different passes. Only teleports published during
+// each pause need replay, even when the affected entities stop moving.
+func TestMovementSelectiveThaw(t *testing.T) {
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
+		cfg := config(t)
+		cfg.StateUpdateLane = lane
+		s, _ := server.NewServer(cfg)
+		var movers [3]server.SyncedPaced
+		for i := range movers {
+			movers[i].SetEntityID(int64(i + 3))
+			if err := s.CreateEntity(&movers[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a, b := s.MovementTestPeer(1), s.MovementTestPeer(2)
+		var x, y poseTrace
+		for tick := uint64(1); tick <= 6; tick++ {
+			s.MovementTestClock(tick)
+			switch tick {
+			case 2:
+				movers[2].ResetMovementInterpolation()
+			case 3:
+				s.AssignFOI(1, 999, 16, 2)
+				movers[0].ResetMovementInterpolation()
+			case 4:
+				s.AssignFOI(2, 999, 16, 2)
+				movers[1].ResetMovementInterpolation()
+			case 6:
+				s.AssignFOI(1, 3, 16, 2)
+				s.AssignFOI(2, 3, 16, 2)
+			}
+			if err := s.MovementTestFlush(); err != nil {
+				t.Fatal(err)
+			}
+			x.read(t, a, tick)
+			y.read(t, b, tick)
+			s.MovementTestAck(1, 0)
+			s.MovementTestAck(2, 0)
+		}
+		if len(x.ids) != 2 || x.ids[3] == 0 || x.ids[4] == 0 || len(y.ids) != 1 || y.ids[4] != x.ids[4] ||
+			x.snaps != 1 || y.snaps != 1 {
+			t.Fatal("wrong thaw recipients", lane, x, y)
+		}
 	}
 }
 
@@ -1811,6 +2109,7 @@ func TestMovementReplicaLifetimeDuringReuse(t *testing.T) {
 		return e
 	}
 	e := create()
+	var trace poseTrace
 	peer := b.MovementTestRoute(1)
 	if err := b.AssignFOI(1, 3, 10, 1); err != nil {
 		t.Fatal(err)
@@ -1842,28 +2141,16 @@ func TestMovementReplicaLifetimeDuringReuse(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if tick == 5 {
-			want, err := e.PublicFullUpdate()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var snap bool
-			peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
-				snap = snap || bytes.Equal(frame, golem.WrapEntityUpdate(want))
-			})
-			if !snap || b.MovementTestCursor(1, 3) != 2 {
-				t.Fatal("old replica masked replacement's first reset", snap, b.MovementTestCursor(1, 3))
-			}
-			return
-		}
-		if _, _, marker, _ := b.MovementTestDrain(peer); marker {
-			b.MovementTestAck(1, 0)
-		}
+		trace.read(t, peer, tick)
+		b.MovementTestAck(1, 0)
 		if tick == 3 {
-			if b.MovementTestCursor(1, 3) != 3 {
-				t.Fatal("old reset was not recorded")
+			if trace.snaps != 2 {
+				t.Fatal("old resets", trace)
 			}
 			b.RemoveFOI(1)
+		}
+		if tick == 5 && (trace.snaps != 3 || trace.x != -4) {
+			t.Fatal("old replica masked replacement's first reset", trace)
 		}
 	}
 }
@@ -1922,7 +2209,7 @@ func testMovementCrossing(t *testing.T, cfg golem.ServerConfig, callback bool) {
 	if tick, _ := e.Golem_MovementTime(0); tick != 2 {
 		t.Fatal("lost crossing time", tick)
 	}
-	if _, n, marker, _ := a.MovementTestDrain(original); n == 0 || a.MovementTestCursor(2, 3) == 0 {
+	if _, n, marker, _ := a.MovementTestDrain(original); n == 0 {
 		t.Fatal("original viewer missed reset")
 	} else if marker {
 		a.MovementTestAck(2, 0)
@@ -1945,7 +2232,11 @@ func testMovementCrossing(t *testing.T, cfg golem.ServerConfig, callback bool) {
 
 func requireMovementSnap(t *testing.T, peer *golem.Session, e *server.SyncedPaced) {
 	t.Helper()
-	requireMovementFull(t, peer, e, 0)
+	tick, reset, _ := e.Golem_MovementBaseline()
+	if reset == 0 || tick == 0 {
+		t.Fatal("missing teleport ID or time", reset, tick)
+	}
+	requireMovementFull(t, peer, e, tick)
 }
 
 func requireMovementFull(t *testing.T, peer *golem.Session, e *server.SyncedPaced, tick uint64) {
@@ -1954,7 +2245,8 @@ func requireMovementFull(t *testing.T, peer *golem.Session, e *server.SyncedPace
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := golem.WrapEntityUpdate(registry.AppendMovement(raw, tick, 0))
+	_, reset, _ := e.Golem_MovementBaseline()
+	want := golem.WrapEntityUpdate(registry.AppendMovementBaseline(raw, tick, reset))
 	full := 0
 	n, _, _, _ := peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
 		if bytes.Equal(frame, want) {
@@ -2146,7 +2438,7 @@ func TestMovementProjectedCallback(t *testing.T) {
 				step(a, 2)
 				step(b, 2)
 				requireMovementSnap(t, peer, e)
-				first := b.MovementTestCursor(1, 3)
+				_, first, _ := e.Golem_MovementBaseline()
 				b.MovementTestAck(1, 0)
 				step(a, 3)
 				if change == "reset" {
@@ -2158,7 +2450,7 @@ func TestMovementProjectedCallback(t *testing.T) {
 				switch change {
 				case "reset", "resetOvertaken":
 					requireMovementSnap(t, peer, e)
-					if second := b.MovementTestCursor(1, 3); first == 0 || second <= first {
+					if _, second, _ := e.Golem_MovementBaseline(); first == 0 || second <= first {
 						t.Fatal("viewer cannot distinguish consecutive resets", first, second)
 					}
 				case "pose":
@@ -2175,30 +2467,28 @@ func TestMovementProjectedCallback(t *testing.T) {
 	}
 }
 
-func TestMovementResetReservation(t *testing.T) {
+func TestMovementResetIdentity(t *testing.T) {
 	e := &server.SyncedPaced{}
 	e.SetEntityID(3)
 	e.ResetMovementInterpolation()
-	rev := e.StateRevision()
-	e.ResetMovementInterpolation()
-	if e.StateRevision() != rev {
-		t.Fatal("unobserved requests should coalesce")
-	}
-	first, _, _, _ := e.Golem_MovementProjection()
+	_, first, rev := e.Golem_MovementBaseline()
 	e.ForceMovementSample()
-	if seq, _, _, _ := e.Golem_MovementProjection(); seq != first {
-		t.Fatal("ordinary force changed the pending reset")
+	if _, next, _ := e.Golem_MovementBaseline(); next != first {
+		t.Fatal("ordinary force changed the reset ID")
 	}
 	e.ResetMovementInterpolation()
-	second, _, _, _ := e.Golem_MovementProjection()
-	if second != first+1 || e.StateRevision() != rev+1 {
-		t.Fatal("same-position reset reused an exposed revision", first, second, rev, e.StateRevision())
+	_, second, next := e.Golem_MovementBaseline()
+	if first == 0 || second <= first || next <= rev {
+		t.Fatal("same-position reset reused an ID or revision", first, second, rev, next)
 	}
 	e.ApplyState(&server.PacedState{EntityId: 3})
+	if _, reset, _ := e.Golem_MovementBaseline(); reset != 0 {
+		t.Fatal("restored a transient reset")
+	}
 	e.ResetMovementInterpolation()
 	e.FlushDelta()
-	if seq, reset, snap := e.Golem_MovementPublication(); seq != 2 || reset != seq || !snap {
-		t.Fatal("restored a transient reset reservation", seq, reset, snap)
+	if seq, reset, snap := e.Golem_MovementPublication(); seq != 2 || reset <= second || !snap {
+		t.Fatal("unexpected restored publication", seq, reset, snap)
 	}
 }
 
@@ -2268,6 +2558,7 @@ func TestMovementResetBatchAndReuse(t *testing.T) {
 	s, _ := server.NewServer(config(t))
 	peer := s.MovementTestPeer(1)
 	var movers [8]server.SyncedPaced
+	var trace poseTrace
 	for i := range movers {
 		movers[i].SetEntityID(int64(i + 3))
 		if err := s.CreateEntity(&movers[i]); err != nil {
@@ -2279,19 +2570,16 @@ func TestMovementResetBatchAndReuse(t *testing.T) {
 		if err := s.MovementTestFlush(); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, marker, _ := s.MovementTestDrain(peer); marker {
-			s.MovementTestAck(peer.ID, 0)
-		}
+		trace.read(t, peer, tick)
+		s.MovementTestAck(peer.ID, 0)
 	}
 	step(1)
 	for i := range movers {
 		movers[i].ResetMovementInterpolation()
 	}
 	step(2)
-	for i := range movers {
-		if s.MovementTestCursor(1, int64(i+3)) == 0 {
-			t.Fatal("missing cursor", i)
-		}
+	if len(trace.ids) != len(movers) {
+		t.Fatal("missing reset IDs", trace.ids)
 	}
 	s.DeleteEntity(4)
 	replacement := &server.SyncedPaced{}
@@ -2300,7 +2588,7 @@ func TestMovementResetBatchAndReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	step(3)
-	if s.MovementTestCursor(1, 4) != 0 {
+	if id, ok := trace.ids[4]; !ok || id != 0 {
 		t.Fatal("ID reuse inherited reset")
 	}
 }

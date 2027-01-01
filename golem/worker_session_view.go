@@ -9,7 +9,6 @@ type sessionView struct {
 	groups      []string
 	known       map[int64]struct{}
 	revisions   map[int64]uint64
-	movement    movementView
 	tracker     *eventualStateTracker
 	route       *sessionRoute
 }
@@ -61,9 +60,7 @@ func (src *Worker) detachSession(sid int64) *sessionView {
 		r.broadcast.Store(sid, struct{}{})
 		src.unroute(sid)
 	}
-	movement := src.movementViews[sid]
-	delete(src.movementViews, sid)
-	return &sessionView{sid, retire, has, foi, groups, known, revisions, movement, tracker, r}
+	return &sessionView{sid, retire, has, foi, groups, known, revisions, tracker, r}
 }
 func (w *Worker) installSession(v *sessionView) {
 	sid, has, retire, groups, foi, known, revisions := v.sid, v.has, v.retire, v.groups, v.foi, v.known, v.revisions
@@ -82,12 +79,6 @@ func (w *Worker) installSession(v *sessionView) {
 		w.foiOrphanKnown[sid] = revisions
 	}
 	w.interestMu.Unlock()
-	if v.movement != nil {
-		if w.movementViews == nil {
-			w.movementViews = make(map[int64]movementView)
-		}
-		w.movementViews[sid] = v.movement
-	}
 	if t := v.tracker; t != nil {
 		if w.eventualTrackers == nil {
 			w.eventualTrackers = make(map[int64]*eventualStateTracker)

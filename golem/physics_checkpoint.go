@@ -936,7 +936,7 @@ func (s *Server) RestorePhysicsCheckpoint(c PhysicsCheckpoint, options PhysicsRe
 	s.spaceTransitionSeq = make(map[int64]uint64)
 	s.spaceAckPending = make(map[int64]uint64)
 	s.spaceAnnouncing = make(map[int64]SpaceID)
-	s.movementViews = nil
+	s.frozenMovement = frozenMovement{}
 	s.foiOrphanKnown = make(map[int64]map[int64]uint64)
 	s.closedSessions = make(map[int64]struct{})
 	// Preparations made for the replaced world report ok=false on the next

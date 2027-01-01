@@ -1,7 +1,6 @@
 package golem
 
 import (
-	"encoding/binary"
 	"fmt"
 	"iter"
 	"slices"
@@ -55,11 +54,10 @@ type sample struct {
 	cover                     movementCover
 	movementTick              uint64 // source time of the immutable movement delta
 	clientSequence, lastReset uint64 // zero sequence for unpaced entities
-	resetLifetime             uint64 // authority lifetime that published lastReset
+	resetFlush                bool   // matching early landing may already have published this revision
 
 	group                      string
 	global                     bool
-	pendingReset               bool // early projection of the next forced publication
 	full, delta, publicDelta   []byte
 	compact, publicCompact     []byte
 	mask, publicMask           uint64
@@ -75,14 +73,12 @@ type sample struct {
 type replica struct {
 	firstFlush         uint64 // pending full registration of a suspended projection
 	sample             *sample
-	timed              *sample // original while sample carries a local untimed reset
 	revoked            *authorityFence
 	ignoreExitsThrough uint64
 	handle             *registry.DirtyHandle
 	dirty, incremental bool
 	suppressPublic     bool
-	flushedSnap        bool
-	snapPending        bool // sticky through multiple deliveries before the registry flush
+	reset              bool // a change of reset ID forces a full publication even if inbox updates coalesce
 	reason             replicaReason
 	local              localBody
 }
@@ -141,9 +137,9 @@ func (r *replica) StateRevision() uint64             { return r.sample.Revision 
 func (r *replica) FullUpdate() ([]byte, error)       { return r.sample.full, nil }
 func (r *replica) PublicFullUpdate() ([]byte, error) { return r.sample.State, nil }
 
-// Golem_MovementPublication exposes reset history for retained viewers.
+// Golem_MovementPublication identifies the replica publication and its reset.
 func (r *replica) Golem_MovementPublication() (uint64, uint64, bool) {
-	return r.sample.clientSequence, r.sample.lastReset, r.flushedSnap
+	return r.sample.clientSequence, r.sample.lastReset, r.reset
 }
 
 // Stream full states have no schema mask. These selectors are local to the
@@ -183,9 +179,8 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 		queued.ClearQueued()
 		return dst, 0, nil
 	}
-	r.flushedSnap = r.snapPending
-	r.dirty, r.snapPending = false, false
-	if r.flushedSnap {
+	r.dirty = false
+	if r.reset {
 		queued.MovementReset()
 	}
 	full, public := r.sample.full, r.sample.State
@@ -222,8 +217,7 @@ func (r *replica) FlushUpdate() ([]byte, error) {
 	if !r.dirty {
 		return nil, nil
 	}
-	r.flushedSnap = r.snapPending
-	r.dirty, r.snapPending = false, false
+	r.dirty = false
 	if r.incremental {
 		return r.sample.delta, nil
 	}
@@ -280,10 +274,6 @@ func (w *Worker) replicaCompact(e Entity, mask uint64) ([]byte, error) {
 	return w.sealReplica(b), nil
 }
 
-type movementProjector interface {
-	Golem_MovementProjection() (sequence, reset, sourceTick uint64, pending bool)
-}
-
 func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerScopedEntity) error {
 	s.publicFields = ^uint64(0)
 	if scoped != nil {
@@ -292,29 +282,7 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 	}
 	s.publicRevision = s.Revision
 	if m, ok := e.(scheduledMovement); ok {
-		if projection, ok := e.(movementProjector); ok {
-			var sourceTick uint64
-			s.clientSequence, s.lastReset, sourceTick, s.pendingReset = projection.Golem_MovementProjection()
-			if sourceTick != 0 {
-				// Worker baselines retain the source time. Only receivers that
-				// missed this serial strip it, including a coalesced landing.
-				s.full = registry.AppendMovement(s.full, sourceTick, 0)
-				if scoped != nil {
-					s.State = registry.AppendMovement(s.State, sourceTick, 0)
-				} else {
-					s.State = s.full
-				}
-			}
-		} else {
-			s.clientSequence, s.lastReset, _ = m.Golem_MovementPublication()
-		}
-		if s.lastReset != 0 {
-			if prev != nil && prev.Generation == s.Generation && prev.resetLifetime != 0 {
-				s.resetLifetime = prev.resetLifetime
-			} else {
-				s.resetLifetime = w.gateway.authority(s.ID).lifetime
-			}
-		}
+		s.clientSequence, s.lastReset, s.resetFlush = m.Golem_MovementPublication()
 		s.cover = deferredMovement(e)
 		s.publicRevision = s.clientSequence
 	}
@@ -326,6 +294,17 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 	// be skipped. A skipped publication, even at equal revision, is a gap.
 	s.baseSequence, s.base, s.publicBase = prev.Sequence, prev.Revision, prev.publicRevision
 	if s.clientSequence != 0 {
+		// An early full capture can expose a teleport before the local flush.
+		// Identity changes always require a baseline, regardless of cadence.
+		if s.lastReset != prev.lastReset {
+			return nil
+		}
+		if s.resetFlush && s.clientSequence != prev.clientSequence {
+			if prev.Revision == s.Revision {
+				s.publicRevision = prev.publicRevision
+			}
+			return nil
+		}
 		if s.clientSequence == prev.clientSequence {
 			// Retain the last immutable delta if the inbox replaces it with a
 			// simulation-only update. Never substitute the live pose in it.
@@ -338,9 +317,7 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 			return nil
 		}
 		s.baseSequence = prev.clientSequence
-		if prev.pendingReset || s.lastReset != prev.lastReset || s.clientSequence != prev.clientSequence+1 {
-			// A correction to an early reset needs the timed full state.
-			// The flushed delta still represents the untimed local snap.
+		if s.clientSequence != prev.clientSequence+1 {
 			return nil
 		}
 	} else if s.Revision == prev.Revision {
@@ -527,7 +504,7 @@ func (w *Worker) publishEntity(e Entity) error {
 		old = pub.last
 	}
 	unchanged := false
-	if old != nil && !old.pendingReset && old.physical == nil && w.physics == nil &&
+	if old != nil && old.physical == nil && w.physics == nil &&
 		w.space0.collision == nil && w.space0.collision3D == nil && old.Position == q && old.global == e.IsGlobal() {
 		if v, ok := e.(registry.StateRevisioner); ok && old.Revision == v.StateRevision() {
 			w.interestMu.Lock()
@@ -686,24 +663,6 @@ func (w *Worker) receiveReplicas() error {
 	return nil
 }
 
-// Generated full states are one framed field plus an optional movement
-// timestamp. Keep the immutable state and drop only that trailing metadata.
-func snapBaseline(data []byte) []byte {
-	tag, n := binary.Uvarint(data)
-	if n <= 0 || tag&7 != 2 {
-		return data
-	}
-	size, k := binary.Uvarint(data[n:])
-	if k <= 0 || size > uint64(len(data)-n-k) {
-		return data
-	}
-	end := n + k + int(size)
-	if next, _ := binary.Uvarint(data[end:]); next == 2047<<3 {
-		return data[:end:end]
-	}
-	return data
-}
-
 func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 	if revoked.Load() {
 		return nil
@@ -729,27 +688,14 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 	register := r == nil
 	metadataChanged := register || r.sample.owner != s.owner || r.sample.group != s.group
 	landing := !register && r.firstFlush != 0 && r.firstFlush == w.tick
-	var timed *sample
-	if !register && (r.snapPending || landing && r.flushedSnap ||
-		s.lastReset != r.sample.lastReset && s.lastReset != 0) {
-		// Residents need the snap. An arriving viewer may already have
-		// received it elsewhere and needs the original timed pose instead.
-		snap := *s
-		snap.full, snap.State = snapBaseline(s.full), snapBaseline(s.State)
-		if len(snap.full) != len(s.full) || len(snap.State) != len(s.State) {
-			timed = s
-		}
-		s = &snap
-		r.snapPending = true
-	}
 	if register {
 		r = &replica{sample: s, reason: replicaAuthority}
 		if err := w.reg.AddWithoutSpawn(r); err != nil {
 			return err
 		}
 		w.replicas[id] = r
-	} else if !landing && s.clientSequence != 0 && r.sample.clientSequence == s.clientSequence &&
-		(!r.sample.pendingReset || r.sample.Revision == s.Revision) &&
+	} else if !landing && s.clientSequence != 0 && r.sample.lastReset == s.lastReset &&
+		(r.sample.clientSequence == s.clientSequence || s.resetFlush && r.sample.Revision == s.Revision) &&
 		r.sample.Generation == s.Generation && r.sample.owner == s.owner && r.sample.Type == s.Type {
 		// The grid, gameplay and physical projection consume every update.
 		// An unchanged early landing and its flush share a publication.
@@ -771,7 +717,8 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 		}
 		r.suppressPublic = prev.Generation == s.Generation && prev.owner == s.owner &&
 			privateOnly && (!r.dirty || r.suppressPublic)
-		if r.snapPending {
+		r.reset = r.dirty && r.reset || prev.lastReset != s.lastReset
+		if r.reset {
 			r.incremental, r.suppressPublic = false, false
 		}
 		r.dirty = r.dirty || prev.clientSequence != s.clientSequence || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
@@ -779,8 +726,7 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 		if landing {
 			// The registry consumes the latest full state on this pass and
 			// suppresses dirty reporters for new registrations.
-			r.flushedSnap = r.snapPending
-			r.dirty, r.snapPending = false, false
+			r.dirty = false
 		}
 		if r.dirty {
 			r.handle.Mark()
@@ -792,7 +738,6 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 			w.retireReplicaFeedback(id)
 		}
 	}
-	r.timed = timed
 	r.revoked = revoked
 	if metadataChanged {
 		w.interestMu.Lock()
@@ -827,6 +772,7 @@ func (w *Worker) dropReplica(id int64, exit bool) error {
 	w.reg.Withdraw(id, exit)
 	w.retireReplicaFeedback(id)
 	delete(w.replicas, id)
+	delete(w.frozenMovement.resets, id)
 	w.interestMu.Lock()
 	w.visibility.RemoveEntity(id)
 	w.interestMu.Unlock()

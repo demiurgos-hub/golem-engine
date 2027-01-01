@@ -81,9 +81,6 @@ func (w *Worker) MovementTestStep(step, wire uint64) error {
 	return w.step(1.0/60, time.Second/60)
 }
 
-// MovementTestCursor returns the last ordered reset submitted for the view.
-func (s *Server) MovementTestCursor(sid, id int64) uint64 { return s.movementViews[sid][id].reset }
-
 // MovementTestCompactPass counts passes through the compact interest arena.
 func (s *Server) MovementTestCompactPass() uint32 { return s.compactTickGen }
 

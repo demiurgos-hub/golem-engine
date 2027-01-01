@@ -71,12 +71,7 @@ func (tx *workerTransfer) captureSurroundings() ([]*sample, error) {
 			}
 			if r, ok := e.(*replica); ok {
 				if !r.revoked.Load() && r.sample.Authority != dst.id {
-					// The destination decides which viewers still need the reset.
-					seed := r.sample
-					if r.timed != nil {
-						seed = r.timed
-					}
-					seeds = append(seeds, seed)
+					seeds = append(seeds, r.sample)
 				}
 			} else {
 				s, err := src.capture(e, src.AuthorityGeneration(id), nil)

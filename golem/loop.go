@@ -240,9 +240,7 @@ const eventualFeedbackRetainCap = 16384
 // transport server for client connections.
 type Server struct {
 	movementCovers       map[int64]movementCover // reused only for overlapping transmissions
-	movementViews        map[int64]movementView  // tick-owned, follows the session
-	movementDeliveries   []movementDelivery
-	resetBatch           movementResetBatch
+	frozenMovement       frozenMovement
 	gateway              *Gateway
 	worker               *Worker
 	idCounter            int64 // atomically incremented; 0 is reserved as "unassigned"
@@ -2941,6 +2939,7 @@ func (s *Server) endInterestPass(diffs map[int64]*interest.Diff) {
 	if s.Partitioned() {
 		s.worker.prepareAudiences(diffs)
 	}
+	s.captureFrozenViews()
 	// Freeze retry eligibility with the diff, before OnUpdates or a
 	// concurrent RemoveFOI can change the live session membership.
 	for sid, tracker := range s.eventualDirtyTrackers {
@@ -2950,11 +2949,10 @@ func (s *Server) endInterestPass(diffs map[int64]*interest.Diff) {
 }
 
 // runInterestTick performs per-session interest-filtered sends.
-func (s *Server) runInterestTick() (err error) {
+func (s *Server) runInterestTick() error {
 	clear(s.movementCovers)
 	// Registered first so it runs last, after the replication observers.
 	defer s.releaseHeldSessionEvents()
-	defer func() { s.finishMovementViews(err == nil) }()
 	// Taken before the diffs: every request names an entity the session knew
 	// no later than this pass's known-set decision.
 	resyncs := s.takeEntityResyncs()
@@ -3043,6 +3041,7 @@ func (s *Server) runInterestTick() (err error) {
 	if err != nil {
 		return err
 	}
+	s.recordFrozenResets(&result)
 	defer s.publishReplicationFrame(result)
 	defer s.replicationScratch.reset()
 	tick, err := s.prepareReplicationTick(result)
@@ -3084,7 +3083,7 @@ func (s *Server) runInterestTick() (err error) {
 		} else if revisions := orphanRevisions[sid]; revisions != nil {
 			plan.orphanRevisions = revisions
 		}
-		s.stageMovementDiff(sid, diff.Exited, result.MovementResets, diff.Stayed, nil)
+
 		sent, disconnected, err := s.deliverReplicationDiff(sid, transport, *diff, tick, ownershipPending, replicationFOI, plan)
 		total.add(sent)
 		if err != nil {
@@ -3192,6 +3191,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 	}()
 
 	result := s.flushResult
+	s.recordFrozenResets(&result)
 
 	// Index any unbound or polled compact deltas into the dense slot table.
 	for i := range s.flushedCompactMeta {
@@ -3322,9 +3322,6 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		if stayedSlots == nil && span.StayStart < span.StayEnd {
 			stayedSlots = arena.StayedSlots[span.StayStart:span.StayEnd]
 		}
-		if span.ExitStart != span.ExitEnd || len(result.MovementResets) != 0 {
-			s.stageMovementDiff(sid, arena.Exited[span.ExitStart:span.ExitEnd], result.MovementResets, nil, stayedSlots)
-		}
 
 		// Spawns need the full view. For deltas, skip the quiet prefix before
 		// indexing in-flight packets, including when only other views changed.
@@ -3448,8 +3445,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 						tracker.clearEntity(id)
 					}
 				}
-				_, retained := arrivals[sid][id]
-				data, ok, err := s.movementFull(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab, retained)
+				data, ok, err := s.cachedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 				if err != nil {
 					return fmt.Errorf("full update for entity %d entering %s: %w", id, replicationFOI, err)
 				}
@@ -3468,7 +3464,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 							if isWT {
 								tracker.refreshEntity(id)
 							}
-							data, ok, err := s.movementFull(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab, true)
+							data, ok, err := s.cachedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 							if err != nil {
 								return err
 							}
@@ -3876,6 +3872,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	}()
 
 	result := s.flushResult
+	s.recordFrozenResets(&result)
 
 	hasSpawns := len(result.SpawnIDs) > 0
 	if hasSpawns {
@@ -3951,7 +3948,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				Stayed:  arena.Stayed[span.StayStart:span.StayEnd],
 				Exited:  arena.Exited[span.ExitStart:span.ExitEnd],
 			}
-			s.stageMovementDiff(sid, diff.Exited, result.MovementResets, diff.Stayed, nil)
+
 			plan := sessionSpacePlan{orphanRevisions: arrivals[sid]}
 			sent, disconnected, err := s.deliverReplicationDiff(sid, entries[i].Transport, diff, tick, ownershipPending, replicationFOI, plan)
 			total.add(sent)
@@ -4090,9 +4087,6 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 		if stayedSlots == nil && span.StayStart < span.StayEnd {
 			stayedSlots = arena.StayedSlots[span.StayStart:span.StayEnd]
 		}
-		if span.ExitStart != span.ExitEnd || len(result.MovementResets) != 0 {
-			s.stageMovementDiff(sid, arena.Exited[span.ExitStart:span.ExitEnd], result.MovementResets, nil, stayedSlots)
-		}
 
 		// Zero-copy pointer-free SlabFrame fast path for steady-state sessions
 		// with only stayed updates.
@@ -4165,8 +4159,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 
 		if span.EnterStart < span.EnterEnd {
 			for _, id := range arena.Entered[span.EnterStart:span.EnterEnd] {
-				_, retained := arrivals[sid][id]
-				data, ok, err := s.movementFull(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab, retained)
+				data, ok, err := s.cachedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 				if err != nil {
 					return fmt.Errorf("full update for entity %d entering %s: %w", id, replicationFOI, err)
 				}
@@ -4211,7 +4204,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				if hasStayedSpawns && spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
 						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
-							data, ok, err := s.movementFull(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab, true)
+							data, ok, err := s.cachedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 							if err != nil {
 								return err
 							}

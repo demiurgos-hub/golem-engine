@@ -79,7 +79,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
-- Crossing a Worker boundary after seeing a teleport no longer interrupts smooth movement with a second snap, even when the destination Worker is catching up.
+- A repeated teleport from a Worker handoff, an ownership refresh or an arrival callback no longer interrupts movement with a second snap. WebSocket and WebTransport send teleports as reliable full states. Ordinary movement deltas carry no extra bytes.
 - Regenerate Go server bindings to keep health and other changes made during a teleport visible when a later Worker update overtakes them. A second teleport now snaps for viewers on neighbouring Workers even if they saw the first before the same tick finished.
 - WebTransport can resume datagrams after a reset even when health changes every tick and the next pose is scheduled later. Custom movement serializers that repeatedly change the entity now return a replication error instead of retrying indefinitely.
 - Frozen views now hold back retries that would reveal a missed teleport. Restoring an anchor keeps optimized replication active when no reset was missed. Reusing an entity ID across Workers no longer carries the previous entity's reset history into the new view.

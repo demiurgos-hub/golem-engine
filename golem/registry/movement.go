@@ -123,13 +123,29 @@ func AppendMovement(data []byte, tick, mask uint64) []byte {
 	return data
 }
 
+// AppendMovementBaseline attaches the last reset ID only to network full states.
+func AppendMovementBaseline(data []byte, tick, reset uint64) []byte {
+	data = AppendMovement(data, tick, 0)
+	if reset != 0 {
+		data = pb.AppendUint64(pb.AppendTag(data, 2045, 0), reset)
+	}
+	return data
+}
+
+type movementBaseline interface {
+	Golem_MovementBaseline() (tick, reset, revision uint64)
+}
+
 // ReplicationFull preserves wrapper overrides and keeps transient timestamps
 // out of FullUpdate, which also supplies persistent records.
 func ReplicationFull(e Entity, public bool) ([]byte, error) {
 	timer, timed := e.(MovementTimer)
+	baseline, paced := e.(movementBaseline)
 	for range MovementEncodeAttempts {
-		var tick, rev uint64
-		if timed {
+		var tick, reset, rev uint64
+		if paced {
+			tick, reset, rev = baseline.Golem_MovementBaseline()
+		} else if timed {
 			tick, rev = timer.Golem_MovementTime(0)
 		}
 		var data []byte
@@ -139,14 +155,20 @@ func ReplicationFull(e Entity, public bool) ([]byte, error) {
 		} else {
 			data, err = e.FullUpdate()
 		}
-		if tick == 0 || err != nil || len(data) == 0 {
+		if !paced && tick == 0 || err != nil || len(data) == 0 {
 			return data, err
 		}
-		if _, after := timer.Golem_MovementTime(0); after == rev {
-			// A wrapper may return borrowed, immutable storage.
-			return AppendMovement(data[:len(data):len(data)], tick, 0), nil
+		var after uint64
+		if paced {
+			_, _, after = baseline.Golem_MovementBaseline()
+		} else {
+			_, after = timer.Golem_MovementTime(0)
 		}
-		if _, paced := e.(movementEncoder); !paced {
+		if after == rev {
+			// A wrapper may return borrowed, immutable storage.
+			return AppendMovementBaseline(data[:len(data):len(data)], tick, reset), nil
+		}
+		if !paced {
 			return data, nil
 		}
 	}
@@ -180,6 +202,13 @@ func stampCompact(e Entity, batch, mask uint64, frame []byte) {
 }
 
 func appendPublicDelta(h *DirtyHandle, dst []byte, mask uint64) ([]byte, error) {
+	if h.reset {
+		if a, ok := h.direct.(interface{ Golem_AppendFullUpdate([]byte, bool) []byte }); ok {
+			return a.Golem_AppendFullUpdate(dst, true), nil
+		}
+		raw, err := ReplicationFull(h.entity, true)
+		return append(dst, raw...), err
+	}
 	if out, _, _, ok, err := EncodeMovement(h.entity, dst, mask, false); ok {
 		return out, err
 	}

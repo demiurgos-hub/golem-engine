@@ -251,7 +251,7 @@ func (s *Server) streamDeltaForSession(sessionID, entityID int64, authDelta []by
 	}
 	scoped := e.(registry.OwnerScopedEntity)
 	deltaEnt, ok := e.(registry.ReplicationDeltaEntity)
-	if !ok {
+	if !ok || movementSnap(e) {
 		raw, err := fullUpdateForView(e, publicView)
 		if err != nil {
 			return nil, false, fmt.Errorf("public full for entity %d: %w", entityID, err)
@@ -296,37 +296,13 @@ func (s *Server) wrappedFullForSession(
 	spawnData map[int64][]byte,
 	authCache, publicCache map[int64][]byte,
 ) ([]byte, bool, error) {
-	return s.movementFull(sessionID, entityID, spawnData, authCache, publicCache, nil, false)
+	return s.cachedFullForSession(sessionID, entityID, spawnData, authCache, publicCache, nil)
 }
 
-func (s *Server) movementFull(sessionID, entityID int64, spawnData, authCache, publicCache map[int64][]byte, slab *tickSlab, retained bool) ([]byte, bool, error) {
+func (s *Server) cachedFullForSession(sessionID, entityID int64, spawnData, authCache, publicCache map[int64][]byte, slab *tickSlab) ([]byte, bool, error) {
 	e, ok := s.reg.Get(entityID)
 	if !ok {
 		return nil, false, nil
-	}
-	if s.interest != nil {
-		c := s.movementCursor(e)
-		if c.reset != 0 || s.movementViews[sessionID][entityID].reset != 0 {
-			s.movementDeliveries = append(s.movementDeliveries, movementDelivery{sessionID, entityID, c})
-			if retained && s.missedMovementReset(sessionID, entityID, c) {
-				// Never strip timing in a shared frame or skip the owner recheck.
-				raw, err := s.fullUpdateForSession(e, sessionID)
-				if err != nil {
-					return nil, false, err
-				}
-				return s.listener.Wrap(snapBaseline(raw)), true, nil
-			}
-			if retained && c.reset != 0 && s.config.SendMovementSamples && s.Partitioned() &&
-				s.movementViews[sessionID][entityID] == c {
-				raw, err := s.continuedMovementFull(e, sessionID, c.reset)
-				if err != nil {
-					return nil, false, err
-				}
-				if raw != nil {
-					return s.listener.Wrap(raw), true, nil
-				}
-			}
-		}
 	}
 	view := s.viewForSession(sessionID, e)
 	cache := fullFrameCache{authoritative: authCache, public: publicCache, slab: slab}
@@ -345,46 +321,6 @@ func (s *Server) movementFull(sessionID, entityID int64, spawnData, authCache, p
 		return nil, false, fmt.Errorf("full update for entity %d: %w", entityID, err)
 	}
 	return frame, true, nil
-}
-
-// A retained viewer that already snapped must still receive the full handoff
-// state. Keep its timed variant out of the caches shared with other viewers.
-func (s *Server) continuedMovementFull(e Entity, sid int64, reset uint64) ([]byte, error) {
-	if r, ok := e.(*replica); ok {
-		v := r.timed
-		if v == nil {
-			return nil, nil
-		}
-		if v.owner == sid && s.sessionOwnsEntity(sid, v.ID) {
-			return v.full, nil
-		}
-		return v.State, nil
-	}
-
-	// A physical landing can reach the source before the destination's
-	// spawn flush. Fence the original time against concurrent pose changes.
-	p, ok := e.(interface {
-		movementProjector
-		registry.StateRevisioner
-	})
-	if !ok || !movementSnap(e) {
-		return nil, nil
-	}
-	for range registry.MovementEncodeAttempts {
-		rev := p.StateRevision()
-		_, serial, tick, pending := p.Golem_MovementProjection()
-		if pending || serial != reset || tick == 0 {
-			return nil, nil
-		}
-		raw, err := s.fullUpdateForSession(e, sid)
-		if err != nil || len(raw) == 0 {
-			return raw, err
-		}
-		if p.StateRevision() == rev {
-			return registry.AppendMovement(raw[:len(raw):len(raw)], tick, 0), nil
-		}
-	}
-	return nil, fmt.Errorf("entity %d changed during all %d movement handoff attempts", e.EntityID(), registry.MovementEncodeAttempts)
 }
 
 // appendOwnershipRefreshFrames appends public/auth full-state frames for a

@@ -1,5 +1,5 @@
 ---
-description: golem/interest — dense grid slots, per-space fields of interest, cross-Worker audiences, inverse membership, reusable diff storage, asynchronous Worker handoffs, parked views and exit revisions, including conservative grid queries for peer visibility, detached session continuity and frozen movement views.
+description: golem/interest — dense grid slots, per-space fields of interest, cross-Worker audiences, inverse membership, reusable diff storage, asynchronous Worker handoffs, parked views and exit revisions, including conservative grid queries for peer visibility, detached session continuity and selective recovery for frozen movement views.
 globs:
   - golem/interest/**/*.go
   - golem/handoff.go
@@ -18,7 +18,7 @@ alwaysApply: false
 
 When a session follows a moving target, reuse its detached view across offers. Preserve known IDs, orphan revisions, feedback and visibility until terminal installation. Avoid a transient source replication pass.
 
-Call ResumingViewsWhere after grid updates. Only a missed reset requires switching out of the arena path on thaw. Snapshot frozen status for dirty trackers with the diff. Suppress stale retries for frozen local members awaiting a repair. On thaw promote only missed resets from stayed to retained enters after visibility filtering. Preserve per-view reset history across RemoveFOI and repeated Worker moves, and retire it on exit or disconnect.
+Call ResumingViewsWhere after grid updates. Only a missed reset requires switching out of the arena path on thaw. Snapshot frozen status for dirty trackers with the diff. Suppress stale retries for frozen local members awaiting a repair. On thaw promote only missed resets from stayed to retained enters after visibility filtering. Track local publication passes only while spatial views are frozen. Capture FrozenViews under interestMu. Use the first frozen pass and the latest local reset pass to select repairs. Remote ID allocation order cannot establish local receipt order. Detached or transferred views receive reliable full states on return.
 
 During a Worker handoff export known IDs with RemoveFOI, then RestoreKnown only after the destination grid update, preserving hysteresis and inverse membership. Keep missing prior IDs for exit reconciliation. Grid slots are local to the receiving Manager. Resolve zero orphan revisions from the source registry before transfer. Preserve the first deletion across ID reuse and repeated moves. Consume forced avatar exits in both arrival paths so later ordinary FOI removal freezes the new view.
 

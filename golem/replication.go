@@ -256,8 +256,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 				tracker.clearEntity(id)
 			}
 		}
-		_, retained := plan.orphanRevisions[id]
-		data, ok, err := s.movementFull(sessionID, id, spawnData, wrappedFull, wrappedPublicFull, nil, retained)
+		data, ok, err := s.cachedFullForSession(sessionID, id, spawnData, wrappedFull, wrappedPublicFull, nil)
 		if err != nil {
 			return stats, false, fmt.Errorf("full update for entity %d entering %s: %w", id, scope, err)
 		}
@@ -305,7 +304,7 @@ func (s *Server) deliverReplicationDiff(sessionID int64, transport golemnet.Tran
 				if datagramCapable {
 					tracker.refreshEntity(id)
 				}
-				data, ok, err := s.movementFull(sessionID, id, spawnData, wrappedFull, wrappedPublicFull, nil, true)
+				data, ok, err := s.cachedFullForSession(sessionID, id, spawnData, wrappedFull, wrappedPublicFull, nil)
 				if err != nil {
 					return stats, false, err
 				}

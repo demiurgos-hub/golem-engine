@@ -79,7 +79,6 @@ type Synced{{.Name}} struct {
 	golem_lastSnap bool
 	golem_publication uint64
 	golem_lastReset uint64
-	golem_projectedRevision uint64
 {{- end}}
 {{- end}}
 {{- range .TickVars}}
@@ -231,12 +230,13 @@ func (s *Synced{{.Name}}) ResetMovementReplicationRate() {
 func (s *Synced{{.Name}}) ForceMovementSample() { s.golem_forcePose(false) }
 
 // ResetMovementInterpolation requests an ordered snap at the next flush.
-// Requests coalesce until a Worker captures the pending pose for its peers.
+// Full states that expose the same request share its ID across Workers.
 func (s *Synced{{.Name}}) ResetMovementInterpolation() { s.golem_forcePose(true) }
 
 func (s *Synced{{.Name}}) golem_forcePose(reset bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !reset && s.golem_forceMovement { return }
 	if !s.golem_forceMovement {
 		s.golem_forceMovement = true
 		if s.dirty & {{.MovementMask}} == 0 {
@@ -244,18 +244,13 @@ func (s *Synced{{.Name}}) golem_forcePose(reset bool) {
 		} else {
 			s.dirty |= {{.MovementMask}} // preserve the pending pose's source tick
 		}
-		s.revision++
-	} else if reset && s.golem_projectedRevision != 0 {
-		// A neighbour may already have snapped to the reserved pose. Retire
-		// its serial so the next reset cannot look like a timed correction.
-		s.golem_publication++
-		s.golem_projectedRevision = 0
-		s.revision++
-	} else if reset && !s.golem_resetMovement {
-		// Upgrading a force changes the network pose even at the same position.
-		s.revision++
 	}
-	s.golem_resetMovement = s.golem_resetMovement || reset
+	s.revision++
+	if reset {
+		// A Worker may capture a full state before the next flush.
+		s.golem_lastReset = golem.NextMovementReset()
+		s.golem_resetMovement = true
+	}
 }
 
 // Golem_MovementMask identifies the public group for coherent loss recovery.
@@ -277,23 +272,11 @@ func (s *Synced{{.Name}}) Golem_MovementPublication() (sequence, reset uint64, s
 	return s.golem_publication+1, s.golem_lastReset, s.golem_lastSnap
 }
 
-// Golem_MovementProjection reserves the next publication for a pending reset.
-// Remember the first revision a peer could see until the reset is flushed.
-func (s *Synced{{.Name}}) Golem_MovementProjection() (sequence, reset, sourceTick uint64, pending bool) {
+// Golem_MovementBaseline returns the network metadata for one full-state revision.
+func (s *Synced{{.Name}}) Golem_MovementBaseline() (tick, reset, revision uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.golem_resetMovement {
-		if s.golem_projectedRevision == 0 { s.golem_projectedRevision = s.revision }
-		next := s.golem_publication+2
-		return next, next, s.golem_movementTick, true
-	}
-	if s.golem_lastSnap { sourceTick = s.golem_movementTick }
-	return s.golem_publication+1, s.golem_lastReset, sourceTick, false
-}
-
-func (s *Synced{{.Name}}) golem_sampleTimeLocked() uint64 {
-	if s.golem_lastSnap || s.golem_resetMovement { return 0 }
-	return s.golem_movementTick
+	return s.golem_movementTick, s.golem_lastReset, s.revision
 }
 
 // Golem_BeginMovementSpawn consumes requests covered by this full publication.
@@ -325,7 +308,7 @@ func (s *Synced{{.Name}}) golem_poseLocked(mask uint64) (uint64, uint64) {
 	if fields &^ s.lastFlushMask != 0 || s.dirty & {{.MovementMask}} &^ mask != 0 {
 		mask |= {{.MovementMask}}
 	}
-	return mask, s.golem_sampleTimeLocked()
+	return mask, s.golem_movementTick
 }
 
 // Golem_AppendMovementDelta re-encodes a current pose and its time under one lock.
@@ -358,16 +341,7 @@ func (s *Synced{{.Name}}) golem_takeFlushLocked(queued *golem.DirtyHandle) uint6
 	s.golem_forceMovement, s.golem_resetMovement = false, false
 	if mask != 0 {
 		s.golem_publication++
-		if s.golem_lastSnap {
-			s.golem_lastReset = s.golem_publication+1
-			// A correction can be overtaken in a peer's inbox. Give it its
-			// own publication so a later delta cannot hide the missed state.
-			if s.golem_projectedRevision != 0 && s.golem_projectedRevision != s.revision {
-				s.golem_publication++
-			}
-			s.golem_projectedRevision = 0
-			if queued != nil { queued.MovementReset() }
-		}
+		if s.golem_lastSnap && queued != nil { queued.MovementReset() }
 	}
 	if mask == 0 {
 		if s.dirty != 0 {
@@ -391,7 +365,7 @@ func (s *Synced{{.Name}}) Golem_MovementTime(mask uint64) (uint64, uint64) {
 	if mask != 0 && (mask & {{.MovementMask}} == 0 || s.dirty & {{.MovementMask}} &^ mask != 0) {
 		return 0, s.revision
 	}
-	return {{if .MovementReplicationRate}}s.golem_sampleTimeLocked(){{else}}s.golem_movementTick{{end}}, s.revision
+	return s.golem_movementTick, s.revision
 }
 {{- end}}
 {{- if .Collider}}
@@ -1043,7 +1017,8 @@ func (s *Synced{{.Name}}) golem_appendDeltaLocked(_dst []byte, _mask uint64) []b
 }
 
 // Golem_AppendFlushUpdate flushes dirty fields directly into dst and returns
-// the extended slice and flushed field mask (0 if nothing changed).
+// the extended slice and flushed field mask (0 if nothing changed).{{if .MovementReplicationRate}}
+// A teleport emits an ordered full state with the reset ID and pose time.{{end}}
 // Only the registry may pass its currently dequeued handle.
 func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.DirtyHandle) ([]byte, uint64, error) {
 	s.mu.Lock()
@@ -1062,6 +1037,14 @@ func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.Di
 		s.mu.Unlock()
 		return _dst, 0, nil
 	}
+{{- if .MovementReplicationRate}}
+	if s.golem_lastSnap {
+		_st := {{template "fullStateLiteral" (FullStateProjection . true)}}
+		_tick, _reset := s.golem_movementTick, s.golem_lastReset
+		s.mu.Unlock()
+		return s.golem_appendBaseline(_dst, _st, _tick, _reset), _mask, nil
+	}
+{{- end}}
 {{- if HasFixedScalarDelta .}}
 {{template "appendFixedScalarDelta" .}}
 {{- else}}
@@ -1069,7 +1052,7 @@ func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.Di
 {{- end}}
 {{- if .MovementMask}}
 	if _mask & {{.MovementMask}} != 0 {
-		_dst = golem.AppendMovementTime(_dst, {{if .MovementReplicationRate}}s.golem_sampleTimeLocked(){{else}}s.golem_movementTick{{end}}, _mask)
+		_dst = golem.AppendMovementTime(_dst, s.golem_movementTick, _mask)
 	}
 {{- end}}
 	s.mu.Unlock()
@@ -1086,7 +1069,7 @@ func (s *Synced{{.Name}}) Golem_AppendDeltaMask(_dst []byte, _mask uint64) ([]by
 	_dst = s.golem_appendDeltaLocked(_dst, _mask)
 {{- if .MovementMask}}
 	if _mask & {{.MovementMask}} != 0 && s.dirty & {{.MovementMask}} &^ _mask == 0 {
-		_dst = golem.AppendMovementTime(_dst, {{if .MovementReplicationRate}}s.golem_sampleTimeLocked(){{else}}s.golem_movementTick{{end}}, _mask)
+		_dst = golem.AppendMovementTime(_dst, s.golem_movementTick, _mask)
 	}
 {{- end}}
 	s.mu.Unlock()
@@ -1200,7 +1183,7 @@ func (s *Synced{{.Name}}) Golem_AppendMovementFlush(_dst []byte, _queued *golem.
 {{- end}}
 {{- if .MovementMask}}
 	var _sample uint64
-	if _mask & {{.MovementMask}} != 0 { _sample = {{if .MovementReplicationRate}}s.golem_sampleTimeLocked(){{else}}s.golem_movementTick{{end}} }
+	if _mask & {{.MovementMask}} != 0 { _sample = s.golem_movementTick }
 {{- end}}
 	s.mu.Unlock()
 	return _dst, _mask, {{if .MovementMask}}_sample, {{end}}nil
@@ -1245,12 +1228,23 @@ func (s *Synced{{.Name}}) Golem_AppendFullUpdate(_dst []byte, _public bool) []by
 	st = {{template "fullStateLiteral" (FullStateProjection . true)}}
 {{- end}}
 {{- if .MovementMask}}
-	_tick := {{if .MovementReplicationRate}}s.golem_sampleTimeLocked(){{else}}s.golem_movementTick{{end}}
+	_tick := s.golem_movementTick
 {{- end}}
+{{- if .MovementReplicationRate}}
+	_reset := s.golem_lastReset
 	s.mu.Unlock()
+	return s.golem_appendBaseline(_dst, st, _tick, _reset)
+}
+
+func (s *Synced{{.Name}}) golem_appendBaseline(_dst []byte, st *{{.Name}}State, _tick, _reset uint64) []byte {
+{{- else}}
+	s.mu.Unlock()
+{{- end}}
 	_start := len(_dst)
 	_dst = st.golemAppendMarshal(append(_dst, 0, 0))
-{{- if .MovementMask}}
+{{- if .MovementReplicationRate}}
+	return golem.AppendMovementBaseline(pb.PatchFramedHeader(_dst, _start, _golemEntityTag{{.Name}}State), _tick, _reset)
+{{- else if .MovementMask}}
 	return golem.AppendMovementTime(pb.PatchFramedHeader(_dst, _start, _golemEntityTag{{.Name}}State), _tick, 0)
 {{- else}}
 	return pb.PatchFramedHeader(_dst, _start, _golemEntityTag{{.Name}}State)
@@ -1310,7 +1304,6 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.golem_movementRate = 0
 	s.golem_forceMovement, s.golem_resetMovement, s.golem_lastSnap = false, false, false
 	s.golem_publication, s.golem_lastReset = 0, 0
-	s.golem_projectedRevision = 0
 	s.golem_deferredMovement = 0
 {{- end}}
 {{- end}}

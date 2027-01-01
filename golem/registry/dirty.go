@@ -514,7 +514,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				rawLen = payloadLen
 				if ownerScoped {
 					pubMask := h.ownerScoped.PublicReplicationMask(mask)
-					if pubMask == mask {
+					if pubMask == mask && !h.reset {
 						pubOff, pubLen, hasPub = authOff, authLen, true
 					} else {
 						hasOwnerDiff = true
@@ -563,7 +563,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				rawLen = payloadLen
 				if ownerScoped {
 					pubMask := h.ownerScoped.PublicReplicationMask(mask)
-					if pubMask == mask {
+					if pubMask == mask && !h.reset {
 						pubOff, pubLen, hasPub = authOff, authLen, true
 					} else {
 						hasOwnerDiff = true
@@ -712,6 +712,10 @@ func (r *Registry) preparePolledDeltaLocked(
 		return slab, authOff, authLen, authOff, authLen, false, true, nil
 	}
 	deltaEnt, hasDelta := e.(ReplicationDeltaEntity)
+	if m, ok := e.(MovementPublication); ok && hasDelta {
+		_, _, snap := m.Golem_MovementPublication()
+		hasDelta = !snap
+	}
 	if !hasDelta {
 		pubRaw, err := ReplicationFull(e, true)
 		if err != nil {
