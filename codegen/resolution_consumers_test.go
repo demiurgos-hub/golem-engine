@@ -142,7 +142,7 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 	out := filepath.Join(dir, "scalar")
 	const imp = "github.com/demiurgos-hub/golem-engine/golem"
 	tag := 40
-	counter := schema.BuildEntityData(schema.SchemaFile{Entity: "Counter", Tag: &tag, MovementSample: []string{"score"}, Vars: map[string]schema.SchemaVarDef{
+	counter := schema.BuildEntityData(schema.SchemaFile{Entity: "Counter", Tag: &tag, MovementSample: &schema.MovementSpec{State: []string{"score"}}, Vars: map[string]schema.SchemaVarDef{
 		"score": {Type: "sint32", Tag: 1}, "balance": {Type: "int64", Tag: 16, Visibility: "owner"},
 	}}, 2, nil)
 	pd := schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: 2}}, []schema.EntityData{counter}, nil, nil, nil, nil)

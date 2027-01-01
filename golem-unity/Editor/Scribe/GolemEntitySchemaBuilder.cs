@@ -23,7 +23,10 @@ namespace GolemEngine.Unity.Editor
         public string EntityName;
         public bool Global;
         public bool Persistent = true;
-        public string[] MovementSample;
+        public bool MovementSample;
+        public string RotationKind;
+        public string[] RotationFields = Array.Empty<string>();
+        public string[] MovementState = Array.Empty<string>();
         public int? MovementReplicationRate;
         public string RelativePath;
         public readonly List<GolemEntityVarModel> Vars = new List<GolemEntityVarModel>();
@@ -81,7 +84,19 @@ namespace GolemEngine.Unity.Editor
             model.EntityName = entityAttr.Name;
             model.Global = entityAttr.Global;
             model.Persistent = entityAttr.Persistent;
-            model.MovementSample = entityAttr.MovementSample;
+            void Bind(string kind, string[] fields, int count)
+            {
+                if (fields == null) return;
+                if (model.RotationKind != null || fields.Length != count)
+                    model.Errors.Add($"movement_sample requires one rotation binding with {count} fields for {kind}.");
+                model.RotationKind = kind;
+                model.RotationFields = fields;
+            }
+            if (entityAttr.YawDegrees != null) Bind("yaw_degrees", new[] { entityAttr.YawDegrees }, 1);
+            Bind("euler_degrees", entityAttr.EulerDegrees, 3);
+            Bind("quaternion", entityAttr.Quaternion, 4);
+            model.MovementState = entityAttr.MovementState ?? Array.Empty<string>();
+            model.MovementSample = entityAttr.MovementSample || model.RotationKind != null || entityAttr.MovementState != null;
             model.MovementReplicationRate = entityAttr.ExplicitMovementRate;
             model.RelativePath = GolemScribePaths.CombineRelative(entitySchemaDir, GolemScribeNaming.EntitySchemaFileName(model.EntityName));
 
@@ -183,13 +198,17 @@ namespace GolemEngine.Unity.Editor
         internal static void ValidateMovement(GolemEntitySchemaModel model, int dimensions)
         {
             if (model.MovementReplicationRate.HasValue &&
-                (model.MovementReplicationRate.Value <= 0 || model.MovementSample == null))
+                (model.MovementReplicationRate.Value <= 0 || !model.MovementSample))
                 model.Errors.Add("movement_replication_rate requires movement_sample and a positive rate.");
 
-            if (model.MovementSample != null)
+            if (model.MovementSample)
             {
                 var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var name in model.MovementSample)
+                foreach (var name in model.RotationFields)
+                    if (!seen.Add(name) || !model.Vars.Any(v => v.SnakeName == name && v.SyncYaml == "tick" &&
+                        (v.SchemaType == "float" || v.SchemaType == "double")))
+                        model.Errors.Add($"movement_sample rotation '{name}' must name a unique float or double tick field.");
+                foreach (var name in model.MovementState)
                     if (!seen.Add(name) || !model.Vars.Any(v => v.SnakeName == name && v.SyncYaml == "tick"))
                         model.Errors.Add($"movement_sample '{name}' must name a unique tick field.");
                 if (dimensions + model.Vars.Count(v => v.SyncYaml == "tick") > 64)
@@ -220,11 +239,21 @@ namespace GolemEngine.Unity.Editor
                 lines.Add("persistent: false");
             }
 
-            if (model.MovementSample != null)
+            if (model.MovementSample)
             {
-                lines.Add(model.MovementSample.Length == 0 ? "movement_sample: []" : "movement_sample:");
-                foreach (var name in model.MovementSample)
-                    lines.Add("  - " + GolemYamlWriter.FormatScalar(name));
+                lines.Add(model.RotationKind == null && model.MovementState.Length == 0 ? "movement_sample: {}" : "movement_sample:");
+                if (model.RotationKind != null)
+                {
+                    lines.Add("  rotation:");
+                    var fields = string.Join(", ", model.RotationFields.Select(name => GolemYamlWriter.FormatScalar(name)));
+                    lines.Add("    " + model.RotationKind + ": " + (model.RotationKind == "yaw_degrees" ? fields : "[" + fields + "]"));
+                }
+                if (model.MovementState.Length != 0)
+                {
+                    lines.Add("  state:");
+                    foreach (var name in model.MovementState)
+                        lines.Add("    - " + GolemYamlWriter.FormatScalar(name));
+                }
             }
 
             if (model.MovementReplicationRate.HasValue)

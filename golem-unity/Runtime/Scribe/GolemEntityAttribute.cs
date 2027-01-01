@@ -18,8 +18,12 @@ namespace GolemEngine.Unity
         /// <summary>When false, the entity type is omitted from world snapshots. Defaults to true.</summary>
         public bool Persistent { get; set; } = true;
 
-        /// <summary>Public tick variables (YAML names) sampled with position. Empty means position only, null disables timing.</summary>
-        public string[] MovementSample { get; set; }
+        /// <summary>Enable position timing. Rotation and state bindings also enable timing.</summary>
+        public bool MovementSample { get; set; }
+        public string YawDegrees { get; set; }
+        public string[] EulerDegrees { get; set; }
+        public string[] Quaternion { get; set; }
+        public string[] MovementState { get; set; }
 
         /// <summary>Optional positive movement rate in Hz. Requires MovementSample.</summary>
         public int MovementReplicationRate

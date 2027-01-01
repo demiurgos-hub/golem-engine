@@ -8,14 +8,14 @@ import (
 
 func TestMovementSample(t *testing.T) {
 	var f SchemaFile
-	if err := yaml.Unmarshal([]byte("entity: Pawn\nmovement_sample: []\nvars: {armor: {tag: 1, type: float}, yaw: {tag: 2, type: float}}"), &f); err != nil {
+	if err := yaml.Unmarshal([]byte("entity: Pawn\nmovement_sample: {}\nvars: {armor: {tag: 1, type: float}, yaw: {tag: 2, type: float}}"), &f); err != nil {
 		t.Fatal(err)
 	}
 	e := BuildEntityData(f, 3, nil)
 	if e.MovementMask != 7 {
 		t.Fatalf("position mask %x", e.MovementMask)
 	}
-	f.MovementSample = []string{"yaw"}
+	f.MovementSample = &MovementSpec{Rotation: &RotationSpec{Yaw: "yaw"}}
 	e = BuildEntityData(f, 3, nil)
 	if e.MovementMask != 23 {
 		t.Fatalf("position+yaw mask %x", e.MovementMask)
@@ -90,7 +90,7 @@ func TestMovementRate(t *testing.T) {
 	if validateMovementRate(f) == nil {
 		t.Fatal("missing movement_sample")
 	}
-	f.MovementSample = []string{}
+	f.MovementSample = &MovementSpec{}
 	if e := BuildEntityData(f, 2, nil); e.MovementReplicationRate != 20 || e.MovementMask != 3 {
 		t.Fatal(e)
 	}
@@ -101,5 +101,27 @@ func TestMovementRate(t *testing.T) {
 	f.MovementReplicationRate = 0
 	if validateMovementRate(f) != nil {
 		t.Fatal("legacy setter rejected")
+	}
+}
+
+func TestStructuredMovement(t *testing.T) {
+	for _, bad := range []string{"[]", "[yaw]", "{rot: {}}", "{rotation: {}}", "{rotation: {yaw_degrees: x, quaternion: [x,y,z,w]}}", "{rotation: {euler_degrees: [x,y]}}", "{rotation: {quaternion: [x,y,z]}}", "{rotation: {yaw_degrees: [x]}}"} {
+		var f SchemaFile
+		if yaml.Unmarshal([]byte("movement_sample: "+bad), &f) == nil {
+			t.Error(bad)
+		}
+	}
+	f := SchemaFile{Entity: "Body", Vars: map[string]SchemaVarDef{"a": {Tag: 1, Type: "double"}, "b": {Tag: 2, Type: "float"}, "c": {Tag: 3, Type: "float"}, "d": {Tag: 4, Type: "float"}, "moving": {Tag: 5, Type: "bool"}}}
+	for _, r := range []*RotationSpec{{Euler: []string{"c", "b", "a"}}, {Quaternion: []string{"c", "b", "a", "d"}}} {
+		f.MovementSample = &MovementSpec{Rotation: r, State: []string{"moving"}}
+		e := BuildEntityData(f, 3, nil)
+		if e.PositionMask != 7 || e.StateMask != 128 || e.RotationFields[0].SnakeName != "c" || e.RotationMask != (1<<len(e.RotationFields)-1)<<3 {
+			t.Error(e)
+		}
+		for _, bad := range []*MovementSpec{{Rotation: &RotationSpec{Yaw: "moving"}}, {Rotation: r, State: []string{"a"}}} {
+			if resolveMovement(&e, bad) == nil {
+				t.Fatal(bad)
+			}
+		}
 	}
 }

@@ -32,7 +32,7 @@ integrations:
     sampled = timed or mode.endswith("-sampled")
     (work / "entities").mkdir()
     (work / "entities/mover.yaml").write_text(
-        "entity: Mover\n" + ("movement_sample: [yaw]\n" if sampled else "")
+        "entity: Mover\n" + ("movement_sample: {rotation: {yaw_degrees: yaw}}\n" if sampled else "")
         + ("movement_replication_rate: 20\n" if paced else "")
         + "vars:\n" + "".join(f"  {field}: {{type: float, tag: {i}}}\n"
                               for i, field in enumerate(("a", "health", "c", "d", "yaw"), 1))

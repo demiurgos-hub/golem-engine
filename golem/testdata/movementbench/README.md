@@ -38,7 +38,7 @@ run_matrix bytes --bench "$focus" --ack-ticks 4 --sparse --oversized-field --rep
 
 ### What each comparison measures
 
-- **Base** runs the reference. **Off** and **clock** omit the schema declaration. **Off-sampled** and **clock-sampled** declare `movement_sample: [yaw]` with movement transmission disabled. Clock modes publish reliable server ticks. Compare off to base for the disabled path and off-sampled to off for the schema cost.
+- **Base** runs the reference. **Off** and **clock** omit the schema declaration. **Off-sampled** and **clock-sampled** declare `movement_sample: {rotation: {yaw_degrees: yaw}}` with movement transmission disabled. Clock modes publish reliable server ticks. Compare off to base for the disabled path and off-sampled to off for the schema cost.
 - **Timed** enables timing on all four peers. **Mixed** enables it on two. Compare timed to clock-sampled to isolate transmission on an opted-in type. Both mixed and timed run loss-free by default.
 - All four peers see every mover. Each report includes setters, interest, encoding, packing, queueing, packet assembly and feedback. At 20 Hz the cost includes two additional quiet simulation ticks. IDs and revisions start at 65,536. Four extra floats put yaw at bit 7. A dense XYZ and yaw record is 32 bytes including its prefix.
 - The default schema uses the fixed-scalar compact encoder. The build checks the emitted code. `--oversized-field` selects a separate binary with a bytes field and the general encoder. `--oversized` selects that same binary and alternates 1,200 and 1,201 bytes on the last mover every twentieth report. Use these two runs to isolate fallback from the change of encoder.
