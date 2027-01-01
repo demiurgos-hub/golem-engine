@@ -3192,14 +3192,18 @@ func TestStopLifetime(t *testing.T) {
 		}
 		srv.MovementTestClock(1)
 		e.StopTranslation()
+		// Readback before the flush corrects the hold even without wire ticks.
+		e.SetPosition(2.5, 1)
 		e.FlushDelta()
 		rev := e.StateRevision()
+		seq, barrier, _ := e.Golem_MovementPublication()
 		for tick := uint64(2); tick <= 30; tick++ {
 			srv.MovementTestClock(tick)
 			e.StopTranslation()
+			e.FlushDelta()
 		}
-		if e.StateRevision() != rev {
-			t.Fatal("repeated stops advanced revision", timed)
+		if next, id, _ := e.Golem_MovementPublication(); e.StateRevision() != rev || seq != next || barrier != id {
+			t.Fatal("repeated stops republished the hold", timed, rev, e.StateRevision(), seq, next, barrier, id)
 		}
 		e.SetPosition(3, 4)
 		e.StopTranslation()
@@ -3249,11 +3253,19 @@ func TestStopAnchorRetiresAfterRestart(t *testing.T) {
 	e.ForceMovementSample()
 	e.FlushDelta()
 	check(1)
-	for tick := uint64(501); tick <= 520; tick++ {
+	for tick := uint64(501); tick <= 515; tick++ {
 		srv.MovementTestClock(tick)
 		e.SetPosition(float32(tick), 3)
 		e.ForceMovementSample()
 		e.FlushDelta()
+		check(1)
 	}
+	// Publication 16 still carries the anchor. The next change retires it
+	// before serialization, without changing the reliable barrier.
+	srv.MovementTestClock(516)
+	e.SetPosition(516, 3)
+	check(0)
+	e.ForceMovementSample()
+	e.FlushDelta()
 	check(0)
 }

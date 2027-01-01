@@ -76,7 +76,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
-- A physics correction on the stop tick updates the held position. Repeated calls to `StopTranslation()` while stopped no longer send redundant full states. After movement resumes, the server retires the stop coordinates once 16 movement publications have covered the restart.
+- A physics correction on the stop tick updates the held position. Repeated calls to `StopTranslation()` while stopped no longer send redundant full states, even with movement timing disabled. Regenerate Go server bindings to pick up this fix. After movement resumes, the server retires the stop coordinates once 16 movement publications have covered the restart.
 
 - Small physics adjustments at a stop no longer cause an early restart. A repeated stop or a stop delivered with the restart preserves the blend into movement.
 

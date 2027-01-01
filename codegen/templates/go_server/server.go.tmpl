@@ -223,7 +223,8 @@ func (s *Synced{{.Name}}) golem_markDirty(mask uint64) {
 		} else {
 			s.golem_movementTick = 0
 			s.golem_times = golem.MovementTiming{}
-			if mask & {{.PositionMask}} != 0 { s.golem_stopped = false }
+			// Without a wire tick the flush separates stop readback from a restart.
+			if mask & {{.PositionMask}} != 0 && !s.golem_resetMovement { s.golem_stopped = false }
 		}
 	}
 {{- end}}
