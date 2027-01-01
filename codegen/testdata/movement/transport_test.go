@@ -2992,3 +2992,67 @@ func TestMixedPlayback(t *testing.T) {
 		}
 	}
 }
+
+func TestForcedFacingPreservesPendingPosition(t *testing.T) {
+	srv, _ := server.NewServer(config(t))
+	e := new(server.SyncedPaced)
+	e.SetEntityID(3)
+	if err := srv.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	srv.MovementTestClock(1)
+	e.SetPosition(2, 0)
+	e.SetYaw(42)
+	e.ForceRotationSample()
+	raw, err := e.FlushUpdate()
+	var u server.EntityUpdate
+	if err != nil || u.Unmarshal(raw) != nil || u.MovementMask != 4 || u.MovementTick != 1 {
+		t.Fatal("expected rotation only", err, u)
+	}
+	if pending, _ := e.Golem_DeferredMovement(); pending != 1 {
+		t.Fatal("position lost", pending)
+	}
+	if _, mask, tick, err := srv.MovementTestEncoding(e, 4, true); err != nil || mask != 4 || tick != 1 {
+		t.Fatal(err, mask, tick)
+	}
+	srv.MovementTestClock(3)
+	raw, err = e.FlushUpdate()
+	if err != nil || u.Unmarshal(raw) != nil || u.MovementMask != 1 || u.MovementTick != 1 {
+		t.Fatal("position retimed", err, u)
+	}
+}
+
+func TestWorkerCoalescedStopAndRestart(t *testing.T) {
+	root := partition(t, config(t))
+	a, b := root.Workers()[0], root.Workers()[1]
+	e := new(server.SyncedPaced)
+	e.ApplyState(&server.PacedState{EntityId: 3, PosX: -1})
+	if err := a.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	a.OnTick(func(_ float64, w *golem.Worker) {
+		switch w.MovementTick() {
+		case 2:
+			e.SetPosition(-2, 0)
+			e.StopTranslation()
+		case 3:
+			e.SetPosition(-3, 0)
+			e.SetYaw(42)
+		}
+	})
+	for tick := uint64(1); tick <= 3; tick++ {
+		if err := a.MovementTestStep(tick, tick); err != nil {
+			t.Fatal(err)
+		}
+		if tick != 2 {
+			if err := b.MovementTestStep(tick, tick); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	_, incremental, raw := b.MovementTestReplica(3)
+	var u client.EntityUpdate
+	if err := u.Unmarshal(raw); err != nil || incremental || u.MovementReset != 0 || u.StopTick != 2 || u.StopX != -2 || u.MovementTick != 3 {
+		t.Fatalf("missed ordered hold, incremental %v, %v %+v", incremental, err, u)
+	}
+}

@@ -353,6 +353,16 @@ func TestResolutionGeneratedJSConsumer(t *testing.T) {
 	pd.Entities[0].PositionMask = 3
 	pd.Entities[0].MovementReplicationRate = 20
 	pd.Layout.Entity.Movement = true
+	for i, binding := range []*schema.RotationSpec{{Yaw: "ry"}, {Euler: []string{"rx", "ry", "rz"}}, {Quaternion: []string{"rx", "ry", "rz", "rw"}}} {
+		tag := 990 + i*2
+		pd.Entities = append(pd.Entities, schema.BuildEntityData(schema.SchemaFile{
+			Entity: []string{"Heading", "Angles", "Orientation"}[i], Tag: &tag,
+			MovementSample: &schema.MovementSpec{Rotation: binding, State: []string{"moving"}},
+			Vars: map[string]schema.SchemaVarDef{
+				"rx": {Type: "float", Tag: 1}, "ry": {Type: "float", Tag: 2}, "rz": {Type: "float", Tag: 3}, "rw": {Type: "float", Tag: 4}, "moving": {Type: "bool", Tag: 5},
+			},
+		}, 2, nil))
+	}
 	pd.Events = append(pd.Events,
 		schema.BuildEventData(schema.EventSchemaFile{Event: "Pulse", Target: "entity", EntityType: "Beacon"}, nil),
 		schema.BuildEventData(schema.EventSchemaFile{Event: "Private", Target: "session"}, nil))

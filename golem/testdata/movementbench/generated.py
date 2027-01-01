@@ -28,7 +28,7 @@ integrations:
   go-server: {out: server, package: server}
 """)
     paced = mode == "paced"
-    timed = paced or mode in ("timed", "mixed")
+    timed = paced or mode == "timed"
     sampled = timed or mode.endswith("-sampled")
     (work / "entities").mkdir()
     (work / "entities/mover.yaml").write_text(
@@ -44,7 +44,7 @@ integrations:
     if ("pb.PutFloat32(" in compact) == padding:
         raise ValueError("unexpected generated compact encoder for mover schema")
     (work / "server/generated_test.go").write_text((HERE / "generated_test.go").read_text())
-    flags = {"clock": not mode.startswith("off"), "timed": timed, "mixed": mode == "mixed",
+    flags = {"clock": not mode.startswith("off"), "timed": timed,
              "hasPadding": padding, "paced": paced}
     config = "package server\n" + f'import "{MODULE}/golem"\n'
     config += "".join(f"const {k} = {str(v).lower()}\n" for k, v in flags.items())
@@ -64,7 +64,7 @@ integrations:
             if sampled:
                 raise ValueError("sampled modes require movement support")
             source = "".join(line for line in source.splitlines(True)
-                             if "s.movementBatch" not in line and "s.movement =" not in line
+                             if "s.movementBatch" not in line
                              and ".movementStep.Store" not in line)
             # Pre-timing engines have no v1 record reader. Their legacy
             # benchmarks only measure packet sizes and never request inspection.
@@ -83,7 +83,7 @@ integrations:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("engine", type=Path)
-    parser.add_argument("mode", choices=("off", "off-sampled", "clock", "clock-sampled", "timed", "mixed", "paced"))
+    parser.add_argument("mode", choices=("off", "off-sampled", "clock", "clock-sampled", "timed", "paced"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--oversized-field", action="store_true", help="include bytes for stream fallback trials")
     args = parser.parse_args()

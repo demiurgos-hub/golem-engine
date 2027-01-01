@@ -15,6 +15,7 @@ type MovementBenchDriver struct {
 	Source      *Worker
 	Record      func([]byte, uint64, uint64)
 	Reliable    func([]byte)
+	Packet      func(delivered bool)
 	Reorder     bool
 	peers       []*Session
 	loss        float64
@@ -33,12 +34,12 @@ type feedback struct {
 }
 
 // NewMovementBenchDriver attaches peers to the first four generated entities.
-func NewMovementBenchDriver(s *Server, timed, mixed bool, ackTicks int, lossPercent float64) *MovementBenchDriver {
-	return NewMovementBenchAudience(s, timed, mixed, ackTicks, lossPercent, 4)
+func NewMovementBenchDriver(s *Server, ackTicks int, lossPercent float64) *MovementBenchDriver {
+	return NewMovementBenchAudience(s, ackTicks, lossPercent, 4)
 }
 
 // NewMovementBenchAudience attaches one observer per consecutive entity.
-func NewMovementBenchAudience(s *Server, timed, mixed bool, ackTicks int, lossPercent float64, peers int) *MovementBenchDriver {
+func NewMovementBenchAudience(s *Server, ackTicks int, lossPercent float64, peers int) *MovementBenchDriver {
 	d := &MovementBenchDriver{server: s, peers: make([]*Session, peers), random: make([]*rand.Rand, peers), loss: lossPercent / 100, pending: make([][]feedback, ackTicks)}
 	for i := range d.pending {
 		d.pending[i] = make([]feedback, 0, 64)
@@ -46,7 +47,7 @@ func NewMovementBenchAudience(s *Server, timed, mixed bool, ackTicks int, lossPe
 	for i := range d.peers {
 		sid := int64(i + 1)
 		d.random[i] = rand.New(rand.NewPCG(42, uint64(sid)))
-		d.peers[i] = s.listener.MovementBenchPeer(sid, timed && (!mixed || i%2 == 0))
+		d.peers[i] = s.listener.MovementBenchPeer(sid)
 		if s.Partitioned() {
 			s.worker.routeSession(&sessionRoute{session: d.peers[i]})
 		}
@@ -134,6 +135,9 @@ func (d *MovementBenchDriver) Report(hz int, move func()) (int, int) {
 			}
 			k, l, stream, marker := peer.MovementBenchInspect(func(tok uint64) {
 				delivered := d.loss == 0 || d.random[i].Float64() >= d.loss
+				if d.Packet != nil {
+					d.Packet(delivered)
+				}
 				if !delivered {
 					d.Lost++
 				}

@@ -112,7 +112,7 @@ func BenchmarkMovementReplication(b *testing.B) {
 						var peers [4]*Session
 						for i := range peers {
 							sid := int64(i + 1)
-							peers[i] = s.listener.MovementBenchPeer(sid, mode == "timed")
+							peers[i] = s.listener.MovementBenchPeer(sid)
 							s.AssignFOI(sid, movers[i].id, 16, 2)
 						}
 						run := func() (int, int) {
@@ -191,7 +191,7 @@ func BenchmarkMovementPartitionStream(b *testing.B) {
 			var peers [256]*Session
 			for i := range peers {
 				sid := int64(i + 1)
-				peers[i] = parent.listener.MovementBenchPeer(sid, false)
+				peers[i] = parent.listener.MovementBenchPeer(sid)
 				w.routeSession(&sessionRoute{session: peers[i]})
 				if err := w.AssignFOI(sid, movers[0].id, 10, 1); err != nil {
 					b.Fatal(err)

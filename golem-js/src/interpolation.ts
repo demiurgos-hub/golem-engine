@@ -289,7 +289,8 @@ export class MovementInterpolator {
       const c = this.correction;
       copy(c, this.last);
       c.x -= this.actual.x; c.y -= this.actual.y; c.z -= this.actual.z;
-      this.correcting = c.x !== 0 || c.y !== 0 || c.z !== 0;
+      // Ignore float32 tangent noise below one millionth of a world unit.
+      this.correcting = Math.abs(c.x) > 1e-6 || Math.abs(c.y) > 1e-6 || Math.abs(c.z) > 1e-6;
     }
     return true;
   }
@@ -310,7 +311,7 @@ export class MovementInterpolator {
     if (ms > a.timeMs) {
       if (i === this.count - 1) {
         const age = ms - a.timeMs;
-        const dt = age > 50 ? 0.05 * Math.exp((50 - age) / 50) : age / 1000;
+        const dt = age > 50 && (a.vx || a.vy || a.vz) ? 0.05 * Math.exp((50 - age) / 50) : age / 1000;
         a.x += dt * a.vx; a.y += dt * a.vy; a.z += dt * a.vz;
       } else {
         const b = this.right;

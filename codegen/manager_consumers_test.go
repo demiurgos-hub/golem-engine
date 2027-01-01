@@ -191,6 +191,23 @@ import { EntityManager } from './out/EntityManager.js';
 import { SyncedActor } from './out/ActorSynced.js';
 import { ActorState, ActorDelta, EntityUpdate } from './out/entities_pb.js';
 import { PbWriter } from 'golem-engine';
+for (const kind of ["heading","angles","orientation"]) {
+ const m = new EntityManager(), calls = [];
+ m.onMovementFrame((e,f)=>calls.push(f));
+ const q = kind === "orientation";
+ const state = {entityId:7,revision:1,posX:1,posY:2,rx:0,ry:q?2:90,rz:0,rw:q?2:0,moving:false};
+ // Field 1 in the compact body is a four-tick lag for position. Replay it after spawn.
+ m.applyTimedCompactUpdate(Uint8Array.of(7,2,9,8,8),16,14);
+ m.applyTimedUpdate({[kind+"State"]:state,movementTick:10},11);
+ m.applyTimedCompactUpdate(Uint8Array.of(7,3,64),17,17);
+ assert.equal(calls.length,3);
+ assert.deepEqual(calls.map(f=>[f.hasPosition,f.hasRotation]),[[true,true],[true,true],[false,false]]);
+ assert.equal(calls[1].positionTick,10);
+ assert.equal(calls[1].rotationTick,14);
+ assert.equal(calls[1].pose.x,1);
+ assert.ok(Math.abs(calls[1].pose.qy-Math.SQRT1_2)<1e-10);
+ assert.ok(Math.abs(calls[1].pose.qw-Math.SQRT1_2)<1e-10);
+}
 {
  const m = new EntityManager(), calls = [];
  m.applyUpdate({actorState:Object.assign(new ActorState(),{entityId:7,revision:1,posX:9})});

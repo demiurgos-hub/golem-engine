@@ -23,7 +23,7 @@ func (s *Server) MovementTestRetry(e Entity, mask uint64) ([]byte, error) {
 
 // MovementTestPeer uses the benchmark's synchronous WebTransport queue.
 func (s *Server) MovementTestPeer(id int64) *Session {
-	p := s.listener.MovementBenchPeer(id, true)
+	p := s.listener.MovementBenchPeer(id)
 	if s.interest != nil {
 		s.AssignFOI(id, 3, 16, 2)
 	}
@@ -101,7 +101,7 @@ func (s *Server) MovementTestReadBack() { s.stepCollision2D(1.0 / 60) }
 
 // MovementTestRoute installs a connected in-memory session on one Worker.
 func (w *Worker) MovementTestRoute(sid int64) *Session {
-	peer := w.listener.MovementBenchPeer(sid, true)
+	peer := w.listener.MovementBenchPeer(sid)
 	route := &sessionRoute{session: peer}
 	w.gateway.routes.Store(sid, route)
 	w.routeSession(route)

@@ -358,7 +358,8 @@ func (m *MovementInterpolator) insert(s MovementSample, stop bool) bool {
 		m.correction.Y -= actual.Y
 		m.correction.Z -= actual.Z
 		c := &m.correction
-		m.correcting = c.X != 0 || c.Y != 0 || c.Z != 0
+		// Ignore float32 tangent noise below one millionth of a world unit.
+		m.correcting = math.Abs(c.X) > 1e-6 || math.Abs(c.Y) > 1e-6 || math.Abs(c.Z) > 1e-6
 	}
 	return true
 }
@@ -399,7 +400,7 @@ func (m *MovementInterpolator) evaluate(ms float64) MovementSample {
 		if i == m.count-1 {
 			age := ms - a.TimeMs
 			dt := age / 1000
-			if age > 50 {
+			if age > 50 && (a.VX != 0 || a.VY != 0 || a.VZ != 0) {
 				dt = 0.05 * math.Exp((50-age)/50)
 			}
 			a.X += dt * a.VX
@@ -443,7 +444,6 @@ func (m *MovementInterpolator) Sample(ms float64) (MovementSample, bool) {
 			out.X += c.X * weight
 			out.Y += c.Y * weight
 			out.Z += c.Z * weight
-
 		}
 	}
 	if m.rotCount > 0 {

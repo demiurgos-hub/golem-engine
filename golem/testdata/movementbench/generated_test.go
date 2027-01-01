@@ -61,7 +61,7 @@ func benchAudience(t testing.TB, n int, path string, ackTicks int, loss float64,
 			t.Fatal(err)
 		}
 	}
-	d := golem.NewMovementBenchAudience(receiving, timed, mixed, ackTicks, loss, peers)
+	d := golem.NewMovementBenchAudience(receiving, ackTicks, loss, peers)
 	d.Source = source
 	return d, movers
 }
@@ -158,9 +158,6 @@ func BenchmarkGenerated(b *testing.B) {
 					if timed {
 						timedPeers = 4
 					}
-					if mixed {
-						timedPeers = 2
-					}
 					if !sparse && !oversized && loss == 0 && (packets != 4*want || bytes != 4*(n*32+want*30)+4*want*timedPeers) {
 						b.Fatalf("unexpected packing %d %d", packets, bytes)
 					}
@@ -243,7 +240,7 @@ func TestMovementBenchCadence(t *testing.T) {
 // Every iteration performs one 60 Hz simulation tick. The legacy timed mode
 // supplies the unthrottled baseline with the same setters, audience and clock.
 func BenchmarkMovementRate(b *testing.B) {
-	if !timed || mixed || hasPadding {
+	if !timed || hasPadding {
 		b.Skip("use timed or paced")
 	}
 	rates := []int{60}

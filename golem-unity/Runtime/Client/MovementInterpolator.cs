@@ -141,7 +141,6 @@ namespace GolemEngine.Unity
         private struct RotationKey
         {
             public double TimeMs, X, Y, Z, W;
-            public MovementSample Sample() => new MovementSample { TimeMs = TimeMs, QX = X, QY = Y, QZ = Z, QW = W };
         }
 
         private readonly PositionKey[] _ring = new PositionKey[16];
@@ -173,15 +172,16 @@ namespace GolemEngine.Unity
                 q.QW = 1;
                 return;
             }
-            q.QX /= n; q.QY /= n; q.QZ /= n; q.QW /= n;
+            double inv = 1 / n;
+            q.QX *= inv; q.QY *= inv; q.QZ *= inv; q.QW *= inv;
         }
 
-        private static void Mix(ref MovementSample q, in MovementSample b, double t)
+        private static void Mix(ref MovementSample q, double x, double y, double z, double w, double t)
         {
             double u = 1 - t;
-            if (q.QX*b.QX + q.QY*b.QY + q.QZ*b.QZ + q.QW*b.QW < 0) t = -t;
-            q.QX = u*q.QX + t*b.QX; q.QY = u*q.QY + t*b.QY;
-            q.QZ = u*q.QZ + t*b.QZ; q.QW = u*q.QW + t*b.QW;
+            if (q.QX*x + q.QY*y + q.QZ*z + q.QW*w < 0) t = -t;
+            q.QX = u*q.QX + t*x; q.QY = u*q.QY + t*y;
+            q.QZ = u*q.QZ + t*z; q.QW = u*q.QW + t*w;
             Normalize(ref q);
         }
 
@@ -305,14 +305,16 @@ namespace GolemEngine.Unity
                 _correction.X -= actual.X;
                 _correction.Y -= actual.Y;
                 _correction.Z -= actual.Z;
-                _correcting = _correction.X != 0 || _correction.Y != 0 || _correction.Z != 0;
+                // Float32 position rounding can change a derived tangent on every report.
+                // Keep sub-microunit differences out of the exponential correction loop.
+                _correcting = Math.Abs(_correction.X) > 1e-6 || Math.Abs(_correction.Y) > 1e-6 || Math.Abs(_correction.Z) > 1e-6;
             }
             return true;
         }
 
-        private MovementSample Endpoint(int i)
+        private PositionKey Endpoint(int i)
         {
-            var s = At(i).Sample();
+            var s = At(i);
             if (s.HasVelocity) return s;
             ref var a = ref At(Math.Max(0, i - 1));
             ref var b = ref At(Math.Min(i + 1, _count - 1));
@@ -331,7 +333,7 @@ namespace GolemEngine.Unity
             return a + d * t * (ca + t * (3 - 2*ca - cb + t * (ca + cb - 2)));
         }
 
-        private MovementSample Evaluate(double ms)
+        private PositionKey Evaluate(double ms)
         {
             int i = _count - 1;
             while (i > 0 && At(i).TimeMs > ms) i--;
@@ -340,6 +342,7 @@ namespace GolemEngine.Unity
             {
                 if (i == _count - 1)
                 {
+                    if (a.VX == 0 && a.VY == 0 && a.VZ == 0) return a;
                     double age = ms - a.TimeMs;
                     double dt = age > 50 ? 0.05 * Math.Exp((50 - age) / 50) : age / 1000;
                     a.X += dt * a.VX; a.Y += dt * a.VY; a.Z += dt * a.VZ;
@@ -354,9 +357,6 @@ namespace GolemEngine.Unity
                     a.Z = Hermite(a.Z, b.Z, a.VZ, b.VZ, span, t);
                 }
             }
-            a.TimeMs = ms;
-            a.HasVelocity = false;
-            a.VX = a.VY = a.VZ = 0;
             return a;
         }
 
@@ -386,23 +386,23 @@ namespace GolemEngine.Unity
             if (_rendered && !(clock != null && s.TimeMs == 0) && (_rotCount == 1 || _last.TimeMs > Rot(_rotCount - 2).TimeMs))
             {
                 _rotCorrection.TimeMs = _last.TimeMs;
-                Compose(ref _rotCorrection, _last, RotationAt(_last.TimeMs), true);
+                MovementSample actual = default;
+                RotationAt(_last.TimeMs, ref actual);
+                Compose(ref _rotCorrection, _last, actual, true);
                 _rotCorrecting = Math.Abs(_rotCorrection.QW) < 1 - 1e-14;
             }
             return true;
         }
 
-        private MovementSample RotationAt(double ms)
+        private void RotationAt(double ms, ref MovementSample pose)
         {
             int i = _rotCount - 1;
             while (i > 0 && Rot(i).TimeMs > ms) i--;
-            var a = Rot(i).Sample();
-            if (i + 1 < _rotCount && ms > a.TimeMs)
-            {
-                var b = Rot(i + 1).Sample();
-                Mix(ref a, b, (ms - a.TimeMs) / (b.TimeMs - a.TimeMs));
-            }
-            return a;
+            ref var a = ref Rot(i);
+            pose.QX = a.X; pose.QY = a.Y; pose.QZ = a.Z; pose.QW = a.W;
+            if (i + 1 == _rotCount || ms <= a.TimeMs) return;
+            ref var b = ref Rot(i + 1);
+            Mix(ref pose, b.X, b.Y, b.Z, b.W, (ms - a.TimeMs) / (b.TimeMs - a.TimeMs));
         }
 
         /// <summary>Evaluate position and rotation without allocating. Returns false until a sample arrives.</summary>
@@ -410,7 +410,13 @@ namespace GolemEngine.Unity
         {
             pose = default;
             if ((_count == 0 && _rotCount == 0) || !PlaybackClock.Finite(ms)) return false;
-            pose = _count > 0 ? Evaluate(ms) : new MovementSample { TimeMs = ms, QW = 1 };
+            pose.TimeMs = ms;
+            pose.QW = 1;
+            if (_count > 0)
+            {
+                var p = Evaluate(ms);
+                pose.X = p.X; pose.Y = p.Y; pose.Z = p.Z;
+            }
             if (_holdingFrom != 0 && ms >= _holdingFrom) { _correcting = false; _holdingFrom = 0; }
             if (_correcting)
             {
@@ -425,7 +431,7 @@ namespace GolemEngine.Unity
             }
             if (_rotCount > 0)
             {
-                var q = RotationAt(ms);
+                RotationAt(ms, ref pose);
                 if (_rotCorrecting)
                 {
                     double weight = Math.Exp(-Math.Max(0, ms - _rotCorrection.TimeMs) / 50);
@@ -433,11 +439,10 @@ namespace GolemEngine.Unity
                     else
                     {
                         var delta = new MovementSample { QW = 1 };
-                        Mix(ref delta, _rotCorrection, weight);
-                        Compose(ref q, delta, q, false);
+                        Mix(ref delta, _rotCorrection.QX, _rotCorrection.QY, _rotCorrection.QZ, _rotCorrection.QW, weight);
+                        Compose(ref pose, delta, pose, false);
                     }
                 }
-                pose.QX = q.QX; pose.QY = q.QY; pose.QZ = q.QZ; pose.QW = q.QW;
             }
             _last = pose;
             _rendered = true;

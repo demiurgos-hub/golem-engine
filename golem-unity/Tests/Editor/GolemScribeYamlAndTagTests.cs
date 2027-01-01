@@ -44,6 +44,27 @@ namespace GolemEngine.Unity.Editor.Tests
                 Has.Some.Contain("movement_sample"));
         }
 
+        [GolemEntity("Aircraft", EulerDegrees = new string[] { "pitch", "yaw", "roll" })]
+        private sealed class Aircraft : MonoBehaviour
+        {
+            [GolemVar(3)] public float pitch;
+            [GolemVar(2)] public float yaw;
+            [GolemVar(1)] public double roll;
+        }
+
+        [GolemEntity("InvalidOrientation", YawDegrees = "yaw", Quaternion = new string[] { "x", "y", "z", "w" })]
+        private sealed class InvalidOrientation : MonoBehaviour { }
+
+        [Test]
+        public void RotationFieldsFollowAuthoredOrder()
+        {
+            var model = GolemEntitySchemaBuilder.Build(typeof(Aircraft), 3, "entities");
+            Assert.That(model.Errors, Is.Empty);
+            Assert.That(GolemEntitySchemaBuilder.BuildYaml(model), Does.Contain("euler_degrees: [pitch, yaw, roll]"));
+            Assert.That(GolemEntitySchemaBuilder.Build(typeof(InvalidOrientation), 3, "entities").Errors,
+                Has.Some.Contain("one rotation binding"));
+        }
+
         [TestCase(0, true)]
         [TestCase(-1, true)]
         [TestCase(20, false)]

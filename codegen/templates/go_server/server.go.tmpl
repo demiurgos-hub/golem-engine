@@ -76,6 +76,9 @@ type Synced{{.Name}} struct {
 	golem_movementRate int
 	golem_deferredMovement uint64
 	golem_forceMovement bool
+{{- if .RotationMask}}
+	golem_forceRotation bool
+{{- end}}
 	golem_resetMovement bool
 	golem_lastSnap bool
 	golem_publication uint64
@@ -237,7 +240,9 @@ func (s *Synced{{.Name}}) ResetMovementReplicationRate() {
 func (s *Synced{{.Name}}) ForceMovementSample() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.golem_forceLocked({{.MovementMask}})
+	if s.golem_forceMovement && s.dirty & {{.MovementMask}} == {{.MovementMask}} { return }
+	s.golem_forceMovement = true
+	s.golem_queuePoseLocked({{.MovementMask}})
 }
 {{- if .RotationMask}}
 
@@ -245,16 +250,16 @@ func (s *Synced{{.Name}}) ForceMovementSample() {
 func (s *Synced{{.Name}}) ForceRotationSample() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.golem_forceLocked({{.RotationMask}})
+	if s.golem_forceRotation || s.golem_forceMovement { return }
+	s.golem_forceRotation = true
+	s.golem_queuePoseLocked({{.RotationMask}})
 }
 {{- end}}
 
 // Publication alone never creates an interpolation endpoint.
-func (s *Synced{{.Name}}) golem_forceLocked(mask uint64) {
-	if s.golem_forceMovement && s.dirty & mask == mask { return }
+func (s *Synced{{.Name}}) golem_queuePoseLocked(mask uint64) {
 	if s.dirty == 0 && s.golem_dirtyHandle != nil { s.golem_dirtyHandle.Mark() }
 	s.dirty |= mask
-	s.golem_forceMovement = true
 	s.revision++
 }
 
@@ -338,7 +343,7 @@ func (s *Synced{{.Name}}) Golem_BeginMovementSpawn() {
 	defer s.mu.Unlock()
 	s.golem_lastSnap = false
 	s.golem_deferredMovement = 0
-	if s.golem_forceMovement {
+	if s.golem_forceMovement{{if .RotationMask}} || s.golem_forceRotation{{end}} {
 		s.golem_takeFlushLocked(nil)
 	}
 }
@@ -351,13 +356,21 @@ func (s *Synced{{.Name}}) Golem_MovementEncoding(mask uint64) (uint64, uint64, u
 	return mask, tick, s.revision
 }
 
+// A complete rotation is independently publishable while translation is deferred.
+func (s *Synced{{.Name}}) golem_partialPose(mask uint64) bool {
+{{- if .RotationMask}}
+	if mask & {{.MovementMask}} == {{.RotationMask}} { return false }
+{{- end}}
+	return s.dirty & {{.MovementMask}} &^ mask != 0
+}
+
 func (s *Synced{{.Name}}) golem_poseLocked(mask uint64) (uint64, uint64) {
 	fields := mask & {{.MovementMask}}
 	if fields == 0 { return mask, 0 }
 	// A reset requested after the flush owns the live pose. A retry or
 	// callback re-encode can still publish unrelated fields this tick.
 	if s.golem_resetMovement { return mask &^ {{.MovementMask}}, 0 }
-	if fields &^ s.lastFlushMask != 0 || s.dirty & {{.MovementMask}} &^ mask != 0 {
+	if fields &^ s.lastFlushMask != 0 || s.golem_partialPose(mask) {
 		mask |= {{.MovementMask}}
 	}
 	tick, _ := s.golem_source(mask)
@@ -386,6 +399,9 @@ func (s *Synced{{.Name}}) golem_takeFlushLocked(queued *golem.DirtyHandle) uint6
 		if rate == 0 { rate = {{.MovementReplicationRate}} }
 		if rate > 0 && !s.golem_forceMovement && !s.srv.MovementSampleDue(s.entityID, rate) {
 			mask &^= {{.MovementMask}}
+{{- if .RotationMask}}
+			if s.golem_forceRotation { mask |= {{.RotationMask}} }
+{{- end}}
 		}
 	}
 	s.lastFlushMask = mask
@@ -393,6 +409,9 @@ func (s *Synced{{.Name}}) golem_takeFlushLocked(queued *golem.DirtyHandle) uint6
 	s.golem_deferredMovement = s.dirty & {{.MovementMask}}
 	s.golem_lastSnap = s.golem_resetMovement
 	s.golem_forceMovement, s.golem_resetMovement = false, false
+{{- if .RotationMask}}
+	s.golem_forceRotation = false
+{{- end}}
 	if mask != 0 {
 		s.golem_publication++
 		if s.golem_lastSnap && queued != nil { queued.MovementReset() }
@@ -416,7 +435,7 @@ func (s *Synced{{.Name}}) golem_takeFlushLocked(queued *golem.DirtyHandle) uint6
 func (s *Synced{{.Name}}) Golem_MovementTime(mask uint64) (uint64, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if mask != 0 && (mask & {{.MovementMask}} == 0 || s.dirty & {{.MovementMask}} &^ mask != 0) {
+	if mask != 0 && (mask & {{.MovementMask}} == 0 || s.golem_partialPose(mask)) {
 		return 0, s.revision
 	}
 	tick, _ := s.golem_source(mask)
@@ -1125,7 +1144,7 @@ func (s *Synced{{.Name}}) Golem_AppendDeltaMask(_dst []byte, _mask uint64) ([]by
 	s.mu.Lock()
 	_dst = s.golem_appendDeltaLocked(_dst, _mask)
 {{- if .MovementMask}}
-	if _mask & {{.MovementMask}} != 0 && s.dirty & {{.MovementMask}} &^ _mask == 0 {
+	if _mask & {{.MovementMask}} != 0 && !s.golem_partialPose(_mask) {
 		_tick, _lag := s.golem_source(_mask)
 		_dst = golem.AppendMovementLag(golem.AppendMovementTime(_dst, _tick, _mask), _lag, false)
 	}
@@ -1368,6 +1387,9 @@ func (s *Synced{{.Name}}) ApplyState(st *{{.Name}}State) {
 	s.golem_times = golem.MovementTiming{}
 	s.golem_movementRate = 0
 	s.golem_forceMovement, s.golem_resetMovement, s.golem_lastSnap = false, false, false
+{{- if .RotationMask}}
+	s.golem_forceRotation = false
+{{- end}}
 	s.golem_publication, s.golem_lastReset = 0, 0
 	s.golem_deferredMovement = 0
 {{- end}}

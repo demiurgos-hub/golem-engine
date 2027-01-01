@@ -8,6 +8,33 @@ go test -overlay=golem/testdata/movementbench/overlay.json ./golem -run '^$' -be
 go test ./golem-go-client -run '^$' -bench MovementPlayback -benchmem
 ```
 
+## Mixed-frequency playback
+
+Run `taskset -c 2 python3 golem/testdata/movementbench/mixed.py "$BASE" results.csv` on Linux with Go, Python and .NET 8. Use a fresh output path and an unmodified archive of `885fc8af` for `BASE`. The runner bakes each engine's own Go server and C# manager. The original build uses its list syntax and timed WebTransport capability. The new build uses independent source ticks. Both simulate at 60 Hz with `movement_replication_rate: 60`.
+
+Each build runs 100, 500 and 1,000 movers with yaw, Euler or quaternion fields. Motion cases are 20/60 Hz and 60/20 Hz position/rotation, rotation only, translation only and idle. Delivery cases are immediate acknowledgements, acknowledgements delayed three ticks, 5% seeded loss with delayed acknowledgements, and a two-tick delay every twelfth tick with reordered acknowledgements. The server uses one in-memory observer. The client decodes a single captured entity trace through its generated manager, then replays the callbacks across independent histories at 60, 120 and 240 FPS. Rendering, input validation, packet decoding and socket I/O are outside the playback timer.
+
+The first four CSV columns contain implementation, rotation format, side and position-rotation-delivery case. The fifth column is the entity count. Read the remaining columns by side.
+
+- `server` — process CPU µs/tick, encoded bytes/s, generated entity size in bytes and allocations/tick.
+- `client` — FPS, thread CPU µs/frame including sample insertion, allocated history bytes/entity, steady-state managed bytes, stationary frames, peak m/s and frames with unchanged rotation.
+
+### Measured on 2027-01-01
+
+Ubuntu 26.04 under WSL2, Linux 6.18.33.2 x86-64, Intel Core Ultra 9 275HX, logical CPU 2. Go 1.26.12, .NET SDK 8.0.428, Release, tiered compilation disabled. Three runs with one simulated second of warmup and one measured second each. These short CPU measurements varied substantially between runs. They describe the fixture and do not establish server capacity.
+
+Medians at 120 FPS with 20 Hz position, 60 Hz yaw, and immediate acknowledgements. Each pair is original / independent.
+
+| Movers | Server µs/tick | Playback µs/frame | Bytes/s |
+| ---: | ---: | ---: | ---: |
+| 100 | 7.30 / 16.42 | 4.58 / 4.99 | 110,086 / 110,086 |
+| 500 | 43.93 / 52.97 | 23.96 / 26.70 | 546,326 / 546,326 |
+| 1,000 | 132.13 / 102.02 | 57.69 / 85.50 | 1,091,966 / 1,091,966 |
+
+At 1,000 movers with three-tick delayed acknowledgements, the same test measured 198.30 / 253.18 µs per server tick, 47.49 / 57.89 µs per playback frame, and 1,792,366 / 1,875,086 bytes/s. The yaw entity occupied 128 / 176 bytes on the server and each C# history used 1,792 / 2,064 bytes. Both implementations allocated zero managed bytes during steady-state playback.
+
+At 120 FPS the original trace had 60 stationary frames and a 16.638077 m/s peak. The independent histories produced zero stationary frames and a 4.700038 m/s peak, with immediate and delayed acknowledgements. Reversing the rates reduced held rotation frames from 60 to zero. This exercises the Unity runtime sources on .NET, without the Unity Editor, IL2CPP, rendering or live transport.
+
 ## Generated movement qualification
 
 Use Linux with Go, Python 3.10+ and `taskset`. Run from the candidate module root. Set `BASE` to an unmodified archive of the reference engine. Each build uses that engine's own `golem-bake` and overlays the same in-memory peers and feedback driver. The overlay never changes either engine on disk.
@@ -16,7 +43,7 @@ Use Linux with Go, Python 3.10+ and `taskset`. Run from the candidate module roo
 export GOWORK=off
 dir=golem/testdata/movementbench
 out=$(mktemp -d)
-for mode in base off off-sampled clock clock-sampled timed mixed; do
+for mode in base off off-sampled clock clock-sampled timed; do
     root=. m=$mode
     if [ "$mode" = base ]; then root=$BASE m=off; fi
     python3 "$dir/generated.py" "$root" "$m" "$out/$mode"
@@ -39,7 +66,7 @@ run_matrix bytes --bench "$focus" --ack-ticks 4 --sparse --oversized-field --rep
 ### What each comparison measures
 
 - **Base** runs the reference. **Off** and **clock** omit the schema declaration. **Off-sampled** and **clock-sampled** declare `movement_sample: {rotation: {yaw_degrees: yaw}}` with movement transmission disabled. Clock modes publish reliable server ticks. Compare off to base for the disabled path and off-sampled to off for the schema cost.
-- **Timed** enables timing on all four peers. **Mixed** enables it on two. Compare timed to clock-sampled to isolate transmission on an opted-in type. Both mixed and timed run loss-free by default.
+- **Timed** enables timing on all four peers. Compare timed to clock-sampled to isolate transmission on an opted-in type. Timed runs loss-free by default.
 - All four peers see every mover. Each report includes setters, interest, encoding, packing, queueing, packet assembly and feedback. At 20 Hz the cost includes two additional quiet simulation ticks. IDs and revisions start at 65,536. Four extra floats put yaw at bit 7. A dense XYZ and yaw record is 32 bytes including its prefix.
 - The default schema uses the fixed-scalar compact encoder. The build checks the emitted code. `--oversized-field` selects a separate binary with a bytes field and the general encoder. `--oversized` selects that same binary and alternates 1,200 and 1,201 bytes on the last mover every twentieth report. Use these two runs to isolate fallback from the change of encoder.
 - With `--sparse`, yaw changes every third report and another scalar every fifth, staggered across movers. The last mover continues sending XYZ and yaw every report so its next compact covers all movement fields streamed while awaiting a receipt.
