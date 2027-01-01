@@ -186,6 +186,13 @@ func (r *FlushResult) directReset(h *DirtyHandle) {
 	}
 }
 
+// Equal dirty masks alone say nothing about unchanged or sync-once private
+// fields. Only trust an encoder that compared the complete reset views.
+func (h *DirtyHandle) sharedResetView(mask uint64) bool {
+	m, ok := h.direct.(interface{ Golem_SharedResetView(uint64) bool })
+	return ok && m.Golem_SharedResetView(mask)
+}
+
 // DeferFlush keeps a direct reporter queued when all changes were deferred.
 // Only the registry-supplied handle for this flush may be passed here.
 func (h *DirtyHandle) DeferFlush() { h.deferred = true }
@@ -528,7 +535,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				rawLen = payloadLen
 				if ownerScoped {
 					pubMask := h.ownerScoped.PublicReplicationMask(mask)
-					if pubMask == mask && !h.reset {
+					if pubMask == mask && (!h.reset || h.sharedResetView(mask)) {
 						pubOff, pubLen, hasPub = authOff, authLen, true
 					} else {
 						hasOwnerDiff = true
@@ -577,7 +584,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				rawLen = payloadLen
 				if ownerScoped {
 					pubMask := h.ownerScoped.PublicReplicationMask(mask)
-					if pubMask == mask && !h.reset {
+					if pubMask == mask && (!h.reset || h.sharedResetView(mask)) {
 						pubOff, pubLen, hasPub = authOff, authLen, true
 					} else {
 						hasOwnerDiff = true

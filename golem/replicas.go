@@ -202,6 +202,12 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 	return append(dst, full...), mask, nil
 }
 
+// Golem_SharedResetView reports whether the full-frame comparison in
+// Golem_AppendFlushUpdate selected a single frame for both views.
+func (r *replica) Golem_SharedResetView(mask uint64) bool {
+	return !r.incremental && mask == replicaPublic
+}
+
 // Golem_AppendDeltaMask appends the public counterpart of a direct flush.
 func (r *replica) Golem_AppendDeltaMask(dst []byte, mask uint64) ([]byte, error) {
 	if r.PublicReplicationMask(mask) == 0 {

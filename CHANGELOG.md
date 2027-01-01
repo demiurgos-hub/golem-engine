@@ -82,6 +82,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 - Teleports now honor custom `FullUpdate` methods on wrapped entities over WebSocket and WebTransport streams.
 - Recreating the same previously teleported entity object in one tick now snaps existing viewers to its spawn position.
 - A neighbouring Worker no longer resends an unchanged physics teleport when the destination advances another tick before the landing is received.
+- Workers can share a single teleport frame across stream recipients when the full owner and public views are identical.
 - A repeated teleport from a Worker handoff, an ownership refresh or an arrival callback no longer interrupts movement with a second snap. WebSocket and WebTransport send teleports as reliable full states. Ordinary movement deltas carry no extra bytes.
 - Regenerate Go server bindings to keep health and other changes made during a teleport visible when a later Worker update overtakes them. A second teleport now snaps for viewers on neighbouring Workers even if they saw the first before the same tick finished.
 - WebTransport can resume datagrams after a reset even when health changes every tick and the next pose is scheduled later. Custom movement serializers that repeatedly change the entity now return a replication error instead of retrying indefinitely.

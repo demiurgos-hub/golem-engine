@@ -14,6 +14,8 @@ alwaysApply: false
 
 NotifySpawn renews an existing movement reset ID for a new lifetime before the spawn hook. Worker handoffs skip NotifySpawn and keep the ID.
 
+Share a reset stream frame only when the encoder compared the complete owner and public views. The replica's full-state selector records this comparison. Matching dirty masks alone cannot prove a reset is public.
+
 Direct reporters with only deferred movement call DirtyHandle.DeferFlush while holding their lock. Requeue them in the existing batch. Wrappers can mark again from FlushUpdate. A nonzero compact flush mask with no payload requests reliable full fallback. Resolve wrapper snaps before recipient traversal. Consume pending movement requests only in the spawn pass. Report reset publications separately for frozen views. Encode a public full state on a reset even if no private field was dirty. Include the reset ID and time on network full states only. Keep the persistent record unchanged. Fence wrapper re-encoding by revision and preserve explicit mask semantics. Bound retries with MovementEncodeAttempts across deltas, full states and Worker captures. Return an error if no consistent capture is possible.
 
 `CommitProvisionalBatches` validates every distinct registry's batch before publishing any. Serialize multi-registry lock acquisition and keep all registry locks until publication completes. The runtime owns Worker placement, claims, final group membership and rollback of staged state.
