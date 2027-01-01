@@ -70,7 +70,7 @@ func runCase(t *testing.T, n, pos, rot int, network string) {
 			}
 			pending = fmt.Sprintf("%d %d %d %x", arrival, batch, sample, data)
 		}
-		d.Packet = func(delivered bool) {
+		d.Packet = func(_ uint64, delivered bool) {
 			if delivered {
 				fmt.Fprintln(f, pending)
 			}

@@ -113,10 +113,16 @@ class MixedPlayback
         Console.WriteLine($"client,{name},{n},{fps},{cpu*1000/fps:F3},{bytes},{allocated},{stationary},{peak:F6},{held}");
 #if !ORIGINAL
         if (allocated != 0) throw new Exception("steady-state allocations");
-        if (name == "20-60-immediate" || name == "20-60-delayed")
-            if (stationary != 0 || Math.Abs(peak - 4.7) > 0.0003) throw new Exception("translation regression");
-        if (name == "60-20-immediate" || name == "60-20-delayed")
-            if (held != 0) throw new Exception("rotation regression");
+        var scenario = name.Split('-');
+        if (scenario[0] == "0" && (stationary != fps || peak != 0)) throw new Exception("unexpected translation");
+        if (scenario[1] == "0" && held != fps) throw new Exception("unexpected rotation");
+        if (scenario[2] == "immediate" || scenario[2] == "delayed")
+        {
+            if (scenario[0] != "0" && (stationary != 0 || Math.Abs(peak - 4.7) > 0.0003))
+                throw new Exception($"translation regression {name} {fps} FPS, {stationary} holds, peak {peak}");
+            if (scenario[1] != "0" && held != 0)
+                throw new Exception($"rotation regression {name} {fps} FPS, {held} holds");
+        }
 #endif
     }
 

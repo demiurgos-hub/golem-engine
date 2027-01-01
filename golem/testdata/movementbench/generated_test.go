@@ -66,6 +66,47 @@ func benchAudience(t testing.TB, n int, path string, ackTicks int, loss float64,
 	return d, movers
 }
 
+// Check actual delivery, including the ring wrap that used to shorten reordered delays.
+func TestMovementBenchACKOrder(t *testing.T) {
+	for _, delay := range []int{0, 1, 3, 6} {
+		for _, reorder := range []bool{false, true} {
+			d, movers := benchAudience(t, 1, "direct", delay, 0, 1)
+			d.Reorder = reorder
+			sent := map[uint64]int{}
+			var tick int
+			var got []int
+			d.Packet = func(token uint64, _ bool) { sent[token] = tick }
+			d.Feedback = func(token uint64) {
+				origin, ok := sent[token]
+				if !ok {
+					t.Fatal("unmatched token", token)
+				}
+				delete(sent, token)
+				want := origin + delay
+				if reorder && delay > 0 && origin%12 == 0 {
+					want += 2
+				}
+				if tick != want {
+					t.Fatalf("delay %d reorder %v: sent %d, received %d, want %d", delay, reorder, origin, tick, want)
+				}
+				if origin == 12 || origin == 13 {
+					got = append(got, origin)
+				}
+			}
+			for tick = 1; tick <= 22; tick++ {
+				d.Report(60, func() { movers[0].SetHealth(float32(tick)) })
+			}
+			want := []int{12, 13}
+			if reorder && delay > 0 {
+				want = []int{13, 12}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("delay %d reorder %v: ACK order %v, want %v", delay, reorder, got, want)
+			}
+		}
+	}
+}
+
 func TestMovementBenchRecovery(t *testing.T) {
 	if !hasPadding || paced {
 		t.Skip("requires --oversized-field")

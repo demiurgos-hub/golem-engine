@@ -19,21 +19,23 @@ The first four CSV columns contain implementation, rotation format, side and pos
 - `server` — process CPU µs/tick, encoded bytes/s, generated entity size in bytes and allocations/tick.
 - `client` — FPS, thread CPU µs/frame including sample insertion, allocated history bytes/entity, steady-state managed bytes, stationary frames, peak m/s and frames with unchanged rotation.
 
-### Measured on 2027-01-01
+The reordering case delays both delivery and acknowledgement of every twelfth batch by two additional ticks. With three ticks of ordinary feedback delay, tick 13 is acknowledged at tick 16 and tick 12 at tick 17. The generated fixture checks this using actual packet tokens, including zero, one, three and six ticks of feedback delay. Earlier runs scheduled the affected acknowledgements too early.
 
-Ubuntu 26.04 under WSL2, Linux 6.18.33.2 x86-64, Intel Core Ultra 9 275HX, logical CPU 2. Go 1.26.12, .NET SDK 8.0.428, Release, tiered compilation disabled. Three runs with one simulated second of warmup and one measured second each. These short CPU measurements varied substantially between runs. They describe the fixture and do not establish server capacity.
+### Measured on 2027-01-01 after the recovery fixes
+
+Ubuntu 26.04 under WSL2, Linux 6.18.33.2 x86-64, Intel Core Ultra 9 275HX, logical CPU 2. Go 1.26.12, .NET SDK 8.0.428, Release, tiered compilation disabled. Three runs with one simulated second of warmup and one measured second each. These short CPU measurements varied substantially between runs. For example, the independent server with 1,000 movers and immediate acknowledgements took 77.53–150.17 µs/tick across runs. Treat the CPU values as fixture measurements. The runs cannot establish a stable speed ratio or server capacity.
 
 Medians at 120 FPS with 20 Hz position, 60 Hz yaw, and immediate acknowledgements. Each pair is original / independent.
 
 | Movers | Server µs/tick | Playback µs/frame | Bytes/s |
 | ---: | ---: | ---: | ---: |
-| 100 | 7.30 / 16.42 | 4.58 / 4.99 | 110,086 / 110,086 |
-| 500 | 43.93 / 52.97 | 23.96 / 26.70 | 546,326 / 546,326 |
-| 1,000 | 132.13 / 102.02 | 57.69 / 85.50 | 1,091,966 / 1,091,966 |
+| 100 | 7.03 / 15.03 | 9.98 / 5.56 | 110,086 / 110,086 |
+| 500 | 44.75 / 92.80 | 50.43 / 25.95 | 546,326 / 546,326 |
+| 1,000 | 69.47 / 135.77 | 91.10 / 49.96 | 1,091,966 / 1,091,966 |
 
-At 1,000 movers with three-tick delayed acknowledgements, the same test measured 198.30 / 253.18 µs per server tick, 47.49 / 57.89 µs per playback frame, and 1,792,366 / 1,875,086 bytes/s. The yaw entity occupied 128 / 176 bytes on the server and each C# history used 1,792 / 2,064 bytes. Both implementations allocated zero managed bytes during steady-state playback.
+At 1,000 movers with three-tick delayed acknowledgements, the same test measured 273.58 / 316.15 µs per server tick, 101.24 / 124.41 µs per playback frame, and 1,792,366 / 1,875,086 bytes/s. The yaw entity occupied 128 / 176 bytes on the server and each C# history used 1,792 / 2,064 bytes. Both implementations allocated zero managed bytes during steady-state playback. A separate Go microbenchmark measured 2,008 bytes per history, zero allocations and a median 179.9 ns per combined push and sample across three runs.
 
-At 120 FPS the original trace had 60 stationary frames and a 16.638077 m/s peak. The independent histories produced zero stationary frames and a 4.700038 m/s peak, with immediate and delayed acknowledgements. Reversing the rates reduced held rotation frames from 60 to zero. This exercises the Unity runtime sources on .NET, without the Unity Editor, IL2CPP, rendering or live transport.
+At 120 FPS the original trace had 60 stationary frames and a 16.638077 m/s peak. The independent histories produced zero stationary frames and a 4.700038 m/s peak, with immediate and delayed acknowledgements, seeded loss and reordered delivery. Reversing the rates reduced held rotation frames from 60 to zero under regular delivery. Rotation-only, translation-only and idle tests check that inactive components stay still. This exercises the Unity runtime sources on .NET, without the Unity Editor, IL2CPP, rendering or live transport.
 
 ## Generated movement qualification
 
@@ -249,7 +251,7 @@ At 20 Hz the movement count fell by two thirds and combined bytes fell by 38%. E
 
 At 20 Hz with six ticks of feedback delay the first peer retained 372,736 bytes of token and field arrays, compared with 174,080 at three ticks. This excludes map and transport overhead. The direct, wrapped and neighbouring cases allocated 65 B, 157,540 B and 1,342,829 B per tick respectively, with 3, 4,112 and 4,155 allocations. Deferred masks are shared across recipients. That review build also stored two uint64 values per affected viewer and entity plus map storage. The teleport ID implementation below removes that server-side history.
 
-Across all five rates the reordered direct trials and seeded 1% loss runs on direct and neighbouring paths kept the same pose and health counts. No reliable entity fallback was needed in these steady-state workloads. At 20 Hz with six-tick feedback delay, direct p95 was 14.42 ms with reordering and 23.86 ms with loss. Newer samples can already cover reported losses on a continuous path. Separate tests exercise immediate recipient-specific recovery, reliable snaps and loss of the final pose.
+The seeded 1% loss runs on direct and neighbouring paths kept the same pose and health counts. At 20 Hz with six-tick feedback delay, direct p95 was 23.86 ms with loss. On 2027-01-01 the corrected reordering fixture ran another 60 ticks per rate with six-tick feedback delay under WSL2. All five direct cases delivered the configured pose rates and 60 health updates per second without reliable entity fallback. At 20 Hz p95 was 19.62 ms, above the 16.67 ms tick budget. Newer samples can already cover reported losses on a continuous path. Separate tests exercise immediate recipient-specific recovery, reliable snaps and loss of the final pose.
 
 A confirming run of the 20 Hz, six-tick cases after the group-reset indexing change matched the pose counts, health counts, bandwidth and allocation counts. Direct p95 was 23.82 ms in the repeat, wrapped 43.64 ms and neighbouring 26.03 ms. Even direct delivery can exceed a 60 Hz budget under this load.
 
