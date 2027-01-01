@@ -1371,10 +1371,6 @@ func logSessionRequest(prefix string, r *http.Request, transport Transport, extr
 }
 
 func (l *Listener) serveAcceptedSession(ctx context.Context, sess *Session, r *http.Request, attempt *sessionAttempt) {
-	if l.config.MovementSamples && r != nil && sess.protocol != nil {
-		versions := r.URL.Query()["golem_movement"]
-		sess.movement = len(versions) == 1 && versions[0] == "1"
-	}
 	if !l.beginAcceptedSession(sess) {
 		sess.beginClose("")
 		sess.abortClose()

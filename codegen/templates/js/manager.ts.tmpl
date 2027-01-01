@@ -28,7 +28,7 @@ const maxResyncRetries = 3;
 export class EntityManager {
   private _entities = new Map<number, SyncedEntity>();
   private _lastRevisions = new Map<number, number>();
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
   private _movementResets = new Map<number, bigint>();
 {{- end}}
   /** Compact records that arrived before their entity's spawn, in hold order. */
@@ -122,7 +122,7 @@ export class EntityManager {
       this._removeEntity(id);
     }
     this._lastRevisions.clear();
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
     this._movementResets.clear();
 {{- end}}
     this._heldCompact.clear();
@@ -206,7 +206,7 @@ export class EntityManager {
   private _removeEntity(id: number): void {
     const removed = this._entities.get(id);
     if (!removed || !this._entities.delete(id)) return;
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
     this._movementResets.delete(id);
 {{- end}}
     (removed as EntityLifecycle).onRemove?.();

@@ -2,7 +2,6 @@ package golem
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"slices"
 	"testing"
@@ -36,10 +35,10 @@ type wrappedMover struct{ *timedMover }
 
 func TestMovementDelivery(t *testing.T) {
 	for _, wrapped := range []bool{false, true} {
-		s, legacy, _, legacyID := replicationTestPeerWith(t, ServerConfig{TickRate: 60, CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram, SendMovementSamples: true})
-		timed, _, sid := dialReplicationQuery(t, s, "?golem_movement=1")
-		if !s.config.SendServerTicks || !s.listener.SessionMovementSamples(sid) || s.listener.SessionMovementSamples(legacyID) {
-			t.Fatal("negotiation")
+		s, second, _, secondID := replicationTestPeerWith(t, ServerConfig{TickRate: 60, CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram, SendMovementSamples: true})
+		timed, _, sid := dialReplicationQuery(t, s, "")
+		if !s.config.SendServerTicks {
+			t.Fatal("movement requires server ticks")
 		}
 		e := &timedMover{parityDirect: &parityDirect{parityEntity: &parityEntity{}}}
 		e.id = 1
@@ -51,7 +50,7 @@ func TestMovementDelivery(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.AssignFOI(sid, 1, 10, 1)
-		s.AssignFOI(legacyID, 1, 10, 1)
+		s.AssignFOI(secondID, 1, 10, 1)
 		step := func(tick uint64) {
 			s.tick = tick
 			s.beginServerTick()
@@ -77,9 +76,9 @@ func TestMovementDelivery(t *testing.T) {
 		e.change(1)
 		step(41)
 		token := check(41, 1, 1)
-		old, err := netwire.DecodePacket(receiveReplicationDatagram(t, legacy))
-		if err != nil || int(binary.BigEndian.Uint32(old.Payload)) != len(old.Payload)-4 {
-			t.Fatalf("legacy: %x %v", old.Payload, err)
+		old, err := netwire.DecodePacket(receiveReplicationDatagram(t, second))
+		if _, low, ok := netwire.SplitMovementBatch(old.Payload); err != nil || !ok || low != 41 {
+			t.Fatalf("second: %x %v", old.Payload, err)
 		}
 		// Lose movement, then publish an unrelated field. Its newer revision
 		// must not retime the old movement when the tracker joins the masks.
@@ -222,18 +221,6 @@ func TestLiveMovementTicks(t *testing.T) {
 	}
 }
 
-func TestMovementUpgradeFallback(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		s, _, _, _ := replicationTestPeerWith(t, ServerConfig{TickRate: 60, CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram, SendMovementSamples: enabled})
-		for _, q := range []string{"?golem_movement=1", "?golem_movement=", "?golem_movement=2", "?golem_movement=1&golem_movement=1"} {
-			_, _, sid := dialReplicationQuery(t, s, q)
-			if s.listener.SessionMovementSamples(sid) != (enabled && q == "?golem_movement=1") {
-				t.Fatal(enabled, q)
-			}
-		}
-	}
-}
-
 func TestMovementAcrossPacketBoundaries(t *testing.T) {
 	t.Run("empty", func(t *testing.T) { checkMovementAcrossPackets(t, false) })
 	t.Run("overlap", func(t *testing.T) { checkMovementAcrossPackets(t, true) })
@@ -241,7 +228,7 @@ func TestMovementAcrossPacketBoundaries(t *testing.T) {
 
 func checkMovementAcrossPackets(t *testing.T, overlap bool) {
 	s, _, _, _ := replicationTestPeerWith(t, ServerConfig{TickRate: 60, CellSize: 8, StateUpdateLane: StateUpdateLaneDatagram, SendMovementSamples: true})
-	peer, _, sid := dialReplicationQuery(t, s, "?golem_movement=1")
+	peer, _, sid := dialReplicationQuery(t, s, "")
 	var movers [7]*timedMover
 	for i := range movers {
 		e := &timedMover{parityDirect: &parityDirect{parityEntity: &parityEntity{padding: 570}}}

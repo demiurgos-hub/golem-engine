@@ -77,7 +77,6 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 		pd.Entities[0].MovementMask = 3
 		pd.Entities[0].MovementReplicationRate = 20
 		pd.Layout.Entity.Movement = true
-		pd.Layout.Entity.MovementResets = true
 		types := map[string]schema.CustomTypeData{"Item": pd.CustomTypes[0]}
 		worlds := append(pd.WorldTypes,
 			schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "TiledMap", Source: &schema.WorldSourceDef{Format: "tiled", Extract: []schema.WorldExtractDef{{Name: "speed", Type: "float"}}}}, types),
@@ -352,7 +351,6 @@ func TestResolutionGeneratedJSConsumer(t *testing.T) {
 	pd.Entities[0].MovementMask = 3
 	pd.Entities[0].MovementReplicationRate = 20
 	pd.Layout.Entity.Movement = true
-	pd.Layout.Entity.MovementResets = true
 	pd.Events = append(pd.Events,
 		schema.BuildEventData(schema.EventSchemaFile{Event: "Pulse", Target: "entity", EntityType: "Beacon"}, nil),
 		schema.BuildEventData(schema.EventSchemaFile{Event: "Private", Target: "session"}, nil))
@@ -405,7 +403,6 @@ func TestResolutionGeneratedCSharpConsumer(t *testing.T) {
 	pd.Entities[0].MovementMask = 3
 	pd.Entities[0].MovementReplicationRate = 20
 	pd.Layout.Entity.Movement = true
-	pd.Layout.Entity.MovementResets = true
 	if err := generateCSharpProto(dir, "GolemEngine.Unity", "Generated", pd.Entities, pd.Commands, pd.WorldTypes, pd.Events, pd); err != nil {
 		t.Fatal(err)
 	}

@@ -11,10 +11,9 @@ type EnvelopeVariant struct {
 
 // EnvelopeLayout holds variants in generation order, not sorted tag order.
 type EnvelopeLayout struct {
-	Name           string
-	Variants       []EnvelopeVariant
-	Movement       bool // optional timing fields outside the EntityUpdate oneof
-	MovementResets bool // reset IDs on reliable full states
+	Name     string
+	Variants []EnvelopeVariant
+	Movement bool // optional timing fields outside the EntityUpdate oneof
 }
 
 // ProtocolLayout holds resolved envelope layouts for all schema message families.
@@ -66,7 +65,6 @@ func allocateProtocolLayout(entities []EntityData, commands []CommandData, event
 		World:   EnvelopeLayout{Name: "WorldUpdate"},
 	}
 	layout.Entity.Movement = hasMovement(entities)
-	layout.Entity.MovementResets = (SharedData{Entities: entities}).HasMovementResets()
 	for i, world := range worlds {
 		tag := world.UpdateTag
 		if tag < 1 {

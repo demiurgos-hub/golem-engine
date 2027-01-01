@@ -285,6 +285,18 @@ func (s *Synced{{.Name}}) ResetMovementInterpolation() {
 	s.revision++
 }
 
+func (s *Synced{{.Name}}) golem_source(mask uint64) (uint64, uint64) {
+	return s.golem_times.Source(mask, {{.PositionMask}}, {{.RotationMask}}, s.golem_movementTick)
+}
+
+// Golem_MovementComponents supplies full-state exceptions for wrapper encoders.
+func (s *Synced{{.Name}}) Golem_MovementComponents() (golem.MovementTiming, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, lag := s.golem_source(0)
+	return s.golem_times, lag
+}
+
 // Golem_MovementTiming captures the component times and stop anchor together.
 func (s *Synced{{.Name}}) Golem_MovementTiming() golem.MovementTiming {
 	s.mu.Lock()
@@ -315,7 +327,8 @@ func (s *Synced{{.Name}}) Golem_MovementPublication() (sequence, barrier uint64,
 func (s *Synced{{.Name}}) Golem_MovementBaseline() (tick, reset, revision uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.golem_movementTick, s.golem_lastReset, s.revision
+	tick, _ = s.golem_source(0)
+	return tick, s.golem_lastReset, s.revision
 }
 
 // Golem_BeginMovementSpawn consumes requests covered by this full publication.
@@ -347,7 +360,8 @@ func (s *Synced{{.Name}}) golem_poseLocked(mask uint64) (uint64, uint64) {
 	if fields &^ s.lastFlushMask != 0 || s.dirty & {{.MovementMask}} &^ mask != 0 {
 		mask |= {{.MovementMask}}
 	}
-	return mask, s.golem_movementTick
+	tick, _ := s.golem_source(mask)
+	return mask, tick
 }
 
 // Golem_AppendMovementDelta re-encodes a current pose and its time under one lock.
@@ -356,10 +370,11 @@ func (s *Synced{{.Name}}) Golem_AppendMovementDelta(dst []byte, mask uint64, com
 	defer s.mu.Unlock()
 	mask, tick := s.golem_poseLocked(mask)
 	if mask == 0 { return dst, 0, 0 }
+	_, lag := s.golem_source(mask)
 	if compact {
-		return s.golem_appendCompactDeltaLocked(dst, mask), mask, tick
+		return golem.AppendMovementLag(s.golem_appendCompactDeltaLocked(dst, mask), lag, true), mask, tick
 	}
-	return golem.AppendMovementTime(s.golem_appendDeltaLocked(dst, mask), tick, mask), mask, tick
+	return golem.AppendMovementLag(golem.AppendMovementTime(s.golem_appendDeltaLocked(dst, mask), tick, mask), lag, false), mask, tick
 }
 
 // golem_takeFlushLocked drains only publishable bits. A fully deferred flush
@@ -404,7 +419,8 @@ func (s *Synced{{.Name}}) Golem_MovementTime(mask uint64) (uint64, uint64) {
 	if mask != 0 && (mask & {{.MovementMask}} == 0 || s.dirty & {{.MovementMask}} &^ mask != 0) {
 		return 0, s.revision
 	}
-	return s.golem_movementTick, s.revision
+	tick, _ := s.golem_source(mask)
+	return tick, s.revision
 }
 {{- end}}
 {{- if .Collider}}
@@ -1079,9 +1095,10 @@ func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.Di
 {{- if .MovementMask}}
 	if s.golem_lastSnap {
 		_st := {{template "fullStateLiteral" (FullStateProjection . true)}}
-		_tick, _reset := s.golem_movementTick, s.golem_lastReset
+		_tick, _lag := s.golem_source(0)
+		_times, _reset := s.golem_times, s.golem_lastReset
 		s.mu.Unlock()
-		return s.golem_appendBaseline(_dst, _st, _tick, _reset), _mask, nil
+		return s.golem_appendBaseline(_dst, _st, _tick, _reset, _times, _lag), _mask, nil
 	}
 {{- end}}
 {{- if HasFixedScalarDelta .}}
@@ -1091,7 +1108,8 @@ func (s *Synced{{.Name}}) Golem_AppendFlushUpdate(_dst []byte, _queued *golem.Di
 {{- end}}
 {{- if .MovementMask}}
 	if _mask & {{.MovementMask}} != 0 {
-		_dst = golem.AppendMovementTime(_dst, s.golem_movementTick, _mask)
+		_tick, _lag := s.golem_source(_mask)
+		_dst = golem.AppendMovementLag(golem.AppendMovementTime(_dst, _tick, _mask), _lag, false)
 	}
 {{- end}}
 	s.mu.Unlock()
@@ -1108,7 +1126,8 @@ func (s *Synced{{.Name}}) Golem_AppendDeltaMask(_dst []byte, _mask uint64) ([]by
 	_dst = s.golem_appendDeltaLocked(_dst, _mask)
 {{- if .MovementMask}}
 	if _mask & {{.MovementMask}} != 0 && s.dirty & {{.MovementMask}} &^ _mask == 0 {
-		_dst = golem.AppendMovementTime(_dst, s.golem_movementTick, _mask)
+		_tick, _lag := s.golem_source(_mask)
+		_dst = golem.AppendMovementLag(golem.AppendMovementTime(_dst, _tick, _mask), _lag, false)
 	}
 {{- end}}
 	s.mu.Unlock()
@@ -1222,7 +1241,11 @@ func (s *Synced{{.Name}}) Golem_AppendMovementFlush(_dst []byte, _queued *golem.
 {{- end}}
 {{- if .MovementMask}}
 	var _sample uint64
-	if _mask & {{.MovementMask}} != 0 { _sample = s.golem_movementTick }
+	if _mask & {{.MovementMask}} != 0 {
+		var _lag uint64
+		_sample, _lag = s.golem_source(_mask)
+		_dst = golem.AppendMovementLag(_dst, _lag, true)
+	}
 {{- end}}
 	s.mu.Unlock()
 	return _dst, _mask, {{if .MovementMask}}_sample, {{end}}nil
@@ -1236,6 +1259,10 @@ func (s *Synced{{.Name}}) Golem_AppendCompactDeltaMask(_dst []byte, _mask uint64
 	}
 	s.mu.Lock()
 	_dst = s.golem_appendCompactDeltaLocked(_dst, _mask)
+{{- if .MovementMask}}
+	_, _lag := s.golem_source(_mask)
+	_dst = golem.AppendMovementLag(_dst, _lag, true)
+{{- end}}
 	s.mu.Unlock()
 	return _dst, nil
 }
@@ -1267,22 +1294,23 @@ func (s *Synced{{.Name}}) Golem_AppendFullUpdate(_dst []byte, _public bool) []by
 	st = {{template "fullStateLiteral" (FullStateProjection . true)}}
 {{- end}}
 {{- if .MovementMask}}
-	_tick := s.golem_movementTick
+	_tick, _lag := s.golem_source(0)
+	_times := s.golem_times
 {{- end}}
 {{- if .MovementMask}}
 	_reset := s.golem_lastReset
 	s.mu.Unlock()
-	return s.golem_appendBaseline(_dst, st, _tick, _reset)
+	return s.golem_appendBaseline(_dst, st, _tick, _reset, _times, _lag)
 }
 
-func (s *Synced{{.Name}}) golem_appendBaseline(_dst []byte, st *{{.Name}}State, _tick, _reset uint64) []byte {
+func (s *Synced{{.Name}}) golem_appendBaseline(_dst []byte, st *{{.Name}}State, _tick, _reset uint64, _times golem.MovementTiming, _lag uint64) []byte {
 {{- else}}
 	s.mu.Unlock()
 {{- end}}
 	_start := len(_dst)
 	_dst = st.golemAppendMarshal(append(_dst, 0, 0))
 {{- if .MovementMask}}
-	return golem.AppendMovementBaseline(pb.PatchFramedHeader(_dst, _start, _golemEntityTag{{.Name}}State), _tick, _reset)
+	return _times.AppendBaseline(pb.PatchFramedHeader(_dst, _start, _golemEntityTag{{.Name}}State), _tick, _reset, _lag)
 {{- else}}
 	return pb.PatchFramedHeader(_dst, _start, _golemEntityTag{{.Name}}State)
 {{- end}}

@@ -29,6 +29,52 @@ type MovementTiming struct {
 	X, Y, Z                  float32
 }
 
+// Source selects the newest included pose tick. The optional lag encodes
+// the older component (low bit 1 for rotation) and its distance in ticks.
+// State-only publications retain their own time but never create pose samples.
+func (m MovementTiming) Source(mask, position, rotation, state uint64) (tick, lag uint64) {
+	if mask == 0 {
+		mask = position | rotation
+	}
+	if mask&position == 0 {
+		if mask&rotation != 0 {
+			return m.Rotation, 0
+		}
+		return state, 0
+	}
+	if mask&rotation == 0 || m.Position == m.Rotation {
+		return m.Position, 0
+	}
+	if m.Position > m.Rotation {
+		return m.Position, (m.Position-m.Rotation)<<1 | 1
+	}
+	return m.Rotation, (m.Rotation - m.Position) << 1
+}
+
+// AppendLag writes an exception only for a mixed-time pose. Compact records
+// carry entity ID in the header, leaving body field 1 available for the lag.
+func AppendLag(dst []byte, lag uint64, compact bool) []byte {
+	if lag == 0 {
+		return dst
+	}
+	if compact {
+		return pb.AppendUint64(append(dst, 8), lag)
+	}
+	return pb.AppendUint64(pb.AppendTag(dst, 2044, 0), lag)
+}
+
+// AppendBaseline preserves a stop through a coalesced restart or full repair.
+func (m MovementTiming) AppendBaseline(dst []byte, tick, reset, lag uint64) []byte {
+	dst = AppendLag(AppendMovementBaseline(dst, tick, reset), lag, false)
+	if m.Stop == 0 {
+		return dst
+	}
+	dst = pb.AppendUint64(pb.AppendTag(dst, 2043, 0), m.Stop)
+	dst = pb.AppendFloat32(pb.AppendTag(dst, 2042, 5), m.X)
+	dst = pb.AppendFloat32(pb.AppendTag(dst, 2041, 5), m.Y)
+	return pb.AppendFloat32(pb.AppendTag(dst, 2040, 5), m.Z)
+}
+
 // MovementPublication identifies generated client flushes independently of
 // live revisions. The barrier changes on a teleport or a translation stop.
 // Both require a reliable full state. Only teleports change the wire reset ID.
@@ -149,12 +195,20 @@ type movementBaseline interface {
 func ReplicationFull(e Entity, public bool) ([]byte, error) {
 	timer, timed := e.(MovementTimer)
 	baseline, paced := e.(movementBaseline)
+	components, split := e.(interface {
+		Golem_MovementComponents() (MovementTiming, uint64)
+	})
 	for range MovementEncodeAttempts {
 		var tick, reset, rev uint64
 		if paced {
 			tick, reset, rev = baseline.Golem_MovementBaseline()
 		} else if timed {
 			tick, rev = timer.Golem_MovementTime(0)
+		}
+		var times MovementTiming
+		var lag uint64
+		if split {
+			times, lag = components.Golem_MovementComponents()
 		}
 		var data []byte
 		var err error
@@ -174,7 +228,7 @@ func ReplicationFull(e Entity, public bool) ([]byte, error) {
 		}
 		if after == rev {
 			// A wrapper may return borrowed, immutable storage.
-			return AppendMovementBaseline(data[:len(data):len(data)], tick, reset), nil
+			return times.AppendBaseline(data[:len(data):len(data)], tick, reset, lag), nil
 		}
 		if !paced {
 			return data, nil

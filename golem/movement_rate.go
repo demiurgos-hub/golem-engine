@@ -15,9 +15,9 @@ var movementResetID atomic.Uint64
 // Zero denotes an entity with no barriers in this session.
 func NextMovementReset() uint64 { return movementResetID.Add(1) }
 
-// AppendMovementBaseline appends network-only full-state metadata for generated encoders.
-func AppendMovementBaseline(data []byte, tick, reset uint64) []byte {
-	return registry.AppendMovementBaseline(data, tick, reset)
+// AppendMovementLag attaches an optional timing exception to a movement delta.
+func AppendMovementLag(dst []byte, lag uint64, compact bool) []byte {
+	return registry.AppendLag(dst, lag, compact)
 }
 
 // MovementSampleDue reports whether generated replication should publish this

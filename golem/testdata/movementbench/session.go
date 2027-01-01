@@ -14,7 +14,6 @@ func (l *Listener) MovementBenchPeer(id int64, timed bool) *Session {
 	s.protocol = newDatagramProtocolState()
 	s.actualTransport = TransportWebTransport
 	s.tickStamps = &l.tickStamp
-	s.movement = timed
 	l.addSession(s)
 	return s
 }

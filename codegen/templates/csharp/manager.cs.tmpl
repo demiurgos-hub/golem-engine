@@ -16,7 +16,7 @@ namespace {{.GoPackage}}
     {
         private readonly Dictionary<long, object> _entities = new Dictionary<long, object>();
         private readonly Dictionary<long, ulong> _lastRevisions = new Dictionary<long, ulong>();
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
         private readonly Dictionary<long, ulong> _movementResets = new Dictionary<long, ulong>();
 {{- end}}
         // Compact records that arrived before their entity's spawn, bounded by MaxHeldCompactUpdates. At the cap,
@@ -89,7 +89,7 @@ namespace {{.GoPackage}}
                 RemoveEntity(id);
             }
             _lastRevisions.Clear();
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
             _movementResets.Clear();
 {{- end}}
             _heldCompact.Clear();
@@ -181,7 +181,7 @@ namespace {{.GoPackage}}
         private void RemoveEntity(long id)
         {
             if (!_entities.TryGetValue(id, out var removed) || !_entities.Remove(id)) return;
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
             _movementResets.Remove(id);
 {{- end}}
             if (removed is IEntityLifecycle lifecycle) lifecycle.OnRemove();

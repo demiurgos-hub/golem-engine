@@ -106,19 +106,11 @@ func (p *datagramProtocolState) encodeEventualItemInto(item eventualDatagramItem
 		packet, off := netwire.PrepareEventualPacket(dst, p.nextPacketSeq, p.recvPackets.Snapshot(), item.token, totalLen)
 		start := off
 		slab := item.slab
-		if item.legacyProjection {
-			for _, sf := range item.slabFrames {
-				n := copy(packet[off:], slab[sf.Off:sf.Off+sf.Len])
-				netwire.SetMovementAge(packet[off:], 0)
-				off += n
-			}
-		} else {
-			for _, sf := range item.slabFrames {
-				off += copy(packet[off:], slab[sf.Off:sf.Off+sf.Len])
-			}
-			if item.timed {
-				netwire.FinishMovementBatch(packet[start:off], uint64(item.batchTick))
-			}
+		for _, sf := range item.slabFrames {
+			off += copy(packet[off:], slab[sf.Off:sf.Off+sf.Len])
+		}
+		if item.timed {
+			netwire.FinishMovementBatch(packet[start:off], uint64(item.batchTick))
 		}
 		p.nextPacketSeq++
 		p.ackDirty = false

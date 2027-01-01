@@ -1091,7 +1091,7 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 		}
 	}()
 
-	timed := s.movementBatch != 0 && s.listener.SessionMovementSamples(sessionID)
+	timed := s.movementBatch != 0
 	budget := golemnet.MovementPayloadBudget(timed)
 	flushPending := func() (bool, error) {
 		if len(pendingChanges) == 0 {

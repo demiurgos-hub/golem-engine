@@ -138,7 +138,7 @@ func TestMovement(t *testing.T) {
 				s.AssignFOI(sess.ID, 1, 16, 2)
 			})
 			ctx := start(t, s)
-			a := connect(t, ctx, cfg.Addr, "?golem_movement=1")
+			a := connect(t, ctx, cfg.Addr, "")
 			if u := next(t, ctx, a, 0); !u.Baseline {
 				t.Fatal(u)
 			}
@@ -157,7 +157,7 @@ func TestMovement(t *testing.T) {
 			if own.yaw != 90 || other.yaw != 90 || own.secret != 99 || other.secret != 0 || other.ChangedMask&8 != 0 {
 				t.Fatalf("owner %+v public %+v", own, other)
 			}
-			if (own.SampleTick != 0) != cfg.SendMovementSamples || (other.SampleTick != 0) != (mode == "stream") || own.Baseline != (own.SampleTick == 0) || other.Baseline != (other.SampleTick == 0) {
+			if (own.SampleTick != 0) != cfg.SendMovementSamples || (other.SampleTick != 0) != cfg.SendMovementSamples || own.Baseline != (own.SampleTick == 0) || other.Baseline != (other.SampleTick == 0) {
 				t.Fatal(own, other)
 			}
 			if mode == "legacy-stream" {
@@ -262,7 +262,7 @@ func TestMovementPlaybackThroughHandoff(t *testing.T) {
 			}
 		}
 	})
-	if err := c.Connect(ctx, gc.ConnectOptions{Transport: gc.TransportWebTransport, URL: "https://" + cfg.Addr + "/wt?golem_movement=1", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}); err != nil {
+	if err := c.Connect(ctx, gc.ConnectOptions{Transport: gc.TransportWebTransport, URL: "https://" + cfg.Addr + "/wt", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}); err != nil {
 		t.Fatal(err)
 	}
 	defer c.Disconnect()
@@ -442,7 +442,7 @@ func TestMovementHandoff(t *testing.T) {
 		}
 	})
 	ctx := start(t, root)
-	view := connect(t, ctx, cfg.Addr, "?golem_movement=1")
+	view := connect(t, ctx, cfg.Addr, "")
 	next(t, ctx, view, 1)
 	move := func(w *golem.Worker, x float32) received {
 		if err := w.Post(func(*golem.Server) { actor.SetPosition(x, 0) }); err != nil {
@@ -451,7 +451,7 @@ func TestMovementHandoff(t *testing.T) {
 		return next(t, ctx, view, x)
 	}
 	first := move(b, 2)
-	late := connect(t, ctx, cfg.Addr, "?golem_movement=1")
+	late := connect(t, ctx, cfg.Addr, "")
 	if u := next(t, ctx, late, 2); !u.Baseline || u.SampleTick != first.SampleTick || u.SampleTick == 0 {
 		t.Fatal("quiet replica", first, u)
 	}
@@ -716,7 +716,7 @@ func TestSnapPlayback(t *testing.T) {
 			}
 			seen <- received{MovementUpdate: u, x: actor.PosX(), yaw: actor.Yaw()}
 		})
-		if err := c.Connect(ctx, gc.ConnectOptions{Transport: gc.TransportWebTransport, URL: "https://" + cfg.Addr + "/wt?golem_movement=1", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}); err != nil {
+		if err := c.Connect(ctx, gc.ConnectOptions{Transport: gc.TransportWebTransport, URL: "https://" + cfg.Addr + "/wt", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}); err != nil {
 			t.Fatal(err)
 		}
 		next(t, ctx, seen, 0)
@@ -1484,7 +1484,7 @@ func TestLiveRateTransports(t *testing.T) {
 	for _, name := range []string{"WebSocket", "WebTransportStream", "WebTransportDatagram", "MixedWrapped"} {
 		t.Run(name, func(t *testing.T) {
 			cfg := config(t)
-			opts := gc.ConnectOptions{Transport: gc.TransportWebTransport, URL: "https://" + cfg.Addr + "/wt?golem_movement=1", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+			opts := gc.ConnectOptions{Transport: gc.TransportWebTransport, URL: "https://" + cfg.Addr + "/wt", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 			if name != "WebTransportDatagram" && name != "MixedWrapped" {
 				cfg.StateUpdateLane = golem.StateUpdateLaneStream
 			}
@@ -1640,7 +1640,7 @@ func TestMovementClientWorkerTeleport(t *testing.T) {
 				seen <- received{MovementUpdate: u, x: e.PosX(), size: len(e.Secret())}
 			}
 		})
-		if err := c.Connect(ctx, gc.ConnectOptions{Transport: gc.TransportWebTransport, URL: "https://" + cfg.Addr + "/wt?golem_movement=1", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}); err != nil {
+		if err := c.Connect(ctx, gc.ConnectOptions{Transport: gc.TransportWebTransport, URL: "https://" + cfg.Addr + "/wt", TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}); err != nil {
 			t.Fatal(err)
 		}
 		defer c.Disconnect()
@@ -2312,7 +2312,8 @@ func requireMovementFull(t *testing.T, peer *golem.Session, e *server.SyncedPace
 		t.Fatal(err)
 	}
 	_, reset, _ := e.Golem_MovementBaseline()
-	want := golem.WrapEntityUpdate(registry.AppendMovementBaseline(raw, tick, reset))
+	times, lag := e.Golem_MovementComponents()
+	want := golem.WrapEntityUpdate(times.AppendBaseline(raw, tick, reset, lag))
 	full := 0
 	n, _, _, _ := peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
 		if bytes.Equal(frame, want) {
@@ -2884,6 +2885,24 @@ func TestIndependentSourceTimes(t *testing.T) {
 	e.SetPosition(2, 2)
 	if times := e.Golem_MovementTiming(); times.Position != 6 || times.Rotation != 5 || times.Stop != 4 || times.X != 1 || times.Y != 2 {
 		t.Fatal(times)
+	}
+	// The latest baseline may cover both the reliable hold and a restart.
+	raw, err := registry.ReplicationFull(e, false)
+	var baseline server.EntityUpdate
+	if err != nil || baseline.Unmarshal(raw) != nil || baseline.StopTick != 4 || baseline.StopX != 1 || baseline.StopY != 2 || baseline.MovementTick != 6 || baseline.MovementLag != 3 || baseline.MovementReset != 0 {
+		t.Fatal(err, baseline)
+	}
+	var roundTrip server.EntityUpdate
+	if roundTrip.Unmarshal(baseline.Marshal()) != nil || roundTrip.StopTick != 4 || roundTrip.StopX != 1 || roundTrip.MovementLag != 3 {
+		t.Fatal(roundTrip)
+	}
+	if raw, err = e.FullUpdate(); err != nil || baseline.Unmarshal(raw) != nil || baseline.MovementTick != 0 || baseline.StopTick != 0 || baseline.MovementLag != 0 {
+		t.Fatal("persistent state contains movement metadata")
+	}
+	e.ForceMovementSample()
+	raw, err = e.FlushUpdate()
+	if err != nil || baseline.Unmarshal(raw) != nil || baseline.MovementTick != 6 || baseline.MovementLag != 3 || baseline.StopTick != 0 {
+		t.Fatal(err, baseline)
 	}
 	e.ResetMovementInterpolation()
 	if times := e.Golem_MovementTiming(); times.Stop != 0 || times.Rotation != 6 {

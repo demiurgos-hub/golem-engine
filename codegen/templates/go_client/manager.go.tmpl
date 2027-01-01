@@ -45,7 +45,7 @@ func (m *EntityManager) OnMovement(fn func(SyncedEntity,MovementUpdate)) { m.onM
 type EntityManager struct {
 	entities      map[int64]SyncedEntity
 	lastRevisions map[int64]uint64
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
 	movementResets map[int64]uint64 // sparse, cleared when the view ends
 {{- end}}
 	heldCompact   map[int64][]{{if .HasMovement}}heldMovement{{else}}[]byte{{end}} // compact records that arrived before their entity's spawn
@@ -123,7 +123,7 @@ func (m *EntityManager) Clear() {
 		m.removeEntity(id)
 	}
 	clear(m.lastRevisions)
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
 	clear(m.movementResets)
 {{- end}}
 	m.dropHeldCompact()
@@ -237,7 +237,7 @@ func (m *EntityManager) removeEntity(id int64) {
 		return
 	}
 	delete(m.entities, id)
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
 	delete(m.movementResets, id)
 {{- end}}
 	if life, ok := removed.(golemclient.EntityLifecycle); ok {

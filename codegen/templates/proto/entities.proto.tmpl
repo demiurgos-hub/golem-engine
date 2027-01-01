@@ -48,8 +48,13 @@ message EntityRemoved {
 message EntityUpdate {
 {{- if $envelopes.Entity.Movement}}
   // Transient network metadata. A zero mask marks a full baseline.
-{{- if $envelopes.Entity.MovementResets}}
+{{- if $envelopes.Entity.Movement}}
   uint64 movement_reset = 2045;
+  uint64 movement_lag = 2044;
+  uint64 stop_tick = 2043;
+  float stop_x = 2042;
+  float stop_y = 2041;
+  float stop_z = 2040;
 {{- end}}
   uint64 movement_mask = 2046;
   uint64 movement_tick = 2047;

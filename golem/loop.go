@@ -3335,7 +3335,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 		}
 
 		isWT := entry.Transport == golemnet.TransportWebTransport
-		maxDatagramPayload := golemnet.MovementPayloadBudget(s.movementBatch != 0 && entry.Session.MovementSamples())
+		maxDatagramPayload := golemnet.MovementPayloadBudget(s.movementBatch != 0)
 		var tracker *eventualStateTracker
 		var outstanding *outstandingMaskIndex
 		if isWT {
