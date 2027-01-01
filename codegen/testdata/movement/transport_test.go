@@ -2329,7 +2329,7 @@ func requireMovementFull(t *testing.T, peer *golem.Session, e *server.SyncedPace
 
 func TestMovementPhysicalSettlement(t *testing.T) {
 	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
-		for _, order := range []string{"coalesced", "early", "changed", "nextPose", "nextPrivate", "secondTeleport", "moveViewer"} {
+		for _, order := range []string{"coalesced", "early", "quiet", "changed", "changedQuiet", "nextPose", "nextPrivate", "secondTeleport", "moveViewer"} {
 			cfg := config(t)
 			cfg.StateUpdateLane = lane
 			root := partition(t, cfg)
@@ -2369,7 +2369,7 @@ func TestMovementPhysicalSettlement(t *testing.T) {
 					a.MovementTestAck(1, 0)
 				}
 			}
-			overtaken := order == "nextPose" || order == "nextPrivate"
+			overtaken := order == "changedQuiet" || order == "nextPose" || order == "nextPrivate"
 			if order != "coalesced" {
 				// Let the source settle after installation but before the destination flush.
 				b.OnTick(func(_ float64, w *golem.Worker) {
@@ -2414,8 +2414,9 @@ func TestMovementPhysicalSettlement(t *testing.T) {
 				continue
 			}
 			next := uint64(4)
-			if overtaken {
-				// Replace the unread health correction in the source inbox.
+			if overtaken || order == "quiet" {
+				// Replace the unread flush in the source inbox. A quiet physics
+				// step must preserve both duplicate suppression and real corrections.
 				step(b, next)
 				next++
 			}

@@ -306,8 +306,9 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 			return nil
 		}
 		if s.clientSequence == prev.clientSequence {
-			// Retain the last immutable delta if the inbox replaces it with a
-			// simulation-only update. Never substitute the live pose in it.
+			// A simulation-only update may replace an unread delta or reset
+			// in the inbox. Preserve the client publication across quiet steps.
+			s.resetFlush = prev.resetFlush
 			s.baseSequence, s.base, s.publicBase = prev.baseSequence, prev.base, prev.publicBase
 			s.publicRevision = prev.publicRevision
 			s.mask, s.publicMask = prev.mask, prev.publicMask
