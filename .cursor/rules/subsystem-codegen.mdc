@@ -1,5 +1,5 @@
 ---
-description: codegen — server-only Worker commands, wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, movement scheduling and coherent pose re-encoding, Go append encoders and generated Worker gameplay and parent snapshot bindings, capture ID helpers and session continuations. Covers generated movement reset IDs.
+description: codegen — server-only Worker commands, wire emitters, the go-server inspector schema descriptor, separate immutable Go content views and finalized bundles, physics writer bindings, templates, integration output ownership and containment, movement scheduling and coherent pose re-encoding, Go append encoders and generated Worker gameplay and parent snapshot bindings, capture ID helpers and session continuations. Covers independent movement timing and translation stops.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -11,7 +11,7 @@ alwaysApply: false
 
 # `codegen`
 
-For rate-enabled types drain the eligible mask under the setter lock in every flush encoder. Retain the latest mutation time. Clear scheduling state in ApplyState. Keep the four rate, force and reset methods opt-in. Explicit masks and full snapshots read current values. Capture the deferred mask at flush. Resolve re-encoded pose fields, revision and time under the setter lock. Reserve spawn request consumption for the registry lifecycle path.
+For movement-enabled types drain the eligible mask under the setter lock in every flush encoder. Retain independent position and rotation ticks plus the last stop anchor. Clear scheduling state in ApplyState. Forces preserve source times. Generate ForceRotationSample only with a rotation binding. Explicit masks and full snapshots read current values. Capture the deferred mask at flush. Resolve re-encoded pose fields, revision and time under the setter lock. Reserve spawn request consumption for the registry lifecycle path.
 
 The generated Go runtime delegates both capture-ID methods to its Server with the baked schema fingerprint. Keep decoded player payloads owned across login relocation, including the rest of the same stream packet. Recheck the generated host consumer with blocks and a changed layout.
 
@@ -81,5 +81,5 @@ Go server templates emit optional direct delta, compact datagram delta (`Golem_A
 
 For schemas with a movement rate, generate movement_reset on EntityUpdate tag 2045. Decode it losslessly in all three managers and signal a snap only when an existing entity changes its reset ID. Store IDs only for visible entities.
 
-Movement timing is transient. Stamp generated changes under the entity lock, include mask and sample tick on network envelopes, and leave persistent FullUpdate and fingerprints unchanged. Recover untimed reliable delta masks from optional field presence. Only notify for movement bits and stop dispatch if a callback clears the manager.
+Movement timing is transient. Stamp generated changes under the entity lock, include mask and sample tick on network envelopes, and leave persistent FullUpdate and fingerprints unchanged. Recover untimed reliable delta masks from optional field presence. Generate OnMovementFrame after application and normalize yaw, Unity Z-X-Y Euler or XYZW quaternion. Only notify for movement bits and stop dispatch if a callback clears the manager.
 For paced types assign a new process-wide ID and revision on each reset request. Keep pending reset poses out of re-encoded deltas, including after OnUpdates. Retain unrelated fields. Capture the full pose, real sample tick and reset ID at one revision. A reset flush always sends a full state, including on the stream. Clear the ID on restoration and preserve it across Worker handoffs.

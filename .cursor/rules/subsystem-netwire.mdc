@@ -1,5 +1,5 @@
 ---
-description: internal/netwire — shared Go wire metadata, codecs, framing, chunk boundaries, ACK windows, and ordered buffering, stream frame budgeting.
+description: internal/netwire — shared Go wire metadata, codecs, framing, chunk boundaries, ACK windows, and ordered buffering, stream frame budgeting. Covers independent movement timing and translation stops.
 globs:
   - internal/netwire/**/*.go
   - golem/net/**/*.go
@@ -21,4 +21,4 @@ This standard-library-only package owns the shared Go wire representation and pu
 
 The single-chunk budget in golem/net/payload.go must conservatively cover both transports and their framing overhead. Mixed, oversized or owner-specific batches require normal validation and chunk accounting.
 
-Timed movement v1 keeps the eventual lane and token. Compact prefixes use big-endian age+1 then length (two bytes each). Zero age code means absent, 65535 means reset. Bit 15 of the first length marks a trailing uint32 batch tick. Other lanes and raw payloads are unchanged.
+Timed movement keeps the eventual lane and token. Compact prefixes use big-endian age+1 then length (two bytes each). Zero age code means absent, 65535 means reset. Bit 15 of the first length marks a trailing uint32 batch tick. Compact body field 1 carries the optional lag (age doubled plus one for older rotation). The entity ID is in the header. Other lanes and raw payloads are unchanged.
