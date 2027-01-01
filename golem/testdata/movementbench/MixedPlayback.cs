@@ -116,13 +116,11 @@ class MixedPlayback
         var scenario = name.Split('-');
         if (scenario[0] == "0" && (stationary != fps || peak != 0)) throw new Exception("unexpected translation");
         if (scenario[1] == "0" && held != fps) throw new Exception("unexpected rotation");
-        if (scenario[2] == "immediate" || scenario[2] == "delayed")
-        {
-            if (scenario[0] != "0" && (stationary != 0 || Math.Abs(peak - 4.7) > 0.0003))
-                throw new Exception($"translation regression {name} {fps} FPS, {stationary} holds, peak {peak}");
-            if (scenario[1] != "0" && held != 0)
-                throw new Exception($"rotation regression {name} {fps} FPS, {held} holds");
-        }
+        // The fixed loss and reordering traces stay within the playback buffer.
+        if (scenario[0] != "0" && (stationary != 0 || !double.IsFinite(peak) || Math.Abs(peak - 4.7) > 0.0003))
+            throw new Exception($"translation regression {name} {fps} FPS, {stationary} holds, peak {peak}");
+        if (scenario[1] != "0" && held != 0)
+            throw new Exception($"rotation regression {name} {fps} FPS, {held} holds");
 #endif
     }
 

@@ -19,6 +19,8 @@ The first four CSV columns contain implementation, rotation format, side and pos
 - `server` — process CPU µs/tick, encoded bytes/s, generated entity size in bytes and allocations/tick.
 - `client` — FPS, thread CPU µs/frame including sample insertion, allocated history bytes/entity, steady-state managed bytes, stationary frames, peak m/s and frames with unchanged rotation.
 
+For the independent histories, every delivery case checks zero steady-state managed allocations and verifies that inactive components stay still. Active translation must have no stationary frames and a peak within 0.0003 m/s of 4.7 m/s. Active rotation must advance every frame. These thresholds apply to the fixture's specific loss and reordering patterns. Longer interruptions can exhaust the playback buffer.
+
 The reordering case delays both delivery and acknowledgement of every twelfth batch by two additional ticks. With three ticks of ordinary feedback delay, tick 13 is acknowledged at tick 16 and tick 12 at tick 17. The generated fixture checks this using actual packet tokens, including zero, one, three and six ticks of feedback delay. Earlier runs scheduled the affected acknowledgements too early.
 
 ### Measured on 2027-01-01 after the recovery fixes
