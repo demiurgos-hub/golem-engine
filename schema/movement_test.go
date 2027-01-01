@@ -29,6 +29,15 @@ func TestMovementSample(t *testing.T) {
 	if _, err := movementMask(e, []string{"yaw"}); err == nil {
 		t.Fatal("private field")
 	}
+	e.UpdateTag = 2044
+	if err := ValidateEnvelopeTags([]EntityData{e}, nil, nil); err != nil {
+		t.Fatal("sampling without a rate must preserve tag 2045", err)
+	}
+	e.MovementReplicationRate = 20
+	if ValidateEnvelopeTags([]EntityData{e}, nil, nil) == nil {
+		t.Fatal("reset envelope collision")
+	}
+	e.MovementReplicationRate = 0
 	e.UpdateTag = 2045
 	if ValidateEnvelopeTags([]EntityData{e}, nil, nil) == nil {
 		t.Fatal("timing envelope collision")

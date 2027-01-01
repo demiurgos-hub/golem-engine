@@ -406,6 +406,16 @@ type SharedData struct {
 // HasMovement reports whether this protocol exposes movement callbacks.
 func (sd SharedData) HasMovement() bool { return hasMovement(sd.Entities) }
 
+// HasMovementResets reports whether generated clients need teleport IDs.
+func (sd SharedData) HasMovementResets() bool {
+	for _, e := range sd.Entities {
+		if e.MovementReplicationRate != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func hasMovement(entities []EntityData) bool {
 	for _, e := range entities {
 		if e.MovementMask != 0 {
