@@ -76,6 +76,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- A physics correction on the stop tick updates the held position. Repeated calls to `StopTranslation()` while stopped no longer send redundant full states. After movement resumes, the server retires the stop coordinates once 16 movement publications have covered the restart.
+
 - A character resuming a turn keeps its last facing through the pause. Go, JavaScript and Unity also preserve independent corrections on partial resets and avoid squeezing several recovered position reports into a single step after a stop.
 
 - A faster rotation stream no longer creates artificial stops in slower position reports. Delayed acknowledgements, full-state repairs and Worker handoffs preserve both source times.

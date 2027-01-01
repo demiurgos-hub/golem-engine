@@ -23,7 +23,7 @@ type movementFlusher interface {
 }
 
 // MovementTiming is transient source history captured with the entity revision.
-// A stop remains available to a coalesced full state after translation resumes.
+// A stop remains available to coalesced full states for a bounded restart window.
 type MovementTiming struct {
 	Position, Rotation, Stop uint64
 	X, Y, Z                  float32
@@ -63,9 +63,15 @@ func AppendLag(dst []byte, lag uint64, compact bool) []byte {
 	return pb.AppendUint64(pb.AppendTag(dst, 2044, 0), lag)
 }
 
-// AppendBaseline preserves a stop through a coalesced restart or full repair.
-func (m MovementTiming) AppendBaseline(dst []byte, tick, reset, lag uint64) []byte {
-	dst = AppendLag(AppendMovementBaseline(dst, tick, reset), lag, false)
+// MovementBaseline captures all full-state timing under the entity's revision lock.
+type MovementBaseline struct {
+	MovementTiming
+	Tick, Reset, Revision, Lag uint64
+}
+
+// AppendTo appends the network metadata for a full state, including recent stops.
+func (m MovementBaseline) AppendTo(dst []byte) []byte {
+	dst = AppendLag(AppendMovementBaseline(dst, m.Tick, m.Reset), m.Lag, false)
 	if m.Stop == 0 {
 		return dst
 	}
@@ -187,7 +193,7 @@ func AppendMovementBaseline(data []byte, tick, reset uint64) []byte {
 }
 
 type movementBaseline interface {
-	Golem_MovementBaseline() (tick, reset, revision uint64)
+	Golem_MovementBaseline() MovementBaseline
 }
 
 // ReplicationFull preserves wrapper overrides and keeps transient timestamps
@@ -195,20 +201,12 @@ type movementBaseline interface {
 func ReplicationFull(e Entity, public bool) ([]byte, error) {
 	timer, timed := e.(MovementTimer)
 	baseline, paced := e.(movementBaseline)
-	components, split := e.(interface {
-		Golem_MovementComponents() (MovementTiming, uint64)
-	})
 	for range MovementEncodeAttempts {
-		var tick, reset, rev uint64
+		var meta MovementBaseline
 		if paced {
-			tick, reset, rev = baseline.Golem_MovementBaseline()
+			meta = baseline.Golem_MovementBaseline()
 		} else if timed {
-			tick, rev = timer.Golem_MovementTime(0)
-		}
-		var times MovementTiming
-		var lag uint64
-		if split {
-			times, lag = components.Golem_MovementComponents()
+			meta.Tick, meta.Revision = timer.Golem_MovementTime(0)
 		}
 		var data []byte
 		var err error
@@ -217,18 +215,18 @@ func ReplicationFull(e Entity, public bool) ([]byte, error) {
 		} else {
 			data, err = e.FullUpdate()
 		}
-		if !paced && tick == 0 || err != nil || len(data) == 0 {
+		if !paced && meta.Tick == 0 || err != nil || len(data) == 0 {
 			return data, err
 		}
 		var after uint64
 		if paced {
-			_, _, after = baseline.Golem_MovementBaseline()
+			after = baseline.Golem_MovementBaseline().Revision
 		} else {
 			_, after = timer.Golem_MovementTime(0)
 		}
-		if after == rev {
+		if after == meta.Revision {
 			// A wrapper may return borrowed, immutable storage.
-			return times.AppendBaseline(data[:len(data):len(data)], tick, reset, lag), nil
+			return meta.AppendTo(data[:len(data):len(data)]), nil
 		}
 		if !paced {
 			return data, nil

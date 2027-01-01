@@ -668,8 +668,8 @@ func TestOrderedSnap(t *testing.T) {
 		step(2, func() { e.SetPosition(1, 0) }, 0, false, false)
 		old := step(3, func() {}, 1, false, false)
 		step(4, func() { e.SetPosition(5, 0); e.ResetMovementInterpolation(); e.SetSecret([]byte{7}) }, 0, true, true)
-		if tick, reset, _ := e.Golem_MovementBaseline(); tick != 4 || reset == 0 {
-			t.Fatal("lost reset time or ID", tick, reset)
+		if meta := e.Golem_MovementBaseline(); meta.Tick != 4 || meta.Reset == 0 {
+			t.Fatal("lost reset time or ID", meta)
 		}
 		s.MovementTestAck(a.ID, old)
 		step(5, func() { e.SetPosition(6, 0); e.ForceMovementSample() }, 0, true, false)
@@ -2299,11 +2299,11 @@ func testMovementCrossing(t *testing.T, cfg golem.ServerConfig, callback bool) {
 
 func requireMovementSnap(t *testing.T, peer *golem.Session, e *server.SyncedPaced) {
 	t.Helper()
-	tick, reset, _ := e.Golem_MovementBaseline()
-	if reset == 0 || tick == 0 {
-		t.Fatal("missing teleport ID or time", reset, tick)
+	meta := e.Golem_MovementBaseline()
+	if meta.Reset == 0 || meta.Tick == 0 {
+		t.Fatal("missing teleport ID or time", meta)
 	}
-	requireMovementFull(t, peer, e, tick)
+	requireMovementFull(t, peer, e, meta.Tick)
 }
 
 func requireMovementFull(t *testing.T, peer *golem.Session, e *server.SyncedPaced, tick uint64) {
@@ -2312,9 +2312,11 @@ func requireMovementFull(t *testing.T, peer *golem.Session, e *server.SyncedPace
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, reset, _ := e.Golem_MovementBaseline()
-	times, lag := e.Golem_MovementComponents()
-	want := golem.WrapEntityUpdate(times.AppendBaseline(raw, tick, reset, lag))
+	meta := e.Golem_MovementBaseline()
+	if meta.Tick != tick {
+		t.Fatal("wrong full state tick", meta.Tick, tick)
+	}
+	want := golem.WrapEntityUpdate(meta.AppendTo(raw))
 	full := 0
 	n, _, _, _ := peer.MovementBenchInspect(func(uint64) {}, nil, nil, func(frame []byte) {
 		if bytes.Equal(frame, want) {
@@ -2507,7 +2509,7 @@ func TestMovementProjectedCallback(t *testing.T) {
 				step(a, 2)
 				step(b, 2)
 				requireMovementSnap(t, peer, e)
-				_, first, _ := e.Golem_MovementBaseline()
+				first := e.Golem_MovementBaseline().Reset
 				b.MovementTestAck(1, 0)
 				step(a, 3)
 				if change == "reset" {
@@ -2519,7 +2521,7 @@ func TestMovementProjectedCallback(t *testing.T) {
 				switch change {
 				case "reset", "resetOvertaken":
 					requireMovementSnap(t, peer, e)
-					if _, second, _ := e.Golem_MovementBaseline(); first == 0 || second <= first {
+					if second := e.Golem_MovementBaseline().Reset; first == 0 || second <= first {
 						t.Fatal("viewer cannot distinguish consecutive resets", first, second)
 					}
 				case "pose":
@@ -2540,18 +2542,20 @@ func TestMovementResetIdentity(t *testing.T) {
 	e := &server.SyncedPaced{}
 	e.SetEntityID(3)
 	e.ResetMovementInterpolation()
-	_, first, rev := e.Golem_MovementBaseline()
+	initial := e.Golem_MovementBaseline()
+	first, rev := initial.Reset, initial.Revision
 	e.ForceMovementSample()
-	if _, next, _ := e.Golem_MovementBaseline(); next != first {
+	if next := e.Golem_MovementBaseline().Reset; next != first {
 		t.Fatal("ordinary force changed the reset ID")
 	}
 	e.ResetMovementInterpolation()
-	_, second, next := e.Golem_MovementBaseline()
+	updated := e.Golem_MovementBaseline()
+	second, next := updated.Reset, updated.Revision
 	if first == 0 || second <= first || next <= rev {
 		t.Fatal("same-position reset reused an ID or revision", first, second, rev, next)
 	}
 	e.ApplyState(&server.PacedState{EntityId: 3})
-	if _, reset, _ := e.Golem_MovementBaseline(); reset != 0 {
+	if reset := e.Golem_MovementBaseline().Reset; reset != 0 {
 		t.Fatal("restored a transient reset")
 	}
 	e.ResetMovementInterpolation()
@@ -2870,21 +2874,21 @@ func TestIndependentSourceTimes(t *testing.T) {
 	e.FlushDelta()
 	e.ForceRotationSample()
 	e.FlushDelta()
-	if times := e.Golem_MovementTiming(); times.Position != 1 || times.Rotation != 2 || e.LastFlushMask() != 4 {
+	if times := e.Golem_MovementBaseline(); times.Position != 1 || times.Rotation != 2 || e.LastFlushMask() != 4 {
 		t.Fatal(times, e.LastFlushMask())
 	}
 	s.MovementTestClock(4)
 	e.StopTranslation()
 	e.FlushDelta()
 	_, barrier, reliable := e.Golem_MovementPublication()
-	if _, reset, _ := e.Golem_MovementBaseline(); !reliable || barrier == 0 || reset != 0 {
+	if reset := e.Golem_MovementBaseline().Reset; !reliable || barrier == 0 || reset != 0 {
 		t.Fatal("stop confused with teleport")
 	}
 	s.MovementTestClock(5)
 	e.SetYaw(90)
 	s.MovementTestClock(6)
 	e.SetPosition(2, 2)
-	if times := e.Golem_MovementTiming(); times.Position != 6 || times.Rotation != 5 || times.Stop != 4 || times.X != 1 || times.Y != 2 {
+	if times := e.Golem_MovementBaseline(); times.Position != 6 || times.Rotation != 5 || times.Stop != 4 || times.X != 1 || times.Y != 2 {
 		t.Fatal(times)
 	}
 	// The latest baseline may cover both the reliable hold and a restart.
@@ -2906,7 +2910,7 @@ func TestIndependentSourceTimes(t *testing.T) {
 		t.Fatal(err, baseline)
 	}
 	e.ResetMovementInterpolation()
-	if times := e.Golem_MovementTiming(); times.Stop != 0 || times.Rotation != 6 {
+	if times := e.Golem_MovementBaseline(); times.Stop != 0 || times.Rotation != 6 {
 		t.Fatal(times)
 	}
 }
@@ -3055,4 +3059,170 @@ func TestWorkerCoalescedStopAndRestart(t *testing.T) {
 	if err := u.Unmarshal(raw); err != nil || incremental || u.MovementReset != 0 || u.StopTick != 2 || u.StopX != -2 || u.MovementTick != 3 {
 		t.Fatalf("missed ordered hold, incremental %v, %v %+v", incremental, err, u)
 	}
+}
+
+func TestStopReadbackPlayback(t *testing.T) {
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
+		cfg := config(t)
+		cfg.StateUpdateLane = lane
+		srv, _ := server.NewServer(cfg)
+		peer := srv.MovementTestPeer(1)
+		e := new(server.SyncedPaced)
+		e.SetEntityID(3)
+		if err := srv.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		e.SetMovementReplicationRate(60)
+		manager := client.NewEntityManager()
+		var history gc.MovementInterpolator
+		var clock gc.PlaybackClock
+		var last gc.MovementFrame
+		manager.OnMovementFrame(func(_ client.SyncedEntity, f client.MovementFrame) {
+			last = f
+			if !clock.ApplyFrame(&history, f, 60, float64(f.BatchTick)*1000/60) {
+				t.Fatal("rejected", f)
+			}
+		})
+		flush := func(tick uint64) {
+			t.Helper()
+			if err := srv.MovementTestFlush(); err != nil {
+				t.Fatal(err)
+			}
+			peer.MovementBenchInspect(func(token uint64) {
+				srv.MovementTestDelivered(peer.ID, token)
+			}, nil, manager.ApplyTimedCompactUpdate, func(frame []byte) {
+				if frame[0] != 10 {
+					return
+				}
+				_, n := binary.Uvarint(frame[1:])
+				var u client.EntityUpdate
+				if err := u.Unmarshal(frame[1+n:]); err != nil {
+					t.Fatal(err)
+				}
+				manager.ApplyTimedUpdate(&u, tick)
+			})
+		}
+		srv.MovementTestClock(1)
+		e.SetPosition(1, 0)
+		e.SetYaw(10)
+		flush(1)
+		srv.MovementTestClock(4)
+		e.SetPosition(2, 0)
+		flush(4)
+		srv.MovementTestClock(7)
+		e.StopTranslation()
+		// Collision readback uses the ordinary position writer after OnTick.
+		var writer registry.PositionWriter = e
+		writer.SetPosition(2.5, 1)
+		flush(7)
+		if !last.Baseline || last.StopTick != 7 || last.PositionTick != 7 || last.StopX != 2.5 || last.StopY != 1 {
+			t.Fatalf("lane %v lost corrected stop: %+v", lane, last)
+		}
+		if p, ok := history.Sample(140); !ok || p.X != 2.5 || p.Y != 1 {
+			t.Fatal("extrapolated through stop", p)
+		}
+		seq, barrier, _ := e.Golem_MovementPublication()
+		rev := e.StateRevision()
+		srv.MovementTestClock(10)
+		e.StopTranslation()
+		flush(10)
+		if next, id, _ := e.Golem_MovementPublication(); seq != next || id != barrier || e.StateRevision() != rev {
+			t.Fatal("idle stop generated another publication", seq, next, barrier, id)
+		}
+		srv.MovementTestClock(12)
+		e.SetYaw(60)
+		flush(12)
+		if p, ok := history.Sample(200); !ok || p.X != 2.5 || p.Y != 1 || math.Abs(p.QY-.5) > 1e-8 {
+			t.Fatal("turning during a hold", p, last)
+		}
+		srv.MovementTestClock(16)
+		e.SetPosition(3, 1)
+		flush(16)
+		if p, ok := history.Sample(16 * (1000.0 / 60)); !ok || math.Abs(p.X-3) > 1e-8 {
+			t.Fatal("restart", p, last)
+		}
+		srv.MovementTestClock(17)
+		e.StopTranslation()
+		flush(17)
+		if _, id, _ := e.Golem_MovementPublication(); id == barrier || last.StopTick != 17 {
+			t.Fatal("missing second stop", last)
+		}
+	}
+}
+
+func TestStopLifetime(t *testing.T) {
+	for _, timed := range []bool{false, true} {
+		cfg := config(t)
+		cfg.SendMovementSamples = timed
+		srv, _ := server.NewServer(cfg)
+		e := new(server.SyncedPaced)
+		if err := srv.CreateEntity(e); err != nil {
+			t.Fatal(err)
+		}
+		srv.MovementTestClock(1)
+		e.StopTranslation()
+		e.FlushDelta()
+		rev := e.StateRevision()
+		for tick := uint64(2); tick <= 30; tick++ {
+			srv.MovementTestClock(tick)
+			e.StopTranslation()
+		}
+		if e.StateRevision() != rev {
+			t.Fatal("repeated stops advanced revision", timed)
+		}
+		e.SetPosition(3, 4)
+		e.StopTranslation()
+		if e.StateRevision() != rev+2 {
+			t.Fatal("stop after real motion was skipped", timed)
+		}
+		e.ResetMovementInterpolation()
+		rev = e.StateRevision()
+		e.StopTranslation()
+		if e.StateRevision() != rev+1 {
+			t.Fatal("stop after teleport was skipped", timed)
+		}
+	}
+}
+
+func TestStopAnchorRetiresAfterRestart(t *testing.T) {
+	srv, _ := server.NewServer(config(t))
+	e := new(server.SyncedPaced)
+	if err := srv.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	srv.MovementTestClock(1)
+	e.SetPosition(2, 3)
+	e.StopTranslation()
+	e.FlushDelta()
+	_, barrier, _ := e.Golem_MovementPublication()
+	check := func(stop uint64) {
+		t.Helper()
+		var u server.EntityUpdate
+		raw, err := registry.ReplicationFull(e, false)
+		if err != nil || u.Unmarshal(raw) != nil || u.StopTick != stop || u.MovementReset != 0 {
+			t.Fatal(err, u)
+		}
+		if _, id, _ := e.Golem_MovementPublication(); id != barrier {
+			t.Fatal("barrier changed")
+		}
+	}
+	for tick := uint64(2); tick <= 32; tick++ {
+		srv.MovementTestClock(tick)
+		e.SetYaw(float32(tick))
+		e.ForceRotationSample()
+		e.FlushDelta()
+	}
+	check(1)
+	srv.MovementTestClock(500)
+	e.SetPosition(3, 3)
+	e.ForceMovementSample()
+	e.FlushDelta()
+	check(1)
+	for tick := uint64(501); tick <= 520; tick++ {
+		srv.MovementTestClock(tick)
+		e.SetPosition(float32(tick), 3)
+		e.ForceMovementSample()
+		e.FlushDelta()
+	}
+	check(0)
 }

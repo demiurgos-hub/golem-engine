@@ -11,7 +11,7 @@ alwaysApply: false
 
 # `codegen`
 
-For movement-enabled types drain the eligible mask under the setter lock in every flush encoder. Retain independent position and rotation ticks plus the last stop anchor. Clear scheduling state in ApplyState. Forces preserve source times. Generate ForceRotationSample only with a rotation binding. Explicit masks and full snapshots read current values. Capture the deferred mask at flush. Resolve re-encoded pose fields, revision and time under the setter lock. Reserve spawn request consumption for the registry lifecycle path.
+For movement-enabled types drain the eligible mask under the setter lock in every flush encoder. Retain independent position and rotation ticks. Same-tick corrections update the held position. Deduplicate active stops. Preserve the anchor through 16 movement publications starting with the first published restart, then retire it on the next movement change. Clear scheduling state in ApplyState. Forces preserve source times. Generate ForceRotationSample only with a rotation binding. Explicit masks and full snapshots read current values. Capture the deferred mask at flush. Resolve re-encoded pose fields, revision and time under the setter lock. Reserve spawn request consumption for the registry lifecycle path.
 
 The generated Go runtime delegates both capture-ID methods to its Server with the baked schema fingerprint. Keep decoded player payloads owned across login relocation, including the rest of the same stream packet. Recheck the generated host consumer with blocks and a changed layout.
 

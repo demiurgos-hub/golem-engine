@@ -9,6 +9,9 @@ import (
 // MovementTiming carries independent source times and the last translation hold.
 type MovementTiming = registry.MovementTiming
 
+// MovementBaseline records full-state timing and its matching entity revision.
+type MovementBaseline = registry.MovementBaseline
+
 var movementResetID atomic.Uint64
 
 // NextMovementReset allocates a process-wide ordered movement barrier ID for generated entities.
