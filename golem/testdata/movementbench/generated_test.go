@@ -419,6 +419,109 @@ func TestMovementBenchDelivery(t *testing.T) {
 	}
 }
 
+func resetInterpolation(e *SyncedMover) {
+	// This fixture also compiles against bindings generated without a rate.
+	any(e).(interface{ ResetMovementInterpolation() }).ResetMovementInterpolation()
+}
+
+// BenchmarkMovementTeleport isolates reliable reset delivery to a shared audience.
+// The baseline world is stationary and all peers immediately acknowledge each batch.
+func BenchmarkMovementTeleport(b *testing.B) {
+	if !paced || hasPadding {
+		b.Skip("requires paced scalar bindings")
+	}
+	const peers = 64
+	for _, group := range []int{1, 64} {
+		b.Run(fmt.Sprintf("%dteleports", group), func(b *testing.B) {
+			d, movers := benchAudience(b, 2048, "direct", 0, 0, peers)
+			d.Report(60, func() {})
+			tick := 0
+			move := func() {
+				tick++
+				x := 1 + float32(tick%64)/64
+				for _, e := range movers[:group] {
+					e.SetPosition3D(x, x, x)
+					resetInterpolation(e)
+				}
+			}
+			for range 32 {
+				d.Report(60, move)
+			}
+			var size, frames int
+			d.Reliable = func(frame []byte) {
+				if frame[0] == 10 {
+					size += len(frame)
+					frames++
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if n, _ := d.Report(60, move); n != 0 {
+					b.Fatalf("unexpected datagrams: %d", n)
+				}
+			}
+			b.StopTimer()
+			if frames != b.N*group*peers {
+				b.Fatalf("received %d full states", frames)
+			}
+			b.ReportMetric(float64(size)/float64(frames), "B/reset/peer")
+		})
+	}
+}
+
+// Even after a teleport the ordinary compact format and cadence must be
+// identical to a world that took the same steps without a reset.
+func TestMovementBenchAfterTeleport(t *testing.T) {
+	if !paced || hasPadding {
+		t.Skip("requires paced scalar bindings")
+	}
+	const n, peers, delay = 60, 4, 6
+	for _, path := range []string{"direct", "wrapped", "neighbor"} {
+		var reference [60]int
+		for _, reset := range []bool{false, true} {
+			d, movers := benchWorld(t, n, path, delay, 0)
+			var counts deliveryCounts
+			d.Record, d.Reliable, d.Reorder = counts.record, counts.reliable, true
+			step := func(tick int) int {
+				packets, size := d.Report(60, func() {
+					x := 1 + float32(tick%64)/64
+					for _, e := range movers {
+						e.SetPosition3D(x, x, x)
+						e.SetYaw(x)
+						e.SetHealth(x)
+						if reset && tick == 12 {
+							resetInterpolation(e)
+						}
+					}
+				})
+				if reset && tick >= 12 && tick < 12+delay && packets != 0 {
+					t.Fatalf("%s tick %d sent %d packets before the reset receipt", path, tick, packets)
+				}
+				return size
+			}
+			for tick := range 36 {
+				step(tick)
+			}
+			if reset && d.RefreshACKs < peers {
+				t.Fatal(path, "missing reset receipts")
+			}
+			counts = deliveryCounts{}
+			for tick := range reference {
+				size := step(36 + tick)
+				if !reset {
+					reference[tick] = size
+				} else if size != reference[tick] {
+					t.Fatalf("%s tick %d: %d bytes after reset, expected %d", path, tick, size, reference[tick])
+				}
+			}
+			if counts.poses != 20*n*peers || counts.health != 60*n*peers || counts.stream != 0 {
+				t.Fatal(path, reset, counts)
+			}
+		}
+	}
+}
+
 func BenchmarkMovementDelivery(b *testing.B) {
 	if !paced || hasPadding {
 		b.Skip("requires paced scalar bindings")

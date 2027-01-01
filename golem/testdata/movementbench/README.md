@@ -220,7 +220,7 @@ All movers change XYZ, yaw and a float health field on every tick. The measureme
 
 At 20 Hz the movement count fell by two thirds and combined bytes fell by 38%. Every recipient still needs health and feedback processing at 60 Hz. Direct p95 latency was 9.40 ms at three ticks and 16.40 ms at six. Wrapped and neighbouring p95 reached 36.23 and 26.75 ms at six ticks, above the 16.67 ms tick budget. WSL2 timing is noisy. These measurements describe this workload only.
 
-At 20 Hz with six ticks of feedback delay the first peer retained 372,736 bytes of token and field arrays, compared with 174,080 at three ticks. This excludes map and transport overhead. The direct, wrapped and neighbouring cases allocated 65 B, 157,540 B and 1,342,829 B per tick respectively, with 3, 4,112 and 4,155 allocations. Deferred masks are shared across recipients. Sparse reset history uses two uint64 values per affected viewer and entity plus map storage.
+At 20 Hz with six ticks of feedback delay the first peer retained 372,736 bytes of token and field arrays, compared with 174,080 at three ticks. This excludes map and transport overhead. The direct, wrapped and neighbouring cases allocated 65 B, 157,540 B and 1,342,829 B per tick respectively, with 3, 4,112 and 4,155 allocations. Deferred masks are shared across recipients. That review build also stored two uint64 values per affected viewer and entity plus map storage. The teleport ID implementation below removes that server-side history.
 
 Across all five rates the reordered direct trials and seeded 1% loss runs on direct and neighbouring paths kept the same pose and health counts. No reliable entity fallback was needed in these steady-state workloads. At 20 Hz with six-tick feedback delay, direct p95 was 14.42 ms with reordering and 23.86 ms with loss. Newer samples can already cover reported losses on a continuous path. Separate tests exercise immediate recipient-specific recovery, reliable snaps and loss of the final pose.
 
@@ -231,3 +231,23 @@ A confirming run of the 20 Hz, six-tick cases after the group-reset indexing cha
 Both builds used the same fixture in `timed` mode with no rate declaration. Against `50be9110`, four alternating 120-tick pairs at 2,048 movers and 64 observers preserved packet sizes, counts and allocations. Median CPU varied from 2.16 to 2.83 ms per direct tick and 23.69 to 25.62 ms per wrapped tick between builds. Short timings varied markedly with host load.
 
 To check the direct difference, 12 alternating 300-tick pairs of the large direct case measured median CPU of 2.28 ms before and 2.13 ms after. For the wrapped case, 12 alternating 1,800-tick pairs with 200 movers and four observers measured 116 and 122 µs, a median within-pair change of −0.2%. These trials did not establish a repeatable default-path regression. The large wrapped case remains dominated by slab growth and needs native Linux qualification for finer comparisons.
+
+### Teleport IDs and reliable delivery
+
+The same generated 3D fixture ran against `28f1b1d3` and the teleport ID implementation on Ubuntu 26.04, Linux 6.18.33.2 under WSL2, Go 1.26.12, Intel Core Ultra 9 275HX. The server simulated 60 steps per second. Each of 64 in-memory WebTransport peers saw all 2,048 entities. The benchmark excludes socket I/O, QUIC headers and rendering.
+
+```sh
+taskset -c 2 "$out/paced.test" -test.run='^TestMovementBenchAfterTeleport$' \
+    -test.bench='^BenchmarkMovementTeleport$' -test.cpu=1 -test.benchmem -test.benchtime=120x
+```
+
+The teleport benchmark warms up for 32 steps, then repeatedly teleports the same group each tick with immediate receipts. Other entities stand still. Three runs per build gave the following allocation counts and average reliable entity frame sizes. Frames exclude the receipt marker and clock messages. Wall times varied substantially under WSL2.
+
+| Teleports per tick | Previous bytes/reset/peer | New bytes/reset/peer | Previous allocations/tick | New allocations/tick | Previous allocated bytes/tick | New allocated bytes/tick |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 28 | 34.70 | 6 | 3 | 296 | 88 |
+| 64 | 28 | 35.22 | 258 | 66 | 16,424 | 3,112 |
+
+The extra bytes include the original source tick and the reset ID. Both use variable-length integers. WebSocket teleports can cost more because a full state replaces a delta, with a size that depends on the entity schema. Subsequent full states keep the ID. The generated mover shrank from 152 to 144 bytes.
+
+In `BenchmarkMovementRate`, 300 direct ticks at each of 10, 15, 20, 30 and 60 Hz matched the previous build in payload, packet counts and allocations (40 B and two allocations per tick). At 20 Hz the payload was 1,350,160 B/s per peer. `TestMovementBenchAfterTeleport` separately compares packet sizes tick by tick after a reset against a control without resets, including continuous health changes, delayed receipts and reordered feedback. Direct, wrapped and neighbouring Worker cases resumed 20 Hz movement and 60 Hz health without additional reliable entity frames.

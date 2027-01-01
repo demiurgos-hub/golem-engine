@@ -908,6 +908,21 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 		if ch.public && !entityIsOwnerScoped(e) {
 			return eventualStateFrame{}, true, fmt.Errorf("public full for eventual entity %d: missing OwnerScopedEntity", ch.id)
 		}
+		// The default wrapper copies into an owned stream frame. Reuse the
+		// unoccupied tail of the tick buffer for the timed full state without
+		// overwriting compact records still referenced by earlier recipients.
+		if cache != nil && s.listener.UsesDefaultEntityWrapper() {
+			if a, ok := e.(interface {
+				fullAppender
+				scheduledMovement
+			}); ok && a.Golem_DirectFlushSelf() == any(e) {
+				start := len(cache.compactBuf)
+				buf := a.Golem_AppendFullUpdate(cache.compactBuf, ch.public)
+				frame := WrapEntityUpdate(buf[start:])
+				cache.compactBuf = buf[:start]
+				return eventualStateFrame{stream: frame}, true, nil
+			}
+		}
 		data, err := fullUpdateForView(e, recipientView(ch.public))
 		if err != nil {
 			return eventualStateFrame{}, true, fmt.Errorf("full update for eventual entity %d: %w", ch.id, err)
