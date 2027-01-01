@@ -22,13 +22,15 @@ test("shared movement and playback trace", () => {
         }) }), 1000, +z));
         near(c.delayMs,w);
         break;
+      case "stale-frame":
       case "frame": {
         const f = new MovementFrame();
         f.sampleTick = +time; f.changedMask = BigInt(z);
         f.stopTick = +extra[0]; f.stopX = +extra[1]; f.baseline = !!+extra[2];
         f.select(1n, 2n, +w);
         f.pose.x = +x; f.yaw(+v);
-        c.applyFrame(m, f, 1000, +time);
+        if (extra.length > 3) { f.pose.hasVelocity = true; f.pose.vx = +extra[3]; }
+        assert.equal(c.applyFrame(m, f, 1000, +time), op === "frame", line);
         break;
       }
       case "euler": {
@@ -60,5 +62,15 @@ test("shared movement and playback trace", () => {
       case "advance": near(c.advance(+time),x); break;
       default: assert.fail(line);
     }
+  }
+});
+
+test("invalid lag leaves both source ticks intact", () => {
+  const frame = new MovementFrame();
+  frame.sampleTick = 200;
+  for (const lag of [NaN, Infinity, -1, 0.5, 402]) {
+    frame.select(1n, 2n, lag);
+    assert.equal(frame.positionTick, 200);
+    assert.equal(frame.rotationTick, 200);
   }
 });

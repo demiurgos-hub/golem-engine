@@ -147,7 +147,7 @@ namespace GolemEngine.Unity
         private readonly RotationKey[] _rotations = new RotationKey[16];
         private int _rotFirst, _rotCount;
         private MovementSample _rotCorrection;
-        private bool _rotCorrecting;
+        private bool _rotCorrecting, _rotRendered;
         private double _holdingFrom;
         private int _first, _count;
         private MovementSample _last, _correction;
@@ -157,7 +157,7 @@ namespace GolemEngine.Unity
         {
             _rotFirst = _rotCount = _first = _count = 0;
             _holdingFrom = 0;
-            _rotCorrecting = false;
+            _rotCorrecting = _rotRendered = false;
             _rendered = _correcting = false;
         }
 
@@ -208,7 +208,7 @@ namespace GolemEngine.Unity
             if (f.HasPosition)
             {
                 if (f.StopTick > 0 && f.StopTick < f.PositionTick && _count > 0 && f.StopTick * scale >= At(_count - 1).TimeMs)
-                    ApplyPosition(new MovementSample { TimeMs = f.StopTick * scale, X = f.StopX, Y = f.StopY, Z = f.StopZ },
+                    ApplyPosition(new MovementSample { TimeMs = f.StopTick * scale, X = f.StopX, Y = f.StopY, Z = f.StopZ, HasVelocity = true },
                         true, serverMs, clock, true);
                 s.TimeMs = f.PositionTick * scale;
                 if (s.TimeMs != 0 || _count == 0 || f.SampleTick == 0)
@@ -216,7 +216,7 @@ namespace GolemEngine.Unity
             }
             if (f.HasRotation)
             {
-                if (f.SampleTick == 0) { _rotFirst = _rotCount = 0; _rotCorrecting = false; }
+                if (f.SampleTick == 0) { _rotFirst = _rotCount = 0; _rotCorrecting = _rotRendered = false; }
                 s.TimeMs = f.RotationTick * scale;
                 if (s.TimeMs != 0 || _rotCount == 0 || f.SampleTick == 0)
                     accepted |= Turn(s, clock, f.Baseline, serverMs);
@@ -229,7 +229,10 @@ namespace GolemEngine.Unity
             if (!Valid(s) || s.TimeMs < 0) return false;
             if (s.TimeMs == 0)
             {
-                Seed(s, 0, true);
+                _count = _first = 0;
+                _holdingFrom = 0;
+                _correcting = _rendered = false;
+                Seed(s, 0);
                 return true;
             }
             bool fresh = true;
@@ -240,41 +243,52 @@ namespace GolemEngine.Unity
                 double interval = clock.Interval;
                 // Keep the rendered frame for correction if the first timed step is late.
                 if (prev.TimeMs == 0) prev.TimeMs = s.TimeMs - interval;
-                else if (prev.Stop && s.TimeMs - prev.TimeMs > interval)
-                {
-                    var anchor = prev.Sample();
-                    anchor.TimeMs = s.TimeMs - interval;
-                    Insert(anchor);
-                }
-                else if (s.TimeMs - prev.TimeMs > Math.Max(170, 3 * interval + 1) && IdleRestart(s, interval))
-                    Seed(prev.Sample(), s.TimeMs - interval, false);
+                else if (s.TimeMs - prev.TimeMs > interval &&
+                    (prev.Stop || s.TimeMs - prev.TimeMs > Math.Max(170, 3 * interval + 1)) && IdleRestart(s, interval, baseline))
+                    Seed(prev.Sample(), s.TimeMs - interval);
             }
             if (!Insert(s, stop)) return false;
             if (fresh && !baseline) clock.Observe(s.TimeMs, serverMs);
             return true;
         }
 
-        // Keep the full span if the displacement exceeds two known steps.
-        private bool IdleRestart(in MovementSample s, double interval)
+        // A stop has a zero tangent. Check the last moving segment before
+        // compressing a recovery pose into a single restart step.
+        private bool IdleRestart(in MovementSample s, double interval, bool baseline)
         {
             var p = Endpoint(_count - 1);
             double speed2 = p.VX*p.VX + p.VY*p.VY + p.VZ*p.VZ;
             if (s.HasVelocity) speed2 = Math.Max(speed2, s.VX*s.VX + s.VY*s.VY + s.VZ*s.VZ);
             double dx = s.X - p.X, dy = s.Y - p.Y, dz = s.Z - p.Z, span = 2 * interval / 1000;
-            return speed2 == 0 || dx*dx + dy*dy + dz*dz <= speed2 * span * span;
+            if (At(_count - 1).Stop)
+            {
+                span = 1.25 * interval / 1000;
+                for (int i = _count - 1; i > 0 && speed2 == 0; i--)
+                {
+                    ref var a = ref At(i - 1);
+                    ref var b = ref At(i);
+                    if (a.Stop) break;
+                    double x = b.X - a.X, y = b.Y - a.Y, z = b.Z - a.Z;
+                    double scale = 1000 / (b.TimeMs - a.TimeMs);
+                    speed2 = (x*x + y*y + z*z) * scale * scale;
+                }
+            }
+            // An isolated repair gives no evidence that the whole gap was idle.
+            if (speed2 == 0) return !baseline;
+            return dx*dx + dy*dy + dz*dz <= speed2 * span * span;
         }
 
-        private void Seed(MovementSample s, double time, bool reset)
+        private void Seed(MovementSample s, double time)
         {
-            if (reset) { _count = _first = 0; _correcting = _rendered = false; }
             s.TimeMs = time;
             s.HasVelocity = true;
             s.VX = s.VY = s.VZ = 0;
             Insert(s);
         }
 
-        /// <summary>Copy an authoritative sample. Same-time writes replace the endpoint.</summary>
-        public bool Push(MovementSample s) => Valid(s) && Insert(s) && Turn(s, null, true, 0);
+        /// <summary>Reject poses older than either track without changing either endpoint.</summary>
+        public bool Push(MovementSample s) => Valid(s) && (_rotCount == 0 || s.TimeMs >= Rot(_rotCount - 1).TimeMs) &&
+            Insert(s) && Turn(s, null, true, 0);
 
         private bool Insert(MovementSample s, bool stop = false)
         {
@@ -362,6 +376,12 @@ namespace GolemEngine.Unity
 
         private ref RotationKey Rot(int i) => ref _rotations[(_rotFirst + i) & 15];
 
+        private void AdvanceRotation()
+        {
+            if (_rotCount == 16) _rotFirst = (_rotFirst + 1) & 15;
+            else _rotCount++;
+        }
+
         private bool Turn(MovementSample s, PlaybackClock clock, bool baseline, double serverMs)
         {
             Normalize(ref s);
@@ -373,17 +393,32 @@ namespace GolemEngine.Unity
                 fresh = s.TimeMs > prev.TimeMs;
                 if (!fresh && ((prev.X == s.QX && prev.Y == s.QY && prev.Z == s.QZ && prev.W == s.QW) ||
                     (prev.X == -s.QX && prev.Y == -s.QY && prev.Z == -s.QZ && prev.W == -s.QW))) return true;
-                if (clock != null && fresh && (prev.TimeMs == 0 || s.TimeMs - prev.TimeMs > Math.Max(170, 3 * clock.Interval + 1)))
-                    prev.TimeMs = s.TimeMs - clock.Interval;
+                if (clock != null && fresh)
+                {
+                    double interval = clock.Interval;
+                    if (prev.TimeMs == 0) prev.TimeMs = s.TimeMs - interval;
+                    else if (s.TimeMs - prev.TimeMs > Math.Max(170, 3 * interval + 1))
+                    {
+                        // A new hold preserves the endpoint of the completed turn.
+                        if (_rotCount > 1)
+                        {
+                            double gap = prev.TimeMs - Rot(_rotCount - 2).TimeMs;
+                            if (gap <= 3 * interval + 1) interval = Math.Max(interval, gap);
+                        }
+                        var hold = prev;
+                        hold.TimeMs = s.TimeMs - interval;
+                        AdvanceRotation();
+                        Rot(_rotCount - 1) = hold;
+                    }
+                }
             }
             if (fresh)
             {
-                if (_rotCount == 16) _rotFirst = (_rotFirst + 1) & 15;
-                else _rotCount++;
+                AdvanceRotation();
                 if (!baseline) clock?.ObserveRotation(s.TimeMs, serverMs);
             }
             Rot(_rotCount - 1) = new RotationKey { TimeMs = s.TimeMs, X = s.QX, Y = s.QY, Z = s.QZ, W = s.QW };
-            if (_rendered && !(clock != null && s.TimeMs == 0) && (_rotCount == 1 || _last.TimeMs > Rot(_rotCount - 2).TimeMs))
+            if (_rotRendered && (_rotCount == 1 || _last.TimeMs > Rot(_rotCount - 2).TimeMs))
             {
                 _rotCorrection.TimeMs = _last.TimeMs;
                 MovementSample actual = default;
@@ -445,7 +480,8 @@ namespace GolemEngine.Unity
                 }
             }
             _last = pose;
-            _rendered = true;
+            _rendered = _count != 0;
+            _rotRendered = _rotCount != 0;
             return true;
         }
     }

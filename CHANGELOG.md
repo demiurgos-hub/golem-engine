@@ -76,6 +76,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- A character resuming a turn keeps its last facing through the pause. Go, JavaScript and Unity also preserve independent corrections on partial resets and avoid squeezing several recovered position reports into a single step after a stop.
+
 - A faster rotation stream no longer creates artificial stops in slower position reports. Delayed acknowledgements, full-state repairs and Worker handoffs preserve both source times.
 
 - Teleports now honor custom `FullUpdate` methods on wrapped entities over WebSocket and WebTransport streams.

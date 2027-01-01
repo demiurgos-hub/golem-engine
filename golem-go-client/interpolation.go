@@ -140,7 +140,7 @@ func (c *PlaybackClock) ApplyFrame(m *MovementInterpolator, f MovementFrame, tic
 	}
 	if f.HasRotation {
 		if f.SampleTick == 0 {
-			m.rotFirst, m.rotCount, m.rotCorrecting = 0, 0, false
+			m.rotFirst, m.rotCount, m.rotCorrecting, m.rotRendered = 0, 0, false, false
 		}
 		s.TimeMs = float64(f.RotationTick) * scale
 		if s.TimeMs != 0 || m.rotCount == 0 || f.SampleTick == 0 {
@@ -155,8 +155,9 @@ func (c *PlaybackClock) applyPosition(m *MovementInterpolator, s MovementSample,
 		return false
 	}
 	if s.TimeMs == 0 {
-		m.first, m.count, m.correcting = 0, 0, false
-		m.seed(s, 0, true)
+		m.first, m.count, m.holdingFrom = 0, 0, 0
+		m.correcting, m.rendered = false, false
+		m.seed(s, 0)
 		return true
 	}
 	fresh := true
@@ -168,12 +169,8 @@ func (c *PlaybackClock) applyPosition(m *MovementInterpolator, s MovementSample,
 			// Retime the stationary pose in place so a late first step can
 			// still correct against the last rendered frame.
 			prev.TimeMs = s.TimeMs - interval
-		} else if prev.stop && s.TimeMs-prev.TimeMs > interval {
-			anchor := prev.sample()
-			anchor.TimeMs = s.TimeMs - interval
-			m.insert(anchor, false)
-		} else if s.TimeMs-prev.TimeMs > max(170, 3*interval+1) && m.idleRestart(s, interval) {
-			m.seed(prev.sample(), s.TimeMs-interval, false)
+		} else if gap := s.TimeMs - prev.TimeMs; gap > interval && (prev.stop || gap > max(170, 3*interval+1)) && m.idleRestart(s, interval, baseline) {
+			m.seed(prev.sample(), s.TimeMs-interval)
 		}
 	}
 	if !m.insert(s, stop) {
@@ -185,18 +182,15 @@ func (c *PlaybackClock) applyPosition(m *MovementInterpolator, s MovementSample,
 	return true
 }
 
-func (m *MovementInterpolator) seed(s MovementSample, ms float64, reset bool) {
-	if reset {
-		m.rendered = false
-	}
+func (m *MovementInterpolator) seed(s MovementSample, ms float64) {
 	s.TimeMs, s.HasVelocity = ms, true
 	s.VX, s.VY, s.VZ = 0, 0, 0
 	m.insert(s, false)
 }
 
-// Beyond the buffer plus extrapolation, distinguish a small step from travel
-// across a loss gap. Never compress several known steps into a single report.
-func (m *MovementInterpolator) idleRestart(s MovementSample, interval float64) bool {
+// A stop has a zero tangent. Use the last moving segment to distinguish a
+// single restart step from several reports coalesced into a recovery pose.
+func (m *MovementInterpolator) idleRestart(s MovementSample, interval float64, baseline bool) bool {
 	p := m.endpoint(m.count - 1)
 	speed2 := p.VX*p.VX + p.VY*p.VY + p.VZ*p.VZ
 	if s.HasVelocity {
@@ -204,7 +198,23 @@ func (m *MovementInterpolator) idleRestart(s MovementSample, interval float64) b
 	}
 	dx, dy, dz := s.X-p.X, s.Y-p.Y, s.Z-p.Z
 	span := 2 * interval / 1000
-	return speed2 == 0 || dx*dx+dy*dy+dz*dz <= speed2*span*span
+	if m.at(m.count - 1).stop {
+		span = 1.25 * interval / 1000
+		for i := m.count - 1; i > 0 && speed2 == 0; i-- {
+			a, b := m.at(i-1), m.at(i)
+			if a.stop {
+				break
+			}
+			x, y, z := b.X-a.X, b.Y-a.Y, b.Z-a.Z
+			scale := 1000 / (b.TimeMs - a.TimeMs)
+			speed2 = (x*x + y*y + z*z) * scale * scale
+		}
+	}
+	// An isolated repair gives no evidence that the whole gap was idle.
+	if speed2 == 0 {
+		return !baseline
+	}
+	return dx*dx+dy*dy+dz*dz <= speed2*span*span
 }
 
 // Advance grows headroom by slowing playback at most 10% and sheds
@@ -257,15 +267,15 @@ func (k rotationKey) sample() MovementSample {
 // MovementInterpolator retains 16 ordered keys per track. Its zero value is ready.
 // Use one per visible entity and call Reset on discontinuities.
 type MovementInterpolator struct {
-	ring                 [16]positionKey
-	rotations            [16]rotationKey
-	rotFirst, rotCount   int
-	rotCorrection        MovementSample
-	holdingFrom          float64
-	rotCorrecting        bool
-	first, count         int
-	last, correction     MovementSample
-	rendered, correcting bool
+	ring                       [16]positionKey
+	rotations                  [16]rotationKey
+	rotFirst, rotCount         int
+	rotCorrection              MovementSample
+	holdingFrom                float64
+	rotCorrecting, rotRendered bool
+	first, count               int
+	last, correction           MovementSample
+	rendered, correcting       bool
 }
 
 // Reset drops history and prediction error.
@@ -314,9 +324,11 @@ func validMovement(s MovementSample) bool {
 }
 
 // Push copies the newest authoritative sample. Same-time writes replace the
-// endpoint. Older samples and nonfinite positions or velocities are rejected.
+// endpoint. A sample older than either track or containing nonfinite position
+// or velocity is rejected without changing either track.
 func (m *MovementInterpolator) Push(s MovementSample) bool {
-	return validMovement(s) && m.insert(s, false) && m.turn(s, nil, true, 0)
+	return validMovement(s) && (m.rotCount == 0 || s.TimeMs >= m.rot(m.rotCount-1).time) &&
+		m.insert(s, false) && m.turn(s, nil, true, 0)
 }
 
 func (m *MovementInterpolator) insert(s MovementSample, stop bool) bool {
@@ -461,11 +473,19 @@ func (m *MovementInterpolator) Sample(ms float64) (MovementSample, bool) {
 		out.QX, out.QY, out.QZ, out.QW = q.QX, q.QY, q.QZ, q.QW
 	}
 	m.last = out
-	m.rendered = true
+	m.rendered, m.rotRendered = m.count != 0, m.rotCount != 0
 	return out, true
 }
 
 func (m *MovementInterpolator) rot(i int) *rotationKey { return &m.rotations[(m.rotFirst+i)&15] }
+
+func (m *MovementInterpolator) advanceRotation() {
+	if m.rotCount == 16 {
+		m.rotFirst = (m.rotFirst + 1) & 15
+	} else {
+		m.rotCount++
+	}
+}
 
 func (m *MovementInterpolator) turn(s MovementSample, clock *PlaybackClock, baseline bool, serverMs float64) bool {
 	normalizeMovement(&s)
@@ -482,23 +502,32 @@ func (m *MovementInterpolator) turn(s MovementSample, clock *PlaybackClock, base
 		}
 		if clock != nil && fresh {
 			interval := clock.interval()
-			if prev.time == 0 || k.time-prev.time > max(170, 3*interval+1) {
+			if prev.time == 0 {
 				prev.time = k.time - interval
+			} else if k.time-prev.time > max(170, 3*interval+1) {
+				// Preserve the completed turn. Only the new hold may be timed
+				// relative to the restart, using the last regular rotation gap.
+				if m.rotCount > 1 {
+					gap := prev.time - m.rot(m.rotCount-2).time
+					if gap <= 3*interval+1 {
+						interval = max(interval, gap)
+					}
+				}
+				hold := *prev
+				hold.time = k.time - interval
+				m.advanceRotation()
+				*m.rot(m.rotCount - 1) = hold
 			}
 		}
 	}
 	if fresh {
-		if m.rotCount == 16 {
-			m.rotFirst = (m.rotFirst + 1) & 15
-		} else {
-			m.rotCount++
-		}
+		m.advanceRotation()
 		if !baseline && clock != nil {
 			clock.observe(&clock.rotation, k.time, serverMs)
 		}
 	}
 	*m.rot(m.rotCount - 1) = k
-	if m.rendered && !(clock != nil && s.TimeMs == 0) && (m.rotCount == 1 || m.last.TimeMs > m.rot(m.rotCount-2).time) {
+	if m.rotRendered && (m.rotCount == 1 || m.last.TimeMs > m.rot(m.rotCount-2).time) {
 		actual := m.rotationAt(m.last.TimeMs)
 		m.rotCorrection.TimeMs = m.last.TimeMs
 		composeMovement(&m.rotCorrection, m.last, actual, true)

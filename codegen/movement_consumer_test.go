@@ -47,13 +47,15 @@ foreach (var line in File.ReadLines("movement.csv"))
                 TimeMs = N(1), X = N(2), HasVelocity = fields.Length > 6, VX = fields.Length > 6 ? N(6) : 0
             }, N(3) != 0, N(4), c)) throw new Exception(line);
             Check(c.DelayMs, 5); break;
+        case "stale-frame":
         case "frame":
             var frame = new MovementFrame { SampleTick = (ulong)N(1), ChangedMask = (ulong)N(4),
                 StopTick = (ulong)N(6), StopX = N(7), Baseline = N(8) != 0 };
             frame.Select(1, 2, (ulong)N(5));
             frame.Pose.X = N(2);
             frame.Yaw(N(3));
-            c.ApplyFrame(m, frame, 1000, N(1));
+            if (fields.Length > 9) { frame.Pose.HasVelocity = true; frame.Pose.VX = N(9); }
+            if (c.ApplyFrame(m, frame, 1000, N(1)) != (fields[0] == "frame")) throw new Exception(line);
             break;
         case "euler":
             var rotation = new MovementFrame();

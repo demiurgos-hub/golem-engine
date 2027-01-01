@@ -90,7 +90,7 @@ export class MovementFrame {
     this.hasRotation = rotation !== 0n && (this.changedMask === 0n || !!(this.changedMask & rotation));
     this.positionTick = this.rotationTick = this.sampleTick;
     const age = Math.floor(lag / 2);
-    if (age < 0 || age > this.sampleTick) return;
+    if (!Number.isSafeInteger(lag) || age < 0 || age > this.sampleTick) return;
     if (lag % 2) this.rotationTick -= age;
     else this.positionTick -= age;
   }
@@ -160,16 +160,20 @@ function hermite(a: number, b: number, va: number, vb: number, span: number, t: 
   return a + d * t * (ca + t * (3 - 2*ca - cb + t * (ca + cb - 2)));
 }
 
+class PositionKey extends MovementSample {
+  stop = false;
+}
+
 /** Per-entity 16-sample history. Reuse an output object for each presentation. */
 export class MovementInterpolator {
-  private readonly ring = Array.from({length: 16}, () => new MovementSample());
+  private readonly ring = Array.from({length: 16}, () => new PositionKey());
   private readonly rotations = Array.from({length: 16}, () => new MovementSample());
   private readonly input = new MovementSample();
   private readonly rotCorrection = new MovementSample();
   private rotFirst = 0;
   private rotCount = 0;
   private rotCorrecting = false;
-  private stopTime = 0;
+  private rotRendered = false;
   private holdingFrom = 0;
   private readonly last = new MovementSample();
   private readonly correction = new MovementSample();
@@ -182,12 +186,12 @@ export class MovementInterpolator {
 
   reset(): void {
     this.rotFirst = this.rotCount = this.first = this.count = 0;
-    this.rotCorrecting = false;
-    this.stopTime = this.holdingFrom = 0;
+    this.rotCorrecting = this.rotRendered = false;
+    this.holdingFrom = 0;
     this.rendered = this.correcting = false;
   }
 
-  private at(i: number): MovementSample { return this.ring[(this.first + i) & 15]; }
+  private at(i: number): PositionKey { return this.ring[(this.first + i) & 15]; }
 
   private valid(s: MovementSample): boolean {
     return Number.isFinite(s.timeMs) && Number.isFinite(s.x) && Number.isFinite(s.y) && Number.isFinite(s.z) &&
@@ -203,6 +207,8 @@ export class MovementInterpolator {
     if (f.hasPosition) {
       if (f.stopTick > 0 && f.stopTick < f.positionTick && this.count && f.stopTick * scale >= this.at(this.count - 1).timeMs) {
         s.x = f.stopX; s.y = f.stopY; s.z = f.stopZ; s.timeMs = f.stopTick * scale;
+        s.hasVelocity = true;
+        s.vx = s.vy = s.vz = 0;
         this.applyPosition(s, true, serverMs, clock, interval, true);
       }
       copy(s, f.pose);
@@ -212,7 +218,7 @@ export class MovementInterpolator {
     }
     if (f.hasRotation) {
       copy(s, f.pose);
-      if (!f.sampleTick) { this.rotFirst = this.rotCount = 0; this.rotCorrecting = false; }
+      if (!f.sampleTick) { this.rotFirst = this.rotCount = 0; this.rotCorrecting = this.rotRendered = false; }
       s.timeMs = f.rotationTick * scale;
       if (s.timeMs || !this.rotCount || !f.sampleTick)
         accepted = this.turn(s, clock, f.baseline, serverMs, interval) || accepted;
@@ -224,24 +230,24 @@ export class MovementInterpolator {
                         interval: number, stop: boolean): boolean {
     if (!this.valid(s) || s.timeMs < 0) return false;
     if (s.timeMs === 0) {
-      this.seed(s, 0, true);
+      this.count = this.first = this.holdingFrom = 0;
+      this.correcting = this.rendered = false;
+      this.seed(s, 0);
       return true;
     }
     const prev = this.count ? this.at(this.count - 1) : undefined;
     const fresh = !prev || s.timeMs > prev.timeMs;
     // Keep the rendered frame for correction if the first timed step is late.
     if (prev?.timeMs === 0) prev.timeMs = s.timeMs - interval;
-    else if (prev && this.stopTime === prev.timeMs && s.timeMs - prev.timeMs > interval)
-      this.seed(prev, s.timeMs - interval, false);
-    else if (prev && s.timeMs - prev.timeMs > Math.max(170, 3 * interval + 1) && this.idleRestart(s, interval))
-      this.seed(prev, s.timeMs - interval, false);
+    else if (prev && s.timeMs - prev.timeMs > interval &&
+        (prev.stop || s.timeMs - prev.timeMs > Math.max(170, 3 * interval + 1)) && this.idleRestart(s, interval, baseline))
+      this.seed(prev, s.timeMs - interval);
     if (!this.insert(s, stop)) return false;
     if (fresh && !baseline) clock.observe(s.timeMs, serverMs);
     return true;
   }
 
-  private seed(s: MovementSample, time: number, reset: boolean): void {
-    if (reset) { this.count = this.first = 0; this.correcting = this.rendered = false; }
+  private seed(s: MovementSample, time: number): void {
     const slot = this.actual;
     copy(slot, s);
     slot.timeMs = time;
@@ -250,19 +256,34 @@ export class MovementInterpolator {
     this.insert(slot);
   }
 
-  // Keep the full span if the displacement exceeds two known steps.
-  private idleRestart(s: MovementSample, interval: number): boolean {
+  // A stop has a zero tangent. Check the last moving segment before
+  // compressing a recovery pose into a single restart step.
+  private idleRestart(s: MovementSample, interval: number, baseline: boolean): boolean {
     const p = this.actual;
     this.endpoint(this.count - 1, p);
     let speed2 = p.vx*p.vx + p.vy*p.vy + p.vz*p.vz;
     if (s.hasVelocity) speed2 = Math.max(speed2, s.vx*s.vx + s.vy*s.vy + s.vz*s.vz);
-    const dx = s.x - p.x, dy = s.y - p.y, dz = s.z - p.z, span = 2 * interval / 1000;
-    return speed2 === 0 || dx*dx + dy*dy + dz*dz <= speed2 * span * span;
+    const dx = s.x - p.x, dy = s.y - p.y, dz = s.z - p.z;
+    let span = 2 * interval / 1000;
+    if (this.at(this.count - 1).stop) {
+      span = 1.25 * interval / 1000;
+      for (let i = this.count - 1; i > 0 && speed2 === 0; i--) {
+        const a = this.at(i - 1), b = this.at(i);
+        if (a.stop) break;
+        const x = b.x - a.x, y = b.y - a.y, z = b.z - a.z;
+        const scale = 1000 / (b.timeMs - a.timeMs);
+        speed2 = (x*x + y*y + z*z) * scale * scale;
+      }
+    }
+    // An isolated repair gives no evidence that the whole gap was idle.
+    if (speed2 === 0) return !baseline;
+    return dx*dx + dy*dy + dz*dz <= speed2 * span * span;
   }
 
-  /** Copy an authoritative sample. Same-time writes replace the endpoint. */
+  /** Reject poses older than either track without changing either endpoint. */
   push(s: MovementSample): boolean {
-    return this.valid(s) && this.insert(s) && this.turn(s, undefined, true, 0, 0);
+    return this.valid(s) && (!this.rotCount || s.timeMs >= this.rot(this.rotCount - 1).timeMs) &&
+      this.insert(s) && this.turn(s, undefined, true, 0, 0);
   }
 
   private insert(s: MovementSample, stop = false): boolean {
@@ -273,16 +294,16 @@ export class MovementInterpolator {
       else this.count++;
     }
     const slot = this.at(this.count - 1);
-    if (this.stopTime && s.timeMs === this.stopTime) stop = true;
+    if (s.timeMs === latest && slot.stop) stop = true;
     if (stop) {
-      this.stopTime = s.timeMs;
       if (!this.holdingFrom || s.timeMs < this.holdingFrom) this.holdingFrom = s.timeMs;
       s.hasVelocity = true;
       s.vx = s.vy = s.vz = 0;
     }
-    if (s.timeMs === latest && s.x === slot.x && s.y === slot.y && s.z === slot.z &&
+    if (s.timeMs === latest && s.x === slot.x && s.y === slot.y && s.z === slot.z && slot.stop === stop &&
         s.hasVelocity === slot.hasVelocity && s.vx === slot.vx && s.vy === slot.vy && s.vz === slot.vz) return true;
     copy(slot, s);
+    slot.stop = stop;
     // Derived tangents and same-time replacements can also revise the rendered segment.
     if (this.rendered && (this.last.timeMs > this.at(Math.max(0, this.count - 3)).timeMs || this.count === 1)) {
       this.evaluate(this.last.timeMs, this.actual);
@@ -330,6 +351,11 @@ export class MovementInterpolator {
 
   private rot(i: number): MovementSample { return this.rotations[(this.rotFirst + i) & 15]; }
 
+  private advanceRotation(): void {
+    if (this.rotCount === 16) this.rotFirst = (this.rotFirst + 1) & 15;
+    else this.rotCount++;
+  }
+
   private turn(s: MovementSample, clock: PlaybackClock | undefined, baseline: boolean, serverMs: number, interval: number): boolean {
     const q = this.right;
     copy(q, s);
@@ -340,14 +366,25 @@ export class MovementInterpolator {
       if ((q.qx === prev.qx && q.qy === prev.qy && q.qz === prev.qz && q.qw === prev.qw) ||
           (q.qx === -prev.qx && q.qy === -prev.qy && q.qz === -prev.qz && q.qw === -prev.qw)) return true;
     } else {
-      if (clock && prev && (!prev.timeMs || s.timeMs - prev.timeMs > Math.max(170, 3 * interval + 1)))
-        prev.timeMs = s.timeMs - interval;
-      if (this.rotCount === 16) this.rotFirst = (this.rotFirst + 1) & 15;
-      else this.rotCount++;
+      if (clock && prev) {
+        if (!prev.timeMs) prev.timeMs = s.timeMs - interval;
+        else if (s.timeMs - prev.timeMs > Math.max(170, 3 * interval + 1)) {
+          // A new hold preserves the endpoint of the completed turn.
+          if (this.rotCount > 1) {
+            const gap = prev.timeMs - this.rot(this.rotCount - 2).timeMs;
+            if (gap <= 3 * interval + 1) interval = Math.max(interval, gap);
+          }
+          this.advanceRotation();
+          const hold = this.rot(this.rotCount - 1);
+          copy(hold, prev);
+          hold.timeMs = s.timeMs - interval;
+        }
+      }
+      this.advanceRotation();
       if (!baseline) clock?.observe(s.timeMs, serverMs, true);
     }
     copy(this.rot(this.rotCount - 1), q);
-    if (this.rendered && !(clock && !s.timeMs) && (this.rotCount === 1 || this.last.timeMs > this.rot(this.rotCount - 2).timeMs)) {
+    if (this.rotRendered && (this.rotCount === 1 || this.last.timeMs > this.rot(this.rotCount - 2).timeMs)) {
       this.rotationAt(this.last.timeMs, this.actual);
       this.rotCorrection.timeMs = this.last.timeMs;
       compose(this.rotCorrection, this.last, this.actual, true);
@@ -398,7 +435,8 @@ export class MovementInterpolator {
       }
     }
     copy(this.last, out);
-    this.rendered = true;
+    this.rendered = this.count !== 0;
+    this.rotRendered = this.rotCount !== 0;
     return true;
   }
 }

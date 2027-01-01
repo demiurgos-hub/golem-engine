@@ -50,12 +50,17 @@ func TestMovementTrace(t *testing.T) {
 				t.Fatal(line)
 			}
 			check(c.DelayMs(), 5)
-		case "frame":
+		case "frame", "stale-frame":
 			frame := MovementFrame{SampleTick: uint64(n(1)), ChangedMask: uint64(n(4)), StopTick: uint64(n(6)), StopX: n(7), Baseline: n(8) != 0}
 			frame.Select(1, 2, uint64(n(5)))
 			frame.Pose.X = n(2)
 			frame.Yaw(n(3))
-			c.ApplyFrame(&m, frame, 1000, n(1))
+			if len(f) > 9 {
+				frame.Pose.HasVelocity, frame.Pose.VX = true, n(9)
+			}
+			if c.ApplyFrame(&m, frame, 1000, n(1)) != (f[0] == "frame") {
+				t.Fatal(line)
+			}
 		case "euler":
 			var frame MovementFrame
 			frame.Euler(n(1), n(2), n(3))
