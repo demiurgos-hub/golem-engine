@@ -220,8 +220,19 @@ func (r *Registry) Incarnation(id int64) (uint64, bool) {
 	return inc, ok
 }
 
-// NotifySpawn calls OnSpawn when e implements Spawner.
+// NotifySpawn renews any movement reset ID on registration, then calls OnSpawn
+// when e implements Spawner. Worker handoffs preserve the lifetime and skip this.
 func NotifySpawn(e Entity) {
+	// A viewer can retain its slot across a same-tick delete and re-add.
+	// The spawn full state consumes the reset without a second publication.
+	if m, ok := e.(interface {
+		MovementPublication
+		ResetMovementInterpolation()
+	}); ok {
+		if _, reset, _ := m.Golem_MovementPublication(); reset != 0 {
+			m.ResetMovementInterpolation()
+		}
+	}
 	if s, ok := e.(Spawner); ok {
 		s.OnSpawn()
 	}

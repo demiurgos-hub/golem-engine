@@ -2620,6 +2620,70 @@ func TestMovementCallbackTeleport(t *testing.T) {
 	}
 }
 
+func TestMovementRespawnSameObject(t *testing.T) {
+	for _, lane := range []golem.StateUpdateLane{golem.StateUpdateLaneStream, golem.StateUpdateLaneDatagram} {
+		for _, partitioned := range []bool{false, true} {
+			cfg := config(t)
+			cfg.StateUpdateLane = lane
+			var s *golem.Server
+			var peer *golem.Session
+			var step func(uint64)
+			if partitioned {
+				w := partition(t, cfg).Workers()[0]
+				s = w.Server
+				peer = w.MovementTestRoute(1)
+				if err := w.AssignFOI(1, 3, 10, 1); err != nil {
+					t.Fatal(err)
+				}
+				step = func(tick uint64) { stepWorker(t, w, tick) }
+			} else {
+				s, _ = server.NewServer(cfg)
+				peer = s.MovementTestPeer(1)
+				step = func(tick uint64) {
+					s.MovementTestClock(tick)
+					if err := s.MovementTestFlush(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			e := &server.SyncedPaced{}
+			e.ApplyState(&server.PacedState{EntityId: 3, PosX: -2})
+			if err := s.CreateEntity(e); err != nil {
+				t.Fatal(err)
+			}
+			var trace poseTrace
+			deliver := func(tick uint64) {
+				step(tick)
+				trace.read(t, peer, tick)
+				s.MovementTestAck(peer.ID, 0)
+			}
+			deliver(1)
+			e.ResetMovementInterpolation()
+			deliver(2)
+			first := trace.ids[3]
+			if first == 0 || trace.snaps != 1 {
+				t.Fatal("missing initial reset", trace)
+			}
+			s.DeleteEntity(3)
+			e.SetPosition(-30, 0)
+			if err := s.CreateEntity(e); err != nil {
+				t.Fatal(err)
+			}
+			deliver(3)
+			if trace.ids[3] == 0 || trace.ids[3] == first || trace.snaps != 2 || trace.x != -30 {
+				t.Error("respawn did not snap", lane, partitioned, trace)
+			}
+			deliver(4)
+			e.SetPosition(-31, 0)
+			e.ForceMovementSample()
+			deliver(5)
+			if trace.poses != 4 || trace.snaps != 2 || trace.tick == 0 || trace.x != -31 {
+				t.Error("respawn interrupted subsequent movement", lane, partitioned, trace)
+			}
+		}
+	}
+}
+
 func TestMovementResetBatchAndReuse(t *testing.T) {
 	s, _ := server.NewServer(config(t))
 	peer := s.MovementTestPeer(1)
