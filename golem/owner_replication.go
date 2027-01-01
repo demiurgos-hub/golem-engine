@@ -251,7 +251,7 @@ func (s *Server) streamDeltaForSession(sessionID, entityID int64, authDelta []by
 	}
 	scoped := e.(registry.OwnerScopedEntity)
 	deltaEnt, ok := e.(registry.ReplicationDeltaEntity)
-	if !ok {
+	if !ok || movementSnap(e) {
 		raw, err := fullUpdateForView(e, publicView)
 		if err != nil {
 			return nil, false, fmt.Errorf("public full for entity %d: %w", entityID, err)
@@ -275,7 +275,7 @@ func (s *Server) streamDeltaForSession(sessionID, entityID int64, authDelta []by
 		publicCache[entityID] = wrapped
 		return wrapped, true, nil
 	}
-	raw, err := deltaEnt.MarshalDeltaMask(pubMask)
+	raw, err := registry.MovementDelta(e, deltaEnt, pubMask)
 	if err != nil {
 		return nil, false, fmt.Errorf("public delta for entity %d: %w", entityID, err)
 	}
@@ -296,10 +296,10 @@ func (s *Server) wrappedFullForSession(
 	spawnData map[int64][]byte,
 	authCache, publicCache map[int64][]byte,
 ) ([]byte, bool, error) {
-	return s.wrappedFullInSlab(sessionID, entityID, spawnData, authCache, publicCache, nil)
+	return s.cachedFullForSession(sessionID, entityID, spawnData, authCache, publicCache, nil)
 }
 
-func (s *Server) wrappedFullInSlab(sessionID, entityID int64, spawnData, authCache, publicCache map[int64][]byte, slab *tickSlab) ([]byte, bool, error) {
+func (s *Server) cachedFullForSession(sessionID, entityID int64, spawnData, authCache, publicCache map[int64][]byte, slab *tickSlab) ([]byte, bool, error) {
 	e, ok := s.reg.Get(entityID)
 	if !ok {
 		return nil, false, nil

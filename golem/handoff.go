@@ -62,6 +62,7 @@ func targetPoint(e Entity, t TeleportTarget) Point {
 // Teleport moves a lead and its complete authority group on the authoritative
 // Worker tick. Placement and admission must succeed for every member. Read
 // the single completion asynchronously. Never wait from a tick callback.
+// Successful teleports reset interpolation on each rate-enabled member.
 // Remote moves suspend after replication. The destination installs the
 // group at the beginning of a tick. Rejections resume on the source.
 // Cross-Worker teleports return ErrWorkerBusy during a navigation traversal

@@ -27,6 +27,7 @@ type bodyRecord struct {
 	geometry                                             collision.Shape
 	primary                                              int
 	shapes                                               []shapeRecord
+	teleported                                           bool
 	dynamic, sleeping                                    bool
 	island                                               int
 	mass, moment, angle, spin, torque, idle, angularBias float64
@@ -138,6 +139,7 @@ func (b *CpBackend) record(body *cp.Body, projection bool) (bodyRecord, []*cp.Sh
 		if !registered || !ok || owner != id || e.body != body || e.dynamic != r.dynamic {
 			return r, nil, bad
 		}
+		r.teleported = !projection && e.teleported
 		r.id, r.geometry, primary = id, e.geometry, e.shape
 	}
 	r.primary = -1
@@ -174,6 +176,7 @@ func (r *bodyRecord) transform(move collision.Transfer, m collision.TransferMemb
 	if !move.Teleport {
 		return nil
 	}
+	r.teleported = false // Worker placement publishes its own reset.
 	s, c := math.Sincos(move.Angle)
 	rotate := func(v cp.Vector) cp.Vector { return cp.Vector{X: c*v.X - s*v.Y, Y: s*v.X + c*v.Y} }
 	if r.primary >= 0 {
@@ -246,7 +249,7 @@ func (b *CpBackend) installBody(next stagedBody, proxy bool) {
 	r.applyMotion(next.body)
 	if r.primary >= 0 {
 		s := next.shapes[r.primary]
-		e := bodyEntry{body: next.body, shape: s, geometry: r.geometry, trigger: s.Sensor(), dynamic: r.dynamic}
+		e := bodyEntry{body: next.body, shape: s, geometry: r.geometry, trigger: s.Sensor(), dynamic: r.dynamic, teleported: !proxy && r.teleported}
 		if proxy {
 			e.proxy = &r
 		}

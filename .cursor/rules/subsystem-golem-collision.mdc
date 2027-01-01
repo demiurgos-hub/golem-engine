@@ -1,5 +1,5 @@
 ---
-description: collision and collision3d — typed backends, shared named-layer policy, and backend-local spatial traversal, deferred kinematic circles and portable Worker assemblies with source-local parking and replica projection, registration identity and guard retirement.
+description: collision and collision3d — typed backends, shared named-layer policy, and backend-local spatial traversal, deferred kinematic circles and portable Worker assemblies with source-local parking and replica projection, registration identity, dynamic teleport notifications and guard retirement.
 globs:
   - golem/collision/**/*
   - golem/collision3d/**/*
@@ -9,12 +9,15 @@ globs:
   - golem/worker_parking.go
   - golem/worker_contacts*.go
   - golem/collision_events.go
+  - golem/space_runtime.go
   - golem/worker_retirement_test.go
   - golem/worker_backend*.go
 alwaysApply: false
 ---
 
 # Collision
+
+Chipmunk records successful independent dynamic teleports per registration. TakeBodyTeleport coalesces them until authoritative readback. Carry pending notifications through migration and rollback. Exclude projections, guards and replacement registrations. A committed Worker placement supplies its own reset.
 
 Require CaptureRetirement on partitioned 3D detectors only. Each Add or Set creates a new identity. Update preserves it. Cleanup closures can retire only their own registration. Keep Chipmunk stationary guards distinct from prediction bodies, including helper bodies in the retired assembly.
 

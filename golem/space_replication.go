@@ -325,7 +325,7 @@ func (s *Server) queueSpaceTransition(sessionID int64, transport golemnet.Transp
 		if datagramCapable {
 			s.clearEventualEntity(sessionID, id)
 		}
-		data, ok, err := s.wrappedFullForSession(sessionID, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull)
+		data, ok, err := s.cachedFullForSession(sessionID, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, nil)
 		if err != nil {
 			return fmt.Errorf("full update for entity %d %s space %d: %w", id, what, plan.space, err)
 		}

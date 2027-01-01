@@ -39,6 +39,8 @@ type DirtyReporter interface {
 type DirtyHandle struct {
 	inQueue         atomic.Bool
 	retired         atomic.Bool
+	reset           bool
+	deferred        bool // set and consumed only by the direct flush goroutine
 	isDirect        bool
 	isDirectCompact bool
 	isOwnerScoped   bool
@@ -150,6 +152,58 @@ func PackSlotCompactFlags(authLen uint32, fallback, hasOwnerDiff, hasPub bool) u
 // Entity returns the entity as it was registered, which is the wrapper when a
 // wrapper type embeds the reporting entity.
 func (h *DirtyHandle) Entity() Entity { return h.entity }
+
+// MovementReset flags an ordered reset from the active direct encoder.
+func (h *DirtyHandle) MovementReset() { h.reset = true }
+
+func (r *FlushResult) recordReset(e Entity, id int64) bool {
+	if m, ok := e.(MovementPublication); ok {
+		if _, _, snap := m.Golem_MovementPublication(); snap {
+			r.MovementResets = append(r.MovementResets, id)
+			return true
+		}
+	}
+	return false
+}
+
+// A promoted FlushUpdate drains the embedded entity's dirty fields but cannot
+// call the wrapper's FullUpdate. Resolve that view once for all stream peers.
+func (r *FlushResult) flushStream(e Entity, id int64) ([]byte, error) {
+	data, err := e.FlushUpdate()
+	if err != nil || data == nil || !r.recordReset(e, id) {
+		return data, err
+	}
+	if a, ok := e.(DirectFlushEntity); ok && a.Golem_DirectFlushSelf() == any(e) {
+		return data, nil
+	}
+	return ReplicationFull(e, false)
+}
+
+func (r *FlushResult) directReset(h *DirtyHandle) {
+	if h.reset {
+		r.MovementResets = append(r.MovementResets, h.id)
+		h.reset = false
+	}
+}
+
+// Equal dirty masks alone say nothing about unchanged or sync-once private
+// fields. Only trust an encoder that compared the complete reset views.
+func (h *DirtyHandle) sharedResetView(mask uint64) bool {
+	m, ok := h.direct.(interface{ Golem_SharedResetView(uint64) bool })
+	return ok && m.Golem_SharedResetView(mask)
+}
+
+// DeferFlush keeps a direct reporter queued when all changes were deferred.
+// Only the registry-supplied handle for this flush may be passed here.
+func (h *DirtyHandle) DeferFlush() { h.deferred = true }
+
+func (h *DirtyHandle) requeueDeferred(queue []*DirtyHandle) []*DirtyHandle {
+	if h.deferred {
+		h.deferred = false
+		return append(queue, h)
+	}
+	return queue
+}
 
 // ClearQueued clears the handle's queued flag. DirectFlushEntity
 // implementations call this while holding their entity mutex when a flush sees
@@ -382,7 +436,7 @@ func (r *Registry) flushReportersLocked(result *FlushResult, spawnedIDs map[int6
 			continue
 		}
 		h.inQueue.Store(false)
-		data, err := h.entity.FlushUpdate()
+		data, err := result.flushStream(h.entity, h.id)
 		if err != nil {
 			requeue = append(requeue, h)
 			for _, rest := range batch[i+1:] {
@@ -466,6 +520,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				}
 				payloadLen := len(slab) - entStart
 				if payloadLen == 0 {
+					requeue = h.requeueDeferred(requeue)
 					slab = slab[:start]
 					continue
 				}
@@ -480,7 +535,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				rawLen = payloadLen
 				if ownerScoped {
 					pubMask := h.ownerScoped.PublicReplicationMask(mask)
-					if pubMask == mask {
+					if pubMask == mask && (!h.reset || h.sharedResetView(mask)) {
 						pubOff, pubLen, hasPub = authOff, authLen, true
 					} else {
 						hasOwnerDiff = true
@@ -488,7 +543,7 @@ func (r *Registry) flushReportersWrappedLocked(
 							pStart := len(slab)
 							slab = append(slab, byte(wrapField<<3|2), 0)
 							pEntStart := len(slab)
-							slab, err = h.direct.Golem_AppendDeltaMask(slab, pubMask)
+							slab, err = appendPublicDelta(h, slab, pubMask)
 							if err != nil {
 								slab = slab[:pStart]
 								goto flushErr
@@ -520,6 +575,7 @@ func (r *Registry) flushReportersWrappedLocked(
 				}
 				payloadLen := len(slab) - entStart
 				if payloadLen == 0 {
+					requeue = h.requeueDeferred(requeue)
 					continue
 				}
 				authOff = uint32(entStart)
@@ -528,13 +584,13 @@ func (r *Registry) flushReportersWrappedLocked(
 				rawLen = payloadLen
 				if ownerScoped {
 					pubMask := h.ownerScoped.PublicReplicationMask(mask)
-					if pubMask == mask {
+					if pubMask == mask && (!h.reset || h.sharedResetView(mask)) {
 						pubOff, pubLen, hasPub = authOff, authLen, true
 					} else {
 						hasOwnerDiff = true
 						if pubMask != 0 {
 							pStart := len(slab)
-							slab, err = h.direct.Golem_AppendDeltaMask(slab, pubMask)
+							slab, err = appendPublicDelta(h, slab, pubMask)
 							if err != nil {
 								slab = slab[:pStart]
 								goto flushErr
@@ -553,7 +609,7 @@ func (r *Registry) flushReportersWrappedLocked(
 		} else {
 			h.inQueue.Store(false)
 			var rawDelta []byte
-			rawDelta, err = h.entity.FlushUpdate()
+			rawDelta, err = result.flushStream(h.entity, h.id)
 			if err != nil {
 				clearedRequeue = append(clearedRequeue, h)
 				goto flushErr
@@ -600,6 +656,7 @@ func (r *Registry) flushReportersWrappedLocked(
 			continue
 		}
 
+		result.directReset(h)
 		if populateDeltas {
 			result.DeltaIDs = append(result.DeltaIDs, h.id)
 			end := rawStart + rawLen
@@ -675,6 +732,10 @@ func (r *Registry) preparePolledDeltaLocked(
 		return slab, authOff, authLen, authOff, authLen, false, true, nil
 	}
 	deltaEnt, hasDelta := e.(ReplicationDeltaEntity)
+	if m, ok := e.(MovementPublication); ok && hasDelta {
+		_, _, snap := m.Golem_MovementPublication()
+		hasDelta = !snap
+	}
 	if !hasDelta {
 		pubRaw, err := ReplicationFull(e, true)
 		if err != nil {
@@ -696,7 +757,7 @@ func (r *Registry) preparePolledDeltaLocked(
 	if pubMask == 0 {
 		return slab, authOff, authLen, 0, 0, true, false, nil
 	}
-	pubRaw, err := deltaEnt.MarshalDeltaMask(pubMask)
+	pubRaw, err := MovementDelta(e, deltaEnt, pubMask)
 	if err != nil {
 		return slab, 0, 0, 0, 0, false, false, err
 	}
@@ -764,9 +825,11 @@ func (r *Registry) flushReportersCompactLocked(
 				goto flushErr
 			}
 			if mask == 0 {
+				requeue = h.requeueDeferred(requeue)
 				slab = slab[:start]
 				continue
 			}
+			result.directReset(h)
 			compactLen := len(slab) - recStart
 			framedLen := 4 + compactLen
 			var (
@@ -779,7 +842,10 @@ func (r *Registry) flushReportersCompactLocked(
 				hasPub       bool
 				fallback     bool
 			)
-			if framedLen <= maxPayloadBytes {
+			if compactLen == 0 {
+				// A forced reliable full state supersedes every outstanding mask.
+				slab, mask, fallback = slab[:start], 0, true
+			} else if framedLen <= maxPayloadBytes {
 				binary.BigEndian.PutUint32(slab[start:recStart], uint32(compactLen))
 				if flusher != nil {
 					netwire.SetMovementAge(slab[start:recStart], netwire.MovementAge(batchTick, sample))
@@ -798,7 +864,12 @@ func (r *Registry) flushReportersCompactLocked(
 							pStart := len(slab)
 							slab = append(slab, 0, 0, 0, 0)
 							pRecStart := len(slab)
-							slab, err = h.directCompact.Golem_AppendCompactDeltaMask(slab, pubMask)
+							var sample uint64
+							var handled bool
+							slab, pubMask, sample, handled, err = EncodeMovement(h.entity, slab, pubMask, true)
+							if !handled {
+								slab, err = h.directCompact.Golem_AppendCompactDeltaMask(slab, pubMask)
+							}
 							if err != nil {
 								slab = slab[:pStart]
 								goto flushErr
@@ -807,7 +878,9 @@ func (r *Registry) flushReportersCompactLocked(
 							pFramedLen := 4 + pCompactLen
 							if pCompactLen > 0 && pFramedLen <= maxPayloadBytes {
 								binary.BigEndian.PutUint32(slab[pStart:pRecStart], uint32(pCompactLen))
-								if batchTick != 0 {
+								if batchTick != 0 && handled {
+									netwire.SetMovementAge(slab[pStart:pRecStart], netwire.MovementAge(batchTick, sample))
+								} else if batchTick != 0 {
 									stampCompact(h.entity, batchTick, pubMask, slab[pStart:])
 								}
 								pubOff = uint32(pStart)
@@ -875,10 +948,8 @@ func (r *Registry) flushReportersCompactLocked(
 			if rawDelta == nil {
 				continue
 			}
-			var mask uint64
-			if d, ok := h.entity.(ReplicationDeltaEntity); ok {
-				mask = d.LastFlushMask()
-			}
+			result.recordReset(h.entity, h.id)
+			mask := compactFallbackMask(h.entity)
 			if populateDeltaIDs {
 				result.DeltaIDs = append(result.DeltaIDs, h.id)
 			}

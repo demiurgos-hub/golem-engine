@@ -24,6 +24,7 @@ namespace GolemEngine.Unity.Editor
         public bool Global;
         public bool Persistent = true;
         public string[] MovementSample;
+        public int? MovementReplicationRate;
         public string RelativePath;
         public readonly List<GolemEntityVarModel> Vars = new List<GolemEntityVarModel>();
         public readonly List<string> Errors = new List<string>();
@@ -81,6 +82,7 @@ namespace GolemEngine.Unity.Editor
             model.Global = entityAttr.Global;
             model.Persistent = entityAttr.Persistent;
             model.MovementSample = entityAttr.MovementSample;
+            model.MovementReplicationRate = entityAttr.ExplicitMovementRate;
             model.RelativePath = GolemScribePaths.CombineRelative(entitySchemaDir, GolemScribeNaming.EntitySchemaFileName(model.EntityName));
 
             var reserved = dimensions == 3 ? Reserved3D : Reserved2D;
@@ -180,6 +182,10 @@ namespace GolemEngine.Unity.Editor
 
         internal static void ValidateMovement(GolemEntitySchemaModel model, int dimensions)
         {
+            if (model.MovementReplicationRate.HasValue &&
+                (model.MovementReplicationRate.Value <= 0 || model.MovementSample == null))
+                model.Errors.Add("movement_replication_rate requires movement_sample and a positive rate.");
+
             if (model.MovementSample != null)
             {
                 var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -220,6 +226,9 @@ namespace GolemEngine.Unity.Editor
                 foreach (var name in model.MovementSample)
                     lines.Add("  - " + GolemYamlWriter.FormatScalar(name));
             }
+
+            if (model.MovementReplicationRate.HasValue)
+                lines.Add("movement_replication_rate: " + model.MovementReplicationRate.Value);
 
             lines.Add("vars:");
             if (model.Vars.Count == 0)

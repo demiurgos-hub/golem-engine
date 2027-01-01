@@ -1,6 +1,8 @@
 package interest
 
 import (
+	"iter"
+	"maps"
 	"math"
 	"sort"
 	"sync/atomic"
@@ -190,6 +192,7 @@ func (ss *sessionState) clearBit(slot uint32) {
 //
 // Only MayHaveSlot supports concurrent reads. Call other methods from the game tick.
 type Manager struct {
+	frozen           map[int64]struct{} // live spatial members retained without an anchor
 	changedAudiences map[int64]struct{}
 
 	slotCounts     *[1 << 14]atomic.Uint32
@@ -532,6 +535,7 @@ func (m *Manager) RemoveFOI(sessionID int64) map[int64]struct{} {
 		known[entry.id] = struct{}{}
 		m.removeKnower(entry.slot, sessionID)
 	}
+	delete(m.frozen, sessionID)
 	delete(m.sessions, sessionID)
 	delete(m.diffs, sessionID)
 	delete(m.sessionSpace, sessionID)
@@ -1288,6 +1292,55 @@ func (m *Manager) anchorSpace(id int64) (registry.SpaceID, bool) {
 	return m.entSlots[slot].space, true
 }
 
+// ResumingViews returns frozen views whose spatial anchor is valid again.
+// Call after UpdateGrid and before computing the new diff.
+func (m *Manager) ResumingViews() []int64 {
+	return m.ResumingViewsWhere(nil)
+}
+
+// ResumingViewsWhere thaws all resolved views, returning only those with a
+// matching known entity. A nil predicate selects every resolved view.
+func (m *Manager) ResumingViewsWhere(match func(int64, int64) bool) []int64 {
+	var ids []int64
+	for sid := range m.frozen {
+		ss := m.sessions[sid]
+		if slot, ok := m.slotByID[ss.foi.EntityID]; ok && !m.entSlots[slot].global {
+			delete(m.frozen, sid)
+			if match == nil {
+				ids = append(ids, sid)
+				continue
+			}
+			for _, entry := range ss.knownList {
+				if match(sid, entry.id) {
+					ids = append(ids, sid)
+					break
+				}
+			}
+		}
+	}
+	return ids
+}
+
+// FrozenViews iterates sessions whose spatial members are held without an anchor.
+// Consume the iterator before modifying the manager.
+func (m *Manager) FrozenViews() iter.Seq[int64] { return maps.Keys(m.frozen) }
+
+// ViewFrozen reports whether local members are held without a spatial anchor.
+func (m *Manager) ViewFrozen(sid int64) bool {
+	_, frozen := m.frozen[sid]
+	return frozen
+}
+
+func (m *Manager) freeze(ss *sessionState) {
+	if len(ss.knownList) == 0 {
+		return
+	}
+	if m.frozen == nil {
+		m.frozen = make(map[int64]struct{})
+	}
+	m.frozen[ss.sessionID] = struct{}{}
+}
+
 // ComputeDiffs returns the per-session interest Diff for every session that has
 // an assigned FOI. It also updates the internal known sets. The returned Diff
 // values are reused between calls, so callers must consume them before the
@@ -1419,6 +1472,7 @@ func (m *Manager) computeDiffsIntoFastSingleSpace(arena *DiffArena, needIDs bool
 				ss.anchorGridSlot = ^uint32(0)
 				ss.anchorEpoch = 0
 				ss.certValid = false
+				m.freeze(ss)
 				// Missing anchor: exit dead known entities, freeze live ones.
 				for i := len(ss.knownList) - 1; i >= 0; i-- {
 					entry := ss.knownList[i]
@@ -1795,6 +1849,7 @@ func (m *Manager) computeSessionDiff(
 	}
 
 	if !anchorOK {
+		m.freeze(ss)
 		// Anchor is missing or global: no spatial diff, globals only.
 		for i := len(ss.knownList) - 1; i >= 0; i-- {
 			entry := ss.knownList[i]

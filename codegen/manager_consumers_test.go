@@ -24,6 +24,22 @@ func TestMovementWithoutStreamMask(t *testing.T) {
  }
  if !reflect.DeepEqual(seen,[]MovementUpdate{{0,16,1,true},{15,16,1,false}}){t.Fatal(seen)}
 }
+func TestMovementResetIdentity(t *testing.T) {
+ m:=NewEntityManager()
+ var ticks []uint64
+ m.OnMovement(func(_ SyncedEntity,u MovementUpdate){ticks=append(ticks,u.SampleTick)})
+ var decoded EntityUpdate
+ send:=func(rev,reset uint64){
+  want:=&EntityUpdate{Payload:&EntityUpdate_ActorState{ActorState:&ActorState{EntityId:7,Revision:rev}},MovementTick:10,MovementReset:reset}
+  if err:=decoded.Unmarshal(want.Marshal());err!=nil || decoded.MovementReset!=reset {t.Fatal(err,decoded)}
+  m.ApplyTimedUpdate(&decoded,11)
+ }
+ const r=1<<63
+ send(1,0);send(2,r);send(2,r);send(1,0);send(3,r);send(4,r+1)
+ m.ApplyEntityUpdate(&EntityUpdate{Payload:&EntityUpdate_EntityRemoved{EntityRemoved:&EntityRemoved{EntityId:7,Revision:4}}})
+ send(5,r+1);m.Clear();send(1,0);send(2,r+1)
+ if !reflect.DeepEqual(ticks,[]uint64{10,0,10,10,0,10,10,0}) { t.Fatal(ticks) }
+}
 func TestMovementReplay(t *testing.T) {
  m:=NewEntityManager()
  var seen []MovementUpdate
@@ -171,7 +187,7 @@ func TestOwnerRevokeRejectsLateOwnerRecord(t *testing.T) {
 const jsManagerContract = `import assert from 'node:assert/strict';
 import { EntityManager } from './out/EntityManager.js';
 import { SyncedActor } from './out/ActorSynced.js';
-import { ActorState, ActorDelta } from './out/entities_pb.js';
+import { ActorState, ActorDelta, EntityUpdate } from './out/entities_pb.js';
 import { PbWriter } from 'golem-engine';
 {
  const m = new EntityManager(), calls = [];
@@ -181,6 +197,17 @@ import { PbWriter } from 'golem-engine';
    for(const body of [[8,7,21,0,0,0,0,192,62,2],[8,7,32,0,192,62,2]])
      m.applyTimedUpdate({actorDelta:ActorDelta.decode(Uint8Array.from(body)),movementTick,movementMask:0n},16);
  assert.deepEqual(calls,[[0,0,16,1n,true],[0,15,16,1n,false]]);
+}
+{
+ const manager = new EntityManager(), ticks = [];
+ manager.onMovement((e,s)=>ticks.push(s));
+ const send=(rev,low)=>manager.applyTimedUpdate(EntityUpdate.decode(Uint8Array.from([
+   10,5,8,7,192,62,rev,248,127,10,232,127,128+low,128,128,128,128,128,128,128,128,1
+ ])),11);
+ send(1,0);send(2,1);send(2,1);send(1,0);send(3,1);send(4,2);
+ manager.applyUpdate({entityRemoved:{entityId:7,revision:4}});
+ send(5,2);manager.clear();send(1,0);send(2,2);
+ assert.deepEqual(ticks,[10,0,10,10,0,10,10,0]);
 }
 const timed = new EntityManager(), seen = [];
 timed.onMovement((entity, ...args)=>seen.push([entity.posX, ...args]));
@@ -295,6 +322,19 @@ static class ManagerContract {
  class Actor : SyncedActor, IEntityLifecycle { public Action Remove; public Actor(long id,Action remove):base(id){Remove=remove;} public void OnSpawn(){} public void OnRemove(){Remove();} }
  static void Check(bool value,string message){if(!value)throw new Exception(message);}
  public static void Run(){
+ {
+  var manager=new EntityManager();var ticks=new List<ulong>();
+  manager.OnMovement((e,s,b,mask,baseline)=>ticks.Add(s));
+  void Send(byte rev,byte low) {
+   manager.ApplyTimedUpdate(EntityUpdate.Decode(new byte[]{
+    10,5,8,7,192,62,rev,248,127,10,232,127,(byte)(128+low),128,128,128,128,128,128,128,128,1
+   }),11);
+  }
+  Send(1,0);Send(2,1);Send(2,1);Send(1,0);Send(3,1);Send(4,2);
+  manager.ApplyUpdate(new EntityUpdate{EntityRemoved=new EntityRemoved{EntityId=7,Revision=4}});
+  Send(5,2);manager.Clear();Send(1,0);Send(2,2);
+  Check(ticks.SequenceEqual(new ulong[]{10,0,10,10,0,10,10,0}),"reset identity");
+ }
  var legacy=new EntityManager();
  legacy.ApplyUpdate(new EntityUpdate{ActorState=new ActorState{EntityId=7,Revision=1,PosX=9}});
  var calls=new List<(float,ulong,ulong,ulong,bool)>();

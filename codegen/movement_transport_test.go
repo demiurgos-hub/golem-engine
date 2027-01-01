@@ -13,6 +13,7 @@ func TestMovementFingerprint(t *testing.T) {
 	f := schema.SchemaFile{Entity: "Runner", Vars: map[string]schema.SchemaVarDef{"yaw": {Type: "float", Tag: 1}}}
 	before := ComputeSchemaFingerprint([]schema.EntityData{schema.BuildEntityData(f, 2, nil)})
 	f.MovementSample = []string{"yaw"}
+	f.MovementReplicationRate = 20
 	if got := ComputeSchemaFingerprint([]schema.EntityData{schema.BuildEntityData(f, 2, nil)}); got != before {
 		t.Fatalf("sampling changed fingerprint: %s vs %s", before, got)
 	}
@@ -35,6 +36,15 @@ vars:
   secret: {type: int32, visibility: owner, tag: 2}
   padding: {type: bytes, tag: 3}
 `)
+	writeConsumerFile(t, dir, "schemas/entities/paced.yaml", `entity: Paced
+movement_sample: [yaw]
+movement_replication_rate: 20
+vars:
+  yaw: {type: float, tag: 1}
+  health: {type: int32, tag: 2}
+  secret: {type: bytes, visibility: owner, tag: 3}
+`)
+	writeConsumerFile(t, dir, "schemas/entities/plain_mover.yaml", "entity: PlainMover\nmovement_sample: []\nmovement_replication_rate: 20\nvars: {}\n")
 	if err := Bake(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -43,27 +53,17 @@ vars:
 		t.Fatal(err)
 	}
 	writeConsumerFile(t, dir, "server/transport_test.go", string(src))
-	runConsumer(t, dir, "go", "mod", "tidy")
+
 	// Drive real Worker steps with deterministic deadlines without adding a runtime test hook.
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeConsumerFile(t, dir, "step.go", `package golem
-import "time"
-
-// MovementTestStep simulates a scheduled step, with a possibly newer shared wire clock.
-func (w *Worker) MovementTestStep(step, wire uint64) error {
-	parent := w.gateway.root
-	parent.tick = wire
-	parent.beginServerTick()
-	w.movementStep.Store(step)
-	w.movementEpoch = time.Now().Add(-time.Duration(wire-1)*(time.Second/60))
-	return w.step(1.0/60, time.Second/60)
-}
-`)
+	runConsumer(t, dir, "go", "mod", "edit", "-replace=github.com/demiurgos-hub/golem-engine/golem/collision/cp="+filepath.ToSlash(filepath.Join(root, "golem", "collision", "cp")))
+	runConsumer(t, dir, "go", "mod", "tidy")
 	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {
-		filepath.Join(root, "golem", "movement_step_overlay.go"): filepath.Join(dir, "step.go"),
+		filepath.Join(root, "golem", "movement_step_overlay.go"):           filepath.Join(root, "codegen", "testdata", "movement", "overlay", "step.go"),
+		filepath.Join(root, "golem", "net", "movement_session_overlay.go"): filepath.Join(root, "golem", "testdata", "movementbench", "session.go"),
 	}})
 	if err != nil {
 		t.Fatal(err)

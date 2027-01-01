@@ -11,10 +11,11 @@ import (
 // SpawnIDs[i] and DeltaIDs[i] correspond to Spawns[i] and Deltas[i] respectively,
 // allowing the interest system to map serialized data back to entity IDs.
 type FlushResult struct {
+	MovementResets   []int64  // reset publications for existing entities, excluding spawns
 	SpawnIDs         []int64  // entity IDs corresponding 1:1 with Spawns
 	Spawns           [][]byte // FullUpdate for entities added since last flush
 	DeltaIDs         []int64  // entity IDs corresponding 1:1 with Deltas
-	Deltas           [][]byte // FlushUpdate for dirty pre-existing entities
+	Deltas           [][]byte // dirty updates, including full states for movement resets
 	Removals         []int64  // IDs removed since last flush
 	RemovalRevisions []uint64 // removal revisions corresponding 1:1 with Removals
 	// Moves lists published entities whose space changed since the last flush,
@@ -60,6 +61,7 @@ type FlushedDeltaMeta struct {
 
 // Reset clears the slices in FlushResult while retaining backing capacity.
 func (r *FlushResult) Reset() {
+	r.MovementResets = r.MovementResets[:0]
 	clear(r.Spawns)
 	clear(r.Deltas)
 	r.SpawnIDs = r.SpawnIDs[:0]
@@ -218,8 +220,19 @@ func (r *Registry) Incarnation(id int64) (uint64, bool) {
 	return inc, ok
 }
 
-// NotifySpawn calls OnSpawn when e implements Spawner.
+// NotifySpawn renews any movement reset ID on registration, then calls OnSpawn
+// when e implements Spawner. Worker handoffs preserve the lifetime and skip this.
 func NotifySpawn(e Entity) {
+	// A viewer can retain its slot across a same-tick delete and re-add.
+	// The spawn full state consumes the reset without a second publication.
+	if m, ok := e.(interface {
+		MovementPublication
+		ResetMovementInterpolation()
+	}); ok {
+		if _, reset, _ := m.Golem_MovementPublication(); reset != 0 {
+			m.ResetMovementInterpolation()
+		}
+	}
 	if s, ok := e.(Spawner); ok {
 		s.OnSpawn()
 	}
@@ -467,8 +480,8 @@ func (r *Registry) trackTickerLocked(id int64, e Entity) {
 // deltas into a FlushResult, then resets the tracking state.
 // The returned removal IDs and revisions remain valid across later deletions.
 // Spawned entities get FullUpdate (skipping FlushUpdate to avoid redundancy).
-// Pre-existing entities get FlushUpdate as before, except that an entity that
-// reports its changes (see DirtyReporter) is only asked when it may have some.
+// Pre-existing entities get FlushUpdate, with wrapper movement resets resolved
+// through FullUpdate. DirtyReporter entities are only asked when needed.
 func (r *Registry) FlushAll() (FlushResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -483,7 +496,7 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 	for _, e := range r.spawned {
 		id := e.EntityID()
 		spawnedIDs[id] = true
-		data, err := ReplicationFull(e, false)
+		data, err := spawnFull(e)
 		if err != nil {
 			return result, fmt.Errorf("spawning entity %d (%s): %w", id, e.TypeName(), err)
 		}
@@ -500,7 +513,7 @@ func (r *Registry) FlushAll() (FlushResult, error) {
 		if spawnedIDs[id] {
 			continue
 		}
-		data, err := e.FlushUpdate()
+		data, err := result.flushStream(e, id)
 		if err != nil {
 			return result, flushError(id, e, err)
 		}
@@ -567,7 +580,7 @@ func (r *Registry) FlushAllWrappedInto(
 	for _, e := range r.spawned {
 		id := e.EntityID()
 		spawnedIDs[id] = true
-		data, err := ReplicationFull(e, false)
+		data, err := spawnFull(e)
 		if err != nil {
 			return slab, metaOut, 0, fmt.Errorf("spawning entity %d (%s): %w", id, e.TypeName(), err)
 		}
@@ -585,7 +598,7 @@ func (r *Registry) FlushAllWrappedInto(
 		if spawnedIDs != nil && spawnedIDs[id] {
 			continue
 		}
-		data, err := e.FlushUpdate()
+		data, err := result.flushStream(e, id)
 		if err != nil {
 			return slab, metaOut, flushedCount, flushError(id, e, err)
 		}
@@ -673,7 +686,7 @@ func (r *Registry) FlushAllCompactAt(
 	for _, e := range r.spawned {
 		id := e.EntityID()
 		spawnedIDs[id] = true
-		data, err := ReplicationFull(e, false)
+		data, err := spawnFull(e)
 		if err != nil {
 			return slab, metaOut, 0, fmt.Errorf("spawning entity %d (%s): %w", id, e.TypeName(), err)
 		}
@@ -696,10 +709,8 @@ func (r *Registry) FlushAllCompactAt(
 			return slab, metaOut, flushedCount, flushError(id, e, err)
 		}
 		if data != nil {
-			var mask uint64
-			if d, ok := e.(ReplicationDeltaEntity); ok {
-				mask = d.LastFlushMask()
-			}
+			result.recordReset(e, id)
+			mask := compactFallbackMask(e)
 			if populateDeltaIDs {
 				result.DeltaIDs = append(result.DeltaIDs, id)
 			}

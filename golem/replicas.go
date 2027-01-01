@@ -50,8 +50,11 @@ func (r *replica) view() ReplicaView {
 
 type sample struct {
 	ReplicaView
-	owner        int64
-	movementTick uint64 // source time of the immutable movement delta
+	owner                     int64
+	cover                     movementCover
+	movementTick              uint64 // source time of the immutable movement delta
+	clientSequence, lastReset uint64 // zero sequence for unpaced entities
+	resetFlush                bool   // matching early landing may already have published this revision
 
 	group                      string
 	global                     bool
@@ -75,6 +78,7 @@ type replica struct {
 	handle             *registry.DirtyHandle
 	dirty, incremental bool
 	suppressPublic     bool
+	reset              bool // a change of reset ID forces a full publication even if inbox updates coalesce
 	reason             replicaReason
 	local              localBody
 }
@@ -100,6 +104,10 @@ func (r *replica) classify(s *sample) replicaReason {
 	if prev.replayOf != 0 {
 		baseline = prev.replayOf
 	}
+	if s.clientSequence != 0 {
+		// Live revisions and source ticks also advance on unpublished poses.
+		baseline = prev.clientSequence
+	}
 	switch {
 	case prev.Generation != s.Generation || prev.Authority != s.Authority:
 		return replicaAuthority
@@ -107,12 +115,12 @@ func (r *replica) classify(s *sample) replicaReason {
 		return replicaOwnership
 	case r.dirty || s.baseSequence != 0 && baseline != s.baseSequence:
 		return replicaCoalesced
-	case prev.Type != s.Type || baseline != s.baseSequence || prev.Revision != s.base ||
+	case prev.Type != s.Type || baseline != s.baseSequence || s.clientSequence == 0 && prev.Revision != s.base ||
 		prev.publicRevision != s.publicBase:
 		return replicaBaseline
 	case s.mask == 0 || len(s.delta) == 0 || s.publicMask != 0 && len(s.publicDelta) == 0:
 		return replicaUnsupported
-	case s.Revision <= s.base:
+	case s.clientSequence == 0 && s.Revision <= s.base:
 		return replicaBaseline
 	default:
 		return replicaDelta
@@ -128,6 +136,11 @@ func (r *replica) IsGlobal() bool                    { return r.sample.global }
 func (r *replica) StateRevision() uint64             { return r.sample.Revision }
 func (r *replica) FullUpdate() ([]byte, error)       { return r.sample.full, nil }
 func (r *replica) PublicFullUpdate() ([]byte, error) { return r.sample.State, nil }
+
+// Golem_MovementPublication identifies the replica publication and its reset.
+func (r *replica) Golem_MovementPublication() (uint64, uint64, bool) {
+	return r.sample.clientSequence, r.sample.lastReset, r.reset
+}
 
 // Stream full states have no schema mask. These selectors are local to the
 // direct stream encoder and must never enter the eventual-state tracker.
@@ -167,6 +180,9 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 		return dst, 0, nil
 	}
 	r.dirty = false
+	if r.reset {
+		queued.MovementReset()
+	}
 	full, public := r.sample.full, r.sample.State
 	if r.incremental {
 		full, public = r.sample.delta, r.sample.publicDelta
@@ -184,6 +200,12 @@ func (r *replica) Golem_AppendFlushUpdate(dst []byte, queued *registry.DirtyHand
 		mask |= replicaPrivate
 	}
 	return append(dst, full...), mask, nil
+}
+
+// Golem_SharedResetView reports whether the full-frame comparison in
+// Golem_AppendFlushUpdate selected a single frame for both views.
+func (r *replica) Golem_SharedResetView(mask uint64) bool {
+	return !r.incremental && mask == replicaPublic
 }
 
 // Golem_AppendDeltaMask appends the public counterpart of a direct flush.
@@ -265,6 +287,11 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 		s.publicFields = scoped.PublicReplicationMask(s.publicFields)
 	}
 	s.publicRevision = s.Revision
+	if m, ok := e.(scheduledMovement); ok {
+		s.clientSequence, s.lastReset, s.resetFlush = m.Golem_MovementPublication()
+		s.cover = deferredMovement(e)
+		s.publicRevision = s.clientSequence
+	}
 	if prev == nil || prev.Generation != s.Generation || prev.Authority != s.Authority ||
 		prev.owner != s.owner || prev.Type != s.Type || prev.Sequence >= s.Sequence {
 		return nil
@@ -272,14 +299,47 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 	// Sequence is a source tick, not a publication count. Quiet ticks can
 	// be skipped. A skipped publication, even at equal revision, is a gap.
 	s.baseSequence, s.base, s.publicBase = prev.Sequence, prev.Revision, prev.publicRevision
-	if s.Revision == prev.Revision {
+	if s.clientSequence != 0 {
+		// An early full capture can expose a teleport before the local flush.
+		// Identity changes always require a baseline, regardless of cadence.
+		if s.lastReset != prev.lastReset {
+			return nil
+		}
+		if s.resetFlush && s.clientSequence != prev.clientSequence {
+			if prev.Revision == s.Revision {
+				s.publicRevision = prev.publicRevision
+			}
+			return nil
+		}
+		if s.clientSequence == prev.clientSequence {
+			// A simulation-only update may replace an unread delta or reset
+			// in the inbox. Preserve the client publication across quiet steps.
+			s.resetFlush = prev.resetFlush
+			s.baseSequence, s.base, s.publicBase = prev.baseSequence, prev.base, prev.publicBase
+			s.publicRevision = prev.publicRevision
+			s.mask, s.publicMask = prev.mask, prev.publicMask
+			s.delta, s.publicDelta = prev.delta, prev.publicDelta
+			s.compact, s.publicCompact = prev.compact, prev.publicCompact
+			s.movementTick = prev.movementTick
+			return nil
+		}
+		s.baseSequence = prev.clientSequence
+		if s.clientSequence != prev.clientSequence+1 {
+			return nil
+		}
+	} else if s.Revision == prev.Revision {
 		s.publicRevision = prev.publicRevision
 	}
 	fields, ok := e.(interface{ LastFlushMask() uint64 })
-	if !ok || s.Revision <= prev.Revision {
+	if !ok || s.clientSequence == 0 && s.Revision <= prev.Revision {
 		return nil
 	}
 	s.mask = fields.LastFlushMask()
+	if m, ok := e.(interface {
+		Golem_MovementEncoding(uint64) (uint64, uint64, uint64)
+	}); ok {
+		s.mask, _, _ = m.Golem_MovementEncoding(s.mask)
+	}
 	if s.mask == 0 {
 		return nil
 	}
@@ -319,6 +379,25 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 }
 
 func (w *Worker) capture(e Entity, gen uint64, prev *sample) (*sample, error) {
+	// All four projections, including their sample time, must describe the
+	// same revision even when a setter races a wrapper codec.
+	if revision, ok := e.(interface {
+		scheduledMovement
+		registry.StateRevisioner
+	}); ok {
+		for range registry.MovementEncodeAttempts {
+			before := revision.StateRevision()
+			v, err := w.captureRevision(e, gen, prev)
+			if err != nil || before == revision.StateRevision() {
+				return v, err
+			}
+		}
+		return nil, fmt.Errorf("entity %d changed during all %d Worker projection attempts", e.EntityID(), registry.MovementEncodeAttempts)
+	}
+	return w.captureRevision(e, gen, prev)
+}
+
+func (w *Worker) captureRevision(e Entity, gen uint64, prev *sample) (*sample, error) {
 	id := e.EntityID()
 	s := &sample{ReplicaView: ReplicaView{ID: id, Type: e.TypeName(), Position: entityPoint(e), Generation: gen, Sequence: w.tick, Authority: w.id}, global: e.IsGlobal()}
 	if spatial, ok := e.(registry.Spatial3DEntity); ok {
@@ -440,6 +519,10 @@ func (w *Worker) publishEntity(e Entity) error {
 			owner, _ := w.reg.Owner(id)
 			w.interestMu.Unlock()
 			unchanged = old.owner == owner && old.group == group
+			if unchanged && old.clientSequence != 0 {
+				seq, _, _ := e.(scheduledMovement).Golem_MovementPublication()
+				unchanged = seq == old.clientSequence
+			}
 			if unchanged && pub.retry.empty() && w.footprint.changed.empty() {
 				return nil
 			}
@@ -611,28 +694,43 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 	}
 	register := r == nil
 	metadataChanged := register || r.sample.owner != s.owner || r.sample.group != s.group
+	landing := !register && r.firstFlush != 0 && r.firstFlush == w.tick
 	if register {
 		r = &replica{sample: s, reason: replicaAuthority}
 		if err := w.reg.AddWithoutSpawn(r); err != nil {
 			return err
 		}
 		w.replicas[id] = r
+	} else if !landing && s.clientSequence != 0 && r.sample.lastReset == s.lastReset &&
+		(r.sample.clientSequence == s.clientSequence || s.resetFlush && r.sample.Revision == s.Revision) &&
+		r.sample.Generation == s.Generation && r.sample.owner == s.owner && r.sample.Type == s.Type {
+		// The grid, gameplay and physical projection consume every update.
+		// An unchanged early landing and its flush share a publication.
+		r.sample = s
 	} else {
 		prev := r.sample
 		r.reason = r.classify(s)
 		r.incremental = r.reason == replicaDelta
 		// Several private-only publications may have collapsed to one full
 		// owner refresh. A skipped public change still needs public recovery.
-		privateOnly := s.publicRevision < s.Revision && prev.publicRevision == s.publicRevision
+		latest := s.Revision
+		if s.clientSequence != 0 {
+			latest = s.clientSequence
+		}
+		privateOnly := s.publicRevision < latest && prev.publicRevision == s.publicRevision
 		if s.Revision == 0 && prev.Revision == 0 {
 			// A legacy reporter may provide no revision or field information.
 			privateOnly = slices.Equal(prev.State, s.State)
 		}
 		r.suppressPublic = prev.Generation == s.Generation && prev.owner == s.owner &&
 			privateOnly && (!r.dirty || r.suppressPublic)
-		r.dirty = r.dirty || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
+		r.reset = r.dirty && r.reset || prev.lastReset != s.lastReset
+		if r.reset {
+			r.incremental, r.suppressPublic = false, false
+		}
+		r.dirty = r.dirty || prev.clientSequence != s.clientSequence || prev.Revision != s.Revision || prev.owner != s.owner || prev.Generation != s.Generation || !slices.Equal(s.full, prev.full)
 		r.sample = s
-		if r.firstFlush != 0 && r.firstFlush == w.tick {
+		if landing {
 			// The registry consumes the latest full state on this pass and
 			// suppresses dirty reporters for new registrations.
 			r.dirty = false
@@ -681,6 +779,7 @@ func (w *Worker) dropReplica(id int64, exit bool) error {
 	w.reg.Withdraw(id, exit)
 	w.retireReplicaFeedback(id)
 	delete(w.replicas, id)
+	delete(w.frozenMovement.resets, id)
 	w.interestMu.Lock()
 	w.visibility.RemoveEntity(id)
 	w.interestMu.Unlock()

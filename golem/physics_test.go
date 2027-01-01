@@ -375,9 +375,19 @@ func TestPhysicsTeleportPreservesLocalAnchor(t *testing.T) {
 	}
 }
 
+type pacedPhysicsEntity struct {
+	physicsBoundEntity
+	snaps int
+}
+
+func (e *pacedPhysicsEntity) Golem_MovementMask() uint64                        { return 7 }
+func (e *pacedPhysicsEntity) Golem_MovementPublication() (uint64, uint64, bool) { return 1, 0, false }
+func (e *pacedPhysicsEntity) ResetMovementInterpolation()                       { e.snaps++ }
+
 func TestPhysicsPlacementRejectionPreservesPoseOwnershipAndBindings(t *testing.T) {
 	s := NewServer(ServerConfig{})
-	e := &physicsBoundEntity{navigationTestEntity: navigationTestEntity{id: 1}}
+	e := &pacedPhysicsEntity{}
+	e.id = 1
 	if err := s.CreateEntity(e); err != nil {
 		t.Fatal(err)
 	}
@@ -415,13 +425,13 @@ func TestPhysicsPlacementRejectionPreservesPoseOwnershipAndBindings(t *testing.T
 	if err := s.TeleportPhysics(1, target); err == nil {
 		t.Fatal("obstructed teleport admitted")
 	}
-	if w.bodies[h] != before || e.position != (surface.Vec3{}) || s.physics.fault != nil {
+	if e.snaps != 0 || w.bodies[h] != before || e.position != (surface.Vec3{}) || s.physics.fault != nil {
 		t.Fatal("rejected teleport changed accepted state")
 	}
 	if err := s.TeleportPhysicsWithPolicy(1, target, PhysicsPlacementPolicy{MaxPenetration: .01}); err != nil {
 		t.Fatal(err)
 	}
-	if e.position.X != 5 || w.bodies[h].Anchor != target {
+	if e.snaps != 1 || e.position.X != 5 || w.bodies[h].Anchor != target {
 		t.Fatal("explicit admitted external pose did not publish")
 	}
 }

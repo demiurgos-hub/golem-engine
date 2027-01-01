@@ -44,6 +44,7 @@ type eventualStateTracker struct {
 
 	refreshes                     map[int64]streamRefresh
 	receiptNeeded, receiptPending bool
+	frozenRetries                 bool // snapshot for this pass, only while dirty
 	receiptTransition             uint64
 
 	// srv and sid register this tracker in Server.eventualDirtyTrackers only
@@ -771,6 +772,9 @@ func (s *Server) eventualChangeForDelta(id int64) eventualStateChange {
 	if !ok {
 		return eventualStateChange{id: id, full: true}
 	}
+	if movementSnap(e) {
+		return eventualStateChange{id: id, full: true}
+	}
 	if r, ok := e.(*replica); ok && r.incremental {
 		return eventualStateChange{id: id, mask: r.sample.mask}
 	}
@@ -904,6 +908,21 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 		if ch.public && !entityIsOwnerScoped(e) {
 			return eventualStateFrame{}, true, fmt.Errorf("public full for eventual entity %d: missing OwnerScopedEntity", ch.id)
 		}
+		// The default wrapper copies into an owned stream frame. Reuse the
+		// unoccupied tail of the tick buffer for the timed full state without
+		// overwriting compact records still referenced by earlier recipients.
+		if cache != nil && s.listener.UsesDefaultEntityWrapper() {
+			if a, ok := e.(interface {
+				fullAppender
+				scheduledMovement
+			}); ok && a.Golem_DirectFlushSelf() == any(e) {
+				start := len(cache.compactBuf)
+				buf := a.Golem_AppendFullUpdate(cache.compactBuf, ch.public)
+				frame := WrapEntityUpdate(buf[start:])
+				cache.compactBuf = buf[:start]
+				return eventualStateFrame{stream: frame}, true, nil
+			}
+		}
 		data, err := fullUpdateForView(e, recipientView(ch.public))
 		if err != nil {
 			return eventualStateFrame{}, true, fmt.Errorf("full update for eventual entity %d: %w", ch.id, err)
@@ -925,9 +944,28 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 		}
 	}
 
+	var sample uint64
+	var handled bool
 	var compact []byte
 	var err error
-	if !ch.stream && cache != nil {
+	if !ch.stream {
+		var buf []byte
+		if cache != nil {
+			buf = cache.compactBuf
+		}
+		var out []byte
+		out, _, sample, handled, err = registry.EncodeMovement(e, buf, mask, true)
+		if err != nil {
+			return eventualStateFrame{}, true, err
+		}
+		if handled && len(out) > len(buf) {
+			compact = out[len(buf):len(out):len(out)]
+			if cache != nil {
+				cache.compactBuf = out
+			}
+		}
+	}
+	if !handled && !ch.stream && cache != nil {
 		start := len(cache.compactBuf)
 		var hasCompact bool
 		cache.compactBuf, hasCompact, err = appendCompactDeltaForEntity(e, ch.id, mask, cache.compactBuf)
@@ -938,7 +976,7 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 			end := len(cache.compactBuf)
 			compact = cache.compactBuf[start:end:end]
 		}
-	} else if !ch.stream {
+	} else if !handled && !ch.stream {
 		compact, err = compactDeltaForEntity(e, ch.id, mask)
 		if err != nil {
 			return eventualStateFrame{}, true, err
@@ -953,7 +991,10 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 				fitsDatagram: true,
 			}
 			if s.movementBatch != 0 {
-				f.age = golemnet.MovementAge(s.movementBatch, registry.CompactMovementTick(e, mask, compact))
+				if !handled {
+					sample = registry.CompactMovementTick(e, mask, compact)
+				}
+				f.age = golemnet.MovementAge(s.movementBatch, sample)
 			}
 			return f, true, nil
 		}
@@ -961,7 +1002,7 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 
 	var data []byte
 	if delta, ok := e.(registry.ReplicationDeltaEntity); ok {
-		data, err = delta.MarshalDeltaMask(mask)
+		data, err = registry.MovementDelta(e, delta, mask)
 		if err != nil {
 			return eventualStateFrame{}, true, fmt.Errorf("delta update for eventual entity %d: %w", ch.id, err)
 		}
@@ -980,6 +1021,9 @@ func (s *Server) eventualFrameForEntityInto(e Entity, ch eventualStateChange, ca
 }
 
 func (s *Server) sendEventualState(sessionID int64, t *eventualStateTracker, cache *eventualStateTickCache) (eventualStateSendStats, error) {
+	if t.frozenRetries && t.hasDirty() {
+		s.discardFrozenRetries(sessionID, t)
+	}
 	scratch := &s.eventualScratch
 	changes := t.dirtyChangesInto(scratch.dirtyChanges)
 	scratch.dirtyChanges = changes
@@ -1087,13 +1131,30 @@ func (s *Server) sendEventualFrames(sessionID int64, t *eventualStateTracker, ch
 			ch = changes[i]
 		}
 		original := ch.mask
-		if !ch.full {
-			ch.mask |= outstanding.mask(ch.id)
+		var pendingMask uint64
+		if !ch.full && outstanding != nil {
+			pendingMask = outstanding.mask(ch.id)
+			ch.mask |= s.movementOverlap(ch.id, ch.mask, pendingMask)
 		}
 		ch.stream = t.needsStream(ch.id, ch.mask)
+		if ch.stream {
+			ch.mask |= pendingMask
+		}
 		if prepared != nil && !ch.stream && original == ch.mask {
 			frame, live = prepared[i].frame, prepared[i].live
 		} else {
+			if cache == nil {
+				cache = newEventualStateTickCache()
+			}
+			var err error
+			frame, live, err = cache.frame(s, ch)
+			if err != nil {
+				return stats, err
+			}
+		}
+		if live && frame.stream != nil && pendingMask&^ch.mask != 0 {
+			// Ordered fallback retires the older tokens, so cover them all.
+			ch.mask |= pendingMask
 			if cache == nil {
 				cache = newEventualStateTickCache()
 			}

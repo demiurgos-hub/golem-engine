@@ -13,14 +13,15 @@ import (
 // bodyEntry holds a registered entity's cp body, shape, trigger flag, and
 // whether the body is dynamic (physics-simulated) or kinematic (game-driven).
 type bodyEntry struct {
-	geometry collision.Shape
-	circle   *circleItem // only before materializeSpace
-	body     *cp.Body
-	shape    *cp.Shape
-	trigger  bool
-	dynamic  bool
-	proxy    *bodyRecord
-	guard    bool
+	geometry   collision.Shape
+	circle     *circleItem // only before materializeSpace
+	body       *cp.Body
+	shape      *cp.Shape
+	trigger    bool
+	dynamic    bool
+	teleported bool
+	proxy      *bodyRecord
+	guard      bool
 }
 
 // CpBackend implements collision.Backend using jakecoffman/cp (Chipmunk2D port).

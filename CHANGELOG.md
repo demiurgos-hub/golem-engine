@@ -8,6 +8,10 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Added
 
+- Set `movement_replication_rate: 20` alongside `movement_sample` to publish changed poses at 20 Hz while simulation, spatial queries and other fields keep their existing cadence. Unity Scribe accepts `MovementReplicationRate` on `GolemEntity`. Omit the rate to keep the existing behavior.
+- Projects using `movement_replication_rate` must regenerate Go server and Go, JavaScript or Unity client bindings together. Full states reserve EntityUpdate tag 2045 for a teleport ID. Generated clients recognize a repeated teleport without resetting interpolation again. Schema fingerprints and saved snapshots stay unchanged.
+- Regenerate Go server bindings to use `SetMovementReplicationRate`, `ResetMovementReplicationRate`, `ForceMovementSample` and `ResetMovementInterpolation` on opted-in entities. Rates are positive integer Hz capped at the simulation rate. Starts and stops follow the schedule. Full states and packet recovery can deliver earlier poses. Successful physics and Worker teleports automatically snap each affected opted-in entity. Call `ResetMovementInterpolation` for game-defined teleports.
+
 - Smooth remote motion in Go, JS and Unity with `PlaybackClock`, `MovementSample` and `MovementInterpolator`. Use one clock for a group of entities with the same reporting interval. Each entity keeps its own 16-sample history with velocity-aware interpolation and at most 50 ms of extrapolation. Pass movement callbacks to `PlaybackClock.Apply` to preserve timed refreshes, smooth starts and stops and preserve motion through brief packet loss. A late first timed step blends from the last rendered pose after an untimed spawn. Repeated late reports build headroom gradually so one delayed packet cannot freeze the group.
 
 - Use the Unity server tick clock and generated `OnMovement` / `onMovement` callbacks in C#, Go and JavaScript. Append `golem_movement=1` to the WebTransport URL for compact timing. Other clients keep legacy datagram framing. When movement changes without timing, the callback reports a zero sample tick. Timed full states preserve playback history. Early timed datagrams wait for a server clock anchor even across a space change. Unity discards pending clock and movement updates from a superseded connection.
@@ -53,6 +57,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- Regenerate rate-enabled Go server bindings to spread regularly spaced entity IDs across ticks. WebTransport keeps movement on schedule during unrelated updates when the next sample is guaranteed to cover every outstanding pose field. Loss recovery can still send an early pose to the affected client.
 - WebTransport interest replication skips rebuilding the unacknowledged field index when a client has no visible deltas. Pending retries and reliable refreshes still run on quiet ticks.
 - **Breaking for custom partitioned 3D detectors.** Add `CaptureRetirement(id int64) func()`. The returned function removes only the registration it captured. Replace the registration identity on `Add` or `Set` and preserve it on `Update`. The built-in SimpleBackend implements this contract. Ordinary collision backends are unchanged.
 - Groups finish game-controlled navigation traversals on their current Worker. Cross-Worker teleports return `ErrWorkerBusy` while a member is traversing. Finish the action or stop navigation before retrying.
@@ -74,6 +79,18 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- Teleports now honor custom `FullUpdate` methods on wrapped entities over WebSocket and WebTransport streams.
+- Recreating the same previously teleported entity object in one tick now snaps existing viewers to its spawn position.
+- A neighbouring Worker no longer resends an unchanged physics teleport when the destination advances another tick before the landing is received.
+- Workers can share a single teleport frame across stream recipients when the full owner and public views are identical.
+- A repeated teleport from a Worker handoff, an ownership refresh or an arrival callback no longer interrupts movement with a second snap. WebSocket and WebTransport send teleports as reliable full states. Ordinary movement deltas carry no extra bytes.
+- Regenerate Go server bindings to keep health and other changes made during a teleport visible when a later Worker update overtakes them. A second teleport now snaps for viewers on neighbouring Workers even if they saw the first before the same tick finished.
+- WebTransport can resume datagrams after a reset even when health changes every tick and the next pose is scheduled later. Custom movement serializers that repeatedly change the entity now return a replication error instead of retrying indefinitely.
+- Frozen views now hold back retries that would reveal a missed teleport. Restoring an anchor keeps optimized replication active when no reset was missed. Reusing an entity ID across Workers no longer carries the previous entity's reset history into the new view.
+- A teleport on spawn or Worker arrival now snaps once. Returning viewers recover missed resets, including after a frozen field of interest or a session move. Consecutive resets complete even if the world goes quiet.
+- Teleports snap once for viewers on both sides of a Worker boundary, including physical landings. Requesting a reset in `OnUpdates` keeps the new pose out of ordinary deltas until its ordered update.
+- Movement retries and owner projections keep the sample time and pose coherent when a setter runs during replication.
+- Successful Chipmunk dynamic-body teleports reset interpolation after position and rotation readback on rate-enabled entities. Update the Chipmunk module alongside the engine to enable this behavior.
 - Box3D keeps simulating when a sliding mesh platform passes a parked body and the exact contact time cannot be resolved. As with rotating platforms, it checks contact at the physics sample boundary. Parking on uneven terrain preserves resting contacts, and a refused crossing no longer causes expensive replay of dynamic contacts.
 - Immediate reversals, replacement IDs and replica updates no longer collide with old parked assemblies or lose their new registrations. Box3D protects private shapes and publishes query-ready worlds before callbacks.
 - A recoverable suspension failure restores source access before return hooks. An irrecoverable physics restoration stops the Worker and prevents a final entity save from replacing the last good snapshot.

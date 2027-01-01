@@ -28,6 +28,9 @@ const maxResyncRetries = 3;
 export class EntityManager {
   private _entities = new Map<number, SyncedEntity>();
   private _lastRevisions = new Map<number, number>();
+{{- if .HasMovementResets}}
+  private _movementResets = new Map<number, bigint>();
+{{- end}}
   /** Compact records that arrived before their entity's spawn, in hold order. */
   private _heldCompact = new Map<number, {{if .HasMovement}}HeldMovement{{else}}Uint8Array{{end}}[]>();
   private _heldCount = 0;
@@ -119,6 +122,9 @@ export class EntityManager {
       this._removeEntity(id);
     }
     this._lastRevisions.clear();
+{{- if .HasMovementResets}}
+    this._movementResets.clear();
+{{- end}}
     this._heldCompact.clear();
     this._heldCount = 0;
     this._pendingResync.clear();
@@ -144,7 +150,7 @@ export class EntityManager {
 {{- end}}
 {{- range .Entities}}
     if (update.{{.LowerName}}State) {
-      this._applyState{{.Name}}(update.{{.LowerName}}State{{if .MovementMask}}, batch, update.movementTick ?? 0{{end}});
+      this._applyState{{.Name}}(update.{{.LowerName}}State{{if .MovementMask}}, batch, update.movementTick ?? 0{{end}}{{if .MovementReplicationRate}}, update.movementReset ?? 0n{{end}});
       return;
     }
     if (update.{{.LowerName}}Delta) {
@@ -200,6 +206,9 @@ export class EntityManager {
   private _removeEntity(id: number): void {
     const removed = this._entities.get(id);
     if (!removed || !this._entities.delete(id)) return;
+{{- if .HasMovementResets}}
+    this._movementResets.delete(id);
+{{- end}}
     (removed as EntityLifecycle).onRemove?.();
     for (const fn of this._onRemove) fn(id);
   }
@@ -286,7 +295,7 @@ export class EntityManager {
     return last !== undefined && revision < last;
   }
 {{range .Entities}}
-  private _applyState{{.Name}}(s: {{.Name}}State{{if .MovementMask}}, batch: number, sample: number{{end}}) {
+  private _applyState{{.Name}}(s: {{.Name}}State{{if .MovementMask}}, batch: number, sample: number{{end}}{{if .MovementReplicationRate}}, reset: bigint{{end}}) {
     const id = Number(s.entityId);
     const revision = Number(s.revision);
     if (this._isStale(id, revision)) {
@@ -302,6 +311,13 @@ export class EntityManager {
     e!.applyState(s);
     this._lastRevisions.set(id, revision);
     this._appliedFullState(id, revision);
+{{- if .MovementReplicationRate}}
+    if ((this._movementResets.get(id) ?? 0n) !== reset) {
+      if (reset === 0n) this._movementResets.delete(id);
+      else this._movementResets.set(id, reset);
+      if (!isNew) sample = 0;
+    }
+{{- end}}
     if (isNew) {
       const epoch = this._clearEpoch;
       (e as EntityLifecycle).onSpawn?.();

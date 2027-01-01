@@ -1,5 +1,5 @@
 ---
-description: integration/js - JavaScript client runtime, shared configuration primitives, and generated TypeScript client.
+description: integration/js - JavaScript client runtime, shared configuration primitives, and generated TypeScript client. Covers generated movement reset IDs.
 globs:
   - golem-js/package.json
   - golem-js/tsconfig.json
@@ -58,6 +58,8 @@ Private `visitServerMessage` owns outer fields 1-7 traversal, separate from gene
 Private `scanReliableFrames` shares length/cap/copy scanning. Batch parsing rejects every unconsumed suffix before returning any frames; stream parsing retains it for later pushes. Keep oversized-header rejection before the body arrives, zero-length frames and owned frame copies.
 
 `GameClient.connectedTransport` reads the open transport. The connected state and persistent lifecycle status carry the same transport. Publish it only after the channel opens and clear it through the existing state transitions.
+
+For rate-enabled types remember the last full-state reset ID per visible entity after revision checks. Initial state seeds the ID. Only a change triggers a zero sample tick for the existing movement callback. Forget the ID on removal and clear. Preserve all 64 bits.
 
 The optional golem_movement=1 capability selects v1 compact timing. See subsystem-netwire for framing. Keep the stream anchor separate from the latest clock observation, unwrap batch ticks around it and preserve the original sample time through space and pre-spawn holds. Only publish movement after application and revision checks. Zero sample time marks an untimed baseline. Keep the clock and movement fixtures in sync across Go, JS and Unity.
 

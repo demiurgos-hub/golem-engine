@@ -450,6 +450,7 @@ func (s *Server) SetPhysicsControllerVelocity(id int64, velocity p.Vec3) error {
 // transform. It synchronizes query visibility and entity bindings together.
 // Explicit groups and partitioned jointed bodies require Worker.Teleport on
 // the lead. Ordinary servers may still reset ungrouped jointed parts directly.
+// Successful placement resets interpolation on rate-enabled entities.
 // Box3D wakes enabled movable bodies after successful placement.
 // The complete solid volume must pass zero-penetration placement admission.
 // Call before a frame, never from accepted-frame callbacks; queue a Server.Post
@@ -462,7 +463,7 @@ func (s *Server) TeleportPhysics(id int64, anchor p.Pose) error {
 // tolerance. This explicit teleport checks final placement, cancels active timed
 // intent, and does not sweep intervening space. ExternalPose movement should use
 // StartPhysicsTrajectory. Rejection changes neither body/entity poses nor intent.
-// The same group restrictions as TeleportPhysics apply.
+// As in TeleportPhysics, group restrictions apply and success resets opted-in interpolation.
 func (s *Server) TeleportPhysicsWithPolicy(id int64, anchor p.Pose, policy PhysicsPlacementPolicy) error {
 	ps := s.runtimeOf(id).phys()
 	if err := ps.mutable(); err != nil {
@@ -485,7 +486,11 @@ func (s *Server) TeleportPhysicsWithPolicy(id int64, anchor p.Pose, policy Physi
 	if err := ps.validatePlacement(a.body, pose, policy); err != nil {
 		return err
 	}
-	return ps.commitTeleportBody(id, a, pose)
+	if err := ps.commitTeleportBody(id, a, pose); err != nil {
+		return err
+	}
+	resetTeleportedMovement(a.entity)
+	return nil
 }
 
 func (ps *physicsService) commitTeleportBody(id int64, a *physicsAttachment, pose p.Pose) error {

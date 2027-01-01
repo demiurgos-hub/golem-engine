@@ -239,6 +239,8 @@ const eventualFeedbackRetainCap = 16384
 // Server runs the core game loop and, when Addr is configured, an integrated
 // transport server for client connections.
 type Server struct {
+	movementCovers       map[int64]movementCover // reused only for overlapping transmissions
+	frozenMovement       frozenMovement
 	gateway              *Gateway
 	worker               *Worker
 	idCounter            int64 // atomically incremented; 0 is reserved as "unassigned"
@@ -283,6 +285,7 @@ type Server struct {
 	msgPending            []pendingMsg
 	replicationScratch    replicationScratch
 	eventualScratch       eventualStateSendScratch
+	refreshReady          bool // a receipt unblocked the next ordered marker
 	eventualTrackers      map[int64]*eventualStateTracker
 	eventualDirtyTrackers map[int64]*eventualStateTracker
 	eventualRemoved       map[int64]uint64
@@ -2419,6 +2422,7 @@ func (s *Server) runTick(dt float64, interval time.Duration) error {
 // known-set diffs (enter/stay/exit). A visibility mutation after this decision
 // takes effect on the next pass; interestMu is never held across sends.
 func (s *Server) runBroadcastTick() error {
+	clear(s.movementCovers)
 	// Registered first so it runs last, after the replication observers.
 	defer s.releaseHeldSessionEvents()
 	result, err := s.reg.FlushAll()
@@ -2500,7 +2504,9 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 		s.clearEventualEntities(result.Removals)
 	}
 
-	if len(updates) == 0 {
+	ready := s.refreshReady
+	s.refreshReady = false
+	if len(updates) == 0 && !ready && !s.pendingMovementRetry() {
 		s.cleanupVisibilityForRemovals(result.Removals)
 		s.storeReplicationSnapshot(0, 0, 0, 0, deltasFlushed)
 		return nil
@@ -2510,7 +2516,7 @@ func (s *Server) runBroadcastTickBlind(result registry.FlushResult, deltasFlushe
 	for i, update := range updates {
 		wrappedUpdates[i] = s.listener.Wrap(update)
 	}
-	if s.onUpdates != nil {
+	if s.onUpdates != nil && len(updates) != 0 {
 		s.publishUpdates(updates)
 	}
 	sessionIDs := s.sessionIDs()
@@ -2933,11 +2939,18 @@ func (s *Server) endInterestPass(diffs map[int64]*interest.Diff) {
 	if s.Partitioned() {
 		s.worker.prepareAudiences(diffs)
 	}
+	s.captureFrozenViews()
+	// Freeze retry eligibility with the diff, before OnUpdates or a
+	// concurrent RemoveFOI can change the live session membership.
+	for sid, tracker := range s.eventualDirtyTrackers {
+		tracker.frozenRetries = s.interest.ViewFrozen(sid)
+	}
 	s.interestMu.Unlock()
 }
 
 // runInterestTick performs per-session interest-filtered sends.
 func (s *Server) runInterestTick() error {
+	clear(s.movementCovers)
 	// Registered first so it runs last, after the replication observers.
 	defer s.releaseHeldSessionEvents()
 	// Taken before the diffs: every request names an entity the session knew
@@ -2961,8 +2974,9 @@ func (s *Server) runInterestTick() error {
 		allow = s.visibility.Allows
 	}
 	spacesActive := s.spacesActiveLocked()
+	resuming := s.interest.ResumingViewsWhere(s.needsMovementRepair)
 	hasOrphans := len(s.foiOrphanKnown) > 0 || s.Partitioned() && len(s.worker.restoreKnown) > 0
-	if !spacesActive && (!hasOrphans || s.onlyWorkerArrivals()) {
+	if len(resuming) == 0 && !spacesActive && (!hasOrphans || s.onlyWorkerArrivals()) {
 		ownershipPending := s.snapshotOwnershipRefreshLocked()
 		needStayedIDs := len(ownershipPending) > 0 || len(resyncs) > 0
 		if s.usesDatagramStateUpdates() && (s.onUpdates != nil || s.listener.HasWebSocketSessions()) {
@@ -2990,6 +3004,9 @@ func (s *Server) runInterestTick() error {
 	}
 
 	computed := s.interest.ComputeDiffsFiltered(allow)
+	for _, sid := range resuming {
+		s.resumeMovementView(sid, computed[sid])
+	}
 	// A displaced player must forget the old view even in a lobby with no FOI.
 	for sid := range s.exitAvatarView {
 		if computed[sid] == nil {
@@ -3024,6 +3041,7 @@ func (s *Server) runInterestTick() error {
 	if err != nil {
 		return err
 	}
+	s.recordFrozenResets(&result)
 	defer s.publishReplicationFrame(result)
 	defer s.replicationScratch.reset()
 	tick, err := s.prepareReplicationTick(result)
@@ -3065,6 +3083,7 @@ func (s *Server) runInterestTick() error {
 		} else if revisions := orphanRevisions[sid]; revisions != nil {
 			plan.orphanRevisions = revisions
 		}
+
 		sent, disconnected, err := s.deliverReplicationDiff(sid, transport, *diff, tick, ownershipPending, replicationFOI, plan)
 		total.add(sent)
 		if err != nil {
@@ -3172,6 +3191,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 	}()
 
 	result := s.flushResult
+	s.recordFrozenResets(&result)
 
 	// Index any unbound or polled compact deltas into the dense slot table.
 	for i := range s.flushedCompactMeta {
@@ -3376,7 +3396,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				flags := sh.AuthLenFlags
 				fLen := int(flags & registry.SlotDeltaLenMask)
 				if flags&(registry.SlotCompactFallback|registry.SlotCompactHasOwnerDiff) != 0 ||
-					outstanding.mask(sh.ID)&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) {
+					outstanding != nil && s.movementOverlap(sh.ID, sh.Mask, outstanding.mask(sh.ID))&^sh.Mask != 0 || tracker.needsStream(sh.ID, sh.Mask) {
 					// Keep the unpublished prefix. This path has no visibility or
 					// ownership changes to reconcile before packing the suffix.
 					stayedSlots = stayedSlots[i:]
@@ -3425,7 +3445,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 						tracker.clearEntity(id)
 					}
 				}
-				data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+				data, ok, err := s.cachedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 				if err != nil {
 					return fmt.Errorf("full update for entity %d entering %s: %w", id, replicationFOI, err)
 				}
@@ -3444,7 +3464,7 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 							if isWT {
 								tracker.refreshEntity(id)
 							}
-							data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+							data, ok, err := s.cachedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 							if err != nil {
 								return err
 							}
@@ -3570,7 +3590,11 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				continue
 			}
 			flags := sh.AuthLenFlags
-			overlap := outstanding.mask(sh.ID)
+			pendingMask := outstanding.mask(sh.ID)
+			overlap := pendingMask
+			if pendingMask&^sh.Mask != 0 {
+				overlap = s.movementOverlap(sh.ID, sh.Mask, pendingMask)
+			}
 			if flags&registry.SlotCompactFallback == 0 && overlap&^sh.Mask == 0 && !tracker.needsStream(sh.ID, sh.Mask) {
 				var sf golemnet.SlabFrame
 				var ch eventualStateChange
@@ -3614,7 +3638,14 @@ func (s *Server) deliverInterestDatagramArenaTick(ownershipPending map[int64]own
 				ch.mask |= overlap
 			}
 			ch.stream = tracker.needsStream(ch.id, ch.mask)
+			if ch.stream && !ch.full {
+				ch.mask |= pendingMask
+			}
 			frame, live, err := s.eventualCache.frame(s, ch)
+			if err == nil && live && frame.stream != nil && !ch.full && pendingMask&^ch.mask != 0 {
+				ch.mask |= pendingMask
+				frame, live, err = s.eventualCache.frame(s, ch)
+			}
 			if err != nil {
 				return err
 			}
@@ -3721,7 +3752,7 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 		var raw []byte
 		var err error
 		if d, ok := e.(registry.ReplicationDeltaEntity); ok && mask != 0 {
-			raw, err = d.MarshalDeltaMask(mask)
+			raw, err = registry.MovementDelta(e, d, mask)
 		} else {
 			raw, err = registry.ReplicationFull(e, false)
 		}
@@ -3748,7 +3779,7 @@ func (s *Server) streamDeltaForCompactSlot(sid, entityID int64, mask uint64, aut
 			publicCache[entityID] = nil
 			return nil, false, nil
 		}
-		raw, err = d.MarshalDeltaMask(pubMask)
+		raw, err = registry.MovementDelta(e, d, pubMask)
 	} else {
 		raw, err = registry.ReplicationFull(e, true)
 	}
@@ -3841,6 +3872,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 	}()
 
 	result := s.flushResult
+	s.recordFrozenResets(&result)
 
 	hasSpawns := len(result.SpawnIDs) > 0
 	if hasSpawns {
@@ -3916,6 +3948,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				Stayed:  arena.Stayed[span.StayStart:span.StayEnd],
 				Exited:  arena.Exited[span.ExitStart:span.ExitEnd],
 			}
+
 			plan := sessionSpacePlan{orphanRevisions: arrivals[sid]}
 			sent, disconnected, err := s.deliverReplicationDiff(sid, entries[i].Transport, diff, tick, ownershipPending, replicationFOI, plan)
 			total.add(sent)
@@ -4126,7 +4159,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 
 		if span.EnterStart < span.EnterEnd {
 			for _, id := range arena.Entered[span.EnterStart:span.EnterEnd] {
-				data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+				data, ok, err := s.cachedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 				if err != nil {
 					return fmt.Errorf("full update for entity %d entering %s: %w", id, replicationFOI, err)
 				}
@@ -4171,7 +4204,7 @@ func (s *Server) deliverInterestArenaTick(ownershipPending map[int64]ownershipRe
 				if hasStayedSpawns && spawnGen[slot] == tickGen {
 					for _, id := range result.SpawnIDs {
 						if sSlot, ok := s.interest.LookupSlot(id); ok && sSlot == slot {
-							data, ok, err := s.wrappedFullInSlab(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
+							data, ok, err := s.cachedFullForSession(sid, id, scratch.spawnData, scratch.wrappedFull, scratch.wrappedPublicFull, tick.slab)
 							if err != nil {
 								return err
 							}

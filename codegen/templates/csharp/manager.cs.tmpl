@@ -16,6 +16,9 @@ namespace {{.GoPackage}}
     {
         private readonly Dictionary<long, object> _entities = new Dictionary<long, object>();
         private readonly Dictionary<long, ulong> _lastRevisions = new Dictionary<long, ulong>();
+{{- if .HasMovementResets}}
+        private readonly Dictionary<long, ulong> _movementResets = new Dictionary<long, ulong>();
+{{- end}}
         // Compact records that arrived before their entity's spawn, bounded by MaxHeldCompactUpdates. At the cap,
         // every record of the entity held longest is evicted and reported through OnResyncNeeded.
         private const int MaxHeldCompactUpdates = 256;
@@ -86,6 +89,9 @@ namespace {{.GoPackage}}
                 RemoveEntity(id);
             }
             _lastRevisions.Clear();
+{{- if .HasMovementResets}}
+            _movementResets.Clear();
+{{- end}}
             _heldCompact.Clear();
             _heldOrder.Clear();
             _heldCount = 0;
@@ -113,7 +119,7 @@ namespace {{.GoPackage}}
 {{range .Entities}}
             if (update.{{.Name}}State != null)
             {
-                ApplyState{{.Name}}(update.{{.Name}}State{{if .MovementMask}}, batch, update.MovementTick{{end}});
+                ApplyState{{.Name}}(update.{{.Name}}State{{if .MovementMask}}, batch, update.MovementTick{{end}}{{if .MovementReplicationRate}}, update.MovementReset{{end}});
                 return;
             }
             if (update.{{.Name}}Delta != null)
@@ -175,6 +181,9 @@ namespace {{.GoPackage}}
         private void RemoveEntity(long id)
         {
             if (!_entities.TryGetValue(id, out var removed) || !_entities.Remove(id)) return;
+{{- if .HasMovementResets}}
+            _movementResets.Remove(id);
+{{- end}}
             if (removed is IEntityLifecycle lifecycle) lifecycle.OnRemove();
             _onRemove?.Invoke(id);
         }
@@ -278,7 +287,7 @@ namespace {{.GoPackage}}
             return _lastRevisions.TryGetValue(entityId, out var last) && revision < last;
         }
 {{range .Entities}}
-        private void ApplyState{{.Name}}({{.Name}}State state{{if .MovementMask}}, ulong batch, ulong sample{{end}})
+        private void ApplyState{{.Name}}({{.Name}}State state{{if .MovementMask}}, ulong batch, ulong sample{{end}}{{if .MovementReplicationRate}}, ulong reset{{end}})
         {
             var id = state.EntityId;
             var revision = state.Revision;
@@ -293,6 +302,15 @@ namespace {{.GoPackage}}
             entity.ApplyState(state);
             _lastRevisions[id] = revision;
             AppliedFullState(id, revision);
+{{- if .MovementReplicationRate}}
+            _movementResets.TryGetValue(id, out var previousReset);
+            if (previousReset != reset)
+            {
+                if (reset == 0) _movementResets.Remove(id);
+                else _movementResets[id] = reset;
+                if (!isNew) sample = 0;
+            }
+{{- end}}
             if (isNew)
             {
                 var epoch = _clearEpoch;

@@ -663,7 +663,9 @@ func (s *Server) stepCollision2D(dt float64) {
 			return
 		}
 		contacts := b.Step(dt)
+		teleports, _ := b.(interface{ TakeBodyTeleport(int64) bool })
 		b.ReadBack(func(id int64, x, y float64) {
+			snap := teleports != nil && teleports.TakeBodyTeleport(id)
 			e, ok := s.readBackEntity(rt, id, spaced != nil)
 			if !ok {
 				return
@@ -672,6 +674,9 @@ func (s *Server) stepCollision2D(dt float64) {
 				pw.SetPosition(float32(x), float32(y))
 			}
 			readBackRotation2D(b, e, id)
+			if snap {
+				resetTeleportedMovement(e)
+			}
 		})
 		merged = mergeContacts(merged, &s.contactScratch, &copied, contacts)
 	}

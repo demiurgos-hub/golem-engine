@@ -45,6 +45,9 @@ func (m *EntityManager) OnMovement(fn func(SyncedEntity,MovementUpdate)) { m.onM
 type EntityManager struct {
 	entities      map[int64]SyncedEntity
 	lastRevisions map[int64]uint64
+{{- if .HasMovementResets}}
+	movementResets map[int64]uint64 // sparse, cleared when the view ends
+{{- end}}
 	heldCompact   map[int64][]{{if .HasMovement}}heldMovement{{else}}[]byte{{end}} // compact records that arrived before their entity's spawn
 	heldOrder     []int64            // IDs with held records, in the order their first record was held
 	heldCount     int
@@ -120,6 +123,9 @@ func (m *EntityManager) Clear() {
 		m.removeEntity(id)
 	}
 	clear(m.lastRevisions)
+{{- if .HasMovementResets}}
+	clear(m.movementResets)
+{{- end}}
 	m.dropHeldCompact()
 	clear(m.pendingResync)
 }
@@ -161,7 +167,7 @@ func (m *EntityManager) applyTimed(update *EntityUpdate,batch uint64) {
 	switch p := update.Payload.(type) {
 {{- range .Entities}}
 	case *EntityUpdate_{{.Name}}State:
-		m.applyState{{.Name}}(p.{{.Name}}State{{if .MovementMask}},MovementUpdate{SampleTick:update.MovementTick,BatchTick:batch,Baseline:true}{{end}})
+		m.applyState{{.Name}}(p.{{.Name}}State{{if .MovementMask}},MovementUpdate{SampleTick:update.MovementTick,BatchTick:batch,Baseline:true}{{end}}{{if .MovementReplicationRate}},update.MovementReset{{end}})
 	case *EntityUpdate_{{.Name}}Delta:
 		m.applyDelta{{.Name}}(p.{{.Name}}Delta{{if .MovementMask}},MovementUpdate{SampleTick:update.MovementTick,BatchTick:batch,ChangedMask:update.MovementMask}{{end}})
 {{- end}}
@@ -231,6 +237,9 @@ func (m *EntityManager) removeEntity(id int64) {
 		return
 	}
 	delete(m.entities, id)
+{{- if .HasMovementResets}}
+	delete(m.movementResets, id)
+{{- end}}
 	if life, ok := removed.(golemclient.EntityLifecycle); ok {
 		life.OnRemove()
 	}
@@ -349,7 +358,7 @@ func (m *EntityManager) isStale(entityID int64, revision uint64) bool {
 }
 {{range .Entities}}
 
-func (m *EntityManager) applyState{{.Name}}(st *{{.Name}}State{{if .MovementMask}},timing MovementUpdate{{end}}) {
+func (m *EntityManager) applyState{{.Name}}(st *{{.Name}}State{{if .MovementMask}},timing MovementUpdate{{end}}{{if .MovementReplicationRate}},reset uint64{{end}}) {
 	if st == nil {
 		return
 	}
@@ -368,6 +377,18 @@ func (m *EntityManager) applyState{{.Name}}(st *{{.Name}}State{{if .MovementMask
 	entity.ApplyState(st)
 	m.lastRevisions[id] = revision
 	m.appliedFullState(id, revision)
+{{- if .MovementReplicationRate}}
+	// Preserve the callback contract. Repeated full states keep their source tick.
+	if m.movementResets[id] != reset {
+		if reset == 0 {
+			delete(m.movementResets, id)
+		} else {
+			if m.movementResets == nil { m.movementResets = make(map[int64]uint64) }
+			m.movementResets[id] = reset
+		}
+		if !isNew { timing.SampleTick = 0 }
+	}
+{{- end}}
 	if isNew {
 		epoch := m.clearEpoch
 		if lifecycle, ok := entity.(golemclient.EntityLifecycle); ok {

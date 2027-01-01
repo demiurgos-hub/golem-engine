@@ -1,5 +1,5 @@
 ---
-description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup and atomic multi-registry restore publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and direct replication encoding and hook-free Worker suspension and reinstallation with structural history retirement.
+description: golem/registry — Entity interface, entity spaces and move tracking, provisional setup and atomic multi-registry restore publication, thread-safe Registry and hook-free atomic recovery replacement, publication events and deferred movement, spawn reset consumption and timed network baselines and direct replication encoding and hook-free Worker suspension and reinstallation with structural history retirement.
 globs:
   - golem/registry/**/*.go
   - golem/partition_restore*.go
@@ -11,6 +11,12 @@ alwaysApply: false
 ---
 
 # `golem/registry`
+
+NotifySpawn renews an existing movement reset ID for a new lifetime before the spawn hook. Worker handoffs skip NotifySpawn and keep the ID.
+
+Share a reset stream frame only when the encoder compared the complete owner and public views. The replica's full-state selector records this comparison. Matching dirty masks alone cannot prove a reset is public.
+
+Direct reporters with only deferred movement call DirtyHandle.DeferFlush while holding their lock. Requeue them in the existing batch. Wrappers can mark again from FlushUpdate. A nonzero compact flush mask with no payload requests reliable full fallback. Resolve wrapper snaps before recipient traversal. Consume pending movement requests only in the spawn pass. Report reset publications separately for frozen views. Encode a public full state on a reset even if no private field was dirty. Include the reset ID and time on network full states only. Keep the persistent record unchanged. Fence wrapper re-encoding by revision and preserve explicit mask semantics. Bound retries with MovementEncodeAttempts across deltas, full states and Worker captures. Return an error if no consistent capture is possible.
 
 `CommitProvisionalBatches` validates every distinct registry's batch before publishing any. Serialize multi-registry lock acquisition and keep all registry locks until publication completes. The runtime owns Worker placement, claims, final group membership and rollback of staged state.
 
@@ -32,4 +38,4 @@ Publish structural changes with the registry lock held. FlushAllWrappedInto acce
 
 Both flush paths use `finishFlushLocked` after successful encoding. Copy removal IDs and revisions in order, including repeated IDs, before resetting lifecycle state. A subsequent deletion must preserve those results. `PendingRemovalRevision` returns the first deletion since the last successful flush without consuming it. `ExitRevision` prefers that deletion over a live replacement and calls the entity's revision reader outside the registry lock. `ReadStructEvents` appends to its destination and preserves its prefix even on a gap in the bounded log.
 
-ReplicationFull preserves wrapper overrides and fences timing by revision. FullUpdate remains persistence-safe. Never hold the entity mutex over a wrapper callback.
+ReplicationFull preserves wrapper overrides and fences timing by revision. When a wrapper flush reports a movement reset, resolve the authoritative stream payload through ReplicationFull once before fan-out. FullUpdate remains persistence-safe. Never hold the entity mutex over a wrapper callback.

@@ -1,5 +1,5 @@
 ---
-description: integration/unity - Unity/C# runtime, definition-based presentation, explicit Scribe content export sets and portable sources, transactional writes and bounded live integration tests.
+description: integration/unity - Unity/C# runtime, definition-based presentation, Scribe movement rates, explicit Scribe content export sets and portable sources, transactional writes and bounded live integration tests. Covers generated movement reset IDs.
 globs:
   - golem-unity/**/*
   - codegen/templates/csharp/**/*.tmpl
@@ -18,6 +18,8 @@ alwaysApply: false
 ---
 
 # `integration/unity`
+
+GolemEntityAttribute.MovementReplicationRate exports movement_replication_rate only when explicitly supplied. Validate positive Hz and require MovementSample, including an empty array for position only. Keep the existing zero-tick interpolation reset.
 
 Navigation `Settings.ClearancePrecision` is omitted for legacy binary64 arithmetic and set to `binary32` by Unity Scribe because its profile/cell fields are authored as floats. Quantize height/radius upward and climb downward after rounding operands and quotient in the selected precision; do not use epsilon snapping. Validation, tile padding, baking and artifact validation share this policy. Binary32 artifacts require feature bit 1; default artifact/fingerprint bytes stay compatible. C# validation forces stored IEEE binary32 values even on Mono. This setting never changes geometry, transforms, terrain samples or map coverage.
 
@@ -114,6 +116,8 @@ The generated C# factory shares manager setup and codec arguments through named 
 **Navigation output and ownership:** `GolemNavigationDocument` is the pure deterministic validation/JSON layer corresponding to navmesh-go's `geom.Scene` and `bake.Config`. The optional root `Generator` has the exact value `Golem Scribe navigation source v1`; the exact emitted leading signature is the JSON ownership marker, not a YAML comment or a manifest hash. `ReconcileSource` narrows selection by kind plus source identity, preserves other/unloaded worlds, rejects case-insensitive collisions with preserved paths and case-only renames (use an intermediate distinct path), retains ordinal manifest identities, and retains the shared per-file atomic/rollback/manifest-last writer. General Scribe validation checks recorded navigation file ownership/hash but does not declare unloaded scene sources orphaned; selected-world validation additionally compares freshly captured output. Explicit Export/Validate menu actions only: no postprocessor auto-export, no golem-bake trigger, no native bake subprocess. The user runs the standalone pure-Go navmesh baker or Golem navbuild CLI separately. Keep JSON contract fixtures as ordinary files and test them with both the C# emitter and Go decoder/baker.
 
 For new terrain exports, `GolemNavigationSource` defaults to Unity’s physical a–d split. Keep the legacy b–c setting available and distinguish assets by diagonal. Do not change the physics encoding.
+
+For rate-enabled types remember the last full-state reset ID per visible entity after revision checks. Initial state seeds the ID. Only a change triggers a zero sample tick for the existing movement callback. Forget the ID on removal and clear. Preserve all 64 bits.
 
 The optional golem_movement=1 capability selects v1 compact timing. See subsystem-netwire for framing. Keep the stream anchor separate from the latest clock observation, unwrap batch ticks around it and preserve the original sample time through space and pre-spawn holds. Decode compact deltas directly from the bounded header reader. Copy held records before replay. Only publish movement after application and revision checks. Zero sample time marks an untimed baseline. Keep the clock and movement fixtures in sync across Go, JS and Unity.
 

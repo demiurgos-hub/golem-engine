@@ -21,6 +21,15 @@ namespace GolemEngine.Unity
         /// <summary>Public tick variables (YAML names) sampled with position. Empty means position only, null disables timing.</summary>
         public string[] MovementSample { get; set; }
 
+        /// <summary>Optional positive movement rate in Hz. Requires MovementSample.</summary>
+        public int MovementReplicationRate
+        {
+            get => ExplicitMovementRate ?? 0;
+            set => ExplicitMovementRate = value;
+        }
+
+        public int? ExplicitMovementRate { get; private set; }
+
         /// <summary>Creates a Golem entity attribute with an explicit stable entity name.</summary>
         public GolemEntityAttribute(string name)
         {

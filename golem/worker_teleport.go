@@ -116,5 +116,8 @@ func (tx *workerTransfer) applyPoses() {
 			}
 		}
 		tx.dst.finishServices(m.entity)
+		if tx.teleport {
+			resetTeleportedMovement(m.entity)
+		}
 	}
 }

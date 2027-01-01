@@ -1,5 +1,5 @@
 ---
-description: bake pipeline — server-only Worker commands and shared schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders and Worker-aware Go server runtimes with asynchronous transfer examples and parent snapshot bindings, Go game snapshot helpers.
+description: bake pipeline — server-only Worker commands, movement rate authoring and scheduled pose encoding, shared schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders and Worker-aware Go server runtimes with asynchronous transfer examples and parent snapshot bindings, Go game snapshot helpers. Covers generated movement reset IDs.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -16,6 +16,8 @@ globs:
   - examples/physics-stress/**/*.go
   - examples/unity-integration/**/*
   - qualification/**/*
+  - golem-unity/Runtime/Scribe/GolemEntityAttribute.cs
+  - golem-unity/Editor/Scribe/GolemEntitySchemaBuilder.cs
   - golem-unity/Editor/Scribe/GolemPhysics*.cs
   - golem-unity/Editor/Scribe/GolemContent*.cs
   - golem/content/**/*.go
@@ -25,6 +27,8 @@ alwaysApply: false
 ---
 
 # `bake` pipeline
+
+Trace optional movement_replication_rate through Scribe, YAML, schema validation and generated Go server bindings. Keep spawn consumption, deferred masks, timed Worker reset baselines and coherent pose encoding exclusive to scheduled types. Exercise early Worker projections with both a timed correction and a second teleport. Trace reset IDs through the reliable full-state envelope and generated client managers. Preserve compact layouts, fingerprints and snapshot data.
 
 Expose capture IDs only in the Go server runtime. Named game data belongs to snapshot callbacks. Keep schema, fingerprints, wire encoders and client output unchanged. Verify the generated parent host and both partition consumer bakes.
 

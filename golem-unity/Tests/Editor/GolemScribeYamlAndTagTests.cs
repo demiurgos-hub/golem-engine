@@ -19,7 +19,7 @@ namespace GolemEngine.Unity.Editor.Tests
             public float ignored;
         }
 
-        [GolemEntity("Mover", MovementSample = new string[] { "yaw", "moving" })]
+        [GolemEntity("Mover", MovementReplicationRate = 20, MovementSample = new string[] { "yaw", "moving" })]
         private sealed class Mover : MonoBehaviour
         {
             [GolemVar(1)] public float yaw;
@@ -38,9 +38,24 @@ namespace GolemEngine.Unity.Editor.Tests
             var model = GolemEntitySchemaBuilder.Build(typeof(Mover), 3, "entities");
             Assert.That(model.Errors, Is.Empty);
             var yaml = GolemEntitySchemaBuilder.BuildYaml(model).Replace("\r\n", "\n");
+            Assert.That(yaml, Does.Contain("movement_replication_rate: 20"));
             Assert.That(yaml, Does.Contain("movement_sample:\n  - yaw\n  - moving\n"));
             Assert.That(GolemEntitySchemaBuilder.Build(typeof(InvalidMover), 3, "entities").Errors,
                 Has.Some.Contain("movement_sample"));
+        }
+
+        [TestCase(0, true)]
+        [TestCase(-1, true)]
+        [TestCase(20, false)]
+        public void InvalidMovementRate(int rate, bool sample)
+        {
+            var model = new GolemEntitySchemaModel
+            {
+                MovementSample = sample ? new string[] { } : null,
+                MovementReplicationRate = rate
+            };
+            GolemEntitySchemaBuilder.ValidateMovement(model, 2);
+            Assert.That(model.Errors, Has.Some.Contain("movement_replication_rate"));
         }
 
         [GolemEntity("Position", MovementSample = new string[] { })]
