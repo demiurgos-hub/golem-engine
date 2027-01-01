@@ -30,14 +30,9 @@ func TestMovementSample(t *testing.T) {
 		t.Fatal("private field")
 	}
 	e.UpdateTag = 2044
-	if err := ValidateEnvelopeTags([]EntityData{e}, nil, nil); err != nil {
-		t.Fatal("sampling without a rate must preserve tag 2045", err)
-	}
-	e.MovementReplicationRate = 20
 	if ValidateEnvelopeTags([]EntityData{e}, nil, nil) == nil {
 		t.Fatal("reset envelope collision")
 	}
-	e.MovementReplicationRate = 0
 	e.UpdateTag = 2045
 	if ValidateEnvelopeTags([]EntityData{e}, nil, nil) == nil {
 		t.Fatal("timing envelope collision")
@@ -99,6 +94,7 @@ func TestMovementRate(t *testing.T) {
 		t.Fatal("setter collision")
 	}
 	f.MovementReplicationRate = 0
+	f.MovementSample = nil
 	if validateMovementRate(f) != nil {
 		t.Fatal("legacy setter rejected")
 	}

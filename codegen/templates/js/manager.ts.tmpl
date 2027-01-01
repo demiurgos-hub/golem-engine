@@ -150,7 +150,7 @@ export class EntityManager {
 {{- end}}
 {{- range .Entities}}
     if (update.{{.LowerName}}State) {
-      this._applyState{{.Name}}(update.{{.LowerName}}State{{if .MovementMask}}, batch, update.movementTick ?? 0{{end}}{{if .MovementReplicationRate}}, update.movementReset ?? 0n{{end}});
+      this._applyState{{.Name}}(update.{{.LowerName}}State{{if .MovementMask}}, batch, update.movementTick ?? 0{{end}}{{if .MovementMask}}, update.movementReset ?? 0n{{end}});
       return;
     }
     if (update.{{.LowerName}}Delta) {
@@ -295,7 +295,7 @@ export class EntityManager {
     return last !== undefined && revision < last;
   }
 {{range .Entities}}
-  private _applyState{{.Name}}(s: {{.Name}}State{{if .MovementMask}}, batch: number, sample: number{{end}}{{if .MovementReplicationRate}}, reset: bigint{{end}}) {
+  private _applyState{{.Name}}(s: {{.Name}}State{{if .MovementMask}}, batch: number, sample: number{{end}}{{if .MovementMask}}, reset: bigint{{end}}) {
     const id = Number(s.entityId);
     const revision = Number(s.revision);
     if (this._isStale(id, revision)) {
@@ -311,7 +311,7 @@ export class EntityManager {
     e!.applyState(s);
     this._lastRevisions.set(id, revision);
     this._appliedFullState(id, revision);
-{{- if .MovementReplicationRate}}
+{{- if .MovementMask}}
     if ((this._movementResets.get(id) ?? 0n) !== reset) {
       if (reset === 0n) this._movementResets.delete(id);
       else this._movementResets.set(id, reset);

@@ -148,7 +148,7 @@ func TestReplicaFullStreamSubmission(t *testing.T) {
 			next := *r.sample
 			next.Sequence++
 			next.Revision++
-			next.lastReset = NextMovementReset()
+			next.lastBarrier = NextMovementReset()
 			dst.tick++
 			if err := dst.acceptSample(&next, r.revoked); err != nil {
 				t.Fatal(err)

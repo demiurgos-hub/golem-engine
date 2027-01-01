@@ -20,7 +20,7 @@ func (r *MovementRate) UnmarshalYAML(n *yaml.Node) error {
 }
 
 func validateMovementRate(sf SchemaFile) error {
-	if sf.MovementReplicationRate == 0 {
+	if sf.MovementReplicationRate == 0 && sf.MovementSample == nil {
 		return nil
 	}
 	if sf.MovementReplicationRate < 0 || sf.MovementSample == nil {

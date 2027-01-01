@@ -50,11 +50,11 @@ func (r *replica) view() ReplicaView {
 
 type sample struct {
 	ReplicaView
-	owner                     int64
-	cover                     movementCover
-	movementTick              uint64 // source time of the immutable movement delta
-	clientSequence, lastReset uint64 // zero sequence for unpaced entities
-	resetFlush                bool   // matching early landing may already have published this revision
+	owner                       int64
+	cover                       movementCover
+	movementTick                uint64 // source time of the immutable movement delta
+	clientSequence, lastBarrier uint64 // zero sequence for entities without movement timing
+	resetFlush                  bool   // matching early landing may already have published this revision
 
 	group                      string
 	global                     bool
@@ -137,9 +137,9 @@ func (r *replica) StateRevision() uint64             { return r.sample.Revision 
 func (r *replica) FullUpdate() ([]byte, error)       { return r.sample.full, nil }
 func (r *replica) PublicFullUpdate() ([]byte, error) { return r.sample.State, nil }
 
-// Golem_MovementPublication identifies the replica publication and its reset.
+// Golem_MovementPublication identifies the replica publication and its reliable movement barrier.
 func (r *replica) Golem_MovementPublication() (uint64, uint64, bool) {
-	return r.sample.clientSequence, r.sample.lastReset, r.reset
+	return r.sample.clientSequence, r.sample.lastBarrier, r.reset
 }
 
 // Stream full states have no schema mask. These selectors are local to the
@@ -288,7 +288,7 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 	}
 	s.publicRevision = s.Revision
 	if m, ok := e.(scheduledMovement); ok {
-		s.clientSequence, s.lastReset, s.resetFlush = m.Golem_MovementPublication()
+		s.clientSequence, s.lastBarrier, s.resetFlush = m.Golem_MovementPublication()
 		s.cover = deferredMovement(e)
 		s.publicRevision = s.clientSequence
 	}
@@ -300,9 +300,9 @@ func (w *Worker) captureDelta(e Entity, s, prev *sample, scoped registry.OwnerSc
 	// be skipped. A skipped publication, even at equal revision, is a gap.
 	s.baseSequence, s.base, s.publicBase = prev.Sequence, prev.Revision, prev.publicRevision
 	if s.clientSequence != 0 {
-		// An early full capture can expose a teleport before the local flush.
+		// An early full capture can expose a stop or teleport before the local flush.
 		// Identity changes always require a baseline, regardless of cadence.
-		if s.lastReset != prev.lastReset {
+		if s.lastBarrier != prev.lastBarrier {
 			return nil
 		}
 		if s.resetFlush && s.clientSequence != prev.clientSequence {
@@ -701,7 +701,7 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 			return err
 		}
 		w.replicas[id] = r
-	} else if !landing && s.clientSequence != 0 && r.sample.lastReset == s.lastReset &&
+	} else if !landing && s.clientSequence != 0 && r.sample.lastBarrier == s.lastBarrier &&
 		(r.sample.clientSequence == s.clientSequence || s.resetFlush && r.sample.Revision == s.Revision) &&
 		r.sample.Generation == s.Generation && r.sample.owner == s.owner && r.sample.Type == s.Type {
 		// The grid, gameplay and physical projection consume every update.
@@ -724,7 +724,7 @@ func (w *Worker) acceptSample(s *sample, revoked *authorityFence) error {
 		}
 		r.suppressPublic = prev.Generation == s.Generation && prev.owner == s.owner &&
 			privateOnly && (!r.dirty || r.suppressPublic)
-		r.reset = r.dirty && r.reset || prev.lastReset != s.lastReset
+		r.reset = r.dirty && r.reset || prev.lastBarrier != s.lastBarrier
 		if r.reset {
 			r.incremental, r.suppressPublic = false, false
 		}

@@ -22,10 +22,18 @@ type movementFlusher interface {
 	Golem_AppendMovementFlush([]byte, *DirtyHandle) ([]byte, uint64, uint64, error)
 }
 
+// MovementTiming is transient source history captured with the entity revision.
+// A stop remains available to a coalesced full state after translation resumes.
+type MovementTiming struct {
+	Position, Rotation, Stop uint64
+	X, Y, Z                  float32
+}
+
 // MovementPublication identifies generated client flushes independently of
-// live revisions. A snap must be resolved as a reliable full state.
+// live revisions. The barrier changes on a teleport or a translation stop.
+// Both require a reliable full state. Only teleports change the wire reset ID.
 type MovementPublication interface {
-	Golem_MovementPublication() (sequence, reset uint64, snap bool)
+	Golem_MovementPublication() (sequence, barrier uint64, snap bool)
 }
 
 // A spawn also publishes the landing pose of transferred entities. Clear

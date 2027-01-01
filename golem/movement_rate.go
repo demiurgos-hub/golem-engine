@@ -6,10 +6,13 @@ import (
 	"github.com/demiurgos-hub/golem-engine/golem/registry"
 )
 
+// MovementTiming carries independent source times and the last translation hold.
+type MovementTiming = registry.MovementTiming
+
 var movementResetID atomic.Uint64
 
-// NextMovementReset allocates a process-wide teleport ID for generated entities.
-// Zero denotes an entity that has never teleported in this session.
+// NextMovementReset allocates a process-wide ordered movement barrier ID for generated entities.
+// Zero denotes an entity with no barriers in this session.
 func NextMovementReset() uint64 { return movementResetID.Add(1) }
 
 // AppendMovementBaseline appends network-only full-state metadata for generated encoders.
@@ -56,7 +59,7 @@ func (s *Server) pendingMovementRetry() bool {
 	return false
 }
 
-// Only rate-enabled generated bindings participate in automatic resets.
+// Only movement-enabled generated bindings participate in automatic resets.
 func resetTeleportedMovement(e Entity) {
 	if m, ok := e.(interface {
 		scheduledMovement

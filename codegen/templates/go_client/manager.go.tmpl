@@ -167,7 +167,7 @@ func (m *EntityManager) applyTimed(update *EntityUpdate,batch uint64) {
 	switch p := update.Payload.(type) {
 {{- range .Entities}}
 	case *EntityUpdate_{{.Name}}State:
-		m.applyState{{.Name}}(p.{{.Name}}State{{if .MovementMask}},MovementUpdate{SampleTick:update.MovementTick,BatchTick:batch,Baseline:true}{{end}}{{if .MovementReplicationRate}},update.MovementReset{{end}})
+		m.applyState{{.Name}}(p.{{.Name}}State{{if .MovementMask}},MovementUpdate{SampleTick:update.MovementTick,BatchTick:batch,Baseline:true}{{end}}{{if .MovementMask}},update.MovementReset{{end}})
 	case *EntityUpdate_{{.Name}}Delta:
 		m.applyDelta{{.Name}}(p.{{.Name}}Delta{{if .MovementMask}},MovementUpdate{SampleTick:update.MovementTick,BatchTick:batch,ChangedMask:update.MovementMask}{{end}})
 {{- end}}
@@ -358,7 +358,7 @@ func (m *EntityManager) isStale(entityID int64, revision uint64) bool {
 }
 {{range .Entities}}
 
-func (m *EntityManager) applyState{{.Name}}(st *{{.Name}}State{{if .MovementMask}},timing MovementUpdate{{end}}{{if .MovementReplicationRate}},reset uint64{{end}}) {
+func (m *EntityManager) applyState{{.Name}}(st *{{.Name}}State{{if .MovementMask}},timing MovementUpdate{{end}}{{if .MovementMask}},reset uint64{{end}}) {
 	if st == nil {
 		return
 	}
@@ -377,7 +377,7 @@ func (m *EntityManager) applyState{{.Name}}(st *{{.Name}}State{{if .MovementMask
 	entity.ApplyState(st)
 	m.lastRevisions[id] = revision
 	m.appliedFullState(id, revision)
-{{- if .MovementReplicationRate}}
+{{- if .MovementMask}}
 	// Preserve the callback contract. Repeated full states keep their source tick.
 	if m.movementResets[id] != reset {
 		if reset == 0 {

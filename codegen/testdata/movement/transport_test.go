@@ -2851,3 +2851,42 @@ func TestMovementWriteAfterCapture(t *testing.T) {
 		t.Fatal("stale revision or untimed pose", mask, tick, data, err)
 	}
 }
+
+func TestIndependentSourceTimes(t *testing.T) {
+	s, _ := server.NewServer(config(t))
+	e := &server.SyncedPaced{}
+	e.SetEntityID(3)
+	if err := s.CreateEntity(e); err != nil {
+		t.Fatal(err)
+	}
+	s.MovementTestClock(1)
+	e.SetPosition(1, 2)
+	s.MovementTestClock(2)
+	e.SetYaw(42)
+	s.MovementTestClock(3)
+	e.ForceMovementSample()
+	e.FlushDelta()
+	e.ForceRotationSample()
+	e.FlushDelta()
+	if times := e.Golem_MovementTiming(); times.Position != 1 || times.Rotation != 2 || e.LastFlushMask() != 4 {
+		t.Fatal(times, e.LastFlushMask())
+	}
+	s.MovementTestClock(4)
+	e.StopTranslation()
+	e.FlushDelta()
+	_, barrier, reliable := e.Golem_MovementPublication()
+	if _, reset, _ := e.Golem_MovementBaseline(); !reliable || barrier == 0 || reset != 0 {
+		t.Fatal("stop confused with teleport")
+	}
+	s.MovementTestClock(5)
+	e.SetYaw(90)
+	s.MovementTestClock(6)
+	e.SetPosition(2, 2)
+	if times := e.Golem_MovementTiming(); times.Position != 6 || times.Rotation != 5 || times.Stop != 4 || times.X != 1 || times.Y != 2 {
+		t.Fatal(times)
+	}
+	e.ResetMovementInterpolation()
+	if times := e.Golem_MovementTiming(); times.Stop != 0 || times.Rotation != 6 {
+		t.Fatal(times)
+	}
+}
