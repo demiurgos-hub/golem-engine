@@ -38,7 +38,7 @@ export {
 
 export { GolemConnectionLifecycle, type GolemConnectionConfig, type GolemConnectionStatus, type GolemConnectionSnapshot } from "./connection.js";
 
-export { MovementSample, MovementInterpolator, PlaybackClock } from "./interpolation.js";
+export { MovementFrame, MovementSample, MovementInterpolator, PlaybackClock } from "./interpolation.js";
 export { ServerTickClock } from "./server_clock.js";
 
 export { combineUnsubscribers, type Unsubscribe } from "./subscriptions.js";

@@ -44,7 +44,7 @@ func TestMovementSample(t *testing.T) {
 }
 
 func TestMovementHelperNames(t *testing.T) {
-	for _, name := range []string{"MovementUpdate", "MovementListener", "HeldMovement"} {
+	for _, name := range []string{"MovementFrame", "MovementListener", "HeldMovement"} {
 		pd := ProtoTemplateData{CustomTypes: []CustomTypeData{{Name: name}}}
 		if err := validateCustomTypeNames(pd); err != nil {
 			t.Fatal(err)

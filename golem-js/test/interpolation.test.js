@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { MovementInterpolator, MovementSample, PlaybackClock } from "../dist/index.js";
+import { MovementFrame, MovementInterpolator, MovementSample, PlaybackClock } from "../dist/index.js";
 
 test("shared movement and playback trace", () => {
   const csv = readFileSync(new URL("../../internal/netwire/testdata/movement.csv", import.meta.url), "utf8");
@@ -16,11 +16,30 @@ test("shared movement and playback trace", () => {
       case "clock": c.intervalMs = +time; c.reset(); break;
       case "peer":
       case "apply":
-        assert.ok(c.apply(op === "peer" ? peer : m, Object.assign(new MovementSample(), {
+        assert.ok(c.applyFrame(op === "peer" ? peer : m, Object.assign(new MovementFrame(), {
+          hasPosition:true, sampleTick:+time, positionTick:+time, baseline:!!+v, pose:Object.assign(new MovementSample(), {
           timeMs:+time, x:+x, hasVelocity:extra.length > 0, vx:+extra[0] || 0,
-        }), !!+v, +z));
+        }) }), 1000, +z));
         near(c.delayMs,w);
         break;
+      case "frame": {
+        const f = new MovementFrame();
+        f.sampleTick = +time; f.changedMask = BigInt(z);
+        f.stopTick = +extra[0]; f.stopX = +extra[1]; f.baseline = !!+extra[2];
+        f.select(1n, 2n, +w);
+        f.pose.x = +x; f.yaw(+v);
+        c.applyFrame(m, f, 1000, +time);
+        break;
+      }
+      case "euler": {
+        const f = new MovementFrame();
+        f.euler(+time, +x, +v);
+        const check = () => [f.pose.qx,f.pose.qy,f.pose.qz,f.pose.qw].forEach((a,i) => near(a,[z,w,...extra][i]));
+        check();
+        f.quaternion(2*z,2*w,2*extra[0],2*extra[1]);
+        check();
+        break;
+      }
       case "push":
         assert.ok(m.push(Object.assign(new MovementSample(), {
           timeMs: +time, x: +x, hasVelocity: v !== "-", vx: v === "-" ? 0 : +v, qz: +z, qw: +w,

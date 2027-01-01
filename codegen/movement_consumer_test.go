@@ -43,10 +43,25 @@ foreach (var line in File.ReadLines("movement.csv"))
         case "clock": c.IntervalMs = N(1); c.Reset(); break;
         case "peer":
         case "apply":
-            if (!c.Apply(fields[0] == "peer" ? peer : m, new MovementSample {
+            if (!(fields[0] == "peer" ? peer : m).ApplyPosition(new MovementSample {
                 TimeMs = N(1), X = N(2), HasVelocity = fields.Length > 6, VX = fields.Length > 6 ? N(6) : 0
-            }, N(3) != 0, N(4))) throw new Exception(line);
+            }, N(3) != 0, N(4), c)) throw new Exception(line);
             Check(c.DelayMs, 5); break;
+        case "frame":
+            var frame = new MovementFrame { SampleTick = (ulong)N(1), ChangedMask = (ulong)N(4),
+                StopTick = (ulong)N(6), StopX = N(7), Baseline = N(8) != 0 };
+            frame.Select(1, 2, (ulong)N(5));
+            frame.Pose.X = N(2);
+            frame.Yaw(N(3));
+            c.ApplyFrame(m, frame, 1000, N(1));
+            break;
+        case "euler":
+            var rotation = new MovementFrame();
+            rotation.Euler(N(1), N(2), N(3));
+            Check(rotation.Pose.QX, 4); Check(rotation.Pose.QY, 5); Check(rotation.Pose.QZ, 6); Check(rotation.Pose.QW, 7);
+            rotation.Quaternion(2*N(4), 2*N(5), 2*N(6), 2*N(7));
+            Check(rotation.Pose.QX, 4); Check(rotation.Pose.QY, 5); Check(rotation.Pose.QZ, 6); Check(rotation.Pose.QW, 7);
+            break;
         case "push":
             bool has = fields[3] != "-";
             if (!m.Push(new MovementSample { TimeMs = N(1), X = N(2), HasVelocity = has,
@@ -80,7 +95,8 @@ foreach (var line in File.ReadLines("movement.csv"))
 var start = GC.GetAllocatedBytesForCurrentThread();
 for (int i = 1; i <= 10000; i++)
 {
-    c.Apply(m, new MovementSample { TimeMs = i * 50, X = i }, false, i * 50);
+    c.ApplyFrame(m, new MovementFrame { SampleTick = (ulong)i, PositionTick = (ulong)i, RotationTick = (ulong)i,
+        HasPosition = true, HasRotation = true, Pose = new MovementSample { X = i, QY = i, QW = 1 } }, 20, i * 50);
     m.Sample(c.Advance(i * 50), out _);
 }
 if (GC.GetAllocatedBytesForCurrentThread() != start) throw new Exception("steady-state allocations");

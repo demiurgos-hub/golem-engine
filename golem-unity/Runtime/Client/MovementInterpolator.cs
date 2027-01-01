@@ -5,10 +5,14 @@ namespace GolemEngine.Unity
     /// <summary>A shared monotonic render timeline in estimated server milliseconds.</summary>
     public sealed class PlaybackClock
     {
-        private double _lastSample = double.NegativeInfinity;
+        private struct Cadence
+        {
+            public double Last, LateSample, LateAt, LateDelay;
+        }
+        private Cadence _position = new Cadence { Last = double.NegativeInfinity };
+        private Cadence _rotation = new Cadence { Last = double.NegativeInfinity };
         private double _lastNow = double.NegativeInfinity;
         private double _playback;
-        private double _lateSample, _lateAt, _lateDelay;
         public double IntervalMs { get; set; }
         public double DelayMs { get; private set; } = 70;
 
@@ -17,40 +21,44 @@ namespace GolemEngine.Unity
         public void Reset()
         {
             DelayMs = 70;
-            _lastSample = _lastNow = double.NegativeInfinity;
-            _playback = _lateDelay = 0;
+            _position = _rotation = new Cadence { Last = double.NegativeInfinity };
+            _lastNow = double.NegativeInfinity;
+            _playback = 0;
         }
 
         internal static bool Finite(double value) => !double.IsNaN(value) && !double.IsInfinity(value);
 
-        /// <summary>Observe fresh deltas only. Use Apply to exclude baselines and same-entity repairs.</summary>
-        public void Observe(double sampleMs, double serverMs)
+        /// <summary>Observe fresh deltas only. Use ApplyFrame to exclude baselines and same-entity repairs.</summary>
+        public void Observe(double sampleMs, double serverMs) => Observe(ref _position, sampleMs, serverMs);
+        internal void ObserveRotation(double sampleMs, double serverMs) => Observe(ref _rotation, sampleMs, serverMs);
+
+        private void Observe(ref Cadence track, double sampleMs, double serverMs)
         {
             if (!Finite(sampleMs) || !Finite(serverMs)) return;
             double interval = Interval;
             if (serverMs - sampleMs > Math.Max(120, 3 * interval + 10)) return;
-            double gap = sampleMs - _lastSample;
+            double gap = sampleMs - track.Last;
             if (gap <= 3 * interval + 1) interval = Math.Max(interval, gap);
-            if (gap > 0) _lastSample = sampleMs;
+            if (gap > 0) track.Last = sampleMs;
             // Two distinct late reports, separated in arrival time. One burst counts once.
             double want = Math.Min(120, interval + 10 + Math.Max(0, serverMs - sampleMs));
             if (want <= 70) return;
-            double elapsed = serverMs - _lateAt;
-            if (_lateDelay != 0 && elapsed <= Math.Max(100, 3 * Interval + 1))
+            double elapsed = serverMs - track.LateAt;
+            if (track.LateDelay != 0 && elapsed <= Math.Max(100, 3 * Interval + 1))
             {
-                if (sampleMs == _lateSample || elapsed < Interval / 2) return;
-                DelayMs = Math.Max(DelayMs, Math.Min(want, _lateDelay));
+                if (sampleMs == track.LateSample || elapsed < Interval / 2) return;
+                DelayMs = Math.Max(DelayMs, Math.Min(want, track.LateDelay));
             }
-            _lateSample = sampleMs;
-            _lateAt = serverMs;
-            _lateDelay = want;
+            track.LateSample = sampleMs;
+            track.LateAt = serverMs;
+            track.LateDelay = want;
         }
 
         internal double Interval => IntervalMs > 0 && Finite(IntervalMs) ? IntervalMs : 50;
 
-        /// <summary>Apply one callback. A zero time seeds an untimed pose. Timed baselines continue history.</summary>
-        public bool Apply(MovementInterpolator history, MovementSample s, bool baseline, double serverMs)
-            => history.ApplyUpdate(s, baseline, serverMs, this);
+        /// <summary>Apply a generated frame using the simulation tick rate and estimated server milliseconds.</summary>
+        public bool ApplyFrame(MovementInterpolator history, in MovementFrame frame, double tickRate, double serverMs)
+            => tickRate > 0 && Finite(tickRate) && history.ApplyFrame(frame, 1000 / tickRate, serverMs, this);
 
         /// <summary>Slow playback by at most 10% to build headroom. Release headroom at 10 ms per second.</summary>
         public double Advance(double serverMs)
@@ -77,23 +85,86 @@ namespace GolemEngine.Unity
         public bool HasVelocity;
     }
 
-    /// <summary>One fixed history per visible entity. Reset on a discontinuity.</summary>
+    /// <summary>Generated movement callback with original source ticks and a normalized XYZW rotation.</summary>
+    public struct MovementFrame
+    {
+        public ulong SampleTick, BatchTick, ChangedMask, PositionTick, RotationTick, StopTick;
+        public double StopX, StopY, StopZ;
+        public bool Baseline, HasPosition, HasRotation;
+        public MovementSample Pose;
+
+        public void Select(ulong position, ulong rotation, ulong lag)
+        {
+            HasPosition = ChangedMask == 0 || (ChangedMask & position) != 0;
+            HasRotation = rotation != 0 && (ChangedMask == 0 || (ChangedMask & rotation) != 0);
+            PositionTick = RotationTick = SampleTick;
+            ulong age = lag >> 1;
+            if (age > SampleTick) return;
+            if ((lag & 1) == 1) RotationTick -= age;
+            else PositionTick -= age;
+        }
+
+        public void Yaw(double y)
+        {
+            Pose.QX = Pose.QZ = 0;
+            Pose.QY = Math.Sin(y * Math.PI / 360);
+            Pose.QW = Math.Cos(y * Math.PI / 360);
+        }
+
+        // Unity applies extrinsic rotations in Z, X, Y order.
+        public void Euler(double x, double y, double z)
+        {
+            const double k = Math.PI / 360;
+            double sx = Math.Sin(x*k), cx = Math.Cos(x*k), sy = Math.Sin(y*k), cy = Math.Cos(y*k);
+            double sz = Math.Sin(z*k), cz = Math.Cos(z*k);
+            Quaternion(cy*sx*cz+sy*cx*sz, sy*cx*cz-cy*sx*sz, cy*cx*sz-sy*sx*cz, cy*cx*cz+sy*sx*sz);
+        }
+
+        public void Quaternion(double x, double y, double z, double w)
+        {
+            Pose.QX = x; Pose.QY = y; Pose.QZ = z; Pose.QW = w;
+            MovementInterpolator.Normalize(ref Pose);
+        }
+    }
+
+    /// <summary>Two fixed histories per visible entity. Reset on a discontinuity.</summary>
     public sealed class MovementInterpolator
     {
-        private readonly MovementSample[] _ring = new MovementSample[16];
+        private struct PositionKey
+        {
+            public double TimeMs, X, Y, Z, VX, VY, VZ;
+            public bool HasVelocity, Stop;
+            public MovementSample Sample() => new MovementSample { TimeMs = TimeMs, X = X, Y = Y, Z = Z,
+                VX = VX, VY = VY, VZ = VZ, HasVelocity = HasVelocity, QW = 1 };
+        }
+
+        private struct RotationKey
+        {
+            public double TimeMs, X, Y, Z, W;
+            public MovementSample Sample() => new MovementSample { TimeMs = TimeMs, QX = X, QY = Y, QZ = Z, QW = W };
+        }
+
+        private readonly PositionKey[] _ring = new PositionKey[16];
+        private readonly RotationKey[] _rotations = new RotationKey[16];
+        private int _rotFirst, _rotCount;
+        private MovementSample _rotCorrection;
+        private bool _rotCorrecting;
+        private double _holdingFrom;
         private int _first, _count;
         private MovementSample _last, _correction;
         private bool _rendered, _correcting;
 
         public void Reset()
         {
-            _first = _count = 0;
+            _rotFirst = _rotCount = _first = _count = 0;
+            _holdingFrom = 0;
+            _rotCorrecting = false;
             _rendered = _correcting = false;
         }
 
-        private ref MovementSample At(int i) => ref _ring[(_first + i) & 15];
+        private ref PositionKey At(int i) => ref _ring[(_first + i) & 15];
 
-        private static void Normalize(ref MovementSample q)
+        internal static void Normalize(ref MovementSample q)
         {
             double n = Math.Sqrt(q.QX*q.QX + q.QY*q.QY + q.QZ*q.QZ + q.QW*q.QW);
             if (!PlaybackClock.Finite(n) || n < 1e-12)
@@ -128,7 +199,32 @@ namespace GolemEngine.Unity
             PlaybackClock.Finite(s.Y) && PlaybackClock.Finite(s.Z) &&
             (!s.HasVelocity || (PlaybackClock.Finite(s.VX) && PlaybackClock.Finite(s.VY) && PlaybackClock.Finite(s.VZ)));
 
-        internal bool ApplyUpdate(MovementSample s, bool baseline, double serverMs, PlaybackClock clock)
+        internal bool ApplyFrame(in MovementFrame f, double scale, double serverMs, PlaybackClock clock)
+        {
+            var s = f.Pose;
+            if (!Valid(s)) return false;
+            if (f.SampleTick == 0 && f.ChangedMask == 0) Reset();
+            bool accepted = !f.HasPosition && !f.HasRotation;
+            if (f.HasPosition)
+            {
+                if (f.StopTick > 0 && f.StopTick < f.PositionTick && _count > 0 && f.StopTick * scale >= At(_count - 1).TimeMs)
+                    ApplyPosition(new MovementSample { TimeMs = f.StopTick * scale, X = f.StopX, Y = f.StopY, Z = f.StopZ },
+                        true, serverMs, clock, true);
+                s.TimeMs = f.PositionTick * scale;
+                if (s.TimeMs != 0 || _count == 0 || f.SampleTick == 0)
+                    accepted = ApplyPosition(s, f.Baseline, serverMs, clock, f.StopTick != 0 && f.StopTick == f.PositionTick);
+            }
+            if (f.HasRotation)
+            {
+                if (f.SampleTick == 0) { _rotFirst = _rotCount = 0; _rotCorrecting = false; }
+                s.TimeMs = f.RotationTick * scale;
+                if (s.TimeMs != 0 || _rotCount == 0 || f.SampleTick == 0)
+                    accepted |= Turn(s, clock, f.Baseline, serverMs);
+            }
+            return accepted;
+        }
+
+        internal bool ApplyPosition(MovementSample s, bool baseline, double serverMs, PlaybackClock clock, bool stop = false)
         {
             if (!Valid(s) || s.TimeMs < 0) return false;
             if (s.TimeMs == 0)
@@ -144,10 +240,16 @@ namespace GolemEngine.Unity
                 double interval = clock.Interval;
                 // Keep the rendered frame for correction if the first timed step is late.
                 if (prev.TimeMs == 0) prev.TimeMs = s.TimeMs - interval;
+                else if (prev.Stop && s.TimeMs - prev.TimeMs > interval)
+                {
+                    var anchor = prev.Sample();
+                    anchor.TimeMs = s.TimeMs - interval;
+                    Insert(anchor);
+                }
                 else if (s.TimeMs - prev.TimeMs > Math.Max(170, 3 * interval + 1) && IdleRestart(s, interval))
-                    Seed(prev, s.TimeMs - interval, false);
+                    Seed(prev.Sample(), s.TimeMs - interval, false);
             }
-            if (!Insert(s)) return false;
+            if (!Insert(s, stop)) return false;
             if (fresh && !baseline) clock.Observe(s.TimeMs, serverMs);
             return true;
         }
@@ -164,7 +266,7 @@ namespace GolemEngine.Unity
 
         private void Seed(MovementSample s, double time, bool reset)
         {
-            if (reset) Reset();
+            if (reset) { _count = _first = 0; _correcting = _rendered = false; }
             s.TimeMs = time;
             s.HasVelocity = true;
             s.VX = s.VY = s.VZ = 0;
@@ -172,9 +274,9 @@ namespace GolemEngine.Unity
         }
 
         /// <summary>Copy an authoritative sample. Same-time writes replace the endpoint.</summary>
-        public bool Push(MovementSample s) => Valid(s) && Insert(s);
+        public bool Push(MovementSample s) => Valid(s) && Insert(s) && Turn(s, null, true, 0);
 
-        private bool Insert(MovementSample s)
+        private bool Insert(MovementSample s, bool stop = false)
         {
             double latest = _count > 0 ? At(_count - 1).TimeMs : double.NegativeInfinity;
             if (s.TimeMs < latest) return false;
@@ -183,8 +285,18 @@ namespace GolemEngine.Unity
                 if (_count == 16) _first = (_first + 1) & 15;
                 else _count++;
             }
-            Normalize(ref s);
-            At(_count - 1) = s;
+            if (latest == s.TimeMs && At(_count - 1).Stop) stop = true;
+            if (stop)
+            {
+                s.HasVelocity = true;
+                s.VX = s.VY = s.VZ = 0;
+                if (_holdingFrom == 0 || s.TimeMs < _holdingFrom) _holdingFrom = s.TimeMs;
+            }
+            ref var key = ref At(_count - 1);
+            if (latest == s.TimeMs && key.X == s.X && key.Y == s.Y && key.Z == s.Z && key.Stop == stop &&
+                key.HasVelocity == s.HasVelocity && key.VX == s.VX && key.VY == s.VY && key.VZ == s.VZ) return true;
+            key = new PositionKey { TimeMs = s.TimeMs, X = s.X, Y = s.Y, Z = s.Z, VX = s.VX, VY = s.VY, VZ = s.VZ,
+                HasVelocity = s.HasVelocity, Stop = stop };
             // Derived tangents and same-time replacements can also revise the rendered segment.
             if (_rendered && (_last.TimeMs > At(Math.Max(0, _count - 3)).TimeMs || _count == 1))
             {
@@ -193,16 +305,14 @@ namespace GolemEngine.Unity
                 _correction.X -= actual.X;
                 _correction.Y -= actual.Y;
                 _correction.Z -= actual.Z;
-                Compose(ref _correction, _last, actual, true);
-                _correcting = _correction.X != 0 || _correction.Y != 0 || _correction.Z != 0 ||
-                    Math.Abs(_correction.QW) < 1 - 1e-14;
+                _correcting = _correction.X != 0 || _correction.Y != 0 || _correction.Z != 0;
             }
             return true;
         }
 
         private MovementSample Endpoint(int i)
         {
-            var s = At(i);
+            var s = At(i).Sample();
             if (s.HasVelocity) return s;
             ref var a = ref At(Math.Max(0, i - 1));
             ref var b = ref At(Math.Min(i + 1, _count - 1));
@@ -242,7 +352,6 @@ namespace GolemEngine.Unity
                     a.X = Hermite(a.X, b.X, a.VX, b.VX, span, t);
                     a.Y = Hermite(a.Y, b.Y, a.VY, b.VY, span, t);
                     a.Z = Hermite(a.Z, b.Z, a.VZ, b.VZ, span, t);
-                    Mix(ref a, b, t);
                 }
             }
             a.TimeMs = ms;
@@ -251,12 +360,58 @@ namespace GolemEngine.Unity
             return a;
         }
 
+        private ref RotationKey Rot(int i) => ref _rotations[(_rotFirst + i) & 15];
+
+        private bool Turn(MovementSample s, PlaybackClock clock, bool baseline, double serverMs)
+        {
+            Normalize(ref s);
+            bool fresh = true;
+            if (_rotCount > 0)
+            {
+                ref var prev = ref Rot(_rotCount - 1);
+                if (s.TimeMs < prev.TimeMs) return false;
+                fresh = s.TimeMs > prev.TimeMs;
+                if (!fresh && ((prev.X == s.QX && prev.Y == s.QY && prev.Z == s.QZ && prev.W == s.QW) ||
+                    (prev.X == -s.QX && prev.Y == -s.QY && prev.Z == -s.QZ && prev.W == -s.QW))) return true;
+                if (clock != null && fresh && (prev.TimeMs == 0 || s.TimeMs - prev.TimeMs > Math.Max(170, 3 * clock.Interval + 1)))
+                    prev.TimeMs = s.TimeMs - clock.Interval;
+            }
+            if (fresh)
+            {
+                if (_rotCount == 16) _rotFirst = (_rotFirst + 1) & 15;
+                else _rotCount++;
+                if (!baseline) clock?.ObserveRotation(s.TimeMs, serverMs);
+            }
+            Rot(_rotCount - 1) = new RotationKey { TimeMs = s.TimeMs, X = s.QX, Y = s.QY, Z = s.QZ, W = s.QW };
+            if (_rendered && !(clock != null && s.TimeMs == 0) && (_rotCount == 1 || _last.TimeMs > Rot(_rotCount - 2).TimeMs))
+            {
+                _rotCorrection.TimeMs = _last.TimeMs;
+                Compose(ref _rotCorrection, _last, RotationAt(_last.TimeMs), true);
+                _rotCorrecting = Math.Abs(_rotCorrection.QW) < 1 - 1e-14;
+            }
+            return true;
+        }
+
+        private MovementSample RotationAt(double ms)
+        {
+            int i = _rotCount - 1;
+            while (i > 0 && Rot(i).TimeMs > ms) i--;
+            var a = Rot(i).Sample();
+            if (i + 1 < _rotCount && ms > a.TimeMs)
+            {
+                var b = Rot(i + 1).Sample();
+                Mix(ref a, b, (ms - a.TimeMs) / (b.TimeMs - a.TimeMs));
+            }
+            return a;
+        }
+
         /// <summary>Evaluate position and rotation without allocating. Returns false until a sample arrives.</summary>
         public bool Sample(double ms, out MovementSample pose)
         {
             pose = default;
-            if (_count == 0 || !PlaybackClock.Finite(ms)) return false;
-            pose = Evaluate(ms);
+            if ((_count == 0 && _rotCount == 0) || !PlaybackClock.Finite(ms)) return false;
+            pose = _count > 0 ? Evaluate(ms) : new MovementSample { TimeMs = ms, QW = 1 };
+            if (_holdingFrom != 0 && ms >= _holdingFrom) { _correcting = false; _holdingFrom = 0; }
             if (_correcting)
             {
                 double weight = Math.Exp(-Math.Max(0, ms - _correction.TimeMs) / 50);
@@ -266,10 +421,23 @@ namespace GolemEngine.Unity
                     pose.X += _correction.X * weight;
                     pose.Y += _correction.Y * weight;
                     pose.Z += _correction.Z * weight;
-                    var delta = new MovementSample { QW = 1 };
-                    Mix(ref delta, _correction, weight);
-                    Compose(ref pose, delta, pose, false);
                 }
+            }
+            if (_rotCount > 0)
+            {
+                var q = RotationAt(ms);
+                if (_rotCorrecting)
+                {
+                    double weight = Math.Exp(-Math.Max(0, ms - _rotCorrection.TimeMs) / 50);
+                    if (weight < 0.001) _rotCorrecting = false;
+                    else
+                    {
+                        var delta = new MovementSample { QW = 1 };
+                        Mix(ref delta, _rotCorrection, weight);
+                        Compose(ref q, delta, q, false);
+                    }
+                }
+                pose.QX = q.QX; pose.QY = q.QY; pose.QZ = q.QZ; pose.QW = q.QW;
             }
             _last = pose;
             _rendered = true;

@@ -75,6 +75,7 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 	for _, target := range []string{"server", "client"} {
 		pd := resolutionFixture(2)
 		pd.Entities[0].MovementMask = 3
+		pd.Entities[0].PositionMask = 3
 		pd.Entities[0].MovementReplicationRate = 20
 		pd.Layout.Entity.Movement = true
 		types := map[string]schema.CustomTypeData{"Item": pd.CustomTypes[0]}
@@ -349,6 +350,7 @@ func TestResolutionGeneratedJSConsumer(t *testing.T) {
 	dir := t.TempDir()
 	pd := resolutionFixture(2)
 	pd.Entities[0].MovementMask = 3
+	pd.Entities[0].PositionMask = 3
 	pd.Entities[0].MovementReplicationRate = 20
 	pd.Layout.Entity.Movement = true
 	pd.Events = append(pd.Events,
@@ -401,6 +403,7 @@ func TestResolutionGeneratedCSharpConsumer(t *testing.T) {
 	dir := t.TempDir()
 	pd := resolutionFixture(2)
 	pd.Entities[0].MovementMask = 3
+	pd.Entities[0].PositionMask = 3
 	pd.Entities[0].MovementReplicationRate = 20
 	pd.Layout.Entity.Movement = true
 	if err := generateCSharpProto(dir, "GolemEngine.Unity", "Generated", pd.Entities, pd.Commands, pd.WorldTypes, pd.Events, pd); err != nil {
@@ -424,6 +427,11 @@ func TestResolutionGeneratedCSharpConsumer(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeConsumerFile(t, dir, "ClientContracts.cs", string(contracts))
+	interpolation, err := os.ReadFile(filepath.Join(root, "golem-unity/Runtime/Client/MovementInterpolator.cs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeConsumerFile(t, dir, "MovementInterpolator.cs", string(interpolation))
 	writeConsumerFile(t, dir, "ManagerContract.cs", csManagerContract)
 	renderConsumerTemplate(t, dir, "csharp/world_manager.cs.tmpl", "WorldManager.cs", schema.SharedData{GoPackage: "Generated", WorldTypes: pd.WorldTypes})
 	writeConsumerFile(t, dir, "WorldContract.cs", csWorldManagerContract)
