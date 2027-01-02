@@ -190,18 +190,21 @@ func (m *MovementInterpolator) seed(s MovementSample, ms float64) {
 
 // A small physics adjustment can end a stop tick. Compare its speed with
 // the last moving segment before it, without borrowing an older sprint.
-func (m *MovementInterpolator) preStopSpeedSquared() float64 {
+func (m *MovementInterpolator) preStopSpeedSquared(interval float64) float64 {
 	speed2 := 0.0
 	for i := m.count - 1; i > 0; i-- {
 		a, b := m.at(i-1), m.at(i)
-		if a.stop {
+		gap := b.TimeMs - a.TimeMs
+		// Count the step leaving a stop, allowing 1 ms for rounding.
+		// A longer gap can include time spent standing still.
+		if a.stop && gap > interval+1 {
 			break
 		}
 		x, y, z := b.X-a.X, b.Y-a.Y, b.Z-a.Z
-		scale := 1000 / (b.TimeMs - a.TimeMs)
+		scale := 1000 / gap
 		travel2 := x*x + y*y + z*z
 		speed2 = max(speed2, travel2*scale*scale)
-		if !b.stop && travel2 > 0 {
+		if a.stop || (!b.stop && travel2 > 0) {
 			break
 		}
 	}
@@ -219,7 +222,7 @@ func (m *MovementInterpolator) idleRestart(s MovementSample, interval float64, b
 	if m.at(m.count - 1).stop {
 		span = 1.25 * interval / 1000
 		if speed2 == 0 {
-			speed2 = m.preStopSpeedSquared()
+			speed2 = m.preStopSpeedSquared(interval)
 		}
 	}
 	// An isolated repair gives no evidence that the whole gap was idle.

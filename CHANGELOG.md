@@ -78,7 +78,7 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 - A physics correction on the stop tick updates the held position. Repeated calls to `StopTranslation()` while stopped no longer send redundant full states, even with movement timing disabled. Regenerate Go server bindings to pick up this fix. After movement resumes, the server retires the stop coordinates once 16 movement publications have covered the restart.
 
-- Small physics adjustments at a stop no longer cause an early restart. A repeated stop or a stop delivered with the restart preserves the blend into movement.
+- Go, JavaScript and Unity now count a single step between stops when estimating restart speed. A small physics adjustment on the stop tick no longer causes the next step to start early. A repeated stop or a stop delivered with the restart preserves the blend into movement.
 
 - A character resuming a turn keeps its last facing through the pause. Go, JavaScript and Unity also preserve independent corrections on partial resets and avoid squeezing several recovered position reports into a single step after a stop.
 

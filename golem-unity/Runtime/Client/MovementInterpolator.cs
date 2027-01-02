@@ -254,19 +254,22 @@ namespace GolemEngine.Unity
 
         // A small physics adjustment can end a stop tick. Compare its speed with
         // the last moving segment before it, without borrowing an older sprint.
-        private double PreStopSpeedSquared()
+        private double PreStopSpeedSquared(double interval)
         {
             double speed2 = 0;
             for (int i = _count - 1; i > 0; i--)
             {
                 ref var a = ref At(i - 1);
                 ref var b = ref At(i);
-                if (a.Stop) break;
+                double gap = b.TimeMs - a.TimeMs;
+                // Count the step leaving a stop, allowing 1 ms for rounding.
+                // A longer gap can include time spent standing still.
+                if (a.Stop && gap > interval + 1) break;
                 double x = b.X - a.X, y = b.Y - a.Y, z = b.Z - a.Z;
-                double scale = 1000 / (b.TimeMs - a.TimeMs);
+                double scale = 1000 / gap;
                 double travel2 = x*x + y*y + z*z;
                 speed2 = Math.Max(speed2, travel2 * scale * scale);
-                if (!b.Stop && travel2 > 0) break;
+                if (a.Stop || (!b.Stop && travel2 > 0)) break;
             }
             return speed2;
         }
@@ -280,7 +283,7 @@ namespace GolemEngine.Unity
             if (At(_count - 1).Stop)
             {
                 span = 1.25 * interval / 1000;
-                if (speed2 == 0) speed2 = PreStopSpeedSquared();
+                if (speed2 == 0) speed2 = PreStopSpeedSquared(interval);
             }
             // An isolated repair gives no evidence that the whole gap was idle.
             if (speed2 == 0) return !baseline;

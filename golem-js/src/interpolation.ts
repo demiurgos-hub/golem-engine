@@ -258,16 +258,19 @@ export class MovementInterpolator {
 
   // A small physics adjustment can end a stop tick. Compare its speed with
   // the last moving segment before it, without borrowing an older sprint.
-  private preStopSpeedSquared(): number {
+  private preStopSpeedSquared(interval: number): number {
     let speed2 = 0;
     for (let i = this.count - 1; i > 0; i--) {
       const a = this.at(i - 1), b = this.at(i);
-      if (a.stop) break;
+      const gap = b.timeMs - a.timeMs;
+      // Count the step leaving a stop, allowing 1 ms for rounding.
+      // A longer gap can include time spent standing still.
+      if (a.stop && gap > interval + 1) break;
       const x = b.x - a.x, y = b.y - a.y, z = b.z - a.z;
-      const scale = 1000 / (b.timeMs - a.timeMs);
+      const scale = 1000 / gap;
       const travel2 = x*x + y*y + z*z;
       speed2 = Math.max(speed2, travel2 * scale * scale);
-      if (!b.stop && travel2 > 0) break;
+      if (a.stop || (!b.stop && travel2 > 0)) break;
     }
     return speed2;
   }
@@ -281,7 +284,7 @@ export class MovementInterpolator {
     let span = 2 * interval / 1000;
     if (this.at(this.count - 1).stop) {
       span = 1.25 * interval / 1000;
-      if (speed2 === 0) speed2 = this.preStopSpeedSquared();
+      if (speed2 === 0) speed2 = this.preStopSpeedSquared(interval);
     }
     // An isolated repair gives no evidence that the whole gap was idle.
     if (speed2 === 0) return !baseline;

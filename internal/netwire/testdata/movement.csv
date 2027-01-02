@@ -436,3 +436,44 @@ frame,150,0,0,1,0,0,0,0
 frame,167,0,0,0,0,167,0,1
 frame,317,0.705,0,1,0,0,0,0,4.7
 sample,242,0.264375,0
+# A single step out of a stop still supplies the speed before a 2 mm correction.
+reset
+clock,50
+frame,100,0,0,0,0,100,0,1
+frame,150,0.235,0,1,0,0,0,0
+frame,167,0.237,0,0,0,167,0.237,1
+sample,1130,0.237,0
+frame,1200,0.472,0,1,0,0,0,0
+sample,1150,0.237,0
+sample,1200,0.472,0
+# Use the step between stops, excluding the earlier sprint, after two lost reports.
+reset
+frame,50,-1,0,1,0,0,0,0
+frame,100,0,0,0,0,100,0,1
+frame,150,0.235,0,0,0,150,0.235,1
+frame,300,0.94,0,1,0,0,0,0
+sample,225,0.499375,0
+sample,300,0.94,0
+# A full state carrying one restart step after a long pause keeps the hold.
+reset
+frame,100,0,0,0,0,100,0,1
+frame,150,0.235,0,0,0,150,0.235,1
+sample,1130,0.235,0
+frame,1200,0.47,0,0,0,150,0.235,1
+sample,1150,0.235,0
+sample,1200,0.47,0
+# Two stops a second apart give no walking speed for the next fresh step.
+reset
+frame,100,0,0,0,0,100,0,1
+frame,1100,0.235,0,0,0,1100,0.235,1
+sample,2080,0.235,0
+frame,2150,0.47,0,1,0,0,0,0
+sample,2100,0.235,0
+sample,2150,0.47,0
+# A 60 Hz step rounded to 17 ms still counts as a single interval.
+reset
+clock,16.666666666666668
+frame,100,0,0,0,0,100,0,1
+frame,117,0.08,0,0,0,117,0.08,1
+frame,167,0.32,0,1,0,0,0,0
+sample,142,0.17,0
