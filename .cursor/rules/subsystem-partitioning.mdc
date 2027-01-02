@@ -1,5 +1,5 @@
 ---
-description: Single-process partitioning with independent Worker ticks, asynchronous migration with fair suspension queues and generation-fenced reversible parking, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, scheduled movement and timed teleport baselines, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion.
+description: Single-process partitioning with independent Worker ticks, asynchronous migration with fair suspension queues and generation-fenced reversible parking, coordinated entity snapshots, guarded CPU affinity, shared audiences, message routing, authority groups and avatar session handoff, direct teleportation, scheduled movement and timed teleport baselines, compact replica delivery, refresh acknowledgements and physical replicas, unbound login routing, retained avatars and tick completion. Covers independent movement timing and translation stops.
 globs:
   - golem/partition*.go
   - golem/snapshot*.go
@@ -19,7 +19,7 @@ alwaysApply: false
 
 # Single-process partitioning
 
-Scheduled types carry a separate client publication sequence and a process-wide teleport ID across Worker projections. Keep simulation views current every step. Coalescing simulation-only messages must preserve the previous immutable client delta. Only committed teleports reset every opted-in member. Ordinary handoffs retain overrides, pending requests, reset IDs and source time while clearing the previous pass’s snap flag. Include deferred movement coverage in immutable samples.
+Movement types carry a separate client publication sequence and a process-wide barrier ID for stops and teleports across Worker projections. Carry the last stop time and coordinates through a coalesced restart. Keep the reliable barrier after the 16-publication stop window expires. Only teleport changes the full-state reset ID. Keep simulation views current every step. Coalescing simulation-only messages must preserve the previous immutable client delta. Only committed teleports reset every opted-in member. Ordinary handoffs retain overrides, pending requests, reset IDs and source time while clearing the previous pass’s snap flag. Include deferred movement coverage in immutable samples.
 Early physical settlement and later corrections share one reset ID. Force a reliable full state on an ID change, even if a newer publication overtook the reset. A correction at a changed revision needs its own publication. Keep the reset flag while the publication sequence is unchanged, so a quiet physics step cannot turn an identical landing into another full state.
 Retain one timed full state per visibility projection. Transfer the ordered receipt tracker with each moving session. The client recognizes repeated reset IDs, so all viewers of a projection may share one cached frame. Keep owner-only data redacted on all paths.
 

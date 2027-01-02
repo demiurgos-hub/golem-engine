@@ -75,9 +75,9 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 	for _, target := range []string{"server", "client"} {
 		pd := resolutionFixture(2)
 		pd.Entities[0].MovementMask = 3
+		pd.Entities[0].PositionMask = 3
 		pd.Entities[0].MovementReplicationRate = 20
 		pd.Layout.Entity.Movement = true
-		pd.Layout.Entity.MovementResets = true
 		types := map[string]schema.CustomTypeData{"Item": pd.CustomTypes[0]}
 		worlds := append(pd.WorldTypes,
 			schema.BuildWorldTypeData(schema.WorldSchemaFile{World: "TiledMap", Source: &schema.WorldSourceDef{Format: "tiled", Extract: []schema.WorldExtractDef{{Name: "speed", Type: "float"}}}}, types),
@@ -142,7 +142,7 @@ replace github.com/demiurgos-hub/golem-engine/golem/physics3d => %q
 	out := filepath.Join(dir, "scalar")
 	const imp = "github.com/demiurgos-hub/golem-engine/golem"
 	tag := 40
-	counter := schema.BuildEntityData(schema.SchemaFile{Entity: "Counter", Tag: &tag, MovementSample: []string{"score"}, Vars: map[string]schema.SchemaVarDef{
+	counter := schema.BuildEntityData(schema.SchemaFile{Entity: "Counter", Tag: &tag, MovementSample: &schema.MovementSpec{State: []string{"score"}}, Vars: map[string]schema.SchemaVarDef{
 		"score": {Type: "sint32", Tag: 1}, "balance": {Type: "int64", Tag: 16, Visibility: "owner"},
 	}}, 2, nil)
 	pd := schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: 2}}, []schema.EntityData{counter}, nil, nil, nil, nil)
@@ -350,9 +350,19 @@ func TestResolutionGeneratedJSConsumer(t *testing.T) {
 	dir := t.TempDir()
 	pd := resolutionFixture(2)
 	pd.Entities[0].MovementMask = 3
+	pd.Entities[0].PositionMask = 3
 	pd.Entities[0].MovementReplicationRate = 20
 	pd.Layout.Entity.Movement = true
-	pd.Layout.Entity.MovementResets = true
+	for i, binding := range []*schema.RotationSpec{{Yaw: "ry"}, {Euler: []string{"rx", "ry", "rz"}}, {Quaternion: []string{"rx", "ry", "rz", "rw"}}} {
+		tag := 990 + i*2
+		pd.Entities = append(pd.Entities, schema.BuildEntityData(schema.SchemaFile{
+			Entity: []string{"Heading", "Angles", "Orientation"}[i], Tag: &tag,
+			MovementSample: &schema.MovementSpec{Rotation: binding, State: []string{"moving"}},
+			Vars: map[string]schema.SchemaVarDef{
+				"rx": {Type: "float", Tag: 1}, "ry": {Type: "float", Tag: 2}, "rz": {Type: "float", Tag: 3}, "rw": {Type: "float", Tag: 4}, "moving": {Type: "bool", Tag: 5},
+			},
+		}, 2, nil))
+	}
 	pd.Events = append(pd.Events,
 		schema.BuildEventData(schema.EventSchemaFile{Event: "Pulse", Target: "entity", EntityType: "Beacon"}, nil),
 		schema.BuildEventData(schema.EventSchemaFile{Event: "Private", Target: "session"}, nil))
@@ -403,9 +413,9 @@ func TestResolutionGeneratedCSharpConsumer(t *testing.T) {
 	dir := t.TempDir()
 	pd := resolutionFixture(2)
 	pd.Entities[0].MovementMask = 3
+	pd.Entities[0].PositionMask = 3
 	pd.Entities[0].MovementReplicationRate = 20
 	pd.Layout.Entity.Movement = true
-	pd.Layout.Entity.MovementResets = true
 	if err := generateCSharpProto(dir, "GolemEngine.Unity", "Generated", pd.Entities, pd.Commands, pd.WorldTypes, pd.Events, pd); err != nil {
 		t.Fatal(err)
 	}
@@ -427,6 +437,11 @@ func TestResolutionGeneratedCSharpConsumer(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeConsumerFile(t, dir, "ClientContracts.cs", string(contracts))
+	interpolation, err := os.ReadFile(filepath.Join(root, "golem-unity/Runtime/Client/MovementInterpolator.cs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeConsumerFile(t, dir, "MovementInterpolator.cs", string(interpolation))
 	writeConsumerFile(t, dir, "ManagerContract.cs", csManagerContract)
 	renderConsumerTemplate(t, dir, "csharp/world_manager.cs.tmpl", "WorldManager.cs", schema.SharedData{GoPackage: "Generated", WorldTypes: pd.WorldTypes})
 	writeConsumerFile(t, dir, "WorldContract.cs", csWorldManagerContract)

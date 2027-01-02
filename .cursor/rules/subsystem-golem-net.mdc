@@ -1,5 +1,5 @@
 ---
-description: golem/net — Worker-scoped broadcasts, shared wire timestamps, integrated WebSocket/WebTransport routing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable and eventual-state queues, owned and borrowed ACK callbacks and the Gateway transport boundary, asynchronous session relocation, retained broadcast assignments and login liveness, budgeted session moves and retargeting.
+description: golem/net — Worker-scoped broadcasts, shared wire timestamps, integrated WebSocket/WebTransport routing, session queues, batching, snapshots, and datagram scheduling over shared internal/netwire primitives, shared ready writers and bounded reliable and eventual-state queues, owned and borrowed ACK callbacks and the Gateway transport boundary, asynchronous session relocation, retained broadcast assignments and login liveness, budgeted session moves and retargeting. Covers independent movement timing and translation stops.
 globs:
   - golem/net/**/*.go
   - golem/gateway.go
@@ -67,4 +67,4 @@ Stream replication may collect ready writers until the end of one bounded Worker
 
 Only accepted slab batches transfer their owner to the queue. Release skipped and rejected batches once outside the listener and queue locks. Drain queued owners outside the transport close guard. On overflow, close the slow session asynchronously. Both slab datagram sends report ErrSessionNotFound on rejection by a closed, closing or full queue. Empty submissions remain no-ops. Keep byte-slice submission behavior unchanged. The protocol records in-flight tokens at encoding and schedules their expiry. It has no second pending queue.
 
-golem_movement=1 at WebTransport upgrade opts into movement framing when configured. Freeze the tick before queueing. Reserve four bytes of MTU and project legacy headers in private scratch, never alter a shared slab.
+SendMovementSamples controls timing for all sessions. Freeze the tick before queueing. Reserve four bytes of MTU for a timed batch. Never alter a shared slab.

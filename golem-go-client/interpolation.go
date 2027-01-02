@@ -5,10 +5,15 @@ import "math"
 // PlaybackClock drives one shared presentation timeline. The zero value starts
 // at 70 ms. Set IntervalMs to the expected reporting period (default 50 ms).
 type PlaybackClock struct {
-	IntervalMs                           float64
-	delay, lastSample, lastNow, playback float64
-	lateSample, lateAt, lateDelay        float64
-	observed, started                    bool
+	IntervalMs               float64
+	delay, lastNow, playback float64
+	started                  bool
+	position, rotation       cadence
+}
+
+type cadence struct {
+	lastSample, lateSample, lateAt, lateDelay float64
+	observed                                  bool
 }
 
 // Reset forgets timing observations while retaining the configured interval.
@@ -23,8 +28,12 @@ func (c *PlaybackClock) DelayMs() float64 {
 }
 
 // Observe records a fresh delta in server milliseconds. Exclude baselines and
-// same-entity repairs. Apply handles these checks for generated callbacks.
+// same-entity repairs. ApplyFrame handles these checks for generated callbacks.
 func (c *PlaybackClock) Observe(sampleMs, serverMs float64) {
+	c.observe(&c.position, sampleMs, serverMs)
+}
+
+func (c *PlaybackClock) observe(track *cadence, sampleMs, serverMs float64) {
 	if !finiteMovement(sampleMs) || !finiteMovement(serverMs) {
 		return
 	}
@@ -32,29 +41,29 @@ func (c *PlaybackClock) Observe(sampleMs, serverMs float64) {
 	if serverMs-sampleMs > max(120, 3*interval+10) {
 		return // stale replay
 	}
-	gap := sampleMs - c.lastSample
+	gap := sampleMs - track.lastSample
 	// Long idle gaps do not imply sustained packet loss.
-	if c.observed && gap <= 3*interval+1 {
+	if track.observed && gap <= 3*interval+1 {
 		interval = max(interval, gap)
 	}
-	if gap > 0 || !c.observed {
-		c.lastSample = sampleMs
+	if gap > 0 || !track.observed {
+		track.lastSample = sampleMs
 	}
-	c.observed = true
+	track.observed = true
 	// Require two distinct late reports, separated in arrival time so a single
 	// packet (or burst of queued callbacks) cannot slow the whole group.
 	want := min(120, interval+10+max(0, serverMs-sampleMs))
 	if want <= 70 {
 		return
 	}
-	elapsed := serverMs - c.lateAt
-	if c.lateDelay != 0 && elapsed <= max(100, 3*c.interval()+1) {
-		if sampleMs == c.lateSample || elapsed < c.interval()/2 {
+	elapsed := serverMs - track.lateAt
+	if track.lateDelay != 0 && elapsed <= max(100, 3*c.interval()+1) {
+		if sampleMs == track.lateSample || elapsed < c.interval()/2 {
 			return
 		}
-		c.delay = max(c.DelayMs(), min(want, c.lateDelay))
+		c.delay = max(c.DelayMs(), min(want, track.lateDelay))
 	}
-	c.lateSample, c.lateAt, c.lateDelay = sampleMs, serverMs, want
+	track.lateSample, track.lateAt, track.lateDelay = sampleMs, serverMs, want
 }
 
 func (c *PlaybackClock) interval() float64 {
@@ -64,14 +73,91 @@ func (c *PlaybackClock) interval() float64 {
 	return 50
 }
 
-// Apply processes a movement callback for one entity. Use TimeMs zero for an
-// untimed pose. Timed baselines continue history without affecting delay.
-func (c *PlaybackClock) Apply(m *MovementInterpolator, s MovementSample, baseline bool, serverMs float64) bool {
+// MovementFrame contains a generated pose and the authoritative ticks for its
+// selected components. A zero sample time on a full state is a discontinuity.
+type MovementFrame struct {
+	SampleTick, BatchTick, ChangedMask   uint64
+	PositionTick, RotationTick, StopTick uint64
+	StopX, StopY, StopZ                  float64
+	Baseline, HasPosition, HasRotation   bool
+	Pose                                 MovementSample
+}
+
+// Select resolves optional lag once, before the generated movement callback.
+func (f *MovementFrame) Select(position, rotation, lag uint64) {
+	f.HasPosition = f.ChangedMask == 0 || f.ChangedMask&position != 0
+	f.HasRotation = rotation != 0 && (f.ChangedMask == 0 || f.ChangedMask&rotation != 0)
+	f.PositionTick, f.RotationTick = f.SampleTick, f.SampleTick
+	if age := lag >> 1; age <= f.SampleTick {
+		if lag&1 != 0 {
+			f.RotationTick -= age
+		} else {
+			f.PositionTick -= age
+		}
+	}
+}
+
+// Yaw sets rotation around the positive Y axis in degrees.
+func (f *MovementFrame) Yaw(y float64) {
+	f.Pose.QX, f.Pose.QZ = 0, 0
+	f.Pose.QY, f.Pose.QW = math.Sincos(y * math.Pi / 360)
+}
+
+// Euler composes degrees in Unity's extrinsic Z, X, Y order.
+func (f *MovementFrame) Euler(x, y, z float64) {
+	sx, cx := math.Sincos(x * math.Pi / 360)
+	sy, cy := math.Sincos(y * math.Pi / 360)
+	sz, cz := math.Sincos(z * math.Pi / 360)
+	f.Quaternion(cy*sx*cz+sy*cx*sz, sy*cx*cz-cy*sx*sz, cy*cx*sz-sy*sx*cz, cy*cx*cz+sy*sx*sz)
+}
+
+// Quaternion sets an XYZW rotation. A zero quaternion represents identity.
+func (f *MovementFrame) Quaternion(x, y, z, w float64) {
+	f.Pose.QX, f.Pose.QY, f.Pose.QZ, f.Pose.QW = x, y, z, w
+	normalizeMovement(&f.Pose)
+}
+
+// ApplyFrame updates selected tracks using the simulation tick rate and
+// estimated server time in milliseconds. Advance once per render frame.
+func (c *PlaybackClock) ApplyFrame(m *MovementInterpolator, f MovementFrame, tickRate, serverMs float64) bool {
+	if tickRate <= 0 || !finiteMovement(tickRate) || !validMovement(f.Pose) {
+		return false
+	}
+	scale := 1000 / tickRate
+	if f.SampleTick == 0 && f.ChangedMask == 0 {
+		m.Reset()
+	}
+	ok := !f.HasPosition && !f.HasRotation
+	s := f.Pose
+	if f.HasPosition {
+		if f.StopTick > 0 && f.StopTick < f.PositionTick && m.count > 0 && float64(f.StopTick)*scale >= m.at(m.count-1).TimeMs {
+			c.applyPosition(m, MovementSample{TimeMs: float64(f.StopTick) * scale, X: f.StopX, Y: f.StopY, Z: f.StopZ, HasVelocity: true}, true, serverMs, true)
+		}
+		s.TimeMs = float64(f.PositionTick) * scale
+		if s.TimeMs != 0 || m.count == 0 || f.SampleTick == 0 {
+			ok = c.applyPosition(m, s, f.Baseline, serverMs, f.StopTick != 0 && f.PositionTick == f.StopTick)
+		}
+	}
+	if f.HasRotation {
+		if f.SampleTick == 0 {
+			m.rotFirst, m.rotCount, m.rotCorrecting, m.rotRendered = 0, 0, false, false
+		}
+		s.TimeMs = float64(f.RotationTick) * scale
+		if s.TimeMs != 0 || m.rotCount == 0 || f.SampleTick == 0 {
+			ok = m.turn(s, c, f.Baseline, serverMs) || ok
+		}
+	}
+	return ok
+}
+
+func (c *PlaybackClock) applyPosition(m *MovementInterpolator, s MovementSample, baseline bool, serverMs float64, stop bool) bool {
 	if !validMovement(s) || s.TimeMs < 0 {
 		return false
 	}
 	if s.TimeMs == 0 {
-		m.seed(s, 0, true)
+		m.first, m.count, m.holdingFrom = 0, 0, 0
+		m.correcting, m.rendered = false, false
+		m.seed(s, 0)
 		return true
 	}
 	fresh := true
@@ -83,11 +169,11 @@ func (c *PlaybackClock) Apply(m *MovementInterpolator, s MovementSample, baselin
 			// Retime the stationary pose in place so a late first step can
 			// still correct against the last rendered frame.
 			prev.TimeMs = s.TimeMs - interval
-		} else if s.TimeMs-prev.TimeMs > max(170, 3*interval+1) && m.idleRestart(s, interval) {
-			m.seed(*prev, s.TimeMs-interval, false)
+		} else if gap := s.TimeMs - prev.TimeMs; gap > interval && (prev.stop || gap > max(170, 3*interval+1)) && m.idleRestart(s, interval, baseline) {
+			m.seed(prev.sample(), s.TimeMs-interval)
 		}
 	}
-	if !m.insert(s) {
+	if !m.insert(s, stop) {
 		return false
 	}
 	if fresh && !baseline {
@@ -96,18 +182,36 @@ func (c *PlaybackClock) Apply(m *MovementInterpolator, s MovementSample, baselin
 	return true
 }
 
-func (m *MovementInterpolator) seed(s MovementSample, ms float64, reset bool) {
-	if reset {
-		m.Reset()
-	}
+func (m *MovementInterpolator) seed(s MovementSample, ms float64) {
 	s.TimeMs, s.HasVelocity = ms, true
 	s.VX, s.VY, s.VZ = 0, 0, 0
-	m.insert(s)
+	m.insert(s, false)
 }
 
-// Beyond the buffer plus extrapolation, distinguish a small step from travel
-// across a loss gap. Never compress several known steps into a single report.
-func (m *MovementInterpolator) idleRestart(s MovementSample, interval float64) bool {
+// A small physics adjustment can end a stop tick. Compare its speed with
+// the last moving segment before it, without borrowing an older sprint.
+func (m *MovementInterpolator) preStopSpeedSquared(interval float64) float64 {
+	speed2 := 0.0
+	for i := m.count - 1; i > 0; i-- {
+		a, b := m.at(i-1), m.at(i)
+		gap := b.TimeMs - a.TimeMs
+		// Count the step leaving a stop, allowing 1 ms for rounding.
+		// A longer gap can include time spent standing still.
+		if a.stop && gap > interval+1 {
+			break
+		}
+		x, y, z := b.X-a.X, b.Y-a.Y, b.Z-a.Z
+		scale := 1000 / gap
+		travel2 := x*x + y*y + z*z
+		speed2 = max(speed2, travel2*scale*scale)
+		if a.stop || (!b.stop && travel2 > 0) {
+			break
+		}
+	}
+	return speed2
+}
+
+func (m *MovementInterpolator) idleRestart(s MovementSample, interval float64, baseline bool) bool {
 	p := m.endpoint(m.count - 1)
 	speed2 := p.VX*p.VX + p.VY*p.VY + p.VZ*p.VZ
 	if s.HasVelocity {
@@ -115,7 +219,17 @@ func (m *MovementInterpolator) idleRestart(s MovementSample, interval float64) b
 	}
 	dx, dy, dz := s.X-p.X, s.Y-p.Y, s.Z-p.Z
 	span := 2 * interval / 1000
-	return speed2 == 0 || dx*dx+dy*dy+dz*dz <= speed2*span*span
+	if m.at(m.count - 1).stop {
+		span = 1.25 * interval / 1000
+		if speed2 == 0 {
+			speed2 = m.preStopSpeedSquared(interval)
+		}
+	}
+	// An isolated repair gives no evidence that the whole gap was idle.
+	if speed2 == 0 {
+		return !baseline
+	}
+	return dx*dx+dy*dy+dz*dz <= speed2*span*span
 }
 
 // Advance grows headroom by slowing playback at most 10% and sheds
@@ -150,19 +264,39 @@ type MovementSample struct {
 	HasVelocity    bool
 }
 
-// MovementInterpolator retains 16 ordered samples. Its zero value is ready.
+type positionKey struct {
+	TimeMs, X, Y, Z, VX, VY, VZ float64
+	HasVelocity, stop           bool
+}
+
+func (k positionKey) sample() MovementSample {
+	return MovementSample{TimeMs: k.TimeMs, X: k.X, Y: k.Y, Z: k.Z, VX: k.VX, VY: k.VY, VZ: k.VZ, HasVelocity: k.HasVelocity, QW: 1}
+}
+
+type rotationKey struct{ time, x, y, z, w float64 }
+
+func (k rotationKey) sample() MovementSample {
+	return MovementSample{TimeMs: k.time, QX: k.x, QY: k.y, QZ: k.z, QW: k.w}
+}
+
+// MovementInterpolator retains 16 ordered keys per track. Its zero value is ready.
 // Use one per visible entity and call Reset on discontinuities.
 type MovementInterpolator struct {
-	ring                 [16]MovementSample
-	first, count         int
-	last, correction     MovementSample
-	rendered, correcting bool
+	ring                       [16]positionKey
+	rotations                  [16]rotationKey
+	rotFirst, rotCount         int
+	rotCorrection              MovementSample
+	holdingFrom                float64
+	rotCorrecting, rotRendered bool
+	first, count               int
+	last, correction           MovementSample
+	rendered, correcting       bool
 }
 
 // Reset drops history and prediction error.
 func (m *MovementInterpolator) Reset() { *m = MovementInterpolator{} }
 
-func (m *MovementInterpolator) at(i int) *MovementSample { return &m.ring[(m.first+i)&15] }
+func (m *MovementInterpolator) at(i int) *positionKey { return &m.ring[(m.first+i)&15] }
 
 func normalizeMovement(q *MovementSample) {
 	n := math.Sqrt(q.QX*q.QX + q.QY*q.QY + q.QZ*q.QZ + q.QW*q.QW)
@@ -205,12 +339,14 @@ func validMovement(s MovementSample) bool {
 }
 
 // Push copies the newest authoritative sample. Same-time writes replace the
-// endpoint. Older samples and nonfinite positions or velocities are rejected.
+// endpoint. A sample older than either track or containing nonfinite position
+// or velocity is rejected without changing either track.
 func (m *MovementInterpolator) Push(s MovementSample) bool {
-	return validMovement(s) && m.insert(s)
+	return validMovement(s) && (m.rotCount == 0 || s.TimeMs >= m.rot(m.rotCount-1).time) &&
+		m.insert(s, false) && m.turn(s, nil, true, 0)
 }
 
-func (m *MovementInterpolator) insert(s MovementSample) bool {
+func (m *MovementInterpolator) insert(s MovementSample, stop bool) bool {
 	replace := false
 	if m.count > 0 {
 		latest := m.at(m.count - 1).TimeMs
@@ -226,8 +362,30 @@ func (m *MovementInterpolator) insert(s MovementSample) bool {
 			m.count++
 		}
 	}
-	normalizeMovement(&s)
-	*m.at(m.count - 1) = s
+	if replace && m.at(m.count-1).stop {
+		stop = true
+	}
+	if stop {
+		s.HasVelocity = true
+		s.VX, s.VY, s.VZ = 0, 0, 0
+	}
+	key := positionKey{s.TimeMs, s.X, s.Y, s.Z, s.VX, s.VY, s.VZ, s.HasVelocity, stop}
+	if replace && *m.at(m.count - 1) == key {
+		return true
+	}
+	*m.at(m.count - 1) = key
+	if stop {
+		// Consume a late stop now. A restart in the same batch must blend
+		// from the hold, without carrying forward any pre-stop prediction.
+		if m.rendered && m.last.TimeMs >= s.TimeMs {
+			m.last.X, m.last.Y, m.last.Z = s.X, s.Y, s.Z
+			m.correcting = false
+			return true
+		}
+		if m.holdingFrom == 0 || s.TimeMs < m.holdingFrom {
+			m.holdingFrom = s.TimeMs
+		}
+	}
 	// A replacement or a newly derived tangent can change the last rendered segment.
 	if m.rendered && (m.last.TimeMs > m.at(max(0, m.count-3)).TimeMs || m.count == 1) {
 		actual := m.evaluate(m.last.TimeMs)
@@ -235,15 +393,15 @@ func (m *MovementInterpolator) insert(s MovementSample) bool {
 		m.correction.X -= actual.X
 		m.correction.Y -= actual.Y
 		m.correction.Z -= actual.Z
-		composeMovement(&m.correction, m.last, actual, true)
 		c := &m.correction
-		m.correcting = c.X != 0 || c.Y != 0 || c.Z != 0 || math.Abs(c.QW) < 1-1e-14
+		// Ignore float32 tangent noise below one millionth of a world unit.
+		m.correcting = math.Abs(c.X) > 1e-6 || math.Abs(c.Y) > 1e-6 || math.Abs(c.Z) > 1e-6
 	}
 	return true
 }
 
 func (m *MovementInterpolator) endpoint(i int) MovementSample {
-	s := *m.at(i)
+	s := m.at(i).sample()
 	if !s.HasVelocity {
 		a, b := m.at(max(i-1, 0)), m.at(min(i+1, m.count-1))
 		scale := 0.0
@@ -278,7 +436,7 @@ func (m *MovementInterpolator) evaluate(ms float64) MovementSample {
 		if i == m.count-1 {
 			age := ms - a.TimeMs
 			dt := age / 1000
-			if age > 50 {
+			if age > 50 && (a.VX != 0 || a.VY != 0 || a.VZ != 0) {
 				dt = 0.05 * math.Exp((50-age)/50)
 			}
 			a.X += dt * a.VX
@@ -291,7 +449,6 @@ func (m *MovementInterpolator) evaluate(ms float64) MovementSample {
 			a.X = movementHermite(a.X, b.X, a.VX, b.VX, span, t)
 			a.Y = movementHermite(a.Y, b.Y, a.VY, b.VY, span, t)
 			a.Z = movementHermite(a.Z, b.Z, a.VZ, b.VZ, span, t)
-			mixMovement(&a, b, t)
 		}
 	}
 	a.TimeMs = ms
@@ -303,10 +460,17 @@ func (m *MovementInterpolator) evaluate(ms float64) MovementSample {
 // Sample evaluates a render pose without allocating. The result contains
 // position and rotation, with no authoritative velocity.
 func (m *MovementInterpolator) Sample(ms float64) (MovementSample, bool) {
-	if m.count == 0 || !finiteMovement(ms) {
+	if m.count == 0 && m.rotCount == 0 || !finiteMovement(ms) {
 		return MovementSample{}, false
 	}
-	out := m.evaluate(ms)
+	out := MovementSample{TimeMs: ms, QW: 1}
+	if m.count > 0 {
+		out = m.evaluate(ms)
+	}
+	if m.holdingFrom != 0 && ms >= m.holdingFrom {
+		m.correcting = false
+		m.holdingFrom = 0
+	}
 	if m.correcting {
 		c := m.correction
 		weight := math.Exp(-max(0, ms-c.TimeMs) / 50)
@@ -316,12 +480,95 @@ func (m *MovementInterpolator) Sample(ms float64) (MovementSample, bool) {
 			out.X += c.X * weight
 			out.Y += c.Y * weight
 			out.Z += c.Z * weight
-			delta := MovementSample{QW: 1}
-			mixMovement(&delta, c, weight)
-			composeMovement(&out, delta, out, false)
 		}
 	}
+	if m.rotCount > 0 {
+		q := m.rotationAt(ms)
+		if m.rotCorrecting {
+			weight := math.Exp(-max(0, ms-m.rotCorrection.TimeMs) / 50)
+			if weight < 0.001 {
+				m.rotCorrecting = false
+			} else {
+				delta := MovementSample{QW: 1}
+				mixMovement(&delta, m.rotCorrection, weight)
+				composeMovement(&q, delta, q, false)
+			}
+		}
+		out.QX, out.QY, out.QZ, out.QW = q.QX, q.QY, q.QZ, q.QW
+	}
 	m.last = out
-	m.rendered = true
+	m.rendered, m.rotRendered = m.count != 0, m.rotCount != 0
 	return out, true
+}
+
+func (m *MovementInterpolator) rot(i int) *rotationKey { return &m.rotations[(m.rotFirst+i)&15] }
+
+func (m *MovementInterpolator) advanceRotation() {
+	if m.rotCount == 16 {
+		m.rotFirst = (m.rotFirst + 1) & 15
+	} else {
+		m.rotCount++
+	}
+}
+
+func (m *MovementInterpolator) turn(s MovementSample, clock *PlaybackClock, baseline bool, serverMs float64) bool {
+	normalizeMovement(&s)
+	k := rotationKey{s.TimeMs, s.QX, s.QY, s.QZ, s.QW}
+	fresh := true
+	if m.rotCount > 0 {
+		prev := m.rot(m.rotCount - 1)
+		if k.time < prev.time {
+			return false
+		}
+		fresh = k.time > prev.time
+		if !fresh && (k == *prev || (k.x == -prev.x && k.y == -prev.y && k.z == -prev.z && k.w == -prev.w)) {
+			return true
+		}
+		if clock != nil && fresh {
+			interval := clock.interval()
+			if prev.time == 0 {
+				prev.time = k.time - interval
+			} else if k.time-prev.time > max(170, 3*interval+1) {
+				// Preserve the completed turn. Only the new hold may be timed
+				// relative to the restart, using the last regular rotation gap.
+				if m.rotCount > 1 {
+					gap := prev.time - m.rot(m.rotCount-2).time
+					if gap <= 3*interval+1 {
+						interval = max(interval, gap)
+					}
+				}
+				hold := *prev
+				hold.time = k.time - interval
+				m.advanceRotation()
+				*m.rot(m.rotCount - 1) = hold
+			}
+		}
+	}
+	if fresh {
+		m.advanceRotation()
+		if !baseline && clock != nil {
+			clock.observe(&clock.rotation, k.time, serverMs)
+		}
+	}
+	*m.rot(m.rotCount - 1) = k
+	if m.rotRendered && (m.rotCount == 1 || m.last.TimeMs > m.rot(m.rotCount-2).time) {
+		actual := m.rotationAt(m.last.TimeMs)
+		m.rotCorrection.TimeMs = m.last.TimeMs
+		composeMovement(&m.rotCorrection, m.last, actual, true)
+		m.rotCorrecting = math.Abs(m.rotCorrection.QW) < 1-1e-14
+	}
+	return true
+}
+
+func (m *MovementInterpolator) rotationAt(ms float64) MovementSample {
+	i := m.rotCount - 1
+	for i > 0 && m.rot(i).time > ms {
+		i--
+	}
+	a := m.rot(i).sample()
+	if i+1 < m.rotCount && ms > a.TimeMs {
+		b := m.rot(i + 1).sample()
+		mixMovement(&a, b, (ms-a.TimeMs)/(b.TimeMs-a.TimeMs))
+	}
+	return a
 }

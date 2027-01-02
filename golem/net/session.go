@@ -40,7 +40,6 @@ type Session struct {
 	tickStamps *listenerTickStamps
 	streamPump streamPumpScratch
 
-	movement        bool // immutable after admission
 	actualTransport Transport
 	reliable        reliableMessageChannel
 	datagrams       datagramChannel
@@ -894,7 +893,7 @@ func (s *Session) queueEventualSlab(token uint64, slab []byte, frames []SlabFram
 	if s.isClosing() {
 		return false, ErrSessionNotFound
 	}
-	ok, closed, wasEmpty := s.eventualQ.pushSlab(token, slab, frames, owner, batch, s.movement)
+	ok, closed, wasEmpty := s.eventualQ.pushSlab(token, slab, frames, owner, batch)
 	if !ok {
 		if !closed {
 			s.closeOnQueueFailure("eventual state datagram", sendBufSize)

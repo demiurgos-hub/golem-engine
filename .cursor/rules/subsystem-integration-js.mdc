@@ -1,5 +1,5 @@
 ---
-description: integration/js - JavaScript client runtime, shared configuration primitives, and generated TypeScript client. Covers generated movement reset IDs.
+description: integration/js - JavaScript client runtime, shared configuration primitives, and generated TypeScript client. Covers independent movement timing and translation stops.
 globs:
   - golem-js/package.json
   - golem-js/tsconfig.json
@@ -59,11 +59,12 @@ Private `scanReliableFrames` shares length/cap/copy scanning. Batch parsing reje
 
 `GameClient.connectedTransport` reads the open transport. The connected state and persistent lifecycle status carry the same transport. Publish it only after the channel opens and clear it through the existing state transitions.
 
-For rate-enabled types remember the last full-state reset ID per visible entity after revision checks. Initial state seeds the ID. Only a change triggers a zero sample tick for the existing movement callback. Forget the ID on removal and clear. Preserve all 64 bits.
+For movement-enabled types remember the last full-state reset ID per visible entity after revision checks. Initial state seeds the ID. Only a change triggers a zero sample tick for OnMovementFrame. Forget the ID on removal and clear. Preserve all 64 bits.
 
-The optional golem_movement=1 capability selects v1 compact timing. See subsystem-netwire for framing. Keep the stream anchor separate from the latest clock observation, unwrap batch ticks around it and preserve the original sample time through space and pre-spawn holds. Only publish movement after application and revision checks. Zero sample time marks an untimed baseline. Keep the clock and movement fixtures in sync across Go, JS and Unity.
+Server configuration selects compact timing on every connection. See subsystem-netwire for framing. Keep the stream anchor separate from the latest clock observation, unwrap batch ticks around it and preserve the original sample time through space and pre-spawn holds. Only publish movement after application and revision checks. Zero sample time marks an untimed baseline. Keep the clock and movement fixtures in sync across Go, JS and Unity.
 
 The renderer-independent PlaybackClock and MovementInterpolator use server milliseconds, velocity in units/second and normalized XYZW quaternions. Preserve preallocated hot paths and exercise internal/netwire/testdata/movement.csv in all three clients.
 
-Use PlaybackClock.Apply for movement callbacks. Timed baselines continue history, untimed poses seed the next step, and only fresh deltas affect jitter estimates. Rebase relative position and rotation errors when a new endpoint changes the rendered segment. Decay extrapolation after 50 ms.
+Pass generated OnMovementFrame callbacks to PlaybackClock.ApplyFrame. Use independent 16-entry translation and rotation histories with separate cadence observations and one shared clock. A stop cancels positional correction and extrapolation at its source time. Only teleports snap both tracks. Timed baselines continue history, untimed poses seed the next step, and only fresh deltas affect jitter estimates. Rebase relative position and rotation errors when a new endpoint changes the rendered segment. Decay extrapolation after 50 ms.
 Keep history across loss gaps. Only reset for untimed poses or explicit discontinuities. Require distinct late reports separated in arrival time before slowing the shared clock, with a maximum slowdown of 10%.
+Preserve the last timed rotation when a turn resumes. Insert a separate held orientation without observing it as network traffic. A partial untimed delta resets only the selected track. Reject an older combined Push before either track changes. Consume each stop once. Discard pre-stop prediction while preserving smoothing for a restart in the same batch. Prefer a supplied restart velocity, otherwise check the final adjustment and the last moving segment before the stop.

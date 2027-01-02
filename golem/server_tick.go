@@ -2,9 +2,10 @@ package golem
 
 import "github.com/demiurgos-hub/golem-engine/golem/registry"
 
-// AppendMovementTime appends transient timing to a generated network envelope.
-func AppendMovementTime(data []byte, tick, mask uint64) []byte {
-	return registry.AppendMovement(data, tick, mask)
+// AppendMovementTime appends the source tick, changed fields and optional
+// component lag to a generated reliable delta.
+func AppendMovementTime(data []byte, tick, mask, lag uint64) []byte {
+	return registry.AppendLag(registry.AppendMovement(data, tick, mask), lag, false)
 }
 
 // WireTick returns the latest tick published for client ServerTick frames.

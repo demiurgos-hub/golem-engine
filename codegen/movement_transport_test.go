@@ -12,7 +12,7 @@ import (
 func TestMovementFingerprint(t *testing.T) {
 	f := schema.SchemaFile{Entity: "Runner", Vars: map[string]schema.SchemaVarDef{"yaw": {Type: "float", Tag: 1}}}
 	before := ComputeSchemaFingerprint([]schema.EntityData{schema.BuildEntityData(f, 2, nil)})
-	f.MovementSample = []string{"yaw"}
+	f.MovementSample = &schema.MovementSpec{Rotation: &schema.RotationSpec{Yaw: "yaw"}}
 	f.MovementReplicationRate = 20
 	if got := ComputeSchemaFingerprint([]schema.EntityData{schema.BuildEntityData(f, 2, nil)}); got != before {
 		t.Fatalf("sampling changed fingerprint: %s vs %s", before, got)
@@ -30,21 +30,21 @@ integrations:
   go-client: {out: client, package: client}
 `)
 	writeConsumerFile(t, dir, "schemas/entities/runner.yaml", `entity: Runner
-movement_sample: [yaw]
+movement_sample: {rotation: {yaw_degrees: yaw}}
 vars:
   yaw: {type: float, tag: 1}
   secret: {type: int32, visibility: owner, tag: 2}
   padding: {type: bytes, tag: 3}
 `)
 	writeConsumerFile(t, dir, "schemas/entities/paced.yaml", `entity: Paced
-movement_sample: [yaw]
+movement_sample: {rotation: {yaw_degrees: yaw}}
 movement_replication_rate: 20
 vars:
   yaw: {type: float, tag: 1}
   health: {type: int32, tag: 2}
   secret: {type: bytes, visibility: owner, tag: 3}
 `)
-	writeConsumerFile(t, dir, "schemas/entities/plain_mover.yaml", "entity: PlainMover\nmovement_sample: []\nmovement_replication_rate: 20\nvars: {}\n")
+	writeConsumerFile(t, dir, "schemas/entities/plain_mover.yaml", "entity: PlainMover\nmovement_sample: {}\nmovement_replication_rate: 20\nvars: {}\n")
 	if err := Bake(dir); err != nil {
 		t.Fatal(err)
 	}

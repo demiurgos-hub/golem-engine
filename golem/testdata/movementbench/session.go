@@ -9,12 +9,11 @@ import (
 )
 
 // MovementBenchPeer admits a single in-memory WebTransport session.
-func (l *Listener) MovementBenchPeer(id int64, timed bool) *Session {
+func (l *Listener) MovementBenchPeer(id int64) *Session {
 	s := newSession(id, nil, nil, nil)
 	s.protocol = newDatagramProtocolState()
 	s.actualTransport = TransportWebTransport
 	s.tickStamps = &l.tickStamp
-	s.movement = timed
 	l.addSession(s)
 	return s
 }

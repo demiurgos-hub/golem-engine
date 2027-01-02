@@ -1,5 +1,5 @@
 ---
-description: bake pipeline — server-only Worker commands, movement rate authoring and scheduled pose encoding, shared schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders and Worker-aware Go server runtimes with asynchronous transfer examples and parent snapshot bindings, Go game snapshot helpers. Covers generated movement reset IDs.
+description: bake pipeline — server-only Worker commands, movement rate authoring and scheduled pose encoding, shared schema/code generation (including the go-server inspector schema descriptor), explicit Scribe content definition bundles, bounded generated Unity integration, portable navigation/physics source ownership and codec compatibility, generated replication encoders and Worker-aware Go server runtimes with asynchronous transfer examples and parent snapshot bindings, Go game snapshot helpers. Covers independent movement timing and translation stops.
 globs:
   - golem/pb/**/*.go
   - golem-go-client/pb/**/*.go
@@ -28,7 +28,7 @@ alwaysApply: false
 
 # `bake` pipeline
 
-Trace optional movement_replication_rate through Scribe, YAML, schema validation and generated Go server bindings. Keep spawn consumption, deferred masks, timed Worker reset baselines and coherent pose encoding exclusive to scheduled types. Exercise early Worker projections with both a timed correction and a second teleport. Trace reset IDs through the reliable full-state envelope and generated client managers. Preserve compact layouts, fingerprints and snapshot data.
+Trace optional movement_replication_rate through Scribe, YAML, schema validation and generated Go server bindings. Keep spawn consumption, deferred masks, timed Worker reset baselines and coherent pose encoding exclusive to movement-enabled types. Exercise early Worker projections with both a timed correction and a second teleport. Trace reset IDs through the reliable full-state envelope and generated client managers. Keep compact field 1 for timing exceptions. Preserve fingerprints and snapshot data.
 
 Expose capture IDs only in the Go server runtime. Named game data belongs to snapshot callbacks. Keep schema, fingerprints, wire encoders and client output unchanged. Verify the generated parent host and both partition consumer bakes.
 
@@ -108,4 +108,4 @@ Framework consumer typing gates cover Phaser and Threlte full, empty, global-onl
 
 Keep the Go envelope tags and scalar encoding helpers consistent with the resolved schema. Qualify changes to generated append encoders with baked consumers, canonical wire comparisons and the Go output fixtures. Include compact datagram records with both authoritative and public masks. Changing a Go encoder implementation alone must not change protocol fingerprints.
 
-Trace movement_sample through Scribe, entity validation, the resolved movement mask, generated encoders and all three client managers. Keep schema fingerprints stable. Only opted-in entities coalesce movement-related physics dirty bits under their existing lock.
+Trace movement_sample through Scribe, entity validation, the independent position, rotation and state masks, generated encoders and all three client managers. Keep schema fingerprints stable. Only opted-in entities coalesce movement-related physics dirty bits under their existing lock.

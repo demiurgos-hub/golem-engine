@@ -9,7 +9,7 @@ from statistics import median
 import subprocess
 import sys
 
-MODES = ["base", "off", "off-sampled", "clock", "clock-sampled", "timed", "mixed"]
+MODES = ["base", "off", "off-sampled", "clock", "clock-sampled", "timed"]
 
 
 def summarize(samples, output):
@@ -19,7 +19,7 @@ def summarize(samples, output):
                          "median", "paired-median-percent", "higher", "rounds"])
         for case, modes in samples.items():
             for mode, reference in [("off", "base"), ("off-sampled", "off"), ("clock", "off"),
-                                    ("timed", "base"), ("timed", "clock-sampled"), ("mixed", "timed")]:
+                                    ("timed", "base"), ("timed", "clock-sampled")]:
                 for metric in ("cpu-ns/op", "ns/op"):
                     values = [row[metric] for row in modes[mode]]
                     ratios = [v / r[metric] for v, r in zip(values, modes[reference], strict=True)]

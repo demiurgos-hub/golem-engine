@@ -46,10 +46,33 @@ func TestMovementTrace(t *testing.T) {
 			if len(f) > 6 {
 				s.HasVelocity, s.VX = true, n(6)
 			}
-			if !c.Apply(history, s, n(3) != 0, n(4)) {
+			if !c.applyPosition(history, s, n(3) != 0, n(4), false) {
 				t.Fatal(line)
 			}
 			check(c.DelayMs(), 5)
+		case "frame", "stale-frame":
+			frame := MovementFrame{SampleTick: uint64(n(1)), ChangedMask: uint64(n(4)), StopTick: uint64(n(6)), StopX: n(7), Baseline: n(8) != 0}
+			frame.Select(1, 2, uint64(n(5)))
+			frame.Pose.X = n(2)
+			frame.Yaw(n(3))
+			if len(f) > 9 {
+				frame.Pose.HasVelocity, frame.Pose.VX = true, n(9)
+			}
+			if c.ApplyFrame(&m, frame, 1000, n(1)) != (f[0] == "frame") {
+				t.Fatal(line)
+			}
+		case "euler":
+			var frame MovementFrame
+			frame.Euler(n(1), n(2), n(3))
+			check(frame.Pose.QX, 4)
+			check(frame.Pose.QY, 5)
+			check(frame.Pose.QZ, 6)
+			check(frame.Pose.QW, 7)
+			frame.Quaternion(2*n(4), 2*n(5), 2*n(6), 2*n(7))
+			check(frame.Pose.QX, 4)
+			check(frame.Pose.QY, 5)
+			check(frame.Pose.QZ, 6)
+			check(frame.Pose.QW, 7)
 		case "push":
 			s := MovementSample{TimeMs: n(1), X: n(2), QZ: n(4), QW: n(5), HasVelocity: f[3] != "-"}
 			if len(f) > 6 {
@@ -122,7 +145,7 @@ func TestMovementPlaybackStorage(t *testing.T) {
 	var clock PlaybackClock
 	if n := testing.AllocsPerRun(1000, func() {
 		i += 50
-		clock.Apply(&m, MovementSample{TimeMs: i, X: i}, false, i)
+		clock.ApplyFrame(&m, MovementFrame{HasPosition: true, HasRotation: true, SampleTick: uint64(i), PositionTick: uint64(i), RotationTick: uint64(i), Pose: MovementSample{X: i}}, 1000, i)
 		m.Sample(clock.Advance(i))
 	}); n != 0 {
 		t.Fatal(n)

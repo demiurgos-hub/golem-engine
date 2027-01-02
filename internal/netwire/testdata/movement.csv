@@ -240,3 +240,240 @@ sample,-8.333333333333334,0,0
 apply,16.666666666666668,0.3,0,61.66666666666667,70,6
 sample,-8.333333333333334,0,0
 sample,16.666666666666668,0.2317653007823287,0
+# frame,tick,x,yaw,mask (position 1,rotation 2,state 4),lag,stopTick,stopX,baseline[,vx]
+# A stale-frame must be rejected. Every other frame must be accepted.
+# Mask expansion, reordered old position, full repair and state-only update.
+reset
+clock,50
+frame,100,0,0,0,0,0,0,1
+frame,110,0,30,3,20,0,0,0
+frame,120,0,60,0,40,0,0,1
+frame,125,99,99,4,0,0,0,0
+frame,130,3,90,3,0,0,0,0
+stale-frame,120,2,60,0,0,0,0,1
+sample,115,1.5,0,0,0,0,0.3826834323650898,0.9238795325112867
+sample,140,4,0
+# A late hold cancels prediction. A widened rotation delta repeats that endpoint.
+frame,135,3,90,0,11,135,3,1
+frame,150,3,120,3,30,0,0,0
+# The late turn retains 10 ms of independent correction from the rendered midpoint.
+sample,150,3,0,0,0,0,0.8075525308485393,0.5897956509844059
+sample,185,3,0
+# One full state reports both a missed hold and the restart.
+reset
+frame,100,1,0,0,0,0,0,1
+frame,150,2,0,1,0,0,0,0
+frame,300,3,0,0,0,160,2,1
+sample,200,2,0
+sample,300,3,0
+# Rotation delivered less often. Shortest path crosses zero.
+reset
+frame,100,0,-10,0,0,0,0,1
+frame,110,1,-10,3,21,0,0,0
+frame,120,2,-10,1,0,0,0,0
+frame,130,3,10,3,0,0,0,0
+sample,115,1.5,0,0,0,0,0,1
+# A teleport discards both tracks.
+frame,0,42,90,0,0,0,0,1
+sample,150,42,0,0,0,0,0.7071067811865475,0.7071067811865476
+# euler,x,y,z,expected quaternion (XYZW)
+euler,90,90,0,0.5,0.5,-0.5,0.5
+euler,0,90,0,0,0.7071067811865475,0,0.7071067811865476
+# Turning again must not move the endpoint of the completed turn.
+reset
+clock,50
+frame,100,0,0,0,0,0,0,1
+frame,150,0,90,2,0,0,0,0
+sample,250,0,0,0,0,0,0.7071067811865475,0.7071067811865476
+frame,325,0,135,2,0,0,0,0
+sample,255,0,0,0,0,0,0.7071067811865475,0.7071067811865476
+sample,300,0,0,0,0,0,0.8314696123025452,0.5555702330196023
+# Slow yaw with a fast position clock. Fill the ring and wrap on restart.
+reset
+clock,16.666666666666668
+frame,100,0,0,2,0,0,0,0
+frame,150,0,6,2,0,0,0,0
+frame,200,0,12,2,0,0,0,0
+frame,250,0,18,2,0,0,0,0
+frame,300,0,24,2,0,0,0,0
+frame,350,0,30,2,0,0,0,0
+frame,400,0,36,2,0,0,0,0
+frame,450,0,42,2,0,0,0,0
+frame,500,0,48,2,0,0,0,0
+frame,550,0,54,2,0,0,0,0
+frame,600,0,60,2,0,0,0,0
+frame,650,0,66,2,0,0,0,0
+frame,700,0,72,2,0,0,0,0
+frame,750,0,78,2,0,0,0,0
+frame,800,0,84,2,0,0,0,0
+frame,850,0,90,2,0,0,0,0
+sample,1000,0,0,0,0,0,0.7071067811865475,0.7071067811865476
+frame,1100,0,135,2,0,0,0,0
+sample,1010,0,0,0,0,0,0.7071067811865475,0.7071067811865476
+sample,1075,0,0,0,0,0,0.8314696123025452,0.5555702330196023
+# A low-level pose older than either track must not partially apply.
+reset
+clock,50
+frame,100,0,0,0,0,0,0,1
+frame,200,0,90,2,0,0,0,0
+reject,150,4
+sample,150,0,0,0,0,0,0.3826834323650898,0.9238795325112867
+# An untimed position discards its pending hold but preserves the rendered turn.
+reset
+frame,100,0,0,0,0,0,0,1
+frame,150,1,45,3,0,0,0,0
+frame,200,2,45,0,101,200,2,1
+sample,170,1.496,0,0,0,0,0.3826834323650898,0.9238795325112867
+frame,0,2,45,1,0,0,0,0
+frame,200,2,90,2,0,0,0,0
+sample,170,2,0,0,0,0,0.3826834323650898,0.9238795325112867
+frame,200,3,90,1,0,0,0,0,10
+sample,170,2,0
+sample,200,2.833161262627416,0
+# A repeated stop timestamp from before a partial reset cannot zero new velocity.
+reset
+frame,200,2,45,0,0,200,2,1
+frame,0,2,45,1,0,0,0,0
+frame,200,3,90,1,0,0,0,0,10
+sample,250,3.5,0
+# A rotation-only input's unused velocity must not leak into a coalesced stop.
+reset
+frame,100,0,0,1,0,0,0,0,1
+frame,165,0,0,2,0,0,0,0,50
+frame,450,4.5,0,0,0,400,4,1
+sample,250,2.0375,0
+# A stop followed by two missing reports cannot pack three steps into one.
+reset
+frame,100,0,0,1,0,0,0,0
+frame,150,0.235,0,1,0,0,0,0
+frame,160,0.235,0,0,0,160,0.235,1
+frame,310,0.94,0,1,0,0,0,0
+sample,235,0.499375,0
+sample,360,1.175,0
+# A frozen view returns with a stop and many steps of travel in one repair.
+reset
+frame,100,1,0,1,0,0,0,0
+frame,3400,15,0,0,0,150,2,1
+sample,1750,6.75039053254438,0
+sample,3450,15.2,0
+# No preceding velocity. A new step from rest follows the expected cadence.
+reset
+frame,100,0,0,0,0,100,0,1
+frame,450,1,0,1,0,0,0,0
+sample,400,0,0
+sample,425,0.375,0
+# A full repair after the server has retired its stop anchor keeps the gap.
+reset
+frame,100,1,0,0,0,0,0,1
+frame,3600,15,0,0,0,0,0,1
+sample,1850,8,0
+sample,3650,15.2,0
+# A forced pose repeats a rendered stop just before a late restart.
+reset
+clock,50
+frame,100,0,0,1,0,0,0,0
+frame,150,1,0,1,0,0,0,0
+frame,200,2,0,0,0,200,2,1
+sample,250,2,0
+frame,260,2,45,3,120,0,0,0
+frame,270,3,45,1,0,0,0,0
+sample,250,2,0
+frame,0,3,90,2,0,0,0,0
+sample,258,2.2867435303610293,0,0,0,0,0.7071067811865475,0.7071067811865476
+# A recovery pose repeats the hold with several steps of travel.
+reset
+frame,100,0,0,1,0,0,0,0
+frame,150,0.235,0,1,0,0,0,0
+frame,160,0.235,0,0,0,160,0.235,1
+sample,330,0.235,0
+frame,400,0.94,0,0,0,160,0.235,1
+sample,330,0.235,0
+# A late stop arrives for the first time with a restart. Discard the
+# pre-stop prediction, then smooth the restart from the held position.
+reset
+frame,100,0,0,1,0,0,0,0
+frame,150,0.235,0,1,0,0,0,0
+sample,200,0.47,0
+frame,220,0.47,0,0,0,160,0.235,1
+sample,200,0.235,0
+sample,220,0.3906072937475389,0
+# Receiving the restart early must still cancel prediction at a future stop.
+reset
+frame,100,0,0,1,0,0,0,0
+frame,150,1,0,1,0,0,0,0
+sample,175,1.5,0
+frame,250,2.25,0,0,0,200,1.25,1
+sample,200,1.25,0
+sample,250,2.25,0
+# A same-time correction after a displayed hold replaces the held position.
+frame,260,2.25,0,0,0,260,2.25,1
+sample,280,2.25,0
+frame,260,2.252,0,0,0,260,2.252,1
+sample,281,2.252,0
+# A 2 mm correction on the stop tick cannot make a 20 Hz step start early.
+reset
+frame,100,0,0,1,0,0,0,0
+frame,150,0.235,0,1,0,0,0,0
+frame,167,0.237,0,0,0,167,0.237,1
+sample,1130,0.237,0
+frame,1200,0.472,0,1,0,0,0,0
+sample,1150,0.237,0
+sample,1200,0.472,0
+frame,1250,0.707,0,1,0,0,0,0
+sample,1250,0.707,0
+# A past sprint cannot turn three recovered walking steps into one.
+reset
+frame,50,-1,0,1,0,0,0,0
+frame,100,0,0,1,0,0,0,0
+frame,150,0.235,0,1,0,0,0,0
+frame,167,0.237,0,0,0,167,0.237,1
+frame,317,0.942,0,1,0,0,0,0
+sample,242,0.501375,0
+# A supplied restart speed takes priority over faster travel before the stop.
+reset
+frame,100,-1,0,1,0,0,0,0
+frame,150,0,0,1,0,0,0,0
+frame,167,0,0,0,0,167,0,1
+frame,317,0.705,0,1,0,0,0,0,4.7
+sample,242,0.264375,0
+# A single step out of a stop still supplies the speed before a 2 mm correction.
+reset
+clock,50
+frame,100,0,0,0,0,100,0,1
+frame,150,0.235,0,1,0,0,0,0
+frame,167,0.237,0,0,0,167,0.237,1
+sample,1130,0.237,0
+frame,1200,0.472,0,1,0,0,0,0
+sample,1150,0.237,0
+sample,1200,0.472,0
+# Use the step between stops, excluding the earlier sprint, after two lost reports.
+reset
+frame,50,-1,0,1,0,0,0,0
+frame,100,0,0,0,0,100,0,1
+frame,150,0.235,0,0,0,150,0.235,1
+frame,300,0.94,0,1,0,0,0,0
+sample,225,0.499375,0
+sample,300,0.94,0
+# A full state carrying one restart step after a long pause keeps the hold.
+reset
+frame,100,0,0,0,0,100,0,1
+frame,150,0.235,0,0,0,150,0.235,1
+sample,1130,0.235,0
+frame,1200,0.47,0,0,0,150,0.235,1
+sample,1150,0.235,0
+sample,1200,0.47,0
+# Two stops a second apart give no walking speed for the next fresh step.
+reset
+frame,100,0,0,0,0,100,0,1
+frame,1100,0.235,0,0,0,1100,0.235,1
+sample,2080,0.235,0
+frame,2150,0.47,0,1,0,0,0,0
+sample,2100,0.235,0
+sample,2150,0.47,0
+# A 60 Hz step rounded to 17 ms still counts as a single interval.
+reset
+clock,16.666666666666668
+frame,100,0,0,0,0,100,0,1
+frame,117,0.08,0,0,0,117,0.08,1
+frame,167,0.32,0,1,0,0,0,0
+sample,142,0.17,0

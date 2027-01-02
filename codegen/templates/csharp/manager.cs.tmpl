@@ -16,7 +16,7 @@ namespace {{.GoPackage}}
     {
         private readonly Dictionary<long, object> _entities = new Dictionary<long, object>();
         private readonly Dictionary<long, ulong> _lastRevisions = new Dictionary<long, ulong>();
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
         private readonly Dictionary<long, ulong> _movementResets = new Dictionary<long, ulong>();
 {{- end}}
         // Compact records that arrived before their entity's spawn, bounded by MaxHeldCompactUpdates. At the cap,
@@ -38,9 +38,9 @@ namespace {{.GoPackage}}
         }
         private readonly Dictionary<long, PendingResync> _pendingResync = new Dictionary<long, PendingResync>();
 {{- if .HasMovement}}
-        private Action<object, ulong, ulong, ulong, bool> _onMovement;
+        private Action<object, MovementFrame> _onMovement;
         /// <summary>Receives entity, sample tick, batch tick, changed mask and baseline flag after application. Timed baselines continue history. Zero time resets it.</summary>
-        public void OnMovement(Action<object, ulong, ulong, ulong, bool> fn) { _onMovement = fn; }
+        public void OnMovementFrame(Action<object, MovementFrame> fn) { _onMovement = fn; }
 {{- end}}
         private Action<object> _onSpawn;
         private Action<object> _onUpdate;
@@ -89,7 +89,7 @@ namespace {{.GoPackage}}
                 RemoveEntity(id);
             }
             _lastRevisions.Clear();
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
             _movementResets.Clear();
 {{- end}}
             _heldCompact.Clear();
@@ -119,12 +119,12 @@ namespace {{.GoPackage}}
 {{range .Entities}}
             if (update.{{.Name}}State != null)
             {
-                ApplyState{{.Name}}(update.{{.Name}}State{{if .MovementMask}}, batch, update.MovementTick{{end}}{{if .MovementReplicationRate}}, update.MovementReset{{end}});
+                ApplyState{{.Name}}(update.{{.Name}}State{{if .MovementMask}}, batch, update.MovementTick, update.MovementReset, update{{end}});
                 return;
             }
             if (update.{{.Name}}Delta != null)
             {
-                ApplyDelta{{.Name}}(update.{{.Name}}Delta{{if .MovementMask}}, batch, update.MovementTick, update.MovementMask{{end}});
+                ApplyDelta{{.Name}}(update.{{.Name}}Delta{{if .MovementMask}}, batch, update.MovementTick, update.MovementMask, update.MovementLag{{end}});
                 return;
             }
 {{- end}}
@@ -170,9 +170,12 @@ namespace {{.GoPackage}}
             if (existing is Synced{{.Name}})
             {
                 var delta = {{.Name}}Delta.{{if $.HasMovement}}_DecodeCompact(reader){{else}}Decode(body){{end}};
+{{- if .MovementMask}}
+                ulong lag = (ulong)delta.EntityId; // Compact field 1 carries component lag.
+{{- end}}
                 delta.EntityId = id;
                 delta.Revision = revision;
-                ApplyDelta{{.Name}}(delta{{if .MovementMask}}, batch, sample, mask{{end}});
+                ApplyDelta{{.Name}}(delta{{if .MovementMask}}, batch, sample, mask, lag{{end}});
                 return;
             }
 {{- end}}
@@ -181,7 +184,7 @@ namespace {{.GoPackage}}
         private void RemoveEntity(long id)
         {
             if (!_entities.TryGetValue(id, out var removed) || !_entities.Remove(id)) return;
-{{- if .HasMovementResets}}
+{{- if .HasMovement}}
             _movementResets.Remove(id);
 {{- end}}
             if (removed is IEntityLifecycle lifecycle) lifecycle.OnRemove();
@@ -287,7 +290,30 @@ namespace {{.GoPackage}}
             return _lastRevisions.TryGetValue(entityId, out var last) && revision < last;
         }
 {{range .Entities}}
-        private void ApplyState{{.Name}}({{.Name}}State state{{if .MovementMask}}, ulong batch, ulong sample{{end}}{{if .MovementReplicationRate}}, ulong reset{{end}})
+{{- if .MovementMask}}
+        private void Notify{{.Name}}Movement(Synced{{.Name}} entity, ulong sample, ulong batch, ulong mask, ulong lag, EntityUpdate meta = null)
+        {
+            if (_onMovement == null) return;
+            var frame = new MovementFrame { SampleTick = sample, BatchTick = batch, ChangedMask = mask,
+                Baseline = meta != null || sample == 0, StopTick = meta?.StopTick ?? 0,
+                StopX = meta?.StopX ?? 0, StopY = meta?.StopY ?? 0, StopZ = meta?.StopZ ?? 0 };
+            frame.Select({{.PositionMask}}UL, {{.RotationMask}}UL, lag);
+            if (frame.HasPosition)
+            {
+                frame.Pose.X = entity.PosX;
+                frame.Pose.Y = entity.PosY;
+{{- if .Is3D}}
+                frame.Pose.Z = entity.PosZ;
+{{- end}}
+            }
+{{- if .RotationMask}}
+            if (frame.HasRotation) frame.{{.RotationKind}}({{range $i, $v := .RotationFields}}{{if $i}}, {{end}}entity.{{$v.CSPublicName}}{{end}});
+{{- end}}
+            _onMovement(entity, frame);
+        }
+
+{{- end}}
+        private void ApplyState{{.Name}}({{.Name}}State state{{if .MovementMask}}, ulong batch, ulong sample, ulong reset, EntityUpdate meta{{end}})
         {
             var id = state.EntityId;
             var revision = state.Revision;
@@ -302,7 +328,7 @@ namespace {{.GoPackage}}
             entity.ApplyState(state);
             _lastRevisions[id] = revision;
             AppliedFullState(id, revision);
-{{- if .MovementReplicationRate}}
+{{- if .MovementMask}}
             _movementResets.TryGetValue(id, out var previousReset);
             if (previousReset != reset)
             {
@@ -317,7 +343,7 @@ namespace {{.GoPackage}}
                 if (entity is IEntityLifecycle lifecycle) lifecycle.OnSpawn();
                 _onSpawn?.Invoke(entity);
 {{- if .MovementMask}}
-                if (_clearEpoch == epoch) _onMovement?.Invoke(entity, sample, batch, 0, true);
+                if (_clearEpoch == epoch) Notify{{.Name}}Movement(entity, sample, batch, 0, meta.MovementLag, meta);
 {{- end}}
                 if (_clearEpoch == epoch) ReplayHeldCompact(id);
             }
@@ -325,14 +351,14 @@ namespace {{.GoPackage}}
             {
 {{- if .MovementMask}}
                 var epoch = _clearEpoch;
-                _onMovement?.Invoke(entity, sample, batch, 0, true);
+                Notify{{.Name}}Movement(entity, sample, batch, 0, meta.MovementLag, meta);
                 if (_clearEpoch != epoch) return;
 {{- end}}
                 _onUpdate?.Invoke(entity);
             }
         }
 
-        private void ApplyDelta{{.Name}}({{.Name}}Delta delta{{if .MovementMask}}, ulong batch, ulong sample, ulong mask{{end}})
+        private void ApplyDelta{{.Name}}({{.Name}}Delta delta{{if .MovementMask}}, ulong batch, ulong sample, ulong mask, ulong lag{{end}})
         {
             var id = delta.EntityId;
             var revision = delta.Revision;
@@ -346,7 +372,7 @@ namespace {{.GoPackage}}
                 {
                     if (mask == 0)
                     {
-                        // Legacy stream deltas have no mask. Recover it from presence.
+                        // Untimed stream deltas have no mask. Recover it from presence.
 {{- range .WireLayout.Delta}}{{if .Optional}}
                         if (delta.{{.CSProtoField}} != null) mask |= 1UL << {{.BitIndex}};
 {{- end}}{{end}}
@@ -354,7 +380,7 @@ namespace {{.GoPackage}}
                     if ((mask & {{.MovementMask}}UL) != 0)
                     {
                         var epoch = _clearEpoch;
-                        _onMovement(entity, sample, batch, mask, sample == 0);
+                        Notify{{.Name}}Movement(entity, sample, batch, mask, lag);
                         if (_clearEpoch != epoch) return;
                     }
                 }

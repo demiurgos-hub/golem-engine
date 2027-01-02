@@ -9,14 +9,8 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 ### Added
 
 - Set `movement_replication_rate: 20` alongside `movement_sample` to publish changed poses at 20 Hz while simulation, spatial queries and other fields keep their existing cadence. Unity Scribe accepts `MovementReplicationRate` on `GolemEntity`. Omit the rate to keep the existing behavior.
-- Projects using `movement_replication_rate` must regenerate Go server and Go, JavaScript or Unity client bindings together. Full states reserve EntityUpdate tag 2045 for a teleport ID. Generated clients recognize a repeated teleport without resetting interpolation again. Schema fingerprints and saved snapshots stay unchanged.
-- Regenerate Go server bindings to use `SetMovementReplicationRate`, `ResetMovementReplicationRate`, `ForceMovementSample` and `ResetMovementInterpolation` on opted-in entities. Rates are positive integer Hz capped at the simulation rate. Starts and stops follow the schedule. Full states and packet recovery can deliver earlier poses. Successful physics and Worker teleports automatically snap each affected opted-in entity. Call `ResetMovementInterpolation` for game-defined teleports.
-
-- Smooth remote motion in Go, JS and Unity with `PlaybackClock`, `MovementSample` and `MovementInterpolator`. Use one clock for a group of entities with the same reporting interval. Each entity keeps its own 16-sample history with velocity-aware interpolation and at most 50 ms of extrapolation. Pass movement callbacks to `PlaybackClock.Apply` to preserve timed refreshes, smooth starts and stops and preserve motion through brief packet loss. A late first timed step blends from the last rendered pose after an untimed spawn. Repeated late reports build headroom gradually so one delayed packet cannot freeze the group.
-
-- Use the Unity server tick clock and generated `OnMovement` / `onMovement` callbacks in C#, Go and JavaScript. Append `golem_movement=1` to the WebTransport URL for compact timing. Other clients keep legacy datagram framing. When movement changes without timing, the callback reports a zero sample tick. Timed full states preserve playback history. Early timed datagrams wait for a server clock anchor even across a space change. Unity discards pending clock and movement updates from a superseded connection.
-
-- Declare `movement_sample: [yaw, moving]` (or `[]` for position alone) on an entity and enable `ServerConfig.SendMovementSamples` for authoritative movement timing. Regenerate bindings together. The optional reliable metadata uses EntityUpdate tags 2046 and 2047. Partitioned Workers use scheduled step time and keep movement ticks nondecreasing across handoffs. Enabling ticks preserves parallel stream submission. Save data and schema fingerprints are unchanged.
+- Position and rotation now have separate 16-sample histories sharing one adaptive playback clock in Go, JavaScript and Unity. Bind yaw, Euler degrees or an XYZW quaternion. Supplemental state such as locomotion mode can update without interrupting either track.
+- Use `StopTranslation()` to hold position reliably while continuing to turn. Use `ForceRotationSample()` for an immediate facing update or `ForceMovementSample()` for the full pose. The next flush preserves the original component times. Use `SetMovementReplicationRate` and `ResetMovementReplicationRate` during special movement. Physics and Worker teleports reset both tracks automatically. Call `ResetMovementInterpolation()` for game-defined teleports.
 
 - Use `Worker.OnSnapshotPrepare` and `Worker.OnSnapshotCapture` to save game data on the same local ticks as persistent entities. Check `Snapshotting()` under the game's exchange admission lock, drain both sides of outstanding transactions, and stage external records by capture ID. `CaptureSnapshotWithID` and `CaptureSnapshotOnTickWithID` return that ID with the bytes. Regenerate Go server bindings for the matching runtime helpers.
 - Add named binary game data with `SnapshotCapture.PutBlock` and register `Server.OnSnapshotRestore` before loading. Saves with blocks use format 4 and require a block-aware reader. Files without blocks retain their earlier formats. Hooked live captures have a ten-second preparation and capture deadline by default, configurable with `ServerConfig.SnapshotCaptureTimeout`.
@@ -57,6 +51,9 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Changed
 
+- **Breaking movement change.** Replace `movement_sample: [yaw, moving]` with `movement_sample: {rotation: {yaw_degrees: yaw}, state: [moving]}` and use `{}` for position alone. In Unity Scribe use `YawDegrees`, `EulerDegrees`, `Quaternion` and `MovementState`, or `MovementSample = true` for position alone. Regenerate server and client bindings and upgrade all SDKs together. Replace `OnMovement` and `PlaybackClock.Apply` with `OnMovementFrame` and `ApplyFrame(history, frame, tickRate, serverMs)`. JavaScript uses lower camel case.
+- Enable `ServerConfig.SendMovementSamples` for both transports. Remove `golem_movement=1` from WebTransport URLs. Movement protocols reserve `EntityUpdate` tags 2040–2047. Saved snapshots and their schema fingerprints are unchanged.
+
 - Regenerate rate-enabled Go server bindings to spread regularly spaced entity IDs across ticks. WebTransport keeps movement on schedule during unrelated updates when the next sample is guaranteed to cover every outstanding pose field. Loss recovery can still send an early pose to the affected client.
 - WebTransport interest replication skips rebuilding the unacknowledged field index when a client has no visible deltas. Pending retries and reliable refreshes still run on quiet ticks.
 - **Breaking for custom partitioned 3D detectors.** Add `CaptureRetirement(id int64) func()`. The returned function removes only the registration it captured. Replace the registration identity on `Add` or `Set` and preserve it on `Update`. The built-in SimpleBackend implements this contract. Ordinary collision backends are unchanged.
@@ -79,11 +76,19 @@ This project follows the changelog categories from Keep a Changelog: Added, Chan
 
 ### Fixed
 
+- A physics correction on the stop tick updates the held position. Repeated calls to `StopTranslation()` while stopped no longer send redundant full states, even with movement timing disabled. Regenerate Go server bindings to pick up this fix. After movement resumes, the server retires the stop coordinates once 16 movement publications have covered the restart.
+
+- Go, JavaScript and Unity now count a single step between stops when estimating restart speed. A small physics adjustment on the stop tick no longer causes the next step to start early. A repeated stop or a stop delivered with the restart preserves the blend into movement.
+
+- A character resuming a turn keeps its last facing through the pause. Go, JavaScript and Unity also preserve independent corrections on partial resets and avoid squeezing several recovered position reports into a single step after a stop.
+
+- A faster rotation stream no longer creates artificial stops in slower position reports. Delayed acknowledgements, full-state repairs and Worker handoffs preserve both source times.
+
 - Teleports now honor custom `FullUpdate` methods on wrapped entities over WebSocket and WebTransport streams.
 - Recreating the same previously teleported entity object in one tick now snaps existing viewers to its spawn position.
 - A neighbouring Worker no longer resends an unchanged physics teleport when the destination advances another tick before the landing is received.
 - Workers can share a single teleport frame across stream recipients when the full owner and public views are identical.
-- A repeated teleport from a Worker handoff, an ownership refresh or an arrival callback no longer interrupts movement with a second snap. WebSocket and WebTransport send teleports as reliable full states. Ordinary movement deltas carry no extra bytes.
+- A repeated teleport from a Worker handoff, an ownership refresh or an arrival callback no longer interrupts movement with a second snap. WebSocket and WebTransport send teleports as reliable full states. Matching source times require no extra timing bytes.
 - Regenerate Go server bindings to keep health and other changes made during a teleport visible when a later Worker update overtakes them. A second teleport now snaps for viewers on neighbouring Workers even if they saw the first before the same tick finished.
 - WebTransport can resume datagrams after a reset even when health changes every tick and the next pose is scheduled later. Custom movement serializers that repeatedly change the entity now return a replication error instead of retrying indefinitely.
 - Frozen views now hold back retries that would reveal a missed teleport. Restoring an anchor keeps optimized replication active when no reset was missed. Reusing an entity ID across Workers no longer carries the previous entity's reset history into the new view.

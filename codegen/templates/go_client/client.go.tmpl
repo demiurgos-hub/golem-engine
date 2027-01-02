@@ -6,6 +6,16 @@ type {{.Name}}ClientEntity interface {
 	SyncedEntity
 	ApplyState(*{{.Name}}State)
 	ApplyDelta(*{{.Name}}Delta)
+{{- if .MovementMask}}
+	PosX() float32
+	PosY() float32
+{{- if .Is3D}}
+	PosZ() float32
+{{- end}}
+{{- range .RotationFields}}
+	{{.GoName}}() {{.GoType}}
+{{- end}}
+{{- end}}
 }
 
 // Synced{{.Name}} is client-side synced state for a {{.Name}} entity.

@@ -72,7 +72,6 @@ func (g *Gateway) attach(connect func(*Session) WorkerID) {
 	s := g.root
 	cfg := s.config
 	s.listener = net.NewListener(s.reg, net.Config{
-		MovementSamples:                 cfg.SendMovementSamples,
 		Addr:                            cfg.Addr,
 		Path:                            cfg.Path,
 		Transport:                       cfg.Transport,

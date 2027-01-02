@@ -22,10 +22,70 @@ type movementFlusher interface {
 	Golem_AppendMovementFlush([]byte, *DirtyHandle) ([]byte, uint64, uint64, error)
 }
 
+// MovementTiming is transient source history captured with the entity revision.
+// A stop remains available to coalesced full states for a bounded restart window.
+type MovementTiming struct {
+	Position, Rotation, Stop uint64
+	X, Y, Z                  float32
+}
+
+// Source selects the newest included pose tick. The optional lag encodes
+// the older component (low bit 1 for rotation) and its distance in ticks.
+// State-only publications retain their own time but never create pose samples.
+func (m MovementTiming) Source(mask, position, rotation, state uint64) (tick, lag uint64) {
+	if mask == 0 {
+		mask = position | rotation
+	}
+	if mask&position == 0 {
+		if mask&rotation != 0 {
+			return m.Rotation, 0
+		}
+		return state, 0
+	}
+	if mask&rotation == 0 || m.Position == m.Rotation {
+		return m.Position, 0
+	}
+	if m.Position > m.Rotation {
+		return m.Position, (m.Position-m.Rotation)<<1 | 1
+	}
+	return m.Rotation, (m.Rotation - m.Position) << 1
+}
+
+// AppendLag writes an exception only for a mixed-time pose. Compact records
+// carry entity ID in the header, leaving body field 1 available for the lag.
+func AppendLag(dst []byte, lag uint64, compact bool) []byte {
+	if lag == 0 {
+		return dst
+	}
+	if compact {
+		return pb.AppendUint64(append(dst, 8), lag)
+	}
+	return pb.AppendUint64(pb.AppendTag(dst, 2044, 0), lag)
+}
+
+// MovementBaseline captures all full-state timing under the entity's revision lock.
+type MovementBaseline struct {
+	MovementTiming
+	Tick, Reset, Revision, Lag uint64
+}
+
+// AppendTo appends the network metadata for a full state, including recent stops.
+func (m MovementBaseline) AppendTo(dst []byte) []byte {
+	dst = AppendLag(AppendMovementBaseline(dst, m.Tick, m.Reset), m.Lag, false)
+	if m.Stop == 0 {
+		return dst
+	}
+	dst = pb.AppendUint64(pb.AppendTag(dst, 2043, 0), m.Stop)
+	dst = pb.AppendFloat32(pb.AppendTag(dst, 2042, 5), m.X)
+	dst = pb.AppendFloat32(pb.AppendTag(dst, 2041, 5), m.Y)
+	return pb.AppendFloat32(pb.AppendTag(dst, 2040, 5), m.Z)
+}
+
 // MovementPublication identifies generated client flushes independently of
-// live revisions. A snap must be resolved as a reliable full state.
+// live revisions. The barrier changes on a teleport or a translation stop.
+// Both require a reliable full state. Only teleports change the wire reset ID.
 type MovementPublication interface {
-	Golem_MovementPublication() (sequence, reset uint64, snap bool)
+	Golem_MovementPublication() (sequence, barrier uint64, snap bool)
 }
 
 // A spawn also publishes the landing pose of transferred entities. Clear
@@ -133,7 +193,7 @@ func AppendMovementBaseline(data []byte, tick, reset uint64) []byte {
 }
 
 type movementBaseline interface {
-	Golem_MovementBaseline() (tick, reset, revision uint64)
+	Golem_MovementBaseline() MovementBaseline
 }
 
 // ReplicationFull preserves wrapper overrides and keeps transient timestamps
@@ -142,11 +202,11 @@ func ReplicationFull(e Entity, public bool) ([]byte, error) {
 	timer, timed := e.(MovementTimer)
 	baseline, paced := e.(movementBaseline)
 	for range MovementEncodeAttempts {
-		var tick, reset, rev uint64
+		var meta MovementBaseline
 		if paced {
-			tick, reset, rev = baseline.Golem_MovementBaseline()
+			meta = baseline.Golem_MovementBaseline()
 		} else if timed {
-			tick, rev = timer.Golem_MovementTime(0)
+			meta.Tick, meta.Revision = timer.Golem_MovementTime(0)
 		}
 		var data []byte
 		var err error
@@ -155,18 +215,18 @@ func ReplicationFull(e Entity, public bool) ([]byte, error) {
 		} else {
 			data, err = e.FullUpdate()
 		}
-		if !paced && tick == 0 || err != nil || len(data) == 0 {
+		if !paced && meta.Tick == 0 || err != nil || len(data) == 0 {
 			return data, err
 		}
 		var after uint64
 		if paced {
-			_, _, after = baseline.Golem_MovementBaseline()
+			after = baseline.Golem_MovementBaseline().Revision
 		} else {
 			_, after = timer.Golem_MovementTime(0)
 		}
-		if after == rev {
+		if after == meta.Revision {
 			// A wrapper may return borrowed, immutable storage.
-			return AppendMovementBaseline(data[:len(data):len(data)], tick, reset), nil
+			return meta.AppendTo(data[:len(data):len(data)]), nil
 		}
 		if !paced {
 			return data, nil

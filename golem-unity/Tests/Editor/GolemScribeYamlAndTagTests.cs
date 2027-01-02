@@ -19,14 +19,14 @@ namespace GolemEngine.Unity.Editor.Tests
             public float ignored;
         }
 
-        [GolemEntity("Mover", MovementReplicationRate = 20, MovementSample = new string[] { "yaw", "moving" })]
+        [GolemEntity("Mover", MovementReplicationRate = 20, YawDegrees = "yaw", MovementState = new string[] { "moving" })]
         private sealed class Mover : MonoBehaviour
         {
             [GolemVar(1)] public float yaw;
             [GolemVar(2)] public bool moving;
         }
 
-        [GolemEntity("InvalidMover", MovementSample = new string[] { "label" })]
+        [GolemEntity("InvalidMover", MovementState = new string[] { "label" })]
         private sealed class InvalidMover : MonoBehaviour
         {
             [GolemVar(1, GolemSync.Once)] public string label;
@@ -39,9 +39,30 @@ namespace GolemEngine.Unity.Editor.Tests
             Assert.That(model.Errors, Is.Empty);
             var yaml = GolemEntitySchemaBuilder.BuildYaml(model).Replace("\r\n", "\n");
             Assert.That(yaml, Does.Contain("movement_replication_rate: 20"));
-            Assert.That(yaml, Does.Contain("movement_sample:\n  - yaw\n  - moving\n"));
+            Assert.That(yaml, Does.Contain("movement_sample:\n  rotation:\n    yaw_degrees: yaw\n  state:\n    - moving\n"));
             Assert.That(GolemEntitySchemaBuilder.Build(typeof(InvalidMover), 3, "entities").Errors,
                 Has.Some.Contain("movement_sample"));
+        }
+
+        [GolemEntity("Aircraft", EulerDegrees = new string[] { "pitch", "yaw", "roll" })]
+        private sealed class Aircraft : MonoBehaviour
+        {
+            [GolemVar(3)] public float pitch;
+            [GolemVar(2)] public float yaw;
+            [GolemVar(1)] public double roll;
+        }
+
+        [GolemEntity("InvalidOrientation", YawDegrees = "yaw", Quaternion = new string[] { "x", "y", "z", "w" })]
+        private sealed class InvalidOrientation : MonoBehaviour { }
+
+        [Test]
+        public void RotationFieldsFollowAuthoredOrder()
+        {
+            var model = GolemEntitySchemaBuilder.Build(typeof(Aircraft), 3, "entities");
+            Assert.That(model.Errors, Is.Empty);
+            Assert.That(GolemEntitySchemaBuilder.BuildYaml(model), Does.Contain("euler_degrees: [pitch, yaw, roll]"));
+            Assert.That(GolemEntitySchemaBuilder.Build(typeof(InvalidOrientation), 3, "entities").Errors,
+                Has.Some.Contain("one rotation binding"));
         }
 
         [TestCase(0, true)]
@@ -51,17 +72,17 @@ namespace GolemEngine.Unity.Editor.Tests
         {
             var model = new GolemEntitySchemaModel
             {
-                MovementSample = sample ? new string[] { } : null,
+                MovementSample = sample,
                 MovementReplicationRate = rate
             };
             GolemEntitySchemaBuilder.ValidateMovement(model, 2);
             Assert.That(model.Errors, Has.Some.Contain("movement_replication_rate"));
         }
 
-        [GolemEntity("Position", MovementSample = new string[] { })]
+        [GolemEntity("Position", MovementSample = true)]
         private sealed class PositionOnly : MonoBehaviour { }
 
-        [GolemEntity("Duplicate", MovementSample = new string[] { "yaw", "yaw" })]
+        [GolemEntity("Duplicate", MovementState = new string[] { "yaw", "yaw" })]
         private sealed class Duplicate : MonoBehaviour
         {
             [GolemVar(1)] public float yaw;
@@ -71,7 +92,7 @@ namespace GolemEngine.Unity.Editor.Tests
         public void MovementFieldLimits()
         {
             var model = GolemEntitySchemaBuilder.Build(typeof(PositionOnly), 3, "entities");
-            Assert.That(GolemEntitySchemaBuilder.BuildYaml(model), Does.Contain("movement_sample: []"));
+            Assert.That(GolemEntitySchemaBuilder.BuildYaml(model), Does.Contain("movement_sample: {}"));
             Assert.That(GolemEntitySchemaBuilder.Build(typeof(Duplicate), 3, "entities").Errors,
                 Has.Some.Contain("movement_sample"));
             for (int i = 0; i < 61; i++) model.Vars.Add(new GolemEntityVarModel { SyncYaml = "tick" });

@@ -6,9 +6,9 @@ import (
 )
 
 type eventualDatagramItem struct {
-	batchTick               uint32
-	timed, legacyProjection bool
-	token                   uint64
+	batchTick uint32
+	timed     bool
+	token     uint64
 
 	payload    []byte
 	slab       []byte
@@ -87,7 +87,7 @@ func (q *eventualQueue) pushOwned(token uint64, payload []byte) (ok, closed, was
 	return true, false, wasEmpty
 }
 
-func (q *eventualQueue) pushSlab(token uint64, slab []byte, frames []SlabFrame, owner Releaser, batch uint64, timed bool) (ok, closed, wasEmpty bool) {
+func (q *eventualQueue) pushSlab(token uint64, slab []byte, frames []SlabFrame, owner Releaser, batch uint64) (ok, closed, wasEmpty bool) {
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
@@ -101,7 +101,7 @@ func (q *eventualQueue) pushSlab(token uint64, slab []byte, frames []SlabFrame, 
 		token:      token,
 		slab:       slab,
 		slabFrames: frames,
-		batchTick:  uint32(batch), timed: batch != 0 && timed, legacyProjection: batch != 0 && !timed,
+		batchTick:  uint32(batch), timed: batch != 0,
 		owner: owner,
 	}
 	q.tail = (q.tail + 1) & int32(len(q.ring)-1)

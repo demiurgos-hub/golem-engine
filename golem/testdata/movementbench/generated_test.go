@@ -61,9 +61,50 @@ func benchAudience(t testing.TB, n int, path string, ackTicks int, loss float64,
 			t.Fatal(err)
 		}
 	}
-	d := golem.NewMovementBenchAudience(receiving, timed, mixed, ackTicks, loss, peers)
+	d := golem.NewMovementBenchAudience(receiving, ackTicks, loss, peers)
 	d.Source = source
 	return d, movers
+}
+
+// Check actual delivery, including the ring wrap that used to shorten reordered delays.
+func TestMovementBenchACKOrder(t *testing.T) {
+	for _, delay := range []int{0, 1, 3, 6} {
+		for _, reorder := range []bool{false, true} {
+			d, movers := benchAudience(t, 1, "direct", delay, 0, 1)
+			d.Reorder = reorder
+			sent := map[uint64]int{}
+			var tick int
+			var got []int
+			d.Packet = func(token uint64, _ bool) { sent[token] = tick }
+			d.Feedback = func(token uint64) {
+				origin, ok := sent[token]
+				if !ok {
+					t.Fatal("unmatched token", token)
+				}
+				delete(sent, token)
+				want := origin + delay
+				if reorder && delay > 0 && origin%12 == 0 {
+					want += 2
+				}
+				if tick != want {
+					t.Fatalf("delay %d reorder %v: sent %d, received %d, want %d", delay, reorder, origin, tick, want)
+				}
+				if origin == 12 || origin == 13 {
+					got = append(got, origin)
+				}
+			}
+			for tick = 1; tick <= 22; tick++ {
+				d.Report(60, func() { movers[0].SetHealth(float32(tick)) })
+			}
+			want := []int{12, 13}
+			if reorder && delay > 0 {
+				want = []int{13, 12}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("delay %d reorder %v: ACK order %v, want %v", delay, reorder, got, want)
+			}
+		}
+	}
 }
 
 func TestMovementBenchRecovery(t *testing.T) {
@@ -158,9 +199,6 @@ func BenchmarkGenerated(b *testing.B) {
 					if timed {
 						timedPeers = 4
 					}
-					if mixed {
-						timedPeers = 2
-					}
 					if !sparse && !oversized && loss == 0 && (packets != 4*want || bytes != 4*(n*32+want*30)+4*want*timedPeers) {
 						b.Fatalf("unexpected packing %d %d", packets, bytes)
 					}
@@ -243,7 +281,7 @@ func TestMovementBenchCadence(t *testing.T) {
 // Every iteration performs one 60 Hz simulation tick. The legacy timed mode
 // supplies the unthrottled baseline with the same setters, audience and clock.
 func BenchmarkMovementRate(b *testing.B) {
-	if !timed || mixed || hasPadding {
+	if !timed || hasPadding {
 		b.Skip("use timed or paced")
 	}
 	rates := []int{60}

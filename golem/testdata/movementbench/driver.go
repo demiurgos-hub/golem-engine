@@ -15,10 +15,13 @@ type MovementBenchDriver struct {
 	Source      *Worker
 	Record      func([]byte, uint64, uint64)
 	Reliable    func([]byte)
+	Packet      func(token uint64, delivered bool)
+	Feedback    func(token uint64)
 	Reorder     bool
 	peers       []*Session
 	loss        float64
 	random      []*rand.Rand
+	ackTicks    uint64
 	pending     [][]feedback
 	StreamBytes int
 	Lost        int
@@ -33,20 +36,24 @@ type feedback struct {
 }
 
 // NewMovementBenchDriver attaches peers to the first four generated entities.
-func NewMovementBenchDriver(s *Server, timed, mixed bool, ackTicks int, lossPercent float64) *MovementBenchDriver {
-	return NewMovementBenchAudience(s, timed, mixed, ackTicks, lossPercent, 4)
+func NewMovementBenchDriver(s *Server, ackTicks int, lossPercent float64) *MovementBenchDriver {
+	return NewMovementBenchAudience(s, ackTicks, lossPercent, 4)
 }
 
 // NewMovementBenchAudience attaches one observer per consecutive entity.
-func NewMovementBenchAudience(s *Server, timed, mixed bool, ackTicks int, lossPercent float64, peers int) *MovementBenchDriver {
-	d := &MovementBenchDriver{server: s, peers: make([]*Session, peers), random: make([]*rand.Rand, peers), loss: lossPercent / 100, pending: make([][]feedback, ackTicks)}
+func NewMovementBenchAudience(s *Server, ackTicks int, lossPercent float64, peers int) *MovementBenchDriver {
+	d := &MovementBenchDriver{server: s, peers: make([]*Session, peers), random: make([]*rand.Rand, peers), loss: lossPercent / 100, ackTicks: uint64(ackTicks)}
+	if ackTicks > 0 {
+		// The longest delay lands back in the slot just drained by Report.
+		d.pending = make([][]feedback, ackTicks+2)
+	}
 	for i := range d.pending {
 		d.pending[i] = make([]feedback, 0, 64)
 	}
 	for i := range d.peers {
 		sid := int64(i + 1)
 		d.random[i] = rand.New(rand.NewPCG(42, uint64(sid)))
-		d.peers[i] = s.listener.MovementBenchPeer(sid, timed && (!mixed || i%2 == 0))
+		d.peers[i] = s.listener.MovementBenchPeer(sid)
 		if s.Partitioned() {
 			s.worker.routeSession(&sessionRoute{session: d.peers[i]})
 		}
@@ -63,6 +70,9 @@ func (d *MovementBenchDriver) apply(f feedback) {
 		f.tracker.acknowledgeRefresh(f.transition)
 		d.RefreshACKs++
 		return
+	}
+	if d.Feedback != nil {
+		d.Feedback(f.result.Token)
 	}
 	f.tracker.applySingleFeedback(f.result, d.server.reg, nil, nil)
 }
@@ -85,13 +95,19 @@ func (d *MovementBenchDriver) Report(hz int, move func()) (int, int) {
 			s.tick = tick
 			s.replicationTick.Store(tick)
 		}
-		var due *[]feedback
-		if len(d.pending) > 0 {
-			due = &d.pending[tick%uint64(len(d.pending))]
+		var normal, packet *[]feedback
+		if d.ackTicks != 0 {
+			size := uint64(len(d.pending))
+			due := &d.pending[tick%size]
 			for _, f := range *due {
 				d.apply(f)
 			}
 			*due = (*due)[:0]
+			normal = &d.pending[(tick+d.ackTicks)%size]
+			packet = normal
+			if d.Reorder && tick%12 == 0 {
+				packet = &d.pending[(tick+d.ackTicks+2)%size]
+			}
 		}
 		if d.Source != nil {
 			root := s.gateway.root
@@ -121,26 +137,25 @@ func (d *MovementBenchDriver) Report(hz int, move func()) (int, int) {
 		}
 		for i, peer := range d.peers {
 			tracker := s.eventualTracker(peer.ID)
-			queue := func(f feedback) {
-				if due == nil {
+			queue := func(slot *[]feedback, f feedback) {
+				if slot == nil {
 					d.apply(f)
-				} else if d.Reorder && !f.refresh && tick%12 == 0 {
-					// Hold a batch for two additional ticks. Its successor is acknowledged first.
-					later := &d.pending[(tick+2)%uint64(len(d.pending))]
-					*later = append(*later, f)
 				} else {
-					*due = append(*due, f)
+					*slot = append(*slot, f)
 				}
 			}
 			k, l, stream, marker := peer.MovementBenchInspect(func(tok uint64) {
 				delivered := d.loss == 0 || d.random[i].Float64() >= d.loss
+				if d.Packet != nil {
+					d.Packet(tok, delivered)
+				}
 				if !delivered {
 					d.Lost++
 				}
-				queue(feedback{tracker: tracker, result: golemnet.EventualStateDelivery{Token: tok, Delivered: delivered}})
+				queue(packet, feedback{tracker: tracker, result: golemnet.EventualStateDelivery{Token: tok, Delivered: delivered}})
 			}, defaultRefreshMarker, d.Record, d.Reliable)
 			if marker {
-				queue(feedback{tracker: tracker, refresh: true, transition: tracker.receiptTransition})
+				queue(normal, feedback{tracker: tracker, refresh: true, transition: tracker.receiptTransition})
 			}
 			packets += k
 			bytes += l

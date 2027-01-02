@@ -30,7 +30,7 @@ var generatedTypeNames = []string{
 func validateCustomTypeNames(pd ProtoTemplateData) error {
 	taken := make(map[string]string)
 	if hasMovement(pd.Entities) {
-		for _, name := range []string{"MovementUpdate", "MovementListener", "HeldMovement"} {
+		for _, name := range []string{"MovementFrame", "MovementListener", "HeldMovement"} {
 			taken[name] = "a generated movement helper"
 		}
 	}

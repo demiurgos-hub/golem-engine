@@ -124,6 +124,8 @@ func testPhysicsBindingConsumer(t *testing.T, timed bool) {
 	pd := physicsBindingFixture(true)
 	if timed {
 		// Native XYZ, public orientation W and velocity X.
+		pd.Entities[0].PositionMask = 7
+		pd.Entities[0].StateMask = 1<<6 | 1<<7
 		pd.Entities[0].MovementMask = 7 | 1<<6 | 1<<7
 		pd = schema.BuildProtoData(&schema.Config{Simulation: schema.SimulationConfig{Dimensions: 3}}, pd.Entities, nil, nil, nil, nil)
 	}
@@ -198,7 +200,7 @@ func TestBindings(t *testing.T){
 	}
 	renderConsumerTemplate(t, csDir, "csharp/client.cs.tmpl", "Actor.cs", entity)
 	renderConsumerTemplate(t, csDir, "csharp/manager.cs.tmpl", "EntityManager.cs", schema.SharedData{GoPackage: "Generated", Entities: pd.Entities})
-	for _, name := range []string{"Codec/PbReader.cs", "Codec/PbWriter.cs", "Client/ClientContracts.cs"} {
+	for _, name := range []string{"Codec/PbReader.cs", "Codec/PbWriter.cs", "Client/ClientContracts.cs", "Client/MovementInterpolator.cs"} {
 		data, err := os.ReadFile(filepath.Join(root, "golem-unity/Runtime", name))
 		if err != nil {
 			t.Fatal(err)
